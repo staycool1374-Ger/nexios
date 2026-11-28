@@ -9690,3 +9690,16 @@ SUMMARY: total=26 ok=16 fail=10 ARCH=x86_64
 2026-11-28 14:09:52 memory_static_pools PASSED: 0 FAILED: 0 TIME: 120000ms STATUS: POOLS1-LEG PANIC (reserve_then_alloc free-list corruption; pristine-file control reproduces -> pre-existing, not QE)
 2026-11-28 14:28:32 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 3717ms STATUS: TIP-d3aab014c+QE-c435d366d
 2026-11-28 14:29:41 mem_handover PASSED: 14 FAILED: 1 TIME: 7262ms STATUS: observes 4th consecutive PASS (blocking-supervisor fix holds); watermark agreement-assert only fail
+2026-11-28 15:56:40 core_sync PASSED: 105 FAILED: 0 TIME: 8214ms
+2026-11-28 15:57:07 core_sync PASSED: 105 FAILED: 0 TIME: 2976ms
+2026-11-28 15:57:26 core_sync PASSED: 105 FAILED: 0 TIME: 8878ms
+2026-11-28 15:12:33 core_sync PASSED: 105 FAILED: 0 TIME: 16154ms STATUS: KVM-CONTROL preB 44bba28d6 run1/3
+2026-11-28 15:19:44 core_sync PASSED: 0 FAILED: 0 TIME: 0ms STATUS: TIMEOUT KVM-CONTROL preB run2/3 watchdog-220s-silence retried
+2026-11-28 15:20:37 core_sync PASSED: 104 FAILED: 1 TIME: 18737ms STATUS: KVM-CONTROL preB stall-retry FAIL :715 at0 exh park1 fb1
+2026-11-28 15:23:52 core_sync PASSED: 103 FAILED: 2 TIME: 22123ms STATUS: KVM-CONTROL preB run3/3 FAIL :183 T1 fb + :715 at0 exh
+2026-11-28 15:14:58 core_sync PASSED: 104 FAILED: 1 TIME: 20410ms STATUS: KVM-CONTROL postB ea91597de run1/3 FAIL :715 at0 exh park1 fb1 hook-marker-absent
+2026-11-28 15:22:31 core_sync PASSED: 104 FAILED: 1 TIME: 21405ms STATUS: KVM-CONTROL postB run2/3 FAIL :183 T1 fb park1 exh1 hook-marker-absent
+2026-11-28 15:24:55 core_sync PASSED: 103 FAILED: 2 TIME: 24971ms STATUS: KVM-CONTROL postB run3/3 FAIL :183 + :715
+2026-11-28 17:00:49 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC
+2026-11-28 17:03:44 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC P179 A-revert-ctl pools1 identical (H-A falsified, H-B confirmed)
+2026-11-28 17:14:32 mem_handover PASSED: 14 FAILED: 1 TIME: 3979ms
