@@ -9668,3 +9668,23 @@ SUMMARY: total=26 ok=16 fail=10 ARCH=x86_64
 2026-11-27 11:02:30 core_sched PASSED: 135 FAILED: 0 TIME: 11478ms
 2026-11-27 11:02:54 selftest PASSED: 87 FAILED: 0 TIME: 3621ms
 2026-11-27 11:03:05 memory_resource_exhaustion PASSED: 0 FAILED: 0 TIME: 4ms
+2026-11-28 12:55:48 proc_elf PASSED: 0 FAILED: 0 TIME: 242s STATUS: TIMEOUT-STALL-AT-117/147 on merged-main+T3 (T3 moved prior 116-stall to 117; 116 libc_verify_printf_write PASS with PMM+28 leak WARN)
+2026-11-28 13:32:58 mem_handover PASSED: 13 FAILED: 2 TIME: 7032ms STATUS: watermark-agreement-probe + observes-hang (see #575)
+2026-11-28 13:32:58 mem_handover PASSED: 0 FAILED: 0 TIME: 242s STATUS: TIMEOUT-STALL-AT-13/15-retry (observes, identical binary)
+2026-11-28 13:44:09 mem_handover PASSED: 14 FAILED: 1 TIME: 6761ms STATUS: watermark-agreement-assert names PMM counter/bitmap mismatch; observes PASS this run (prior 3x hang: timing-sensitive, see #575)
+2026-11-28 13:47:54 core_syscall PASSED: 89 FAILED: 0 TIME: 98950ms STATUS: TIP-d3aab014c+QE-c435d366d (MAX-107 + PAUSE-36 pins green)
+2026-11-28 13:48:59 cap_tcb PASSED: 6 FAILED: 0 TIME: 3988ms STATUS: TIP-d3aab014c+QE-c435d366d
+2026-11-28 13:49:59 cap_vspace PASSED: 16 FAILED: 0 TIME: 3035ms STATUS: TIP-d3aab014c+QE-c435d366d
+2026-11-28 13:51:05 memory_mempool PASSED: 6 FAILED: 0 TIME: 901ms STATUS: TIP-d3aab014c+QE-c435d366d (incl. F21 top-class pin)
+2026-11-28 13:52:10 memory_static_pools PASSED: 5 FAILED: 0 TIME: 735ms STATUS: TIP-d3aab014c+QE-c435d366d (default leg: reserve + page-table control)
+2026-11-28 13:54:24 core_sched PASSED: 135 FAILED: 0 TIME: 125443ms STATUS: TIP-d3aab014c+QE-c435d366d (M2 watchdog + resched-park green on merged tree)
+2026-11-28 14:04:58 mem_handover PASSED: 14 FAILED: 1 TIME: 7438ms STATUS: watermark agreement assert names PMM counter/bitmap gap (drained=19355 reported=48029); observes+takeover green
+2026-11-28 14:07:08 memory_pmm PASSED: 18 FAILED: 6 TIME: 2195ms STATUS: POOLS1-LEG (all 9 QE tests incl. freeze-8 + mk_inv restructure PASS; 6 fails are upstream pmm_alloc* by-design under frozen PMM)
+2026-11-28 13:56:12 core_sync PASSED: 103 FAILED: 2 TIME: 21644ms STATUS: rerun-identical (lock_park_taken_under_contention + lock_park_at0_contention); deterministic, not load flake
+2026-11-28 14:15:31 core_sync PASSED: 103 FAILED: 2 TIME: 22698ms STATUS: 3rd identical run (taken_under_contention:183 + at0_contention:715) — deterministic, dev-lane triage (546-B interaction or KVM-always-red)
+2026-11-28 14:18:11 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 2404ms STATUS: TIP-d3aab014c+QE-c435d366d (PAUSE retired from FAST set, slot-36 ENOSYS verified by dev gates + QE pin)
+2026-11-28 14:22:06 ipc_fastpath PASSED: 14 FAILED: 0 TIME: 3318ms STATUS: TIP-d3aab014c+QE-c435d366d (F20 FAST-count pin 13->12)
+2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms STATUS: TIP-d3aab014c+QE-c435d366d
+2026-11-28 14:24:18 core_task PASSED: 66 FAILED: 0 TIME: 11247ms STATUS: TIP-d3aab014c+QE-c435d366d (merged tree)
+2026-11-28 14:19:13 ipc_fastpath PASSED: 13 FAILED: 1 TIME: 2655ms STATUS: fast_mask_membership stale pin (13 vs 12 post-PAUSE-retire); fixed same session, see 14:22 row
+2026-11-28 14:09:52 memory_static_pools PASSED: 0 FAILED: 0 TIME: 120000ms STATUS: POOLS1-LEG PANIC (reserve_then_alloc free-list corruption; pristine-file control reproduces -> pre-existing, not QE)
