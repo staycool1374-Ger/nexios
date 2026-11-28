@@ -529,10 +529,12 @@ JARVIS_TEST(mem_pressure_latch_once, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: F10 freeze denies all PMM entry points (pools1 leg) —
 //        assert CONFIG_STATIC_POOLS_ONLY == 1 first (never silently
-//        pass), then each of the six entry points returns 0 / typed
-//        error post-freeze and the deny latches once; the #else
-//        branch asserts the flag is 0 and a control alloc still
-//        succeeds (fail direction explicit both ways).
+//        pass), pin g_flag at runtime in both legs (the pools1 leg
+//        otherwise trips -Werror=unused-but-set-variable), then each
+//        of the six entry points returns 0 / typed error post-freeze
+//        and the deny latches once; the #else branch asserts the
+//        flag is 0 and a control alloc still succeeds (fail direction
+//        explicit both ways).
 // Input: Frozen PMM under the pools1 flag build (vs default build).
 // Expect: Flag==1 leg: denies everywhere + one latch; flag==0
 //         leg: flag 0 + control alloc OK.
@@ -554,9 +556,12 @@ JARVIS_TEST(freeze_denies_all_pmm_entry_points, "PRE: none | POST: none") {
     g_latched = g_reason_ok = g_control = 0;
 
 #if CONFIG_STATIC_POOLS_ONLY
-    // Flag leg: the #if itself proves the flag, pinned explicitly.
+    // Flag leg: the #if itself proves the flag, pinned explicitly
+    // (static_assert + runtime assert; the latter is also the
+    // -Werror=unused-but-set-variable use of g_flag).
     static_assert(CONFIG_STATIC_POOLS_ONLY == 1, "pools1 leg needs flag 1");
     g_flag = 1;
+    JARVIS_ASSERT_EQ(1ULL, g_flag);
     PMM::freeze_pools(); // idempotent; boot already froze
     mem_pressure::clear();
     const uint64_t c0 = mem_pressure::count();
