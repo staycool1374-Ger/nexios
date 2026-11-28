@@ -143,6 +143,23 @@ struct SchedTrapOwner {
 [[nodiscard]] bool validate_syscall_frame(const TaskControlBlock *cur,
                                           const uint64_t *regs) noexcept;
 
+/// @brief True when the live root carries @p t's tagged root (issue #564).
+///        Single definition of the INV-LIVETAG comparison: no masks, no
+///        untag — both sides carry the arch encoding. Null/invalid task
+///        or zero page table reads false (fail-closed, never a pass on
+///        missing state).
+[[nodiscard]] bool live_root_tagged_matches(const TaskControlBlock *t) noexcept;
+
+/// @brief Latch a live-root tag mismatch for diagnostics (issue #564).
+///        WARN + counter only — never halts: the fail-closed backstop
+///        (validator TRAP_OWNER halt) already owns the halt decision, and
+///        hardening this latch would trade a detector for availability.
+/// @param site Short caller tag (exec tail, waitpid converge, ...).
+void note_live_root_tag_mismatch(const char *site) noexcept;
+
+/// @brief Mismatch latch count (QE seam: must stay 0 on green runs).
+uint64_t live_root_tag_mismatch_count() noexcept;
+
 /// @brief Trip disposition (issue #513 2.11): PROCEED means the faulting
 ///        task was repaired into current and the caller must continue the
 ///        normal path (kill for faults, dispatch for syscalls); PARK means

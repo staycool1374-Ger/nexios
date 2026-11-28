@@ -29,6 +29,7 @@
 #include <kernel/cap/frame_map.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/ipc/pager_registry.hpp>
+#include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/checked_ptr.hpp>
@@ -968,7 +969,10 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
     // was TTBR0-only, so the kernel kept walking a freed root's kernel
     // half (use-after-free). Unconditional: a stale TTBR1 must be
     // retargeted even when TTBR0 already names the new root.
-    arch::switch_address_space(new_pml4);
+    // Issue #564: retarget with the task's context tag — a phys-only
+    // retarget leaves an untagged live user root and wedges the next
+    // validating kernel entry (TRAP_OWNER halt on the first syscall).
+    arch::switch_address_space(new_pml4, tcb->context_id());
 
     // v0.4.0 MP-3: arm segment-boundary canaries in the new address space.
     install_segment_canaries(tcb, hdr, data, file_size);
@@ -984,6 +988,13 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
     // retarget-before-free ordering must not move).
     tcb->release_replaced_root(old_pml4);
     tcb->vspace_kind_ = TaskControlBlock::VspaceKind::CLONE;
+    // Issue #564 postcondition: the retarget above must leave the live
+    // root tagged for this task. WARN+latch only (never halt: a halt here
+    // would reproduce the wedge with a different signature, and the
+    // validator already owns fail-closed).
+    if (!sched_verify::live_root_tagged_matches(tcb)) {
+        sched_verify::note_live_root_tag_mismatch("exec-tail");
+    }
 
     return true;
 }

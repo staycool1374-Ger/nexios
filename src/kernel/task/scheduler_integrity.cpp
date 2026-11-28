@@ -26,6 +26,8 @@
 #include <kernel/debug/crash_dump.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/hal/context_id.hpp>
+#include <kernel/log/dmesg.hpp>
+#include <kernel/log/dmesg_catalog.hpp>
 #include <assert.hpp>
 #include <logger.hpp>
 
@@ -339,6 +341,36 @@ __attribute__((weak)) bool trap_owner_hook(uint64_t expected_id,
     (void)trapped_id;
     (void)site;
     return false;
+}
+
+namespace {
+// QE seam: live-root tag mismatch latch count (must read 0 on green runs).
+uint64_t g_live_root_tag_mismatch_count = 0;
+} // namespace
+
+bool live_root_tagged_matches(const TaskControlBlock *t) noexcept {
+    if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC ||
+        t->get_page_table() == 0) {
+        return false;
+    }
+    return live_root_tagged() ==
+           arch::context_id_tag(t->get_page_table(), t->context_id());
+}
+
+void note_live_root_tag_mismatch(const char *site) noexcept {
+    (void)site;
+    __atomic_fetch_add(&g_live_root_tag_mismatch_count, 1ULL,
+                       __ATOMIC_RELAXED);
+    // WARN+latch only: the fail-closed validator owns the halt decision
+    // (issue #564 fix posture — hardening this into a halt would trade
+    // the detector for availability on a self-healing shape).
+    log::dmesg_push_sev(log::ErrorSubsystem::SCHED,
+                        log::kDmesgBase_SCHED + 28, log::LogSeverity::WARN,
+                        "Sched: live-root tag mismatch (issue #564)", 0);
+}
+
+uint64_t live_root_tag_mismatch_count() noexcept {
+    return __atomic_load_n(&g_live_root_tag_mismatch_count, __ATOMIC_RELAXED);
 }
 
 TrapOwnerDisposition trap_owner_trip(const SchedTrapOwner &o, uint64_t sepc,

@@ -683,11 +683,35 @@ bool Scheduler::deliver_wait_status(TaskControlBlock &parent,
     bool delivered = false;
     uint64_t old_cr3 = 0;
     bool switched = false;
-    if (parent.get_page_table() &&
-        arch::read_cr3() != parent.get_page_table()) {
-        old_cr3 = arch::read_cr3();
-        arch::write_cr3(parent.get_page_table());
+    // Issue #564: compare AND switch with the parent's tagged root — a
+    // phys-only compare skips the switch on a tag mismatch (leaving the
+    // stale PCID live) and a phys-only write strips the tag outright.
+    // Either shape wedges the next validating kernel entry (proc_elf).
+    const uint64_t parent_live = parent.get_page_table()
+                                     ? arch::context_id_tag(
+                                           parent.get_page_table(),
+                                           parent.context_id())
+                                     : 0;
+    // Compare and publish in live-root-tagged form on every arch: on
+    // riscv64 read_cr3/write_cr3 are phys-only SATP shims (MODE/ASID
+    // stripped/built), so the CR3 aliases would compare phys against a
+    // full SATP value (always taken) and feed a SATP into a phys sink
+    // (corrupt root). old_cr3 holds the full tagged live value (SATP on
+    // rv64) so the converge tail below restores it verbatim.
+    const uint64_t live_now = sched_verify::live_root_tagged();
+    if (parent.get_page_table() && live_now != parent_live) {
+        old_cr3 = live_now;
+#if defined(CONFIG_ARCH_RISCV64)
+        arch::write_satp(parent_live);
+#else
+        arch::write_cr3(parent_live);
+#endif
         switched = true;
+        // Postcondition: live must now carry the parent's tagged root.
+        // WARN+latch only (never halt: the validator owns fail-closed).
+        if (!sched_verify::live_root_tagged_matches(&parent)) {
+            sched_verify::note_live_root_tag_mismatch("waitpid-switch");
+        }
     }
     kernel::gs::user_access_recover_ip() =
         reinterpret_cast<uint64_t>(&&recover_status);
@@ -712,7 +736,11 @@ recover_status:
                         parent.id);
 converge:
     if (switched)
+#if defined(CONFIG_ARCH_RISCV64)
+        arch::write_satp(old_cr3);
+#else
         arch::write_cr3(old_cr3);
+#endif
     parent.waiting_child_status = nullptr;
     return delivered;
 }

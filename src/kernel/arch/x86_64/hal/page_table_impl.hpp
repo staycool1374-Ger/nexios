@@ -29,6 +29,10 @@
 
 namespace arch {
 
+/// @brief Reload CR3 untagged (full flush) then restore the live tag
+///        (issue #564 fix; defined below after TlbFlushStats).
+inline void cr3_reload_keep_tag() noexcept;
+
 /// @brief Return the physical address of the currently active PML4 page table.
 /// @return CR3 value (physical address of the top-level page table).
 inline uint64_t arch_page_table_current() {
@@ -48,9 +52,11 @@ inline void arch_page_table_tlb_flush(uint64_t virt_addr) {
 /// @brief Flush the entire TLB by reloading CR3 (issue #157: the low
 ///        12 bits must clear — a tagged reload is NOT a full flush
 ///        under PCIDE, it retains the loaded PCID's entries).
+///        Routes through cr3_reload_keep_tag so a live user root keeps
+///        its PCID (issue #564: a bare strip wedges the next validating
+///        kernel entry on the untagged root).
 inline void arch_page_table_tlb_flush_all() {
-    uint64_t cr3 = read_cr3();
-    write_cr3(cr3 & ~0xFFFULL);
+    cr3_reload_keep_tag();
 }
 
 /// @brief Per-kind TLB-invalidation event counters (issue #157).
@@ -62,6 +68,7 @@ struct TlbFlushStats {
     uint64_t ctx_fallback; ///< Single-context CR3-reload fallbacks.
     uint64_t all_invpcid;  ///< All-context INVPCID purges issued.
     uint64_t all_fallback; ///< All-context CR3-reload fallbacks.
+    uint64_t tag_restored; ///< Full-flush fallbacks that restored the masked low-12-bit field (issue #564). On PCIDE CPUs this is the PCID tag; without PCID the field carries reserved/PWT/PCD bits, restored bit-correct either way.
 };
 
 /// @brief Process-wide flush counters (one instance, atomic updates).
@@ -81,7 +88,35 @@ inline TlbFlushStats tlb_flush_stats() {
         __atomic_load_n(&store.ctx_fallback, __ATOMIC_RELAXED);
     out.all_fallback =
         __atomic_load_n(&store.all_fallback, __ATOMIC_RELAXED);
+    out.tag_restored =
+        __atomic_load_n(&store.tag_restored, __ATOMIC_RELAXED);
     return out;
+}
+
+/// @brief Reload CR3 untagged (full flush) then restore the live tag
+///        (issue #564: a bare strip strands the next validating kernel
+///        entry on an untagged user root — the proc_elf wedge).
+///        IRQ-masked 3-instruction window, nest-safe by construction:
+///        the IF bit is saved and restored (never blind-sti), no lock,
+///        no allocation, no logging — safe from ISR-reachable callers
+///        such as tlb_shootdown::on_tick. Counts a restoration only
+///        when a nonzero tag was actually rewritten.
+inline void cr3_reload_keep_tag() noexcept {
+    const bool was_on = interrupts_enabled();
+    cli();
+    // Sample under the mask: a tick ISR switching roots between the read
+    // and the mask would otherwise be reverted by the stale strip+restore.
+    const uint64_t cr3 = read_cr3();
+    const uint64_t tag = cr3 & 0xFFFULL;
+    write_cr3(cr3 & ~0xFFFULL);
+    if (tag != 0) {
+        write_cr3((cr3 & ~0xFFFULL) | tag);
+        __atomic_fetch_add(&tlb_flush_stats_store().tag_restored, 1ULL,
+                           __ATOMIC_RELAXED);
+    }
+    if (was_on) {
+        sti();
+    }
 }
 
 /// @brief Purge one PCID's non-global entries (issue #157): INVPCID
@@ -97,8 +132,7 @@ inline void tlb_purge_context(uint16_t pcid) {
         invpcid_emit(InvpcidType::SINGLE_CONTEXT, desc);
     } else {
         __atomic_fetch_add(&store.ctx_fallback, 1ULL, __ATOMIC_RELAXED);
-        uint64_t cr3 = read_cr3();
-        write_cr3(cr3 & ~0xFFFULL);
+        cr3_reload_keep_tag();
     }
 }
 
@@ -106,6 +140,7 @@ inline void tlb_purge_context(uint16_t pcid) {
 ///        all-context when available, else untagged CR3 reload (a
 ///        tagged reload is NOT a full flush — low bits must clear).
 ///        Local CPU only; cross-CPU invalidation is #158's scope.
+///        Tag-preserving: the fallback restores the live tag (#564).
 inline void tlb_purge_all() {
     TlbFlushStats &store = tlb_flush_stats_store();
     if (has_invpcid()) {
@@ -115,8 +150,7 @@ inline void tlb_purge_all() {
         invpcid_emit(InvpcidType::ALL_INCL_GLOBAL, desc);
     } else {
         __atomic_fetch_add(&store.all_fallback, 1ULL, __ATOMIC_RELAXED);
-        uint64_t cr3 = read_cr3();
-        write_cr3(cr3 & ~0xFFFULL);
+        cr3_reload_keep_tag();
     }
 }
 

@@ -321,6 +321,8 @@ constexpr DmesgRecord kDmesgCatalog_SCHED[] = {
      "Sched: liveness wait ceiling (issue #546-D)"},
     {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 27, LogSeverity::WARN,
      "Sched: liveness relief dispatch (issue #546-D)"},
+    {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 28, LogSeverity::WARN,
+     "Sched: live-root tag mismatch (issue #564)"},
 };
 
 /// @brief Resolve a canonical (subsystem, error-nr) pair to its record.
