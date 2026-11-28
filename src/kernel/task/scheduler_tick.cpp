@@ -40,7 +40,10 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/spinlock_order.hpp> // M2 §6.2 INV-C1 contract check
+#include <kernel/sync/irq_contract.hpp>  // issue #546-A tick lateness + de-gated INV-C1
 #include <kernel/task/tick_watchdog.hpp>  // M2 §6.2 item 6
+#include <kernel/memory/mem_pressure_notify.hpp> // issue #575 INV-2 poke site
+#include <kernel/task/liveness_ledger.hpp>  // issue #546-D age accounting
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/memory/mempool.hpp>
@@ -86,6 +89,10 @@ void Scheduler::on_tick() noexcept {
 #if defined(CONFIG_DEBUG)
     __atomic_fetch_add(&g_diag_tick_count, 1ULL, __ATOMIC_RELAXED);
 #endif
+    // Issue #546-A: always-on tick-arrival lateness sample (INV-IRQOFF-1).
+    // One raw_counter read + saturating high-water; identical in both
+    // builds. Runs before the AP branch so late AP ticks are visible too.
+    irq_contract::note_tick_arrival();
     // Issue #25 C1: APs run dispatch-only ticks (spec §3.4.4).  The full
     // body below is BSP-only (unchanged); the AP skips accounting,
     // deadlines, watchdogs, zombies and sporadic (non-real-time in C1).
@@ -838,6 +845,24 @@ void Scheduler::on_tick() noexcept {
             }
 #endif
 
+            // Issue #546-D: liveness age accounting (derived state only —
+            // never consulted by dispatch). One increment+branch per
+            // visited task; identical debug/release flow (compiled out
+            // at CONFIG_LIVENESS_ACTION == 0).
+            if (!is_idle_task(task)) {
+                const bool covered_wait =
+                    task->state == TaskState::BLOCKED &&
+                    !task->sleep_armed && !task->admin_parked &&
+                    !task->teardown_claimed_ && !task->teardown_completed_;
+                kernel::liveness::note_task_tick(
+                    task->id, static_cast<uint8_t>(task->state),
+                    task->in_ready_queue_, task->admin_parked,
+                    task->sleep_armed, covered_wait);
+                if (covered_wait) {
+                    (void)kernel::liveness::note_wait_ceiling(task->id);
+                }
+            }
+
             if (task->alarm_armed) {
                 if (task->alarm_ticks > 0)
                     --task->alarm_ticks;
@@ -1110,6 +1135,11 @@ void Scheduler::on_tick() noexcept {
     // try-locked + bounded, safe to call every tick; no-op when empty).
     TlbShootdown::on_tick(arch::Timer::ticks());
 
+    // Issue #575 (INV-2): R-MEM supervisor poke service — lock-free tail
+    // (no scheduler lock is held here; the Notify poke reaches
+    // set_task_ready, so it must never run under scheduler_lock_).
+    kernel::mem_pressure::service_pending();
+
     // Issue #582 §4.4 S2: tick service point — immediately before the
     // RMS call below (same tick => same-tick dispatch after the clear).
     // The pre-RMS core runs rules 1-2, then rule 3 (clear + stash for the
@@ -1180,6 +1210,7 @@ void Scheduler::rate_monotonic_schedule() noexcept {
             __atomic_store_n(&current->debug_parked, true, __ATOMIC_RELEASE);
             __atomic_store_n(&current->has_utrap_frame, true, __ATOMIC_RELEASE);
             current->state = TaskState::BLOCKED;
+            Scheduler::note_block_transition("tick_debug_park", current);
             dequeue_ready(*current);
             kernel::debug::debug_note_requested_park(*current, tick_pc);
         }
@@ -1305,13 +1336,33 @@ void Scheduler::rate_monotonic_schedule() noexcept {
             ++starve_ticks_[cpu];
         }
         if (starve_ticks_[cpu] >= kStarvationBreakerTicks) {
-            // EDF keeps precedence: an EDF-pending tick is a non-strict
-            // dispatch that breaks the starvation pattern, so the breaker
-            // stands down (counter resets below) and next_task() serves the
-            // EDF candidate as today.  edf_preempt_candidate() is safe here:
-            // next_task() evaluates it in this same lock/IRQ context.
-            if (edf_preempt_candidate() == nullptr) {
+            // R-RELIEF (issue #546-D): single shared forced-dispatch
+            // budget — one forced dispatch per 20 denied ticks TOTAL
+            // across the plain victim pick and the EDF relief pick.
+            // The EDF candidate no longer stands the window down: at
+            // expiry with an EDF candidate strictly above the victim
+            // band, the forced pick targets the victim band (counted);
+            // otherwise status quo applies (counted as deferred). With
+            // no EDF candidate the existing victim pick is unchanged.
+            // edf_preempt_candidate() is safe here: next_task()
+            // evaluates it in this same lock/IRQ context.
+            auto *edf_next = edf_preempt_candidate();
+            if (edf_next != nullptr) {
+                if (effective_priority(edf_next) > victim) {
+                    breaker_next = next_task_below(top);
+                    if (breaker_next != nullptr) {
+                        kernel::liveness::note_relief_fire();
+                    } else {
+                        kernel::liveness::note_relief_deferred();
+                    }
+                } else {
+                    kernel::liveness::note_relief_deferred();
+                }
+            } else {
                 breaker_next = next_task_below(top);
+                if (breaker_next != nullptr) {
+                    kernel::liveness::note_breaker_fire();
+                }
             }
             starve_level_[cpu] = PriorityMap::STARVABLE_NONE;
             starve_ticks_[cpu] = 0;
@@ -1482,6 +1533,11 @@ void resched_park_until_dispatched(TaskControlBlock &t,
     else if (!t.park_test_member && test::park_ctx_window_open())
         gs::note_park_test_ctx_unexpected();
 #endif
+    // Issue #546-A W-4: sti/hlt loop below intentionally manipulates IF;
+    // declare it so the IRQ contract verifies scope restore. Function
+    // scope (not loop scope): the dtor runs after the entry_if restore
+    // below, so the triple verifies against the restored state.
+    irq_contract::DeclaredWaitScope park_scope("tick:resched_park");
     for (;;) {
         if (t.state != TaskState::BLOCKED)
             break; // Woken (possibly after dispatches): return to caller.
@@ -1518,8 +1574,18 @@ void scheduler_park_service_latch() noexcept {
     resched_park_until_dispatched(*cur, arch::interrupts_enabled());
 }
 
+void Scheduler::note_block_transition(const char *site,
+                                       TaskControlBlock *target) noexcept {
+    // Actor derived from the target pointer (INV-BLK-2): SELF when the
+    // store hit the current task, FOREIGN otherwise. Runs in the same
+    // non-preemptible region as the store by caller contract.
+    const bool self =
+        target != nullptr && target == current_task();
+    irq_contract::check_block_store(site, target, self);
+}
+
 void Scheduler::reschedule() noexcept {
-#if defined(CONFIG_DEBUG) && CONFIG_IRQ_CONTRACT_ASSERT != 0
+#if CONFIG_IRQ_CONTRACT_ASSERT != 0
     // M2 §6.2 item 2 (INV-C1): no tracked spinlock may be held across
     // reschedule() or a BLOCKED transition.  Owner-id matched: a task
     // preempted on this CPU while holding a lock is legal (its waiter
@@ -1530,6 +1596,8 @@ void Scheduler::reschedule() noexcept {
     // on_tick adopted-guard path, which legitimately calls reschedule()
     // with scheduler_lock_ held and must not trip this check.
     // Lock-free check (per-CPU depth reads only) — safe at entry.
+    // Issue #546-A: de-gated from CONFIG_DEBUG — identical policy in
+    // both builds (log-only at 1, panic at 2); release no longer no-ops.
     if (!sync::spinlock_contract_check_clean("reschedule")) {
 #if CONFIG_IRQ_CONTRACT_ASSERT >= 2
         panic("sched: spinlock held across reschedule()");

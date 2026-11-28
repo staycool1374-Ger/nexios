@@ -17,6 +17,7 @@
  */
 
 #include <kernel/memory/mempool.hpp>
+#include <kernel/memory/mem_pressure.hpp> // issue #575 MEMPOOL_EMPTY latch
 #include <kernel/log/dmesg.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/test/resource_tracker.hpp>
@@ -37,23 +38,30 @@ static bool has_pool(size_t idx) {
 MemPool::Pool MemPool::pools_[POOL_COUNT] = {};
 constinit bool MemPool::ready_ = false;
 
+namespace {
+// Issue #573: the pool tables live at file scope so the top-class pin
+// below can prove kMemPoolMaxBlockSize is the table's top entry. The three
+// consumers are this table, kMemPoolMaxBlockSize (mempool.hpp) and the TCB
+// size static_assert (task.hpp).
+constexpr size_t kPoolSizes[MemPool::POOL_COUNT] = {
+    16, 32, 64, 128, 256, 512, 1024, 2048, kMemPoolMaxBlockSize};
+constexpr size_t kPoolCounts[MemPool::POOL_COUNT] = {256, 128, 320, 32, 16,
+                                                    8,   16,  64, 64};
+static_assert(kPoolSizes[MemPool::POOL_COUNT - 1] == kMemPoolMaxBlockSize,
+              "MemPool top class must equal kMemPoolMaxBlockSize (F21 #573)");
+} // namespace
+
 /// @brief Initialise all 9 pool classes from page-aligned PMM allocations.
 ///        Each pool carves its region into fixed-size blocks and builds an
 ///        embedded free list.
 void MemPool::init() {
     sync::IrqSpinLockGuard lock(mempool_lock_);
 
-    static const size_t sizes[POOL_COUNT] = {16,  32,   64,   128, 256,
-                                              512, 1024, 2048,
-                                              kMemPoolMaxBlockSize};
-    static const size_t counts[POOL_COUNT] = {256, 128, 320, 32, 16,
-                                              8,   16,  64, 64};
-
     for (size_t i = 0; i < POOL_COUNT; ++i) {
         auto &pool = pools_[i];
-        pool.block_size = sizes[i];
-        pool.block_count = counts[i];
-        pool.free_count = counts[i];
+        pool.block_size = kPoolSizes[i];
+        pool.block_count = kPoolCounts[i];
+        pool.free_count = kPoolCounts[i];
         pool.first_free = 0;
 
         size_t pool_bytes = pool.block_count * pool.block_size;
@@ -94,8 +102,13 @@ void *MemPool::alloc(size_t size) {
         return nullptr;
 
     auto &pool = pools_[idx];
-    if (pool.free_count == 0)
+    if (pool.free_count == 0) {
+        // Issue #575: class exhaustion latches (mempool_lock_ held —
+        // allowed: the latch is lock-free). Too-large requests above stay
+        // unlatched (not exhaustion).
+        mem_pressure::latch(mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
         return nullptr;
+    }
 
     size_t block = pop_block_locked(idx);
 
@@ -385,6 +398,8 @@ MemPoolError MemPool::alloc_err(size_t size, void *&out_ptr) {
 
     auto &pool = pools_[idx];
     if (pool.free_count == 0) {
+        // Issue #575: see alloc() above (same latch, _err twin).
+        mem_pressure::latch(mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
         return MEMPOOL_ERR_OOM;
     }
 

@@ -12,6 +12,8 @@
 
 Rule: no path depends on entry-IF/DAIF/SIE except by declaring it. Interrupts are re-enabled only (a) by `arch::IrqGuard` scoping, or (b) by an explicit `arch::sti()` inside a declared wait loop that owns the IRQ state (syscall/trap entry with no locks held — #513).
 
+Execution contexts are classified by `irq_contract::classify()` into Boot / Task / SyscallTrap / Isr; only Task and SyscallTrap are wait-capable (INV-CTX-1/INV-CTX-2, §9).
+
 ## 2. Lock order and acquisition ranks
 
 Outer → inner: `Sched(1)` → `Queue(2)` → `Leaf(3)`. Unranked locks are invisible to the order check (documented per site; M8 re-audits).
@@ -29,7 +31,8 @@ Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id ma
 
 ## 3. INV-C1: no spinlock across a blocking point
 
-At every `Scheduler::reschedule()` entry (DEBUG, `CONFIG_IRQ_CONTRACT_ASSERT`):
+At every `Scheduler::reschedule()` entry (all builds when
+`CONFIG_IRQ_CONTRACT_ASSERT != 0`, de-gated from CONFIG_DEBUG by #546-A):
 no order-table spinlock may be held by the calling context
 (`scheduler_tick.cpp`, INV-C1). Takes of `scheduler_lock_` itself are
 tracked by the separate per-CPU depth counter with their own
@@ -37,7 +40,9 @@ no-reentrant-take ENSUREs (issue #369 T2b) — the on_tick adopted-guard
 path legitimately calls `reschedule()` with it held. Level: warn +
 dmesg by default (`SCHED+15`), `panic` only with
 `CONFIG_IRQ_CONTRACT_ASSERT=2`. A preempted same-CPU holder is legal and
-does not fire (owner-id, not per-CPU count).
+does not fire (owner-id, not per-CPU count). Land order: de-gate first
+(log-only), default-flip separately only on a green 3-arch matrix + soak
+(A.5 gate).
 
 Consequence: every BLOCKED transition happens lock-free (dequeue first, then
 state, then reschedule — see §4), and every queue acquire that can sleep
@@ -72,6 +77,28 @@ starves the tick that would dispatch the holder (observed:
 A dead timer degrades to an entry-IF-preserving bounded loud spin
 (`ArmFailed` bridge), never to an unbounded IF=0 spin.
 
+## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
+
+- INV-LOCK-1 (bounded acquisition): every failed first exchange spins at
+  most CONFIG_LOCK_CONTEND_ROUNDS pause rounds with a checkpoint every 256,
+  then exactly one `spin_contended_hook()` decision; Retry re-enters the
+  bounded loop, Acquired returns fully published. Never an unbounded silent
+  spin.
+- INV-LOCK-2 (park only when allowed): the hook parks only if
+  `lock_park_allowed()` and rank != Sched; otherwise Retry with counters
+  only. Deny + count; a park with a false predicate is a defect.
+- INV-LOCK-3 (no park in non-wait-capable/lock-holding contexts): the 12
+  ParkDenyReason arms consumed by both gates (divergence = defect, #583).
+- INV-LOCK-4 (rank completeness): every production `sync::SpinLock` has
+  exactly one ledger row in `docs/lock-rank-ledger.md` — ranked or
+  Unranked-with-reason; nesting strictly increasing Sched(1)→Queue(2)→
+  Leaf(3); no hook park targets Sched. Report-only inversions (M8 owns).
+
+`IrqSpinLockGuard` (IRQ-combined sites: allocator, pager, virtio, DMA,
+shootdown, urc, iopb): takes `lock_irq_atomic()` — the same bounded loop
+without the hook, since a park inside a bare-cli atomic region would
+`sti` mid-section. A hook-parked task never holds these locks.
+
 Conviction diagnostics (DEBUG, serial): per-site one-shot `denied-spin
 escape` (order-stack holder task/rank), one-shot `exhausted` dump
 (holder take site/cpu/take-IF + `find_task` snapshot: state, in-rq,
@@ -91,7 +118,14 @@ publish-then-wait loops: the post-publish recheck is a single non-blocking
 `try_lock` inside the publish `IrqGuard` (IF=0 atomic vs tick
 preemption); on Contended the waiter proceeds to block (the holder's
 wake-gate read observes the publish, so no retry is needed and no IF=0
-spin ever happens).
+spin ever happens).  Authoritative rank table: `docs/lock-rank-ledger.md`
+(this file's §2 table is a summary and must match it row for row).
+
+`IrqSpinLockGuard` (IRQ-combined sites: allocator, pager, virtio, DMA,
+shootdown, urc, iopb): takes `lock_irq_atomic()` — the same
+bounded/checkpointed loop without the contended hook — because a park
+inside a bare-cli atomic region would `sti` mid-section.  A hook-parked
+task never holds these locks (INV-LOCK-2 SchedLock/deny arms).
 
 P1 residual follow-ups (same shape, other subsystems — tracked, not fixed
 in this cycle): sync-queue/notify/eventgroup/semaphore take-while-BLOCKED
@@ -107,18 +141,38 @@ pop + PI-restore sections, endpoint `bound_receiver` read. Explicitly NOT
 converted: `unblock_sender_rollback` (fail-fast path must stay instant;
 parking there would turn a bounded rollback into a multi-tick sleep).
 
-## 5. Tick watchdog (TSC domain)
+## 5. Tick watchdog (TSC domain) — #546-C closure
 
-`task/tick_watchdog.{hpp,cpp}`: fires iff raw TSC advances past
-`grace = CONFIG_TICK_WATCHDOG_GRACE_TICKS (500)` timer-ticks while the tick
-count `Timer::ticks()` is frozen and the CPU is out of idle. Independent
-clock domain (`raw_counter`, never snapshot-rewound). Disabled when either
-frequency is 0, before the first tick, and while the test harness owns the
-clock. Fire = dmesg ERROR (TIMING+8) + serial evidence + one-shot latch +
-`fire_count`; action 2 (`panic`) exists for the Q12-A fail-safe hook but M2
-never wires it. `note_tick()` at the end of the BSP `on_tick` body;
-`checkpoint()` on park spins/resumes and syscall exits; `idle_checkpoint()`
-resyncs only (idle-current implies no stranded work).
+`task/tick_watchdog.{hpp,cpp}`: fires iff the raw counter advances past
+grace while the timer tick count `Timer::ticks()` is frozen and the CPU is
+out of idle. Domain honesty: x86_64 TSC is independent of the APIC/PIT
+tick source; on aarch64/riscv64 the sampled counter is the same system
+counter the tick comparator uses, so there it supervises tick *flow*,
+not an independent clock. Disabled when either frequency is 0, before
+the first tick, and while the test harness owns the clock. Fire = dmesg
+ERROR (TIMING+8) + serial evidence + one-shot latch + `fire_count`;
+action 2 (`panic`) exists for the Q12-A fail-safe hook but is not wired
+by default. `note_tick()` at the end of the BSP `on_tick` body (UP-only;
+AP ticks never move the BSP snapshot — fail closed, SMP tracked
+separately); `checkpoint()` on park spins/resumes and syscall exits;
+`idle_checkpoint()` resyncs only (idle-current implies no stranded work).
+
+Grace derivation (auto, monotone): `grace = max(floor, 10 × measured)`,
+where `measured` is Increment A's `tick_late_max_cycles` converted to
+ticks and `floor = CONFIG_TICK_WATCHDOG_GRACE_TICKS` (500). The grace
+never shrinks; its source (floor vs measured) is published in the
+readout. The floor stands until a measurement exists.
+
+Coverage ledger: every unbounded wait/spin loop carries a `checkpoint()`
+at a cadence of at most one tick-equivalent of wall time (hlt loops:
+per iteration; bounded pause spins: every 256 rounds; service loops:
+per dispatch cycle). Sites: park windows (`lock:contend` checkpoints),
+resched_park resume, syscall entries/exits, lock spin/exhaustion paths,
+devfs kbd wait, timer_srv call wait, irq trap wait spin, irq_thread
+dispatch. A loop with no row is a defect. Readout:
+`TickWatchdogRecord` (grace, source, enabled, fired, fire_count,
+overrun, where_tag, per_cpu_last_stale) + `read_tick_watchdog()`; the
+older scalar accessors remain as thin wrappers.
 
 Grace derivation for tuning: `grace = max(10 × largest measured IRQ-off
 WCET tick-equivalent, 500 ticks)`. No measured WCET exists in-tree yet;
@@ -155,3 +209,47 @@ Recording method when `test_wcet_scheduler` lands: max cycles per region
 it with ≥3× headroom. Until then the defaults above stand (conservative
 by construction: park and watchdog both degrade to status-quo spinning,
 never to new failure modes).
+
+#546-A adds the always-on lateness sampler as the WCET-table source:
+every `on_tick` entry records `raw_counter` and updates a saturating
+high-water of (delta − expected period) in cycles (`tick_max` family);
+the sampled `IrqGuard` dwell timestamps feed only evidence lines, never
+the bound. A sampled maximum is explicitly non-normative and must never
+be used as a WCET input.
+
+## 9. Violation taxonomy and failure policy (issue #546-A)
+
+New normative invariants (enforcement: `sync/irq_contract.{hpp,cpp}`):
+
+- INV-CTX-1/INV-CTX-2 (wait-context legality/ownership), INV-BLK-1
+  (post-store note per BLOCKED transition), INV-BLK-2 (SELF/FOREIGN
+  actor attribution from the target pointer).
+- `DeclaredWaitScope`: sti-owning waits in Boot/Isr or with live depth
+  must name a closed-list row (W-1 park window, W-2 recv wait,
+  W-3 join wait, W-4 resched park); nesting/unlisted rows/triple
+  mismatch are defects.
+
+Severity table (policy `CONFIG_IRQ_CONTRACT_ASSERT` 0/1/2, identical
+semantics both builds):
+
+| Class | Violation | `=1` shipped | `=2` certification |
+|---|---|---|---|
+| C1 | wait/block/park in Isr or Boot ctx | count + one dmesg WARN per class per boot, continue | deferred halt |
+| C2 | sti-owning wait with live depth, no scope | count + WARN, continue | deferred halt |
+| C3 | scope misuse (nest/row/triple) | count + WARN, continue | deferred halt |
+| C4 | missed/duplicate block note | ledger audit + QE gate (no runtime assert) | same, no halt |
+| C5 | INV-C1 order-table lock at reschedule (SCHED+15) | count + WARN, continue | deferred halt |
+| C6 | SelfLock latch at reschedule (SCHED+16) | count + WARN, **never halt** | count + WARN, **never halt** |
+
+`=0` compiles the checks out. Halts are deferred via an atomics-only
+latch, flushed at the next safe point (syscall exit epilogue or
+`reschedule()` with IF==1); exactly one, never re-entered. C6 is
+explicitly exempt (SelfLock is a known self-healing class). New codes
+use `kDmesgBase_SCHED + 25` (catalogued WARN).
+
+Liveness escalation (issue #546-D) lives here as the single failure-policy
+home: wait ceilings count + one dmesg WARN per task per boot
+(`kDmesgBase_SCHED + 26`), relief dispatches are counted
+(`kDmesgBase_SCHED + 27`); both follow the 0/1/2 policy above with the
+same deferred-halt latch. Full semantics (closed wait list, thresholds,
+two-family reset, readout) live in `docs/specs/liveness.md`.

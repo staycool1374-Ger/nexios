@@ -71,7 +71,7 @@ tracking issue; it is never presented as already true.
 
 | ID | Invariant | Enforcement point | Status / evidence |
 |---|---|---|---|
-| INV-MK-1 | After boot ownership handover the kernel SHALL NOT allocate physical memory on behalf of a task. Every kernel object SHALL be created by `CAP_RETYPE` from a user-held Untyped, except the fixed boot pool set (§7.2). | `CONFIG_STATIC_POOLS_ONLY` asserts in `memory/pmm.cpp:PMM::alloc_page` / `alloc_contiguous` / `alloc_page_colored`; GAP: `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` carry no such assert, and every listed violation site uses them (F21) | VIOLATED (#193): `syscall_handlers_shm.cpp:sys_frame_create` (PMM), `ipc/buffer_pool.cpp:BufferPool::alloc_page` (PMM fallback), `elf/elf_loader.cpp` page allocation, `memory/vmm.cpp` page-table allocation on map |
+| INV-MK-1 | After boot ownership handover the kernel SHALL NOT allocate physical memory on behalf of a task. Every kernel object SHALL be created by `CAP_RETYPE` from a user-held Untyped, except the fixed boot pool set (§7.2). | `CONFIG_STATIC_POOLS_ONLY` asserts in `memory/pmm.cpp` over all 14 alloc entry points (7 primaries + 7 `_err` twins), page-table pool fast path included (closed: M4 + F21/#573) | VIOLATED (#193): `syscall_handlers_shm.cpp:sys_frame_create` (PMM), `ipc/buffer_pool.cpp:BufferPool::alloc_page` (PMM fallback), `elf/elf_loader.cpp` page allocation, `memory/vmm.cpp` page-table allocation on map — each deny-gated post-freeze |
 | INV-MK-2 | Every scarce resource SHALL have a compile-time bound, and the composed system description SHALL be checked against it at compose time. | `task/boot_sdf.hpp:sdf_compose` | PARTIAL: bounds exist (§7.3); demand-vs-bound check absent |
 | INV-MK-3 | Every client-visible server RPC SHALL have a finite, documented bound. Unbounded `send_sync` SHALL NOT appear on any server path. | proxy call sites | PARTIAL: proxies use `kRpcGuardTicks = 5000` (5 s at `CONFIG_TICK_HZ 1000`) in `log/log_srv.cpp`, `time/timer_srv.cpp`, `cap/cap_broker.cpp`, `term/term_srv.cpp`, `vfs/procfs_srv.cpp`, `vfs/vfs_srv.cpp`, `driver/block_srv.cpp`, `driver/driver_pds.hpp`, `watchdog/wdog_mon.cpp`; per-server bounds `TBD at API freeze` (Q5) |
 | INV-MK-4 | Task context runs with IF=1 except inside an explicit `IrqGuard`; syscall entry owns IF=0 until the handler blocks or returns; no spinlock SHALL be held across a blocking point or `reschedule()`; every IRQ-off region SHALL be bounded. | debug assertions (§6) | VIOLATED (#545 S1, #546 S2); contract currently implicit |
@@ -83,6 +83,7 @@ tracking issue; it is never presented as already true.
 | INV-MK-10 | Every mechanism SHALL exist on x86_64, aarch64 and riscv64, or carry a documented arch-equivalent and a tracked issue (§11). | per-arch matrix | PARTIAL (§11) |
 | INV-MK-11 | A server death SHALL wake or error-reply every client blocked on it, including reply waiters. | death funnel + IPC teardown | SATISFIED for reply waiters (M1: `IPC::wake_reply_waiters_of` READY-marks at the funnel; waiter exits with typed PEER_DIED; queue-full senders intentionally left to the queue-destructor drain, bounded by the zombie-starvation trigger, §9.2) |
 | INV-MK-12 | Priority boosts and donations SHALL be revertible and symmetric, mutated only through scheduler helpers, and bounded in chain depth. | `Scheduler::move_priority` | PARTIAL: single-level boost in `IPC::block_sender` only; not transitive (§8.1) |
+| INV-CTX-1/INV-CTX-2/INV-BLK-1/INV-BLK-2 | Wait-context legality, sti-owning-wait ownership, post-store BLOCKED notes, SELF/FOREIGN actor attribution (issue #546-A; taxonomy + failure policy in `irq-preemption-contract.md` §9). | `sync/irq_contract.{hpp,cpp}`, `Scheduler::note_block_transition`, `DeclaredWaitScope` (W-1..W-4) | PARTIAL: asserted at all BLOCKED stores + syscall exits; de-gated INV-C1 log-only matrix pending (A.5); certification-halt path wired but not default |
 
 ## 2. Kernel mechanism boundary (current vs end state)
 
@@ -146,7 +147,7 @@ number retired · **RETIRE** number retired without replacement ·
 | 33 | ALARM | live | KEEP (per-task tick-counter signal delivery stays kernel-internal; #194 decided STAYS, sleeper-wake leg dead under ON) |
 | 34 | GETTOD | live | MOVE → timer-srv |
 | 35 | UNAME | live | MOVE → supervisor RPC (static data) |
-| 36 | PAUSE | live, FAST member | RETIRE; replaced by NOTIFY_WAIT or bounded RECEIVE (libc check F20) |
+| 36 | PAUSE | RETIRED (landed, F20 #572: 0 libc callers; slot = sys_unimplemented) | — |
 | 37–40 | BUF_ALLOC, BUF_FREE, BUF_MAP, BUF_UNMAP | live | MOVE → SHM-manager |
 | 41–43 | MKDIR, UNLINK, RMDIR | live | MOVE → vfs-srv |
 | 44–46 | BRK, GETRLIMIT, SETRLIMIT | live | MOVE → mem-mgr |
@@ -465,11 +466,11 @@ tables, IOPB pool. `sizeof(TaskControlBlock)` SHALL be checked by
 `static_assert` against the largest MemPool class. The dead
 `CONFIG_MEMPOOL_*` macros in `nexios_config.h` SHALL be removed or wired to
 the table (F21). `CONFIG_STATIC_POOLS_ONLY` (default 0) is the certification
-switch. Today it asserts only in `PMM::alloc_page`, `PMM::alloc_contiguous`
-and `PMM::alloc_page_colored`; `PMM::alloc_user_page`,
-`PMM::alloc_user_contiguous` and `PMM::alloc_page_table` are not gated, so
-the switch does not yet forbid PMM allocation after init. REQUIRED (F21,
-before M4's gate): every post-init PMM entry point SHALL be covered.
+switch. All seven PMM entry-point pairs (`alloc_page`, `alloc_contiguous`,
+`alloc_page_colored`, `alloc_user_page`, `alloc_user_contiguous`,
+`alloc_page_table` and their `_err` twins — 14 entry points) deny
+post-freeze, including the reserved page-table pool fast path (F21, #573).
+REQUIRED (F21, before M4's gate): every post-init PMM entry point SHALL be covered.
 
 ### 7.3 Bounds vs demand
 
@@ -541,7 +542,10 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    R-MEM (owner, #512, mechanism #575): exhaustion/pressure past the
    threshold latches an explicit unstable-state warning (diagnostic +
    supervisor notify, zero-alloc), never silent coping — the supervisor
-   answers by driving the §9.3 fail-safe rows.
+   answers by driving the §9.3 fail-safe rows. Mechanism LANDED (Increment
+   1+2, #575): trip latches in PMM/MemPool/BufferPool/untyped + waterline
+   (oom-rt.md §6); supervisor observation seam with ≤ 2-tick bound (§9.1);
+   fail-safe drive itself is a follow-up (no SUPERVISOR PdRole yet).
 3. **Protocol.** Clients request memory by RPC (≤ 48 B); mem-mgr retypes from
    its Untyped and grants the resulting cap. The kernel SHALL NOT need memory
    from mem-mgr to deliver mem-mgr's own IPC: every IPC object used by
@@ -795,9 +799,29 @@ IMPLEMENTED (M1): `Scheduler::publish_task_death(dead, cause)` runs at every
 terminate funnel (kill/fault/signal paths, trap prefix, self-exit, thread
 exit, self-fatal kill, daemon terminate, arch post-syscall stubs) plus the
 `complete_teardown` backstop; first-writer-wins `death_cause` (Exit/Fault/
-Kill/Admin/Teardown) + generation + tick in the record; daemon PID cell
-cleared at the same funnel with a stale-cell self-heal in
+Kill/Admin/Teardown, plus Watchdog for the watchdog-expiry KILL arm —
+first in-tree producer, #516) + generation + tick in the record; daemon
+PID cell cleared at the same funnel with a stale-cell self-heal in
 `restart_stale_daemons` (+12 dmesg row).
+IMPLEMENTED (#516): deferred watchdog/deadline kills queue a (task,
+generation, cause) intent and publish at the kill decision in the `on_tick`
+lock-free tail — AP-live retention first (never announce a still-executing
+corpse), publish only for non-AP-live `TERMINATED` corpses (Q1 DECIDED,
+owner: deadline arm latches `Kill`, watchdog arm latches `Watchdog`; Q2b
+DECIDED, owner: parent-retained corpses latch with their true cause at the
+decision, retained AP-live entries announce on the pass after deschedule).
+Bound: announce ≤ 2 ticks after deschedule given the supervisor is
+runnable at highest priority (extends the Q4 bound to the retained path).
+
+WARN-1 — unstable-state warning latency (R-MEM, #575): latch at tick T
+(any context, lock-free) → `service_pending()` at the next tick tail
+(≤ 1 tick) → `Notify::notify` READY-marks the registered supervisor →
+`rate_monotonic_schedule()` in the same tail dispatches it (supervisor
+runnable at highest priority) → supervisor reads the record at T+1,
+worst case T+2. Bound: supervisor-observable ≤ 2 ticks from the latch,
+given a live tick and a supervisor runnable at highest priority; with
+no supervisor registered the bound does not apply and the pending flag
+is retained. Full semantics in `docs/specs/oom-rt.md` §6.
 
 ### 9.2 DEATH-2 — reply waiters
 
@@ -857,6 +881,11 @@ Every rule is verified by a kill/restart cycle under `test_isolate` with
 | Cross-core IPC / donation | out of scope unless Q11 decides otherwise | same | same | #167 |
 
 ## 12. Configuration and build modes
+
+- `CONFIG_IRQ_CONTRACT_ASSERT` (0 = checks compiled out, 1 = count + one
+  dmesg WARN per class per boot, shipped default both builds, 2 =
+  certification-only deferred halt): the IRQ-contract failure policy
+  (issue #546-A, taxonomy in `irq-preemption-contract.md` §9).
 
 - Each server lands behind `CONFIG_<X>_SRV`, default 0, following
   `CONFIG_TIMER_SRV`.
@@ -984,7 +1013,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F17 | #570 | IPC baseline and overhead harness | `bench` |
 | F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
 | F19 | done (file deleted) | Retire `docs/specs/microkernel-transition-udpate.md` (superseded; owner approval required to delete) | doc |
-| F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` |
+| F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` (audit: audits/f20-libc-syscall-audit-572.md; PAUSE retired, 34/80–83 parked on #194) |
 | F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
 
 ## 16. Owner decisions (Q1–Q12 DECIDED per #512)

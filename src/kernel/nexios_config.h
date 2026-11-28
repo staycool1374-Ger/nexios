@@ -294,7 +294,8 @@
 // MemPool Configuration (F21, #573)
 // ---------------------------------------------------------------------------
 /// MemPool classes are hard-coded in memory/mempool.cpp (single source of
-/// truth: kMemPoolMaxBlockSize). The CONFIG_MEMPOOL_* macros were dead
+/// truth: kMemPoolMaxBlockSize, proven equal to the table's top class by a
+/// file-scope static_assert). The CONFIG_MEMPOOL_* macros were dead
 /// (referenced nowhere) and are deleted — do not reintroduce them; size
 /// the table in mempool.cpp and pin it with the TCB static_assert in
 /// task.hpp.
@@ -1234,6 +1235,19 @@
 #define CONFIG_LOCK_SPIN_ROUNDS 1024
 #endif
 
+/// Issue #546-B: pause-spin iterations per bounded round inside
+/// SpinLock::lock() before exactly one spin_contended_hook decision.
+/// Default: 1024 (range 64..65536).
+#ifndef CONFIG_LOCK_CONTEND_ROUNDS
+#define CONFIG_LOCK_CONTEND_ROUNDS 1024
+#endif
+
+/// Issue #546-B: exhaustion-path holder probe (0 = compiled out).
+/// Default: 1.
+#ifndef CONFIG_LOCK_HOLDER_PROBE
+#define CONFIG_LOCK_HOLDER_PROBE 1
+#endif
+
 /// Ticks to sleep per park attempt before re-checking the lock.
 /// Default: 2 (bounded added latency per attempt, ≤ MAX_ATTEMPTS).
 #ifndef CONFIG_LOCK_PARK_TICKS
@@ -1347,6 +1361,15 @@
 /// 2 = panic (Q12-A reboot hook; M2 forbids wiring it — policy lands M3+).
 #ifndef CONFIG_TICK_WATCHDOG_ACTION
 #define CONFIG_TICK_WATCHDOG_ACTION 0
+#endif
+
+/// Liveness escalation action (issue #546-D): 0 = compiled out (no
+/// counters, no lines), 1 = count + one dmesg WARN per task per boot, wait
+/// continues unchanged (shipped default, both builds), 2 = certification
+/// builds only: count + deferred halt, one fire, never re-entered.
+/// Default: 1.
+#ifndef CONFIG_LIVENESS_ACTION
+#define CONFIG_LIVENESS_ACTION 1
 #endif
 
 /// Boot-time admission self-test (issue #24): read-only probes of the
@@ -1614,13 +1637,14 @@ extern "C" void panic(const char *msg);
 #endif
 
 /// Carve-composed fork master switch (issue #564, F11 Stage C).
-/// 0 = kernel-composed clone (shipped default, bit-identical).
+/// 0 = kernel-composed clone (release default; behaviour-identical).
 /// 1 = carve-composed fork (retype + VSpace map + foreign-frame map +
 /// carved-root activation, no kernel deep copy). Requires
 /// CONFIG_PROC_MGR=1 (build-time #error otherwise — S3-3 cross-knob
 /// validator). All carve code is `#if
 /// CONFIG_PROC_MGR_CARVE_FORK`-guarded (empty TU when 0); no runtime `if`
-/// on this knob. Default: 0.
+/// on this knob. Default: 1 on DEBUG, 0 on release (F11 Stage D, 70ee29440;
+/// release flip awaits a separate matrix decision).
 #ifndef CONFIG_PROC_MGR_CARVE_FORK
 #if defined(CONFIG_DEBUG)
 #define CONFIG_PROC_MGR_CARVE_FORK 1
@@ -1895,6 +1919,12 @@ extern "C" void panic(const char *msg);
 #if CONFIG_LOCK_SPIN_ROUNDS < 0
 #error "CONFIG_LOCK_SPIN_ROUNDS must be >= 0 (default 1024)"
 #endif
+#if CONFIG_LOCK_CONTEND_ROUNDS < 64 || CONFIG_LOCK_CONTEND_ROUNDS > 65536
+#error "CONFIG_LOCK_CONTEND_ROUNDS must be in [64..65536] (default 1024)"
+#endif
+#if CONFIG_LOCK_HOLDER_PROBE < 0 || CONFIG_LOCK_HOLDER_PROBE > 1
+#error "CONFIG_LOCK_HOLDER_PROBE must be 0 or 1 (default 1)"
+#endif
 #if CONFIG_LOCK_PARK_TICKS < 1
 #error "CONFIG_LOCK_PARK_TICKS must be >= 1 (default 2)"
 #endif
@@ -1936,6 +1966,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_TICK_WATCHDOG_ACTION < 0 || CONFIG_TICK_WATCHDOG_ACTION > 2
 #error "CONFIG_TICK_WATCHDOG_ACTION must be in [0..2] (default 0)"
+#endif
+#if CONFIG_LIVENESS_ACTION < 0 || CONFIG_LIVENESS_ACTION > 2
+#error "CONFIG_LIVENESS_ACTION must be in [0..2] (default 1)"
 #endif
 #if CONFIG_OOM_POLICY != 0 && CONFIG_OOM_POLICY != 1
 #error "CONFIG_OOM_POLICY must be 0 or 1 (default 0)"

@@ -23,6 +23,7 @@
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+#include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
 #include <kernel/arch/io.hpp>
 
 namespace kernel {
@@ -107,7 +108,7 @@ uint64_t Notify::wait() {
 
     for (;;) {
         {
-            SpinLockGuard<SpinLock> guard(lock_);
+            ParkLockGuard guard(lock_, "notify:wait");
             if (waiter_ == nullptr) {
                 if (notify_value_ != 0) {
                     uint64_t value = notify_value_;
@@ -117,6 +118,7 @@ uint64_t Notify::wait() {
                 waiter_ = task;
                 waiter_gen_ = task->generation;
                 task->state = TaskState::BLOCKED;
+                Scheduler::note_block_transition("notify_wait", task);
                 break;
             }
             // A waiter is already registered (re-entered wait while still
@@ -173,7 +175,7 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
         return errors::SYNC_ERR_NO_TASK;
 
     {
-        SpinLockGuard<SpinLock> guard(lock_);
+        ParkLockGuard guard(lock_, "notify:wait_err");
         if (waiter_ != nullptr)
             return errors::SYNC_ERR_ALREADY_WAITING;
 
@@ -187,6 +189,7 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
         waiter_ = task;
         waiter_gen_ = task->generation;
         task->state = TaskState::BLOCKED;
+        Scheduler::note_block_transition("notify_wait_err", task);
     } // lock released BEFORE reschedule (see wait())
 
     // Same lock-scope / dequeue discipline as wait().
