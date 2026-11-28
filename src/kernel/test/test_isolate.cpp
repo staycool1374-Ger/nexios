@@ -61,6 +61,7 @@
 #include <kernel/proc/proc_tcb_caps.hpp>
 #include <kernel/cap/frame_map.hpp>
 #include <kernel/ipc/death_notify.hpp>
+#include <kernel/memory/mem_pressure.hpp>
 #include <kernel/debug/debug_stop.hpp>
 #include <kernel/debug/debug_bind.hpp>
 #if CONFIG_BLOCK_SRV
@@ -1935,6 +1936,12 @@ void snapshot_restore(const char *test_name) {
         // registered death watches can never leak a stale watch across
         // snapshot cycles.
         kernel::ipc::DeathNotify::snapshot_reset();
+        // Reset the R-MEM pressure latch (issue #575) so a latched
+        // warning can never leak into the next test cycle. The
+        // supervisor slot/baseline in mem_pressure_notify are
+        // monotonic by design (no reset seam) and harmless: pokes
+        // only fire while a latch is pending.
+        kernel::mem_pressure::snapshot_reset();
         // Reset the debugger bindings, stop queue, and breakpoint shadows
         // (issues #225/#226) so a debug test can never leak a live handle,
         // a queued stop, or a shadowed breakpoint into the next cycle.

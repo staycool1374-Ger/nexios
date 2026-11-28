@@ -23,6 +23,7 @@
 #include <logger.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/pmm.hpp>
+#include <kernel/task/task.hpp>
 
 using namespace kernel;
 
@@ -158,6 +159,25 @@ JARVIS_TEST(mempool_err_and_pool_helpers, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: F21 Increment A runtime pin (issue #573) — the top pool
+//        class really is kMemPoolMaxBlockSize, a TCB fits in it, and
+//        the table has POOL_COUNT classes; frees the block.
+// Input: Single alloc(kMemPoolMaxBlockSize), then free.
+// Expect: Non-null block; sizeof(TaskControlBlock) <= max;
+//         POOL_COUNT == 9.
+// Depends: mempool sizes table, kMemPoolMaxBlockSize, TCB size.
+// Pseudocode: alloc top size (assert non-null); free; assert
+// sizeof + count pins.
+JARVIS_TEST(mempool_top_class_matches_tcb_pin, "PRE: none | POST: none") {
+    void *top = MemPool::alloc(kMemPoolMaxBlockSize);
+    JARVIS_ASSERT(top != nullptr);
+    MemPool::free(top);
+    JARVIS_ASSERT(sizeof(TaskControlBlock) <= kMemPoolMaxBlockSize);
+    JARVIS_ASSERT(MemPool::POOL_COUNT == 9);
+    JARVIS_TEST_PASS();
+}
+
 void register_mempool_tests() {
     Logger::info("Registering MemPool tests");
     JARVIS_REGISTER_TEST(mempool_alloc_free);
@@ -165,4 +185,5 @@ void register_mempool_tests() {
     JARVIS_REGISTER_TEST(mempool_fragmentation);
     JARVIS_REGISTER_TEST(mempool_reuse);
     JARVIS_REGISTER_TEST(mempool_err_and_pool_helpers);
+    JARVIS_REGISTER_TEST(mempool_top_class_matches_tcb_pin);
 }

@@ -1041,10 +1041,12 @@ JARVIS_TEST(syscall_error_string_maps, "PRE: none | POST: none") {
 //        syscall.h lines); dispatched task calls Syscall::handle(84).
 // Expect: All mirror pairs equal; version == 0x10000; MAX_SYSCALL > 79
 //         (table grew past the frozen band — SYS_MAX drift is issue
-//         material, not pinned here).
+//         material, not pinned here); retired slot 36 -> -38 (ENOSYS).
 // Depends: SyscallNumber, Syscall::sys_abi_version.
 JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
     static uint64_t g_ver = 0;
+    static uint64_t g_pause_ret = 0;
+    g_ver = g_pause_ret = 0;
     JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(SyscallNumber::YIELD));
     JARVIS_ASSERT_EQ(48ULL, static_cast<uint64_t>(SyscallNumber::KLOG));
     JARVIS_ASSERT_EQ(49ULL, static_cast<uint64_t>(SyscallNumber::REBOOT));
@@ -1065,6 +1067,8 @@ JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
     // F4 (#557): N1 TCB_CONFIGURE is 99, N2 TCB_SUSPEND is 100, N3
     // TCB_RESUME is 101; F5 (#558): N4 VSPACE_MAP is 102; F11 Stage C
     // (#564): N10 VSPACE_FRAME_MAP is 103, N11 VSPACE_ACTIVATE is 104;
+    // R-MEM (#575): N12 MEM_PRESSURE_WATCH is 105, N13
+    // MEM_PRESSURE_RECV is 106; F20 (#572): PAUSE 36 retired (ENOSYS);
     // MAX tracks the newest + 1.
     JARVIS_ASSERT_EQ(97ULL, static_cast<uint64_t>(SyscallNumber::REPLY_RECV));
     JARVIS_ASSERT_EQ(98ULL, static_cast<uint64_t>(SyscallNumber::CAP_DELETE));
@@ -1076,16 +1080,25 @@ JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
                      static_cast<uint64_t>(SyscallNumber::VSPACE_FRAME_MAP));
     JARVIS_ASSERT_EQ(104ULL,
                      static_cast<uint64_t>(SyscallNumber::VSPACE_ACTIVATE));
-    JARVIS_ASSERT_EQ(105ULL, static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
+    JARVIS_ASSERT_EQ(105ULL,
+                     static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_WATCH));
+    JARVIS_ASSERT_EQ(106ULL,
+                     static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_RECV));
+    JARVIS_ASSERT_EQ(107ULL, static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_ASSERT(static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL) > 79ULL);
     auto *t = run_syscall_task([]() {
         g_ver = Syscall::handle(
             static_cast<uint64_t>(SyscallNumber::ABI_VERSION), 0, 0, 0, 0,
             nullptr);
+        g_pause_ret = Syscall::handle(36, 0, 0, 0, 0, nullptr);
     });
     JARVIS_ASSERT(t != nullptr);
     JARVIS_ASSERT_FMT(g_ver == 0x10000ULL,
                       "ABI_VERSION returned %lx, want 0x10000", g_ver);
+    // F20 (#572): retired PAUSE slot 36 fails closed with Linux ENOSYS.
+    JARVIS_ASSERT_FMT(g_pause_ret == static_cast<uint64_t>(-38),
+                      "PAUSE(36) returned %lx, want -38 (ENOSYS)",
+                      g_pause_ret);
     // SDK macros (sdk_version.h:28-32): the loader stays dumb, so the pin
     // lives here. Any bump updates both header and test.
     JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(NEXIOS_SDK_MAJOR));

@@ -33,6 +33,13 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/test/task_ptr.hpp>
+#include <kernel/test/test_sched_helpers.hpp>
+#include <kernel/arch/irq_guard.hpp>
+#include <kernel/arch/timer.hpp>
+#include <kernel/memory/mem_pressure_notify.hpp>
+#include <kernel/syscall/syscall.hpp>
+#include <kernel/syscall/syscall_errors.hpp>
+#include <scope_guard.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/test/resource_tracker.hpp>
@@ -513,7 +520,11 @@ JARVIS_TEST(mem_pressure_latch_once, "PRE: none | POST: none") {
                !mem_pressure::pending_notify())
                   ? 1ULL
                   : 0ULL;
-    g_mono = (mem_pressure::count() == c0 + 2) ? 1ULL : 0ULL;
+    // Issue #575: count() is a global monotonic counter — an incidental
+    // latch from another subsystem (e.g. a tick-tail waterline trip after
+    // an earlier test froze the pools) breaks exact equality. Assert
+    // state (latched/reason above) plus a lower bound here.
+    g_mono = (mem_pressure::count() >= c0 + 2) ? 1ULL : 0ULL;
 
     JARVIS_ASSERT_EQ(2ULL, g_count);
     JARVIS_ASSERT_EQ(1ULL, g_rows);
@@ -531,14 +542,15 @@ JARVIS_TEST(mem_pressure_latch_once, "PRE: none | POST: none") {
 //        assert CONFIG_STATIC_POOLS_ONLY == 1 first (never silently
 //        pass), pin g_flag at runtime in both legs (the pools1 leg
 //        otherwise trips -Werror=unused-but-set-variable), then each
-//        of the six entry points returns 0 / typed error post-freeze
-//        and the deny latches once; the #else branch asserts the
-//        flag is 0 and a control alloc still succeeds (fail direction
-//        explicit both ways).
+//        of the eight entry points returns 0 / typed error post-freeze
+//        (F21 #573 adds the page-table pair, _err twin typed
+//        FROZEN_DENY) and the deny latches once; the #else branch
+//        asserts the flag is 0 and a control alloc still succeeds
+//        (fail direction explicit both ways).
 // Input: Frozen PMM under the pools1 flag build (vs default build).
 // Expect: Flag==1 leg: denies everywhere + one latch; flag==0
 //         leg: flag 0 + control alloc OK.
-// Depends: CONFIG_STATIC_POOLS_ONLY, six PMM entry points, latch
+// Depends: CONFIG_STATIC_POOLS_ONLY, eight PMM entry points, latch
 // Pseudocode: assert flag value first; per-leg assertions;
 // teardown (free the control page in the default leg).
 JARVIS_TEST(freeze_denies_all_pmm_entry_points, "PRE: none | POST: none") {
@@ -549,10 +561,13 @@ JARVIS_TEST(freeze_denies_all_pmm_entry_points, "PRE: none | POST: none") {
     static uint64_t g_r3 = 0;
     static uint64_t g_r4 = 0;
     static uint64_t g_r5 = 0;
+    static uint64_t g_r6 = 0;
+    static uint64_t g_r7 = 0;
     static uint64_t g_latched = 0;
     static uint64_t g_reason_ok = 0;
     static uint64_t g_control = 0;
     g_flag = g_r0 = g_r1 = g_r2 = g_r3 = g_r4 = g_r5 = 0;
+    g_r6 = g_r7 = 0;
     g_latched = g_reason_ok = g_control = 0;
 
 #if CONFIG_STATIC_POOLS_ONLY
@@ -565,28 +580,40 @@ JARVIS_TEST(freeze_denies_all_pmm_entry_points, "PRE: none | POST: none") {
     PMM::freeze_pools(); // idempotent; boot already froze
     mem_pressure::clear();
     const uint64_t c0 = mem_pressure::count();
-    // All six kernel entry points deny with 0 post-freeze.
+    // All eight kernel entry points deny with 0 post-freeze
+    // (F21 #573: the page-table pair denies too; the _err twin is
+    // typed FROZEN_DENY, not TABLE_OOM, by deliberate asymmetry).
     g_r0 = PMM::alloc_page();
     g_r1 = PMM::alloc_contiguous(2);
     g_r2 = PMM::alloc_user_page();
     g_r3 = PMM::alloc_page_colored(0);
     g_r4 = PMM::alloc_user_page_colored(0);
     g_r5 = PMM::alloc_user_contiguous(2);
+    g_r6 = PMM::alloc_page_table();
+    uint64_t pt_out = 0;
+    g_r7 = (PMM::alloc_page_table_err(pt_out) ==
+            errors::PmmError::PMM_ERR_FROZEN_DENY)
+               ? 0ULL
+               : 1ULL;
     g_latched = mem_pressure::latched() ? 1ULL : 0ULL;
     g_reason_ok =
         (mem_pressure::reason() ==
          mem_pressure::MemPressureReason::PMM_FROZEN_DENY)
             ? 1ULL
             : 0ULL;
-    // All six counted (telemetry), one latch state (first-wins —
-    // pinned by mem_pressure_latch_once).
-    g_control = (mem_pressure::count() == c0 + 6) ? 1ULL : 0ULL;
+    // All eight counted (telemetry), one latch state (first-wins —
+    // pinned by mem_pressure_latch_once). Issue #575: lower bound, not
+    // exact equality — incidental latches from other subsystems must
+    // not flake the sweep.
+    g_control = (mem_pressure::count() >= c0 + 8) ? 1ULL : 0ULL;
     JARVIS_ASSERT_EQ(0ULL, g_r0);
     JARVIS_ASSERT_EQ(0ULL, g_r1);
     JARVIS_ASSERT_EQ(0ULL, g_r2);
     JARVIS_ASSERT_EQ(0ULL, g_r3);
     JARVIS_ASSERT_EQ(0ULL, g_r4);
     JARVIS_ASSERT_EQ(0ULL, g_r5);
+    JARVIS_ASSERT_EQ(0ULL, g_r6);
+    JARVIS_ASSERT_EQ(0ULL, g_r7);
     JARVIS_ASSERT_EQ(1ULL, g_latched);
     JARVIS_ASSERT_EQ(1ULL, g_reason_ok);
     JARVIS_ASSERT_EQ(1ULL, g_control);
@@ -605,6 +632,8 @@ JARVIS_TEST(freeze_denies_all_pmm_entry_points, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_r3);
     JARVIS_ASSERT_EQ(0ULL, g_r4);
     JARVIS_ASSERT_EQ(0ULL, g_r5);
+    JARVIS_ASSERT_EQ(0ULL, g_r6);
+    JARVIS_ASSERT_EQ(0ULL, g_r7);
     JARVIS_ASSERT_EQ(0ULL, g_latched);
     JARVIS_ASSERT_EQ(0ULL, g_reason_ok);
 #endif
@@ -621,11 +650,13 @@ JARVIS_TEST(freeze_denies_all_pmm_entry_points, "PRE: none | POST: none") {
 // Expect: Typed OOM; PMM delta 0; deny sweep per above.
 // Depends: freeze_denies leg, buffer_pool_no_pmm_fallback
 //        (existing — referenced, not duplicated)
-// Pseudocode: pools1 leg — one PMM deny probe (full six-sweep
-// lives in the freeze test) + bounded pool probe (alloc/free N
-// buffers, delta 0; the exhaustion/OOM direction is the
-// referenced buffer_pool_no_pmm_fallback property, not
-// duplicated here). Default leg: flag 0 + control probes OK.
+// Pseudocode: pools1 leg — create_user refuses post-freeze (F21 #573:
+// page-table deny joins the alloc_contiguous refusal); assert the
+// refusal is clean (nullptr, PMM delta 0, latch FROZEN_DENY) instead
+// of relying on a live task, so the test cannot pass vacuously.
+// The pool direction is the referenced test's property, not
+// duplicated here. Default leg: flag 0 + control probes OK +
+// live-task pool cycle with PMM delta 0.
 // teardown (free everything; task cleanup reclaims PTs).
 JARVIS_TEST(mk_inv_no_kernel_alloc, "PRE: none | POST: none") {
     static uint64_t g_pmm_deny = 0;
@@ -634,7 +665,37 @@ JARVIS_TEST(mk_inv_no_kernel_alloc, "PRE: none | POST: none") {
     static uint64_t g_after = 0;
     g_pmm_deny = g_pool_ok = g_delta = 0;
     g_after = 0;
+    g_pmm_deny = 1; // deny shape N/A in the default leg (freeze test
+                     // covers it); the pools1 leg re-pins it below.
 
+#if CONFIG_STATIC_POOLS_ONLY
+    // Frozen pools1: create_user must refuse (first PMM use denies)
+    // and the refusal must be clean — no partial allocation, latch
+    // still FROZEN_DENY. Each conjunct asserted separately (fail
+    // names the limb).
+    mem_pressure::clear();
+    const uint64_t pmm_before = PMM::free_pages_ref();
+    const uint64_t cnt_before = mem_pressure::count();
+    {
+        SimpleTaskPtr refused(TaskControlBlock::create_user([]() {}, 5,
+                                                            10, 32_KiB));
+        JARVIS_ASSERT(refused.get() == nullptr);
+    }
+    JARVIS_ASSERT_EQ(pmm_before, PMM::free_pages_ref());
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::PMM_FROZEN_DENY);
+    JARVIS_ASSERT(mem_pressure::count() > cnt_before);
+    g_pmm_deny = 1;
+    // Pool direction lives in buffer_pool_no_pmm_fallback (referenced,
+    // not duplicated); without a live task there is no pool cycle here.
+    g_pool_ok = 1;
+    g_delta = 1;
+    g_after = PMM::free_pages_ref();
+    // Pin the snapshot explicitly (pools1 legs compile with
+    // -Werror=unused-but-set-variable; the assert is the use).
+    JARVIS_ASSERT_EQ(g_after, PMM::free_pages_ref());
+#else
     // Snapshot BEFORE task creation (mirrors the referenced
     // buffer_pool_no_pmm_fallback): create+destroy must net to zero
     // by construction, isolating the buffer cycle's delta.
@@ -643,15 +704,6 @@ JARVIS_TEST(mk_inv_no_kernel_alloc, "PRE: none | POST: none") {
                                                      32_KiB));
     if (!task)
         return;
-#if CONFIG_STATIC_POOLS_ONLY
-    // Frozen pools1 VM: PMM denies, pool serves from its cache.
-    g_pmm_deny = (PMM::alloc_page() == 0 &&
-                  PMM::alloc_user_page() == 0)
-                     ? 1ULL
-                     : 0ULL;
-#else
-    g_pmm_deny = 1ULL; // deny shape N/A here (freeze test covers it)
-#endif
     // Bounded pool probe (sibling VA window per the referenced
     // test: tables above it already exist, so only bounded PT
     // growth occurs, reclaimed by task cleanup).
@@ -680,10 +732,654 @@ JARVIS_TEST(mk_inv_no_kernel_alloc, "PRE: none | POST: none") {
     task.reset();
     g_after = PMM::free_pages_ref();
     g_delta = (g_after == before) ? 1ULL : 0ULL;
+#endif
 
     JARVIS_ASSERT_EQ(1ULL, g_pmm_deny);
     JARVIS_ASSERT_EQ(1ULL, g_pool_ok);
     JARVIS_ASSERT_EQ(1ULL, g_delta);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: R-MEM PMM_OOM trip (issue #575) — a refusing OOM handler
+//        turns a real exhaustion into a latched PMM_OOM warning with
+//        exactly one PMM+4 row; pages and handler restored after.
+// Input: Refusing handler installed; kernel pages drained to zero
+//        (default leg). Pools1 leg: allocation is denied, so the OOM
+//        path is undrivable — assert the frozen deny shape instead.
+// Expect: Final alloc returns 0; latched; reason PMM_OOM; count +1;
+//         one row delta; PMM free count fully restored (default).
+//         Pools1: alloc 0 + latched FROZEN_DENY.
+// Depends: PMM OOM path, OOM handler seam, latch, dmesg rows.
+// Pseudocode: install refusing handler (ScopeGuard restore); drain
+// pages into an HHDM chain (bounded cap, fork-test idiom); clear +
+// snapshot count/rows; one more alloc (must fail); assert
+// 0/latch/reason/count/rows; free the chain; clear; assert pages
+// restored. Advisory task charge saved/restored (frees never
+// uncharge by design).
+JARVIS_TEST(mem_pressure_trip_pmm_oom, "PRE: none | POST: none") {
+#if CONFIG_STATIC_POOLS_ONLY
+    // Pools1: the freeze short-circuits before the OOM handler, so
+    // exhaustion is undrivable. Pin the frozen deny instead.
+    mem_pressure::clear();
+    JARVIS_ASSERT_EQ(0ULL, PMM::alloc_page());
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::PMM_FROZEN_DENY);
+    mem_pressure::clear();
+    JARVIS_TEST_PASS();
+#else
+    PMM::OOMHandler saved_oom = PMM::get_oom_handler();
+    PMM::set_oom_handler([]() -> bool { return false; });
+    auto oom_restore =
+        ScopeGuard([&]() { PMM::set_oom_handler(saved_oom); });
+
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t saved_used = __atomic_load_n(
+        &cur->memory_used_pages_, __ATOMIC_RELAXED);
+    const uint64_t saved_ops = __atomic_load_n(&cur->mem_alloc_ops_,
+                                               __ATOMIC_RELAXED);
+
+    static constexpr size_t kDrainCap = 20000;
+    arch::IrqGuard drain_guard;
+    PMM::rebuild_free_list();
+    uint64_t chain_head = 0;
+    size_t drained = 0;
+    for (;;) {
+        uint64_t take_page = PMM::alloc_page();
+        if (take_page == 0) {
+            break;
+        }
+        JARVIS_ASSERT_FMT(drained < kDrainCap,
+                          "drain exceeded window (cycling list?)");
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto *link = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                                  take_page);
+        *link = chain_head;
+        chain_head = take_page;
+        ++drained;
+    }
+    JARVIS_ASSERT(drained > 0);
+
+    mem_pressure::clear();
+    const uint64_t c0 = mem_pressure::count();
+    constexpr uint64_t kCode =
+        static_cast<uint64_t>(log::kDmesgBase_PMM) + 4;
+    const uint64_t rows0 = dmesg_row_count(log::ErrorSubsystem::PMM,
+                                           kCode);
+    uint64_t last = PMM::alloc_page();
+    JARVIS_ASSERT_EQ(0ULL, last);
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::PMM_OOM);
+    JARVIS_ASSERT_EQ(c0 + 1, mem_pressure::count());
+    JARVIS_ASSERT_EQ(rows0 + 1, dmesg_row_count(log::ErrorSubsystem::PMM,
+                                                kCode));
+
+    const uint64_t free_before = PMM::free_pages_ref() + drained;
+    while (chain_head != 0) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto *link = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                                  chain_head);
+        const uint64_t next_head = *link;
+        PMM::free_page(chain_head);
+        chain_head = next_head;
+    }
+    JARVIS_ASSERT_EQ(free_before, PMM::free_pages_ref());
+    mem_pressure::clear();
+
+    __atomic_store_n(&cur->memory_used_pages_, saved_used,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&cur->mem_alloc_ops_, saved_ops, __ATOMIC_RELAXED);
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: R-MEM BUDGET_DENY trip (issue #575) — a task over its
+//        per-task budget is denied with the typed code and latches
+//        BUDGET_DENY; budget restored after.
+// Input: Harness budget set to 1 page; alloc_contiguous_err(2).
+//        Pools1 leg: same probe under freeze (freeze preempts).
+// Expect: PMM_ERR_OOM, out untouched, latched, reason BUDGET_DENY
+//         (PMM_FROZEN_DENY on the pools1 leg — freeze fires first).
+// Depends: per-task budget check, typed deny, latch.
+// Pseudocode: save budget; set 1; clear; probe (must deny typed);
+// assert code/out/latch/reason; restore budget; clear.
+JARVIS_TEST(mem_pressure_trip_budget_deny, "PRE: none | POST: none") {
+#if CONFIG_STATIC_POOLS_ONLY
+    // Pools1: freeze preempts budget (the frozen deny fires before the
+    // budget check). Typed deny unchanged; reason is FROZEN_DENY.
+    mem_pressure::clear();
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t saved_budget = cur->memory_budget_pages_;
+    cur->memory_budget_pages_ = 1;
+    auto budget_restore = ScopeGuard(
+        [&]() { cur->memory_budget_pages_ = saved_budget; });
+    uint64_t out = 0xDEADBEEFULL;
+    errors::PmmError err = PMM::alloc_contiguous_err(2, out);
+    JARVIS_ASSERT(err == errors::PMM_ERR_OOM);
+    JARVIS_ASSERT_EQ(0xDEADBEEFULL, out);
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::PMM_FROZEN_DENY);
+    mem_pressure::clear();
+    JARVIS_TEST_PASS();
+#else
+#if CONFIG_MEMORY_BUDGET
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t saved_budget = cur->memory_budget_pages_;
+    cur->memory_budget_pages_ = 1;
+    auto budget_restore = ScopeGuard(
+        [&]() { cur->memory_budget_pages_ = saved_budget; });
+
+    mem_pressure::clear();
+    const uint64_t c0 = mem_pressure::count();
+    uint64_t out = 0xDEADBEEFULL;
+    errors::PmmError err = PMM::alloc_contiguous_err(2, out);
+    JARVIS_ASSERT(err == errors::PMM_ERR_OOM);
+    JARVIS_ASSERT_EQ(0xDEADBEEFULL, out);
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::BUDGET_DENY);
+    JARVIS_ASSERT(mem_pressure::count() >= c0 + 1);
+    mem_pressure::clear();
+    JARVIS_TEST_PASS();
+#else
+    static_assert(CONFIG_MEMORY_BUDGET == 0,
+                  "budget leg needs flag 0");
+    mem_pressure::clear();
+    uint64_t page = PMM::alloc_page();
+    JARVIS_ASSERT(page != 0);
+    PMM::free_page(page);
+    JARVIS_ASSERT(!mem_pressure::latched());
+    JARVIS_TEST_PASS();
+#endif
+#endif
+}
+
+// Runmode: kernel
+// Testidea: R-MEM MEMPOOL_EMPTY trip (issue #575) — draining one pool
+//        class latches on exhaustion with typed OOM twins; an
+//        oversized request stays unlatched. Snapshot restores the
+//        reserved class after the test.
+// Input: reserve() class 0 fully; alloc/alloc_err probes; oversize.
+// Expect: alloc nullptr + latched MEMPOOL_EMPTY; alloc_err OOM;
+//         oversize nullptr + TOO_LARGE + no latch.
+// Depends: MemPool class exhaustion latch, err twins, reserve seam.
+// Pseudocode: clear; reserve class 0 fully (assert OK); alloc must
+// be nullptr + latched; alloc_err OOM; clear; oversize probes must
+// not latch; clear.
+JARVIS_TEST(mem_pressure_trip_mempool_empty, "PRE: none | POST: none") {
+    mem_pressure::clear();
+    const size_t total = MemPool::pool_free_count(0);
+    JARVIS_ASSERT(total > 0);
+    JARVIS_ASSERT(MemPool::reserve(0, total) ==
+                  errors::MEMPOOL_ERR_OK);
+
+    void *p = MemPool::alloc(16);
+    JARVIS_ASSERT(p == nullptr);
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
+
+    void *out = reinterpret_cast<void *>(0xDEADBEEFULL);
+    JARVIS_ASSERT(MemPool::alloc_err(16, out) ==
+                  errors::MEMPOOL_ERR_OOM);
+    // The OOM twin reports via the code and leaves the out-param
+    // untouched (fail-closed, no partial pointer).
+    JARVIS_ASSERT(out == reinterpret_cast<void *>(0xDEADBEEFULL));
+
+    mem_pressure::clear();
+    void *big = MemPool::alloc(kMemPoolMaxBlockSize + 1);
+    JARVIS_ASSERT(big == nullptr);
+    JARVIS_ASSERT(!mem_pressure::latched());
+    void *big_out = reinterpret_cast<void *>(0xDEADBEEFULL);
+    JARVIS_ASSERT(MemPool::alloc_err(kMemPoolMaxBlockSize + 1, big_out) ==
+                  errors::MEMPOOL_ERR_TOO_LARGE);
+    JARVIS_ASSERT(big_out == reinterpret_cast<void *>(0xDEADBEEFULL));
+    JARVIS_ASSERT(!mem_pressure::latched());
+
+    mem_pressure::clear();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: R-MEM row budget (issue #575, INV-3) — 130 latch calls
+//        emit exactly 3 rows (1 winner + notables at ordinals 64 and
+//        128); count is exact. Count reset first for determinism.
+// Input: snapshot_reset; 1 latch + 129 latch_notable with row emit.
+// Expect: count delta == 130; row delta == 3.
+// Depends: latch ordinal + notable rule, budgeted row emit, dmesg
+//        row scan.
+// Pseudocode: reset + snapshot rows; latch once (winner row);
+// 129x notable (emit on true); assert count +130, rows +3.
+JARVIS_TEST(mem_pressure_row_budget, "PRE: none | POST: none") {
+    mem_pressure::snapshot_reset();
+    constexpr uint64_t kCode =
+        static_cast<uint64_t>(log::kDmesgBase_PMM) + 4;
+    const uint64_t rows0 = dmesg_row_count(log::ErrorSubsystem::PMM,
+                                           kCode);
+    mem_pressure::latch(mem_pressure::MemPressureReason::PMM_OOM);
+    {
+        arch::IrqGuard guard;
+        for (int i = 0; i < 129; ++i) {
+            if (mem_pressure::latch_notable(
+                    mem_pressure::MemPressureReason::PMM_OOM)) {
+                log::dmesg_push_sev(log::ErrorSubsystem::PMM, kCode,
+                                    log::LogSeverity::ERROR,
+                                    "mem: row-budget probe", 0);
+            }
+        }
+    }
+    JARVIS_ASSERT_EQ(130ULL, mem_pressure::count());
+    JARVIS_ASSERT_EQ(rows0 + 3, dmesg_row_count(log::ErrorSubsystem::PMM,
+                                                kCode));
+    mem_pressure::clear();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: R-MEM waterline baseline (issue #575, INV-6) — steady
+//        state trips nothing; draining to true exhaustion latches
+//        PMM_PRESSURE via the post-freeze baseline; pages restored.
+//        The drain first probes counter/bitmap agreement (free count
+//        must read zero at exhaustion — the waterline reads that
+//        same counter, so it cannot be evaluated on a disagreement).
+//        Pools1 leg asserts the quiet steady state only (allocation
+//        is denied there, so the waterline cannot be driven down).
+// Input: service_pending at full pool, then at exhaustion (default
+//        leg freezes explicitly first; pools1 is frozen at boot).
+// Expect: No latch when full; latched PMM_PRESSURE when drained
+//         (default); quiet steady state (pools1); free count
+//         restored after.
+// Depends: post-freeze baseline capture, waterline rule, latch.
+// Pseudocode: clear + service (assert clean); freeze + capture
+// (default); drain to true exhaustion in an HHDM chain (bounded
+// cap, charge saved/restored); assert counter reads zero;
+// clear + service (assert PMM_PRESSURE); free chain; clear; assert
+// pages restored.
+JARVIS_TEST(mem_pressure_watermark_baseline, "PRE: none | POST: none") {
+    mem_pressure::clear();
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(!mem_pressure::latched());
+
+#if CONFIG_STATIC_POOLS_ONLY
+    // Pools1 steady-state leg: freeze is a boot property here and
+    // allocation is denied, so free can never fall below the
+    // captured baseline — the waterline trip is undrivable by
+    // construction. Assert the quiet steady state only.
+    JARVIS_TEST_PASS();
+#else
+
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t saved_used = __atomic_load_n(
+        &cur->memory_used_pages_, __ATOMIC_RELAXED);
+    const uint64_t saved_ops = __atomic_load_n(&cur->mem_alloc_ops_,
+                                               __ATOMIC_RELAXED);
+
+    // Latch half: establish the frozen state explicitly (default
+    // builds never freeze otherwise) and capture the baseline at
+    // full pool; drain to true exhaustion (denies are compiled out
+    // in this leg), then the waterline comparison is trivially
+    // satisfied. A clear() after the drain drops the drain's own
+    // PMM_OOM latch so PRESSURE wins first-wins deterministically.
+    PMM::freeze_pools();
+    mem_pressure::service_pending();
+    const uint64_t f0 = PMM::free_memory();
+    const uint64_t f0_pages = PMM::free_pages_ref();
+    static constexpr size_t kDrainCap = 40000;
+    uint64_t chain_head = 0;
+    size_t drained = 0;
+    {
+        arch::IrqGuard drain_guard;
+        PMM::rebuild_free_list();
+        for (;;) {
+            uint64_t take_page = PMM::alloc_page();
+            if (take_page == 0) {
+                break;
+            }
+            JARVIS_ASSERT_FMT(drained < kDrainCap,
+                              "drain exceeded window");
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto *link = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + take_page);
+            *link = chain_head;
+            chain_head = take_page;
+            ++drained;
+        }
+    }
+    JARVIS_ASSERT(drained > 0);
+    // Accounting agreement probe: a single-threaded drain to
+    // bitmap exhaustion must take exactly the reported free count,
+    // leaving the counter at zero. A mismatch names a
+    // counter/bitmap/list disagreement — and the waterline below
+    // reads that same counter, so it cannot be evaluated on a
+    // disagreement.
+    JARVIS_ASSERT_FMT(drained == f0_pages,
+                      "take/free mismatch: drained=%zu reported=%lu",
+                      drained, f0_pages);
+    JARVIS_ASSERT_FMT(PMM::free_pages_ref() == 0ULL,
+                      "counter not zero at exhaustion: free=%lu",
+                      PMM::free_pages_ref());
+
+    mem_pressure::clear();
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::PMM_PRESSURE);
+
+    {
+        arch::IrqGuard free_guard;
+        while (chain_head != 0) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto *link = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + chain_head);
+            const uint64_t next_head = *link;
+            PMM::free_page(chain_head);
+            chain_head = next_head;
+        }
+    }
+    JARVIS_ASSERT_EQ(f0, PMM::free_memory());
+    mem_pressure::clear();
+
+    __atomic_store_n(&cur->memory_used_pages_, saved_used,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&cur->mem_alloc_ops_, saved_ops, __ATOMIC_RELAXED);
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: R-MEM supervisor observes within Q4 (issue #575) — a
+//        lower-priority task trips the latch; the tick tail pokes
+//        the registered supervisor with the pulse inside 2 ticks.
+//        The supervisor blocks in Notify::wait (a spinning waiter
+//        would keep its EDF slot and starve the helper); it records
+//        the delivered pulse and exits, so the slot occupant is dead
+//        on exit and later tests inherit no live holder.
+// Input: Supervisor task registered (x2 idempotent); helper
+//        latches and exits; bounded poll of the record (default
+//        leg). Pools1 leg: no live tasks exist under freeze —
+//        quiet steady-state assert only.
+// Expect: Recorded pulse == pulse_for(reason); observed - latch
+//         <= 2; record reason matches; both helpers reaped; slot
+//         occupant dead (default). Quiet + unlatched (pools1).
+// Depends: supervisor slot, tick-tail poke, Notify, record, Q4.
+// Pseudocode: drain stale pulses; clear; register sup x2; add sup;
+// helper latches + exits; join low; bounded record poll
+// (need_resched + hlt, 500-tick fail-stop); assert pulse/delta/
+// reason; join sup + reap; clear + drain.
+JARVIS_TEST(mem_pressure_supervisor_observes_within_q4,
+            "PRE: none | POST: none") {
+#if CONFIG_STATIC_POOLS_ONLY
+    // Pools1: no live tasks can be created under freeze, so the
+    // supervisor path is undrivable. Assert the quiet steady state
+    // only (no latch, service_pending stays silent).
+    mem_pressure::clear();
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(!mem_pressure::latched());
+    JARVIS_TEST_PASS();
+#else
+    auto *self = Scheduler::current_task();
+    JARVIS_ASSERT(self != nullptr);
+    for (int i = 0; i < 4; ++i) {
+        uint64_t v = 0;
+        if (!self->notify.try_wait(&v)) {
+            break;
+        }
+    }
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+
+    static uint64_t g_sup_seen = 0;
+    g_sup_seen = 0;
+    auto *sup = TaskControlBlock::create(
+        []() {
+            // Block for the poke: a spinning waiter would keep its EDF
+            // slot and starve the lower-deadline helper below. The
+            // delivered value is sticky in the Notify, so the harness
+            // reads this recorded copy after the join (wait() consumes
+            // the live value here).
+            auto *me = Scheduler::current_task();
+            if (me != nullptr) {
+                g_sup_seen = me->notify.wait();
+            }
+        },
+        5, 10);
+    JARVIS_ASSERT(sup != nullptr);
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*sup));
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*sup));
+    Scheduler::add_task(*sup);
+    Scheduler::reschedule();
+    Logger::info("[MEMQ4] sup added id=%u", sup->id);
+
+    auto *low = TaskControlBlock::create(
+        []() {
+            mem_pressure::latch(
+                mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
+        },
+        5, 10);
+    JARVIS_ASSERT(low != nullptr);
+    Scheduler::add_task(*low);
+    Scheduler::reschedule();
+    Logger::info("[MEMQ4] low added id=%u ticks=%lu", low->id,
+                 arch::Timer::ticks());
+    kernel::test::wait_for_termination_safe(low);
+    Logger::info("[MEMQ4] low joined ticks=%lu", arch::Timer::ticks());
+    JARVIS_ASSERT(mem_pressure::latched());
+
+    // Bounded poll for the tick-tail poke (500-tick fail-stop, never
+    // a bare hang): the record timestamps prove the Q4 bound, the
+    // supervisor's recorded copy proves the pulse value.
+    const uint64_t t0 = arch::Timer::ticks();
+    const uint64_t latched_at = mem_pressure::latch_tick();
+    Logger::info("[MEMQ4] polling ticks=%lu latch_at=%lu", t0,
+                 latched_at);
+    bool poked = false;
+    for (int spin = 0; spin < 100000 && !poked; ++spin) {
+        if (mem_pressure::record().observed_tick >= latched_at &&
+            mem_pressure::record().observed_tick != 0) {
+            poked = true;
+            break;
+        }
+        if (arch::Timer::ticks() - t0 > 500) {
+            break;
+        }
+        __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+    }
+    JARVIS_ASSERT(poked);
+    JARVIS_ASSERT_EQ(mem_pressure::pulse_for(
+                         mem_pressure::MemPressureReason::MEMPOOL_EMPTY),
+                     g_sup_seen);
+    mem_pressure::PressureRecord rec = mem_pressure::record();
+    JARVIS_ASSERT(rec.reason == static_cast<uint64_t>(
+                                       mem_pressure::MemPressureReason::
+                                           MEMPOOL_EMPTY));
+    JARVIS_ASSERT(rec.observed_tick >= rec.latch_tick);
+    JARVIS_ASSERT(rec.observed_tick - rec.latch_tick <= 2);
+
+    kernel::test::wait_for_termination_safe(sup);
+    Scheduler::drain_zombie_list();
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: R-MEM supervisor takeover is fail-closed (issue #575) —
+//        a second live task's WATCH returns the taken code; after the
+//        first dies the second takes over and receives the retained
+//        pending pulse. The slot may still name the retired observes
+//        supervisor (dead occupant fall-through); the first live
+//        registration below takes over the same way.
+// Input: Two kernel tasks; register/takeover/WATCH/RECV sequence
+//        (default leg). Pools1 leg: undrivable without live tasks —
+//        quiet steady-state assert only.
+// Expect: First live registration succeeds (takeover if the slot is
+//         stale); second refused + WATCH TAKEN while the first is
+//         live; takeover after death + idempotent; pulse ==
+//         pulse_for(reason) on the new occupant (default). Quiet +
+//         unlatched (pools1).
+// Depends: supervisor slot, generation liveness, taken code, RECV.
+// Pseudocode: register first + park it; second refused + WATCH
+// TAKEN; terminate first + reap; second takes over (x2
+// idempotent); park second; latch + service_pending; assert
+// recorded pulse on second; reap both; clear + drain.
+JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
+            "PRE: none | POST: none") {
+#if CONFIG_STATIC_POOLS_ONLY
+    // Pools1: no live tasks can be created under freeze, so the
+    // takeover sequence is undrivable. Assert the quiet steady
+    // state only (same shape as the observes pools1 leg).
+    mem_pressure::clear();
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(!mem_pressure::latched());
+    JARVIS_TEST_PASS();
+#else
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+
+    // Both supervisors block in Notify::wait (a spinning waiter would
+    // keep its EDF slot and starve the peer); the poke value is
+    // sticky, so the harness reads each helper's recorded copy.
+    // First is parked before the refusal below so the occupant is
+    // provably live (not merely registered).
+    static uint64_t g_second_seen = 0;
+    g_second_seen = 0;
+    auto *first = TaskControlBlock::create(
+        []() {
+            auto *me = Scheduler::current_task();
+            if (me != nullptr) {
+                (void)me->notify.wait();
+            }
+        },
+        5, 10);
+    JARVIS_ASSERT(first != nullptr);
+    auto *second = TaskControlBlock::create(
+        []() {
+            auto *me = Scheduler::current_task();
+            if (me != nullptr) {
+                g_second_seen = me->notify.wait();
+            }
+        },
+        5, 10);
+    JARVIS_ASSERT(second != nullptr);
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*first));
+    Scheduler::add_task(*first);
+    Scheduler::reschedule();
+    {
+        bool parked = false;
+        for (int spin = 0; spin < 100000 && !parked; ++spin) {
+            if (first->state == TaskState::BLOCKED) {
+                parked = true;
+                break;
+            }
+            arch::pause();
+        }
+        JARVIS_ASSERT(parked);
+    }
+    JARVIS_ASSERT(!mem_pressure::register_supervisor(*second));
+    // Same refusal through the real dispatch face (taken code).
+    uint64_t taken =
+        Syscall::handle(static_cast<uint64_t>(
+                            SyscallNumber::MEM_PRESSURE_WATCH),
+                        0, 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(
+                         errors::SYS_ERR_MEMPRESSURE_SUPERVISOR_TAKEN),
+                     taken);
+
+    Scheduler::terminate(*first, 0);
+    Scheduler::drain_zombie_list();
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*second));
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*second));
+
+    Scheduler::add_task(*second);
+    Scheduler::reschedule();
+    {
+        bool parked = false;
+        for (int spin = 0; spin < 100000 && !parked; ++spin) {
+            if (second->state == TaskState::BLOCKED) {
+                parked = true;
+                break;
+            }
+            arch::pause();
+        }
+        JARVIS_ASSERT(parked);
+    }
+
+    mem_pressure::latch(mem_pressure::MemPressureReason::PMM_OOM);
+    mem_pressure::service_pending();
+    kernel::test::wait_for_termination_safe(second);
+    JARVIS_ASSERT_EQ(mem_pressure::pulse_for(
+                         mem_pressure::MemPressureReason::PMM_OOM),
+                     g_second_seen);
+    mem_pressure::PressureRecord rec = mem_pressure::record();
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(
+                         mem_pressure::MemPressureReason::PMM_OOM),
+                     rec.reason);
+    JARVIS_ASSERT(rec.observed_tick >= rec.latch_tick);
+
+    Scheduler::drain_zombie_list();
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: R-MEM RECV never blocks and never clears (issue #575) —
+//        empty RECV returns 0 with reason NONE; after a latch two
+//        RECVs return the identical record and the latch stays set.
+// Input: RECV with pointer arg, pre- and post-latch.
+// Expect: rc 0 both ways; NONE then latched reason; records equal;
+//         latched() still true after both reads.
+// Depends: RECV copy-out, record snapshot, latch persistence.
+// Pseudocode: clear; RECV (assert 0 + NONE); latch; RECV x2
+// (assert equal + reason + still latched); clear.
+JARVIS_TEST(mem_pressure_recv_never_blocks_and_never_clears,
+            "PRE: none | POST: none") {
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    mem_pressure::PressureRecord r1{};
+    r1.reason = 0xAA;
+    r1.count = 0xBB;
+    r1.latch_tick = 0xCC;
+    r1.observed_tick = 0xDD;
+    uint64_t rc = Syscall::handle(
+        106, reinterpret_cast<uint64_t>(&r1), 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc);
+    JARVIS_ASSERT_EQ(0ULL, r1.reason);
+    JARVIS_ASSERT(!mem_pressure::latched());
+
+    mem_pressure::latch(
+        mem_pressure::MemPressureReason::BUDGET_DENY);
+    mem_pressure::PressureRecord r2{};
+    mem_pressure::PressureRecord r3{};
+    uint64_t rc2 = Syscall::handle(
+        106, reinterpret_cast<uint64_t>(&r2), 0, 0, 0, nullptr);
+    uint64_t rc3 = Syscall::handle(
+        106, reinterpret_cast<uint64_t>(&r3), 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc2);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc3);
+    JARVIS_ASSERT_EQ(r2.reason, r3.reason);
+    JARVIS_ASSERT_EQ(r2.count, r3.count);
+    JARVIS_ASSERT_EQ(r2.latch_tick, r3.latch_tick);
+    JARVIS_ASSERT_EQ(r2.observed_tick, r3.observed_tick);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(
+                         mem_pressure::MemPressureReason::BUDGET_DENY),
+                     r2.reason);
+    JARVIS_ASSERT(mem_pressure::latched());
+
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
     JARVIS_TEST_PASS();
 }
 
@@ -700,4 +1396,12 @@ void register_mem_handover_tests() {
     JARVIS_REGISTER_TEST(mem_pressure_latch_once);
     JARVIS_REGISTER_TEST(freeze_denies_all_pmm_entry_points);
     JARVIS_REGISTER_TEST(mk_inv_no_kernel_alloc);
+    JARVIS_REGISTER_TEST(mem_pressure_trip_pmm_oom);
+    JARVIS_REGISTER_TEST(mem_pressure_trip_budget_deny);
+    JARVIS_REGISTER_TEST(mem_pressure_trip_mempool_empty);
+    JARVIS_REGISTER_TEST(mem_pressure_row_budget);
+    JARVIS_REGISTER_TEST(mem_pressure_watermark_baseline);
+    JARVIS_REGISTER_TEST(mem_pressure_supervisor_observes_within_q4);
+    JARVIS_REGISTER_TEST(mem_pressure_supervisor_takeover_fail_closed);
+    JARVIS_REGISTER_TEST(mem_pressure_recv_never_blocks_and_never_clears);
 }

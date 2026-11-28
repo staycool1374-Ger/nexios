@@ -174,8 +174,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // memory
     {"memory_pmm",            9,    0,       0      },  // PMM alloc/free, window geometry, err wrappers
-    {"mem_handover",          7,    0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite (stubs)
-    {"memory_mempool",        5,    0,       0      },  // MemPool allocator + helpers
+    {"mem_handover",          15,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8
+    {"memory_mempool",        6,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin
     {"memory_slab",           5,    0,       0      },  // slab reclaim
     {"memory_safety",        11,    0,       0      },  // MemPool/PMM invariants, red zones, canaries
     {"stack_cookie",          4,    0,       0      },  // stack protector contract pins
@@ -186,9 +186,9 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"memory_stack_alloc",   12,    0,       0      },  // stack alloc, guard pages, overflow hook
     {"memory_stack_profiler", 6,    0,       0      },  // stack depth profiling
 #if CONFIG_STATIC_POOLS_ONLY
-    {"memory_static_pools",   6,    0,       0      },  // static pools + reserve
+    {"memory_static_pools",   7,    0,       0      },  // static pools + reserve + F21 page-table deny
 #else
-    {"memory_static_pools",   4,    0,       0      },  // reserve only (no PMM gating)
+    {"memory_static_pools",   5,    0,       0      },  // reserve + F21 page-table control (no PMM gating)
 #endif
     {"memory_no_op_new",      6,    0,       0      },  // no operator new/delete
     {"memory_page_tables",    13,   0,       0      },  // page-table pool, budget, no sharing, NX/W^X
