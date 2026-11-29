@@ -242,6 +242,10 @@ JARVIS_TEST(pmm_err_wrappers_and_inspect, "PRE: none | POST: none") {
 // Depends: PMM recount oracle + free_pages_ref (issue #639).
 // Pseudocode: assert eq; alloc; assert eq-1; free; assert eq.
 JARVIS_TEST(pmm_free_counter_matches_window_bitmap, "PRE: none | POST: none") {
+    Logger::info("[PMM-DIAG] counter=%lu recount=%lu pool_used=%lu",
+                 PMM::free_pages_ref(),
+                 PMM::recount_free_pages_in_window(),
+                 PMM::pool_used_pages());
     JARVIS_ASSERT_EQ(PMM::free_pages_ref(),
                      PMM::recount_free_pages_in_window());
     uint64_t page = PMM::alloc_page();
