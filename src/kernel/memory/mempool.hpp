@@ -166,6 +166,12 @@ class MemPool {
     static errors::MemPoolError free_err(void *block);
 
     /// @brief Reserve (pin) `count` blocks in pool `pool_idx` at init time.
+    /// Removes `count` blocks from the pool's free list and pins them
+    /// (INV-R2, issue #638): reserved blocks are neither returned by
+    /// `alloc`/`alloc_err` nor reachable by a later pop; the pinned set and
+    /// the free-list set are disjoint. Reservation order follows free-list
+    /// order, not index order, and is unspecified. This is the only
+    /// sanctioned path that pins an initially-free block.
     static errors::MemPoolError reserve(size_t pool_idx, size_t count);
 
     /// @brief Check if a pointer falls within any MemPool pool range.

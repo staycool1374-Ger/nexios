@@ -111,6 +111,8 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   `IrqSpinLockGuard`.  OOM handler callbacks release the lock before invoking
   the handler and re-acquire for retry.
 - O(1) intrusive free-list (VULN-003) deferred.
+- **INV-R1 [IMPLEMENTED]:** chain from first_free == { freed && !pinned }, acyclic, free_count exact, first_free == SIZE_MAX iff free_count == 0; probed by pop_block_locked's ENSUREs.
+- **INV-R2 [FIXED #638, 2026-11-29]:** every removal from the allocatable set (alloc / reserve) goes through pop_block_locked, every insertion through push_block_locked; bitmap-only mutation is confined to init() and restore_pool_meta()'s rebuild. reserve()'s pre-#638 index-scan left pinned-but-still-chain-linked blocks (!freed && pinned, reachable via stale next pointers) that tripped the pop ENSURE (P179) once the head reached a reserved index.
 
 ## 5. PMM Owner-Bit & BufferPool Pool Contract (v0.3.11 lessons)
 
