@@ -90,6 +90,7 @@ enum class PdRole : uint8_t {
     PROC_MGR = 13,
     TIMER_SRV = 14, ///< Timer/Event externalization PD (issue #194).
     SUPERVISOR = 15, ///< In-kernel M5 supervisor skeleton (issue #191).
+    SYNC_SRV = 16, ///< Sync-server PD (issue #565, F12; EVENT_SET/EVENT_WAIT).
 };
 
 /// @brief Maximum CapSpecs per role row (== CONFIG_DRIVER_PD_MAX_CAPS).
@@ -121,12 +122,13 @@ static_assert(kConsoleMaxScanoutChunks == 4,
 /// sized by this, not by a hardcoded 6 (roles ≥ 6 share the compose
 /// path but previously skipped slot persistence). F11 (#564) adds
 /// PROC_MGR as the 14th row; #194 appends TIMER_SRV as the 15th; #191
-/// appends SUPERVISOR as the 16th (M5 skeleton, in-kernel task).
-/// Appending last keeps kPdRoleCount = SUPERVISOR + 1 a truncation-safe
+/// appends SUPERVISOR as the 16th (M5 skeleton, in-kernel task); F12
+/// (#565) appends SYNC_SRV as the 17th (message-only sync PD).
+/// Appending last keeps kPdRoleCount = SYNC_SRV + 1 a truncation-safe
 /// single point of change (S2-6: unknown roles fail closed downstream).
 inline constexpr uint64_t kPdRoleCount =
-    static_cast<uint64_t>(PdRole::SUPERVISOR) + 1;
-static_assert(kPdRoleCount == 16, "PdRole grew — revisit role tables");
+    static_cast<uint64_t>(PdRole::SYNC_SRV) + 1;
+static_assert(kPdRoleCount == 17, "PdRole grew — revisit role tables");
 
 /// @brief Restart class per SDF row (§9.3, issue #191): who restarts a
 /// dead member and how. Client is declared for completeness; applications

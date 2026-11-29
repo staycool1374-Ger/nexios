@@ -6,7 +6,7 @@
     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||            \
-    CONFIG_TIMER_SRV
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
 
 #include <kernel/task/task.hpp>
 #include <kernel/arch/hal/device_regions.hpp>
@@ -584,32 +584,40 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // holds no device caps; its channels ride the task notify.
         // Zero-cap by structural rule (see sdf_policy_only).
         return 0;
+    case PdRole::SYNC_SRV:
+        // Message-only policy (issue #565, F12): sync state lives in the
+        // PD's static table, wake delivery rides the caller notify.
+        // No device caps ever; the row is the empty set by structural
+        // rule (see sdf_policy_only).
+        return 0;
     }
     return 0;
 }
 
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
-    // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR (empty
-    // sets by design) and degraded BLOCK_SRV (no controller/IOMMU
+    // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
+    // (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
     // captured) may start capless. Every other zero-cap row is a compose
     // failure.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::BLOCK_SRV ||
            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
-           role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR;
+           role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||
+           role == PdRole::SYNC_SRV;
 }
 
 bool sdf_policy_only(PdRole role) {
     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
-    // #54, #564, #194, #191): policy-only roles must never hold device
-    // caps. The #48 SDF boundary test consumes this predicate directly.
+    // #54, #564, #194, #191, #565): policy-only roles must never hold
+    // device caps. The #48 SDF boundary test consumes this predicate
+    // directly.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::CAP_BROKER ||
            role == PdRole::WDOG_MON || role == PdRole::PROCFS_SRV ||
            role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV ||
-           role == PdRole::SUPERVISOR;
+           role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV;
 }
 
 bool capture_block_topology() {
@@ -812,6 +820,10 @@ RestartClass sdf_role_restart_class(PdRole role) {
     case PdRole::PROC_MGR:
     case PdRole::TIMER_SRV:
         return RestartClass::Restartable;
+    case PdRole::SYNC_SRV:
+        // Message-only sync PD (issue #565, F12): restartable — the Q12
+        // critical set is supervisor + mem-mgr only.
+        return RestartClass::Restartable;
     }
     return RestartClass::Critical;
 }
@@ -839,6 +851,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     case PdRole::PROC_MGR:
     case PdRole::TIMER_SRV:
     case PdRole::SUPERVISOR:
+    case PdRole::SYNC_SRV:
         return true;
     }
     return false;
@@ -919,7 +932,7 @@ bool sdf_check_composition(errors::SdfError &err_out) {
     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||            \
-    CONFIG_TIMER_SRV
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
 // (server-PD compose block reopened; see above for the unconditional
 // pure-bound helpers. Issue #564 F11 Stage B: the unconditional section
 // closed `kernel::sdf`, so reopen it here for the gated compose path.)
@@ -1082,6 +1095,7 @@ bool pd_owns_device(PdRole role) {
     case PdRole::PROC_MGR:
     case PdRole::TIMER_SRV:
     case PdRole::SUPERVISOR:
+    case PdRole::SYNC_SRV:
         // Policy-only PDs never own devices (structural rule).
         return false;
     }

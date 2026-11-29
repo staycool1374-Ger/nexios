@@ -671,6 +671,35 @@
 #define CONFIG_TIMER_SRV_RTC_DEGRADE 0
 #endif
 
+/// Sync-srv externalization master switch (issue #565, F12 strangler a).
+/// 0 = in-kernel EventGroup (shipped default; bit-identical behavior).
+/// 1 = sync-srv PD serves EVENT_SET/EVENT_WAIT; kernel keeps Notify wake
+/// + death/restart machinery only. All sync-srv kernel code is
+/// `#if CONFIG_SYNC_SRV`-guarded (empty TU when 0); no runtime `if` on
+/// this knob. Default: 0.
+#ifndef CONFIG_SYNC_SRV
+#define CONFIG_SYNC_SRV 0
+#endif
+
+/// Sync-srv group table bound (issue #565, F12): one group per owner task.
+/// Mirrors userspace SYNC_MAX_GROUPS; derived, not tuned.
+#ifndef CONFIG_SYNC_SRV_MAX_GROUPS
+#define CONFIG_SYNC_SRV_MAX_GROUPS CONFIG_MAX_TASKS
+#endif
+
+/// Sync-srv RPC bound (issue #565, F12; Q5 interim uniform guard): every
+/// kernel→server call is bounded by this many ticks, fail-closed past it.
+#ifndef CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS
+#define CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS 5000
+#endif
+
+/// Sync-srv fault-injection surface (issue #565, F12).
+/// 1 = compile the diagnostic `syncfault` shell command (terminate the
+/// sync-srv PD). Debug-only; never shipped. Default: 0.
+#ifndef CONFIG_SYNC_SRV_FAULT_INJECT
+#define CONFIG_SYNC_SRV_FAULT_INJECT 0
+#endif
+
 /// Driver PD externalization (issue #48, strangler step a). One knob per
 /// role so each PD flips independently; 0 = in-kernel driver (shipped
 /// default, bit-identical behavior). All driver-PD kernel code is
@@ -1560,6 +1589,18 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_TIMER_SRV_RTC_DEGRADE != 0 && CONFIG_TIMER_SRV_RTC_DEGRADE != 1
 #error "CONFIG_TIMER_SRV_RTC_DEGRADE must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SYNC_SRV != 0 && CONFIG_SYNC_SRV != 1
+#error "CONFIG_SYNC_SRV must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SYNC_SRV_MAX_GROUPS < CONFIG_MAX_TASKS
+#error "CONFIG_SYNC_SRV_MAX_GROUPS must be >= CONFIG_MAX_TASKS (one group per owner)"
+#endif
+#if CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS < 1
+#error "CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
+#endif
+#if CONFIG_SYNC_SRV_FAULT_INJECT != 0 && CONFIG_SYNC_SRV_FAULT_INJECT != 1
+#error "CONFIG_SYNC_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_TIMER_SRV_MAX_TIMERS < 1
 #error "CONFIG_TIMER_SRV_MAX_TIMERS must be >= 1 (default 50)"
