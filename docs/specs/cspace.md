@@ -439,7 +439,7 @@ VSpace root (WRITE on the VSpace, READ on the PageTable).
 
 ### 2.8.3 Phased execution plan
 
-Per AGENTS.md: `tools/meson/build.sh` clean between phases; one class at a time; `test-history.txt` row after every run.
+Per AGENTS.md: `tools/meson/build.sh` clean between phases; one class at a time; per-prefix history row after every run.
 
 **Phase 1 — UntypedMem object + CapType + config + object tests (3 tests)**
 - MODIFY `src/kernel/cap/cap_types.hpp` — append `Untyped = 5` to `CapType`.
@@ -484,7 +484,7 @@ Per AGENTS.md: `tools/meson/build.sh` clean between phases; one class at a time;
 - [ ] Phase gates: `cap_untyped` 3/3 → 6/6 → 9/9, zero ResourceTracker delta each.
 - [ ] Regression: `cap_core` 10/10, `cap_lifecycle` 8/8, `cap_syscall` 8/8, `cap_ipc` 6/6, `memory_pmm` 5/5.
 - [ ] Debug `all` **941/941** (trace ON), release `all` **84/84** (trace OFF), `selftest` 132/132.
-- [ ] `test-history.txt` rows appended for every gate run.
+- [ ] Per-prefix history rows appended for every gate run.
 - [ ] ROADMAP.md item-3 checkbox checked; cspace.md status header amended.
 - [ ] SIL 3 audit (auditor subagent) approves every modified file; diff-patch protocol for any REJECT.
 
@@ -496,7 +496,7 @@ Per AGENTS.md: `tools/meson/build.sh` clean between phases; one class at a time;
 
 ## 3. Phased Execution Plan
 
-Each phase ends with a green class gate. Fix classes one at a time; per-class discipline, `tools/meson/build.sh` clean, `test-history.txt` row after every run (AGENTS.md rules).
+Each phase ends with a green class gate. Fix classes one at a time; per-class discipline, `tools/meson/build.sh` clean, per-prefix history row after every run (AGENTS.md rules).
 
 ### Phase 1 — CSpace core engine (CNode/CSlot/handle decode)
 
@@ -556,7 +556,7 @@ Each phase ends with a green class gate. Fix classes one at a time; per-class di
   - MODIFY `src/kernel/test/test_registry.cpp` — forward-declare `register_cap_core_tests`, `register_cap_lifecycle_tests`, `register_cap_syscall_tests`, `register_cap_ipc_tests`; add class rows `cap_core`/`cap_lifecycle`/`cap_syscall`/`cap_ipc` in `g_test_classes`; add the four `register_*` calls to `register_all_tests()` (:444-581) and (if the ~850-cycle snapshot budget is a concern) to the halves.
   - MODIFY `src/kernel/test/test_expected_counts.hpp` — add 4 rows:
     `{"cap_core", 10, 0, 0}`, `{"cap_lifecycle", 8, 0, 0}`, `{"cap_syscall", 8, 0, 0}`, `{"cap_ipc", 6, 0, 0}`; bump `all` 886 → **918** (adjust to `dump_class_counts` actual if it differs — the harness prints `[TCOUNT]` mismatches).
-- **Verify sequence (each with a `test-history.txt` row):**
+- **Verify sequence (each with a per-prefix history row):**
   1. `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class cap_core` → 10/10
   2. `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class cap_lifecycle` → 8/8
   3. `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class cap_syscall` → 8/8
@@ -594,7 +594,7 @@ Each phase ends with a green class gate. Fix classes one at a time; per-class di
 - [ ] `tools/meson/build.sh` green (style gate: 0 errors).
 - [ ] Debug class gates: `cap_core` 10/10, `cap_lifecycle` 8/8, `cap_syscall` 8/8, `cap_ipc` 6/6 — all with zero ResourceTracker delta.
 - [ ] Debug `all` **918/918** (trace ON), release `all` **84/84** (trace OFF — verify `CONFIG_DEBUG_IPC_SCHED` undefined), `selftest` 132/132.
-- [ ] `test-history.txt` rows appended for every gate run.
+- [ ] Per-prefix history rows appended for every gate run.
 - [ ] `docs/specs/configuration.md` §1.8 documents the new tunables; `docs/specs/cspace.md` updated to "IMPLEMENTED" with the final structure/fields and any deviations.
 - [ ] ROADMAP §0.4.1 items 1–2 checked; item 3 (Untyped) explicitly deferred to v0.4.2+ with the design sketch in §2.6 (no silent drop).
 - [ ] SIL 3 audit (auditor subagent) approves every modified file; diff-patch protocol for any REJECT.

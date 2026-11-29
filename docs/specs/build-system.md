@@ -165,8 +165,8 @@ flags host-tests only; no deletions outside the cutover list.
   PASS with nfail==0 — A1); `run_target`s for debug-test/debug-shell/
   rr/dump-counts/symbols/objdump; `run_all_classes.sh` keeps its loop
   and delegates appends to `tools/meson/test_history.py` (mkdir-lock:
-  atomic mkdir alongside test-history.txt, stale-lock timeout + trap
-  cleanup — no `flock` on macOS — A5); `/tmp` paths namespaced by
+  atomic mkdir alongside each per-prefix history file, stale-lock timeout + trap
+  cleanup — no `flock` on macOS — A5; per-exact-class trim to last 5); `/tmp` paths namespaced by
   full-checkout hash (`:1234` documented non-namespaced — A5).
 - **Acceptance:** `test_policy_timeouts.py` (every timeout ≥ 2× policy,
   none default), `test_history_lock.py` (N concurrent ⇒ N intact rows),

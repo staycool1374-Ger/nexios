@@ -226,7 +226,7 @@ Make-compatible (same `PASSED:`/`FAILED:`/`TIME:` shape) so `run_all_classes.sh`
 | Step | Entry point | Timeout |
 |------|-------------|---------|
 | Build | `tools/meson/build.sh` | — |
-| Selftest gate | `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class selftest` (safe class) | class timeout from test-history |
+| Selftest gate | `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class selftest` (safe class) | class timeout from per-prefix history |
 | Full suite | `bash scripts/run_all_classes.sh x86_64 debug` (22 aggregates + 4 specials) | per-class timeout via script |
 
 The full suite step runs only if selftest passes (`if: success()`). Both steps use the
@@ -300,8 +300,8 @@ If a test fails or a regression is detected:
 
 # Test Execution Rules (MANDATORY)
 
-## Read test-history.txt Before Running Tests
-- Parse `test-history.txt` to extract per-class state: last PASSED/FAILED counts, elapsed time, and any abnormal terminations (TIMEOUT/PANIC).
+## Read per-prefix test history Before Running Tests
+- Parse `src/kernel/test/<prefix>-testhistory.txt` (prefix = class name up to the first `_`/`-`, e.g. `scheduler_core` → `scheduler-testhistory.txt`) to extract per-class state: last PASSED/FAILED counts, elapsed time, and any abnormal terminations (TIMEOUT/PANIC).
 - Use the **last-known elapsed time × 1.5** as the timeout for the next run. Never use a fixed arbitrary timeout.
 - If no row exists for the class, default to 60s for class runs, 180s for `all`.
 - Example: `2026-07-26 14:03:22 scheduler PASSED: 23 FAILED: 0 TIME: 45123ms` → use 68s timeout.
@@ -319,7 +319,7 @@ If a test fails or a regression is detected:
 **Never** run a test class without a concrete and meaningful code change since the last run. Running tests just to check "was this bug pre-existing?" is forbidden — the bug must be fixed regardless.
 
 ## Timeout Discipline
-- When running a specific class, use the concrete timeout derived from `test-history.txt` as described above.
+- When running a specific class, use the concrete timeout derived from its per-prefix history file as described above.
 - Never increase the timeout if the number of tests has not increased significantly (more than +10% tests or +50% new IPC-heavy tests).
 - If a test class times out at the expected timeout, diagnose the hang — do not blindly increase the timeout.
 - The default stall monitor in `qemu_test.py` catches immediate freezes. Use the class-specific timeout as the overall `timeout` wrapper.

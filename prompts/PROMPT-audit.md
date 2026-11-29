@@ -47,7 +47,7 @@ test to pass is a finding, not a test improvement.
    anything less explicit is suspect).
 5. **Mandatory evidence demand:** reject any submission that lacks the
    corresponding evidence — per-class test execution logs (with
-   `test-history.txt` rows), GDB verification steps for crash/hang fixes,
+   per-prefix `*-testhistory.txt` rows), GDB verification steps for crash/hang fixes,
    or documented state handling during faults. A bare `TESTS PASS` claim
    without logs is not evidence.
 
@@ -95,7 +95,7 @@ CRITICAL CHECKS:
 8. **Multi-Architecture Parity:** Does the patch behave uniformly and correctly on x86_64, AArch64, and RISC-V 64? Check arch-gated blocks for asymmetric implementations, missing cases, uninitialized variables on one arch, and unhedged assumptions (page sizes, MMIO models, fence/barrier semantics). Single-arch-only evidence for arch-visible behavior ⇒ REJECTED.
 9. **Strict Fail-Closed Compliance:** Does every hardware-discovery, DMA-routing, allocation, and IPC path in the patch fail closed on error or timeout? Flag silent fallbacks, unchecked returns, and warn-and-continue where halt-or-reject is required. One open failure path ⇒ REJECTED.
 10. **Capability-Gated Isolation:** Do userspace servers, drivers, and services stay inside their capability domains? Flag privilege-escalation vectors and shared-state leakage outside explicit contracts. A new cross-domain channel without a contract ⇒ REJECTED.
-11. **Mandatory Evidence Demand:** Does the submission carry its evidence — per-class test execution logs (`test-history.txt` rows), GDB verification steps for crash/hang fixes, documented fault state-handling? Bare pass-claims without logs ⇒ REJECTED as S2 (process violation).
+11. **Mandatory Evidence Demand:** Does the submission carry its evidence — per-class test execution logs (per-prefix `*-testhistory.txt` rows), GDB verification steps for crash/hang fixes, documented fault state-handling? Bare pass-claims without logs ⇒ REJECTED as S2 (process violation).
 
 ## REPORT FORMAT (structured output)
 

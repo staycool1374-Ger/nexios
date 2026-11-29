@@ -1,3 +1,3 @@
-# Phase 1 isolation: test-history.txt is append-only from many parallel
+# Phase 1 isolation: per-prefix history files are append-only from many parallel
 # sessions — union-merge keeps both sides' rows instead of conflicting.
-test-history.txt merge=union
+src/kernel/test/*-testhistory.txt merge=union

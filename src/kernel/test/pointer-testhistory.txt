@@ -1,0 +1,4 @@
+2026-10-12 19:07:00 pointer_isolation PASSED: 3 FAILED: 1 TIME: 610ms
+2026-10-12 19:08:00 pointer_isolation PASSED: 4 FAILED: 1 TIME: 600ms STATUS: RED-PROBE-EXPECT-FAIL-overflow-evidence
+2026-10-12 19:09:03 pointer_isolation PASSED: 4 FAILED: 0 TIME: 524ms
+2026-10-12 21:30:00 pointer_isolation PASSED: 5 FAILED: 0 TIME: 2638ms

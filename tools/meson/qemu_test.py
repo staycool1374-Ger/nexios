@@ -692,7 +692,9 @@ def main():
     parser.add_argument("--class", dest="cls", default="none")
     parser.add_argument("--builddir", default=None)
     parser.add_argument("--dump-counts", action="store_true")
-    parser.add_argument("--history", default="test-history.txt")
+    parser.add_argument("--history", default="auto",
+                        help="history target: explicit path, or auto[:hint] "
+                             "-> src/kernel/test/<prefix>-testhistory.txt")
     parser.add_argument("--no-history", action="store_true")
     args = parser.parse_args()
     if args.cls == "none" and not args.dump_counts:

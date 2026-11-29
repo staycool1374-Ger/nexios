@@ -127,7 +127,7 @@ each file read in the first response.
 - **ripgrep gotcha: never use `rg -rn`.** In ripgrep, `-r` means `--replace` (takes a value), NOT recursive — `rg -rn 'PATTERN'` is parsed as `rg -r n 'PATTERN'`, replacing every match with the letter `n` (output looks mangled: `CONFIG_n`, `#define n 1`). Ripgrep recurses by default, so use `rg -n 'PATTERN'` or plain `rg 'PATTERN'`; use `grep -rn 'PATTERN'` only if you genuinely want grep's recursive+linenumber flags.
 
 ## Test Result History (MANDATORY)
-- After EVERY test-class run (any `python3 tools/meson/qemu_test.py --arch <arch> --build <build> --class <class>`, including `selftest`, `none`, any aggregate, or any named class), you MUST append exactly one row to `test-history.txt` in the workspace root. `bash scripts/run_all_classes.sh` appends one row per class automatically.
+- After EVERY test-class run (any `python3 tools/meson/qemu_test.py --arch <arch> --build <build> --class <class>`, including `selftest`, `none`, any aggregate, or any named class), you MUST append exactly one row via `python3 tools/meson/test_history.py "auto:<class>" "<row>"` (qemu_test.py does this by default; `bash scripts/run_all_classes.sh` does one per class). The row lands in `src/kernel/test/<prefix>-testhistory.txt` where `<prefix>` is the class name up to the first `_` or `-` (e.g. `scheduler_core` → `src/kernel/test/scheduler-testhistory.txt`, `ipc` → `src/kernel/test/ipc-testhistory.txt`). Each exact class keeps its last 5 rows (older rows trimmed on append).
 - Each row format (single line, space-separated):
   `<YYYY-MM-DD HH:MM:SS> <test-class> PASSED: <n> FAILED: <n> TIME: <consumed-time>`
   - `<test-class>` is the class argument passed to `qemu_test.py --class` (e.g. `ipc_blocking`, `core`, `selftest`).
@@ -135,7 +135,7 @@ each file read in the first response.
   - If the run ends without a PASS/FAIL summary (e.g. TIMEOUT / watchdog / kernel panic), record `PASSED: 0 FAILED: 0` and `TIME: <elapsed>` and note the abnormal termination in the row (append `STATUS: <TIMEOUT|PANIC|...>`).
 - Example row:
   `2026-07-16 14:03:22 ipc_blocking PASSED: 4 FAILED: 0 TIME: 1894ms`
-- Never skip this step. Create `test-history.txt` if it does not exist.
+- Never skip this step. The per-prefix file is created if it does not exist.
 
 ## Pre-Existing Failures
 - **Never dismiss a failure as "pre-existing".** Every failure must be investigated and fixed. There is no category of "pre-existing" or "not caused by my changes" that exempts a failure from investigation.

@@ -266,8 +266,10 @@ the guard keeps it that way.
 Authoritative in-repo copy of the v0.5.5 per-arch gates; the Meson flow
 owns the lists (`tools/meson/list_tests.py`: per-arch class tuples),
 `scripts/run_all_classes.sh` consumes them via `NEXIOS_TEST_CLASSES`.
-Per-class rows in `test-history.txt` are canonical; the SUMMARY line
-carries `ARCH=<arch>`. Counts are measured, never hand-summed.
+Per-class rows in `src/kernel/test/<prefix>-testhistory.txt` are canonical
+(last 5 rows per exact class; prefix = class up to first `_`/`-`); no
+SUMMARY line is stored in history files (the runner prints the tally to
+stdout only). Counts are measured, never hand-summed.
 
 ### Test taxonomy (4 buckets)
 

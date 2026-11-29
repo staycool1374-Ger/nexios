@@ -1,2 +1,26 @@
+2026-08-12 13:40:29 servers_health PASSED: 5 FAILED: 0 TIME: 165ms
+2026-08-12 19:35:30 servers_vfsd PASSED: 18 FAILED: 0 TIME: 1936ms
+2026-08-12 19:47:59 servers_vfsd PASSED: 18 FAILED: 0 TIME: 484ms
+2026-08-12 20:24:44 servers_vfsd PASSED: 18 FAILED: 0 TIME: 467ms
+2026-08-14 20:44:52 servers_vfsd PASSED: 18 FAILED: 0 TIME: 2464ms (Phase5)
+2026-09-15 18:11:14 servers_vfsd PASSED: 18 FAILED: 0 TIME: 19s
+2026-10-13 13:08:12 servers_vfsd_auth PASSED: 27 FAILED: 0 TIME: 3429ms
+2026-10-18 16:21:40 servers_iocd PASSED: 7 FAILED: 0 TIME: 510ms
+2026-10-18 17:26:13 servers_iocd PASSED: 7 FAILED: 0 TIME: 517ms
+2026-10-21 21:04:24 servers_iocd PASSED: 7 FAILED: 0 TIME: 531ms STATUS: #303-x86_64-mmio-not-stubs
+2026-10-21 21:04:24 servers_vfsd_auth PASSED: 0 FAILED: 0 TIME: 0 STATUS: #356-riscv64-wrong-class-name-Unknown-test-class
+2026-10-21 21:04:24 servers_vfsd_auth PASSED: 27 FAILED: 0 TIME: 1094ms STATUS: #356-riscv64-stale-exclusion-lifted
+2026-10-21 21:04:24 servers_vfsd_auth PASSED: 27 FAILED: 0 TIME: 1945ms STATUS: #356-x86_64-control
+2026-10-21 21:04:24 servers_vfsd_auth PASSED: 27 FAILED: 0 TIME: 836ms STATUS: #356-aarch64-control
+2026-10-22 20:20:00 servers_iocd PASSED: 7 FAILED: 0 TIME: 241ms STATUS: #303-aarch64-MMIO-live-verify
+2026-10-22 20:20:00 servers_iocd PASSED: 7 FAILED: 0 TIME: 244ms STATUS: #303-riscv64-MMIO-live-verify
+2026-11-25 23:22:24 servers PASSED: 0 FAILED: 0 TIME: 1ms
 2026-11-26 08:51:03 servers PASSED: 75 FAILED: 0 TIME: 6613ms
 2026-11-26 11:15:35 servers PASSED: 74 FAILED: 1 TIME: 21161ms
+2026-11-26 11:58:04 servers_daemon_restart PASSED: 10 FAILED: 1 TIME: 1162ms
+2026-11-26 12:00:14 servers_daemon_restart PASSED: 11 FAILED: 0 TIME: 1004ms
+2026-11-26 12:01:18 servers_daemon_restart PASSED: 11 FAILED: 0 TIME: 366ms
+2026-11-26 12:03:00 servers_daemon_restart PASSED: 11 FAILED: 0 TIME: 977ms
+2026-11-26 12:48:32 servers PASSED: 74 FAILED: 1 TIME: 6614ms
+2026-11-26 12:49:00 servers PASSED: 75 FAILED: 0 TIME: 6992ms
+2026-11-26 12:58:29 servers_daemon_restart PASSED: 11 FAILED: 0 TIME: 207ms
