@@ -25,6 +25,7 @@
 #pragma once
 
 #include <types.hpp>
+#include <kernel/arch/hal/context_id.hpp>
 
 // CONFIG_TCG_BARRIERS: 1 = TCG-safe (dmb sy), 0 = hardware (dsb sy).
 // Anything else is a typo that the "undefined identifier == 0" rule would
@@ -310,7 +311,9 @@ inline void write_ttbr1_el1(uint64_t v) {
 /// selection is a separate decision owned by switch_address_space().
 /// Safe after higher-half migration: kernel runs via TTBR1_EL1, so
 /// TTBR0_EL1 can point to any user's page table without faulting.
-/// @param[in] v Physical address of the user page table.
+/// Accepts a raw physical address or a context_id_tag() value (ASID in
+/// the tag bits); untagged callers keep today's behavior.
+/// @param[in] v Physical address of the user page table (optionally tagged).
 inline void write_cr3(uint64_t v) {
     write_ttbr0_el1(v);
     // Deliberately redundant barrier pair (own barrier + tlbi_alle1's):
@@ -323,14 +326,16 @@ inline void write_cr3(uint64_t v) {
 /// @brief Switch the full address space to a task-private root
 /// (issue #524). Installs root_phys (ASID-stripped) in TTBR1 first so
 /// kernel-half translations bind before the user half, then switches
-/// TTBR0 via write_cr3 (which supplies dsb/tlbi_alle1/dsb/isb).
+/// TTBR0 via the tagged root (issue #564: an untagged retarget strands
+/// the next validating kernel entry — same defect as x86_64 CR3).
 /// Exec-only: temporary peer user-half switches keep the current
 /// kernel half and must NOT use this.
 /// @param[in] root_phys Physical address of the task-private root.
-inline void switch_address_space(uint64_t root_phys) {
+/// @param[in] context_id ASID to tag the user root with (0 = untagged).
+inline void switch_address_space(uint64_t root_phys, uint16_t context_id) {
     constexpr uint64_t kPhys48Mask = 0x0000FFFFFFFFFFFFULL;
     write_ttbr1_el1(root_phys & kPhys48Mask);
-    write_cr3(root_phys);
+    write_cr3(arch::context_id_tag(root_phys, context_id));
 }
 /// @brief Read the kernel page-table root (TTBR1_EL1, issue #352).
 /// @return Physical address of the kernel page table.

@@ -840,7 +840,9 @@ static Vnode proc_root_vnode = {
 
 /// @brief Get the procfs root vnode (refreshes content on each call).
 static Vnode *proc_get_root() {
-    // Refresh meminfo content
+    // Refresh meminfo content. MemTotal is the bitmap span and MemFree the
+    // drainable window (INV-PMM-1, docs/specs/memory.md §5.1): their
+    // difference includes non-HHDM RAM, so total - free is not used RAM.
     uint64_t total = PMM::total_memory();
     uint64_t free = PMM::free_memory();
 

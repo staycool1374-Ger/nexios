@@ -645,3 +645,38 @@ transient TCB fields (`task.hpp`: `admin_parked`, `admin_wake_pending`,
   parked, `scan_deadlines` skips the task; resume's shift makes
   `deadline_ticks` future-consistent. Removing the deadline node alone
   is insufficient because the scan walks `all_tasks_`.
+
+## 13. Live-CR3 Tag Invariant (issue #564)
+
+**INV-LIVETAG.** At every validating kernel entry (syscall choke at
+`kernel.cpp:2897`, x86 fault path at `kernel.cpp:2638`) and at every
+return-to-user, the live root register equals
+`arch::context_id_tag(task.page_table, task.context_id)` for the task
+being entered/resumed. No CR3/SATN/TTBR0 writer may publish a live user
+root with tag 0, nor leave tag 0 in place after a mandatory strip.
+Tag 0 is legal only for: the kernel root (never reissued), unsupported
+CPUs, and exhausted context-ID allocation (fail-soft untagged).
+
+Rationale: the trap-attribution validator compares the live root
+against the faulting task's tagged root. An untagged live root trips
+TRAP_OWNER and halts debug builds — the witnessed proc_elf wedge was a
+user task dispatched under its own tables with PCID 0 after a phys-only
+retarget (exec path), caught at its first BRK (syscall 44).
+
+CR3-writer audit (all writers, verdict at fix landing):
+| # | Site | Verdict |
+|---|------|---------|
+| 1 | `isr_stubs.asm` epilogue `.load_cr3` | tagged (publishes tagged value) ✔ |
+| 2 | `scheduler_kernel_cr3` fallback | kernel-root-only, tag 0 by design ✔ |
+| 3-4 | `scheduler_switch.cpp` publish (user / kernel-harness) | tagged / tag-0-by-design ✔ |
+| 5 | `switch_address_space(root, id)` (x86/aa64/rv64) | MUST tag (fix) |
+| 6 | `tlb_flush_all` / `purge_context` / `purge_all` fallbacks | MUST restore tag (fix) |
+| 7 | waitpid temp switch (`scheduler_lifecycle.cpp`) | MUST tag + verbatim restore (fix) |
+| 8 | test-tree `write_cr3` direct users | QE-owned, tag-blind by design (dev must not edit) |
+
+The single licensed strip is `cr3_reload_flush_keep_tag()` (x86 full-flush
+fallback): strip + immediate restore inside one IRQ-masked window; every
+other path preserves the tag end-to-end. Observability: `TlbFlushStats`
+`tag_restored` counter + `live_root_tag_mismatch_count()` WARN latch
+(test seam: must read 0 on green runs); the validator TRAP_OWNER halt
+remains the fail-closed backstop.

@@ -25,6 +25,7 @@
 #pragma once
 
 #include <types.hpp>
+#include <kernel/arch/hal/context_id.hpp>
 #include <kernel/arch/x86_64/hal/cpuid_impl.hpp>
 
 namespace arch {
@@ -64,10 +65,13 @@ inline void write_cr3(uint64_t v) {
 }
 /// @brief Switch the full address space to a task-private root
 /// (issue #524 parity shim). A single CR3 already selects both halves,
-/// so this is write_cr3 with identical behavior.
+/// so this retargets with the task's context tag (issue #564: an
+/// untagged retarget strands the next validating kernel entry on a
+/// tagless user root — the proc_elf wedge).
 /// @param root_phys Physical address of the task-private root.
-inline void switch_address_space(uint64_t root_phys) {
-    write_cr3(root_phys);
+/// @param context_id PCID to tag the root with (0 = untagged/kernel).
+inline void switch_address_space(uint64_t root_phys, uint16_t context_id) {
+    write_cr3(arch::context_id_tag(root_phys, context_id));
 }
 /// @brief Write CR0.
 /// @param v Value to write to CR0.

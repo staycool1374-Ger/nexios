@@ -427,6 +427,9 @@ isr_common:
     ; Issue #156: RAX carries pml4_phys | pcid (low 12 bits) when PCID is
     ; active — mov cr3 preserves the tag (no full flush); raw phys (PCID 0)
     ; keeps today's flush semantics.  No instruction change needed.
+    ; Issue #564: the fallback below is kernel-root-only by construction
+    ; (scheduler_kernel_cr3 is set from the kernel PML4); it must never
+    ; publish a user root — user switches always carry a published tag.
     lea rax, [rel scheduler_load_cr3_from]
     mov rax, [rax + r11*8]
     test rax, rax

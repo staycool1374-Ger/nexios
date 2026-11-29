@@ -437,22 +437,27 @@ MemPoolError MemPool::free_err(void *block) {
 }
 
 MemPoolError MemPool::reserve(size_t pool_idx, size_t count) {
+    // Issue #638 INV-R2: reserve is a *removal*, not a flag edit.
+    // pop_block_locked unlinks the head, clears freed, decrements
+    // free_count and validates INV-R1 via its ENSUREs; the block is then
+    // pinned, so the pinned set and the chain stay disjoint. first_free and
+    // embedded next words are written only by pop/push/restore (+ init at
+    // setup). Reservation is not an allocation: intentionally not
+    // track_mempool_alloc-counted, so snapshot_restore stays zero-delta.
+    // Reservation order follows free-list order, not index order, and is
+    // unspecified. Pre-fix index scan left pinned-but-still-chain-linked
+    // blocks (!freed && pinned, reachable via stale next pointers) that
+    // tripped the pop ENSURE at mempool.cpp:179 (P179).
     sync::IrqSpinLockGuard lock(mempool_lock_);
     if (pool_idx >= POOL_COUNT)
         return MEMPOOL_ERR_OOM;
     auto &pool = pools_[pool_idx];
     if (count > pool.free_count)
         return MEMPOOL_ERR_OOM;
-    size_t reserved = 0;
-    for (size_t i = 0; i < pool.block_count && reserved < count; ++i) {
-        if (pool.is_block_freed(i)) {
-            pool.set_block_pinned(i);
-            --pool.free_count;
-            pool.clear_block_freed(i);
-            ++reserved;
-        }
+    for (size_t k = 0; k < count; ++k) {
+        pool.set_block_pinned(pop_block_locked(pool_idx));
     }
-    return reserved == count ? MEMPOOL_ERR_OK : MEMPOOL_ERR_OOM;
+    return MEMPOOL_ERR_OK;
 }
 
 } // namespace kernel

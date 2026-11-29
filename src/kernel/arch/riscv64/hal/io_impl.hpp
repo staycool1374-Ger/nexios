@@ -25,6 +25,7 @@
 #pragma once
 
 #include <types.hpp>
+#include <kernel/arch/hal/context_id.hpp>
 
 namespace arch {
 
@@ -216,10 +217,15 @@ inline void write_cr3(uint64_t v) {
 }
 /// @brief Switch the full address space to a task-private root
 /// (issue #524 parity shim). A single satp already selects both halves,
-/// so this is write_cr3 with identical behavior.
+/// so this retargets with the task's context tag (issue #564: an
+/// untagged retarget strands the next validating kernel entry — same
+/// defect as x86_64 CR3).
+/// NOTE: write_cr3() below masks to the PPN and destroys the ASID — never
+/// use write_cr3 for a live user root; use this tagged retarget instead.
 /// @param root_phys Physical address of the task-private root.
-inline void switch_address_space(uint64_t root_phys) {
-    write_cr3(root_phys);
+/// @param context_id ASID to tag the root with (0 = untagged).
+inline void switch_address_space(uint64_t root_phys, uint16_t context_id) {
+    write_satp(arch::context_id_tag(root_phys, context_id));
 }
 /// @brief Read the kernel page-table root (issue #352).  Sv39 uses one
 ///        shared root for both halves, so this equals the user root.
