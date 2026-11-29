@@ -173,8 +173,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
 
     // memory
-    {"memory_pmm",            9,    0,       0      },  // PMM alloc/free, window geometry, err wrappers
-    {"mem_handover",          15,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8
+    {"memory_pmm",            11,   0,       0      },  // PMM alloc/free, window geometry, err wrappers + #639 counter-oracle/out-of-window
+    {"mem_handover",          16,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip
     {"memory_mempool",        9,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin + #638 reserve proofs
     {"memory_slab",           5,    0,       0      },  // slab reclaim
     {"memory_safety",        11,    0,       0      },  // MemPool/PMM invariants, red zones, canaries

@@ -232,6 +232,56 @@ JARVIS_TEST(pmm_err_wrappers_and_inspect, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: INV-PMM-1 counter truth (issue #639) — free_pages_ always
+// equals the bitmap recount over the allocatable window, at rest and
+// across a real alloc/free cycle.
+// Input: recount oracle vs counter at baseline; alloc 1 page + free.
+// Expect: equality at baseline; counter and oracle move -1/+1 in lockstep;
+// exact restoration (delta 0).
+// Depends: PMM recount oracle + free_pages_ref (issue #639).
+// Pseudocode: assert eq; alloc; assert eq-1; free; assert eq.
+JARVIS_TEST(pmm_free_counter_matches_window_bitmap, "PRE: none | POST: none") {
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(),
+                     PMM::recount_free_pages_in_window());
+    uint64_t page = PMM::alloc_page();
+    JARVIS_ASSERT(page != 0);
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(),
+                     PMM::recount_free_pages_in_window());
+    PMM::free_page(page);
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(),
+                     PMM::recount_free_pages_in_window());
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Out-of-window frees are fail-closed no-ops (issue #639):
+// reject-before-mutate, tracker-neutral, bitmap untouched.
+// Input: free_page_err on the first page past window_end.
+// Expect: PMM_ERR_INVALID; counter and recount unchanged; a second
+// identical free is equally inert (no double-count path exists).
+// Depends: PMM free_page_err window guard (issue #639).
+// Pseudocode: capture counter+oracle; free past-end (INVALID, unchanged
+// x2); alloc/free round-trip still exact.
+JARVIS_TEST(pmm_out_of_window_rejected, "PRE: none | POST: none") {
+    const uint64_t past_end =
+        PMM::window_end_page() * arch::PAGE_SIZE;
+    const uint64_t c0 = PMM::free_pages_ref();
+    const uint64_t r0 = PMM::recount_free_pages_in_window();
+    JARVIS_ASSERT(PMM::free_page_err(past_end) ==
+                  errors::PMM_ERR_INVALID);
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(), c0);
+    JARVIS_ASSERT_EQ(PMM::recount_free_pages_in_window(), r0);
+    JARVIS_ASSERT(PMM::free_page_err(past_end) ==
+                  errors::PMM_ERR_INVALID);
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(), c0);
+    uint64_t page = PMM::alloc_page();
+    JARVIS_ASSERT(page != 0);
+    PMM::free_page(page);
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(), c0);
+    JARVIS_TEST_PASS();
+}
+
 void register_pmm_tests() {
     Logger::info("Registering PMM tests");
     JARVIS_REGISTER_TEST(pmm_alloc_free);
@@ -243,4 +293,6 @@ void register_pmm_tests() {
     JARVIS_REGISTER_TEST(pmm_window_live_state);
     JARVIS_REGISTER_TEST(pmm_alloc_within_window);
     JARVIS_REGISTER_TEST(pmm_err_wrappers_and_inspect);
+    JARVIS_REGISTER_TEST(pmm_free_counter_matches_window_bitmap);
+    JARVIS_REGISTER_TEST(pmm_out_of_window_rejected);
 }
