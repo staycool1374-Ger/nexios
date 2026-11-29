@@ -18,8 +18,6 @@
 2026-09-29 16:09:41 memory_stack_alloc PASSED: 11 FAILED: 0 TIME: 276ms
 2026-10-03 18:49:29 memory_determinism PASSED: 4 FAILED: 0 TIME: 6201ms
 2026-10-06 21:42:39 memory_stack_alloc PASSED: 12 FAILED: 0 TIME: 337ms
-2026-10-06 23:43:34 memory_mempool PASSED: 5 FAILED: 0 TIME: 126ms
-2026-10-06 23:54:39 memory_isolation PASSED: 0 FAILED: 0 TIME: 120000ms STATUS: TIMEOUT-no-summary (run1, zero S: lines)
 2026-10-06 23:54:39 memory_isolation PASSED: 0 FAILED: 0 TIME: 120000ms STATUS: TIMEOUT-no-summary (run2, zero S: lines)
 2026-10-06 23:54:39 memory_isolation PASSED: 3 FAILED: 0 TIME: 157ms
 2026-10-06 23:58:10 memory_checked_ptr_api PASSED: 10 FAILED: 0 TIME: 262ms
@@ -27,7 +25,6 @@
 2026-10-12 21:32:00 memory_checked_ptr PASSED: 4 FAILED: 0 TIME: 496ms
 2026-10-12 21:32:00 memory_checked_ptr_api PASSED: 10 FAILED: 0 TIME: 1255ms
 2026-10-15 17:26:55 memory_integrity PASSED: 3 FAILED: 0 TIME: 210ms
-2026-10-17 12:14:19 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 409ms
 2026-10-17 12:48:30 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 416ms
 2026-10-17 13:00:00 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 420ms
 2026-10-17 13:04:40 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 420ms
@@ -41,7 +38,6 @@
 2026-10-27 20:45:25 memory_safety PASSED: 10 FAILED: 1 TIME: 354ms
 2026-10-27 20:46:34 memory_safety PASSED: 11 FAILED: 0 TIME: 768ms
 2026-10-27 21:20:23 memory_safety PASSED: 16 FAILED: 0 TIME: 1381ms
-2026-11-08 16:37:52 memory_mempool PASSED: 5 FAILED: 0 TIME: 331ms
 2026-11-19 00:23:46 memory_vmm PASSED: 15 FAILED: 0 TIME: 482ms
 2026-11-19 19:35:45 memory_vmm PASSED: 15 FAILED: 0 TIME: 477ms
 2026-11-19 19:35:50 memory_page_tables PASSED: 13 FAILED: 0 TIME: 502ms
@@ -58,32 +54,28 @@
 2026-11-25 19:58:18 memory_page_tables PASSED: 13 FAILED: 0 TIME: 483ms
 2026-11-25 20:40:48 memory_vmm PASSED: 0 FAILED: 0 TIME: 2ms
 2026-11-25 20:40:50 memory_page_tables PASSED: 0 FAILED: 0 TIME: 2ms
-2026-11-27 11:02:00 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 3462ms
-2026-11-27 11:03:05 memory_resource_exhaustion PASSED: 0 FAILED: 0 TIME: 4ms
 2026-11-28 13:51:05 memory_mempool PASSED: 6 FAILED: 0 TIME: 901ms STATUS: TIP-d3aab014c+QE-c435d366d (incl. F21 top-class pin)
 2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms STATUS: TIP-d3aab014c+QE-c435d366d
-2026-11-28 14:07:08 memory_pmm PASSED: 18 FAILED: 6 TIME: 2195ms STATUS: POOLS1-LEG (all 9 QE tests incl. freeze-8 + mk_inv restructure PASS; 6 fails are upstream pmm_alloc* by-design under frozen PMM)
-2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms STATUS: TIP-d3aab014c+QE-c435d366d
-2026-11-28 17:00:49 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC
-2026-11-28 17:03:44 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC P179 A-revert-ctl pools1 identical (H-A falsified, H-B confirmed)
-2026-11-29 01:11:49 memory_static_pools PASSED: 7 FAILED: 0 TIME: 16ms
-2026-11-29 01:12:07 memory_static_pools PASSED: 5 FAILED: 0 TIME: 355ms
 2026-11-29 01:12:44 memory_mempool PASSED: 6 FAILED: 0 TIME: 420ms
 2026-11-29 01:13:00 memory_isolation PASSED: 3 FAILED: 0 TIME: 313ms
 2026-11-29 01:13:15 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 460ms
 2026-11-29 01:13:32 memory_resource_exhaustion PASSED: 4 FAILED: 1 TIME: 5313ms
 2026-11-29 01:14:03 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 3469ms
-2026-11-29 01:19:09 memory_pmm PASSED: 23 FAILED: 1 TIME: 1226ms
-2026-11-29 08:50:40 memory_static_pools PASSED: 7 FAILED: 0 TIME: 14ms
 2026-11-29 08:50:55 memory_page_tables PASSED: 13 FAILED: 0 TIME: 953ms
 2026-11-29 08:51:26 memory_mempool PASSED: 6 FAILED: 0 TIME: 481ms
 2026-11-29 08:52:53 memory_pmm PASSED: 24 FAILED: 0 TIME: 4338ms
 2026-11-29 08:54:47 memory_pmm PASSED: 23 FAILED: 1 TIME: 7533ms
 2026-11-28 12:26:17 memory_pmm PASSED: 11 FAILED: 5 TIME: 1584ms
 2026-11-28 13:51:05 memory_mempool PASSED: 6 FAILED: 0 TIME: 901ms
-2026-11-28 13:52:10 memory_static_pools PASSED: 5 FAILED: 0 TIME: 735ms
 2026-11-28 13:58:56 memory_pmm PASSED: 14 FAILED: 10 TIME: 2592ms
 2026-11-28 14:07:08 memory_pmm PASSED: 18 FAILED: 6 TIME: 2195ms
 2026-11-28 14:09:52 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC
 2026-11-28 14:12:53 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC
 2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms
+2026-11-29 11:45:58 memory_mempool PASSED: 9 FAILED: 0 TIME: 1184ms
+2026-11-29 11:47:03 memory_static_pools PASSED: 7 FAILED: 0 TIME: 990ms
+2026-11-29 11:49:47 memory_static_pools PASSED: 9 FAILED: 0 TIME: 888ms
+2026-11-29 11:50:41 memory_static_pools PASSED: 9 FAILED: 0 TIME: 887ms
+2026-11-29 11:51:43 memory_isolation PASSED: 3 FAILED: 0 TIME: 1782ms
+2026-11-29 11:54:45 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 1055ms
+2026-11-29 11:55:49 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9452ms
