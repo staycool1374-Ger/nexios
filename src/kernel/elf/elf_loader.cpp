@@ -114,7 +114,15 @@ void ElfLoader::ensure_task() {
         return;
     copy_bounded(t->name, "elf-load", CONFIG_TASK_NAME_LEN);
     t->name[CONFIG_TASK_NAME_LEN - 1] = '\0';
-    Scheduler::add_task(*t);
+    // Issue #636: enforced admission — publish loader_tcb_ only after OK
+    // so a denied task never looks live; a later ensure_task() retries.
+    const errors::SchedulerError adm = Scheduler::add_task_err(*t);
+    if (adm != errors::SchedulerError::SCHED_ERR_OK) {
+        Logger::warn("ElfLoader: admission failed (err=%s)",
+                     errors::error_string(adm));
+        TaskControlBlock::destroy(t);
+        return;
+    }
     loader_tcb_ = t;
 }
 

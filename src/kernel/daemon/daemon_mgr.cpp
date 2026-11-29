@@ -284,7 +284,19 @@ void restart_stale_daemons() {
         // budget until runelf is denied — a restart reservation leak.
         Scheduler::set_edf_exempt(*task, true);
 
-        kernel::Scheduler::add_task(*task);
+        // Issue #636: enforced admission — destroy-on-deny before any
+        // pid/restart_count/hook/regrant side effect. Exempt (above) makes
+        // LUB denial unreachable; only table-full/duplicate-id can deny.
+        // Tick-tail context (scheduler_tick tail, lock-free): deny logging
+        // and destroy share the tail with flush_zombies/reap_orphans frees.
+        const auto adm = kernel::Scheduler::add_task_err(*task);
+        if (adm != kernel::errors::SchedulerError::SCHED_ERR_OK) {
+            Logger::warn("daemon_mgr: '%s' admission failed (err=%s)",
+                         entries_[i].name,
+                         kernel::errors::error_string(adm));
+            kernel::TaskControlBlock::destroy(task);
+            continue;
+        }
 
         ++entries_[i].restart_count;
         entries_[i].pid = task->id;
@@ -396,7 +408,15 @@ void ensure_running(const char *name) {
         // must not become admission-counted.
         Scheduler::set_edf_exempt(*task, true);
 
-        Scheduler::add_task(*task);
+        // Issue #636: enforced admission — destroy-on-deny before any
+        // pid/hook side effect (same tick-tail context as above).
+        const auto adm = Scheduler::add_task_err(*task);
+        if (adm != errors::SchedulerError::SCHED_ERR_OK) {
+            Logger::warn("daemon_mgr: '%s' admission failed (err=%s)",
+                         entries_[i].name, errors::error_string(adm));
+            TaskControlBlock::destroy(task);
+            return;
+        }
 
         entries_[i].pid = task->id;
         entries_[i].restart_count = 0;

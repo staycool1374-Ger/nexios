@@ -6,9 +6,9 @@
 2026-09-17 16:52:01 drivers_block PASSED: 11 FAILED: 0 TIME: 248ms
 2026-09-17 16:52:01 drivers_dma PASSED: 19 FAILED: 0 TIME: 468ms
 2026-09-17 17:46:21 drivers_virtio_blk_req PASSED: 13 FAILED: 0 TIME: 779ms
-2026-09-17 17:49:00 drivers_virtio PASSED: 11 FAILED: 0 TIME: 2000ms
-2026-09-17 17:49:00 drivers_dma PASSED: 19 FAILED: 0 TIME: 436ms
 2026-09-17 17:49:00 drivers_ahci_deep PASSED: 10 FAILED: 0 TIME: 916ms
+2026-09-17 17:49:00 drivers_dma PASSED: 19 FAILED: 0 TIME: 436ms
+2026-09-17 17:49:00 drivers_virtio PASSED: 11 FAILED: 0 TIME: 2000ms
 2026-09-17 17:57:52 drivers_virtio_blk_req PASSED: 13 FAILED: 0 TIME: 770ms
 2026-09-17 18:07:48 drivers_block PASSED: 12 FAILED: 0 TIME: 289ms
 2026-09-17 18:08:19 drivers_core PASSED: 8 FAILED: 0 TIME: 141ms
@@ -25,11 +25,11 @@
 2026-10-21 20:29:32 drivers_block PASSED: 12 FAILED: 0 TIME: 817ms
 2026-10-21 20:29:57 drivers_ahci_deep PASSED: 10 FAILED: 0 TIME: 661ms
 2026-10-21 20:39:07 drivers_virtio_blk_req PASSED: 13 FAILED: 0 TIME: 1225ms STATUS: post-rejected-patch
-2026-10-21 21:04:24 drivers_pci PASSED: 4 FAILED: 0 TIME: 123ms STATUS: #354-riscv64-ecam-regression-new
-2026-10-21 21:04:24 drivers_pci PASSED: 4 FAILED: 0 TIME: 119ms STATUS: #354-aarch64-ecam-regression-new
 2026-10-21 21:04:24 drivers_pci PASSED: 16 FAILED: 0 TIME: 1058ms STATUS: #354-x86_64-control
-2026-10-22 18:51:00 drivers_pci PASSED: 4 FAILED: 0 TIME: 133ms STATUS: #354-riscv64-post-merge-verify
+2026-10-21 21:04:24 drivers_pci PASSED: 4 FAILED: 0 TIME: 119ms STATUS: #354-aarch64-ecam-regression-new
+2026-10-21 21:04:24 drivers_pci PASSED: 4 FAILED: 0 TIME: 123ms STATUS: #354-riscv64-ecam-regression-new
 2026-10-22 18:51:00 drivers_pci PASSED: 4 FAILED: 0 TIME: 120ms STATUS: #354-aarch64-post-merge-verify
+2026-10-22 18:51:00 drivers_pci PASSED: 4 FAILED: 0 TIME: 133ms STATUS: #354-riscv64-post-merge-verify
 2026-11-08 16:39:04 drivers_core PASSED: 12 FAILED: 0 TIME: 821ms
 2026-11-09 11:22:30 drivers-fbpd-rv64 PASSED: 0 FAILED: 0 TIME: 600s STATUS: TIMEOUT (host-side 600s cap; guest hung at fb_bounded_render PRESENT, no SUMMARY)
 2026-11-25 20:40:14 drivers PASSED: 0 FAILED: 0 TIME: 2ms

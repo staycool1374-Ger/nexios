@@ -4,8 +4,8 @@
 /// @brief Shared cross-TU declarations for scheduler_admission.cpp (issue
 ///        #323).  Pure move: no logic changes.
 ///        Exposes the Liu-Leyland LUB table and the admission numerator
-///        helper, which the legacy warn-only path in scheduler.cpp
-///        (Scheduler::add_task) still consumes directly.
+///        helper, which the fixtures-only void path (test tree only,
+///        issue #636; Scheduler::add_task) still consumes directly.
 
 #include <kernel/task/scheduler.hpp>
 

@@ -1,0 +1,1 @@
+SUMMARY: total=26 ok=16 fail=10 ARCH=x86_64

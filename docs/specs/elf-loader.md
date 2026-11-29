@@ -176,9 +176,11 @@ is owned by the singleton until `take_completed()` / `release_completed()`.
 - `ElfLoader::take_completed()` returns the DONE TCB (ownership transfers to
   the caller); `release_completed()` cleans it up.
 - The future `runelf <name>` command calls `take_completed()`, sets a settled
-  priority/base_priority, and `Scheduler::add_task` — making the loaded image
-  schedulable as a user task. The state machine's `DONE` state + singleton
-  retention make this a one-command change.
+  priority/base_priority, and `Scheduler::add_task_err` + deny ⇒
+  `destroy_completed_tcb` + `abandon_retention` (as shipped in
+  `cmd_runelf`) — making the loaded image schedulable as a user task.
+  The state machine's `DONE` state + singleton retention make this a
+  one-command change.
 
 ## 11. Test Plan
 

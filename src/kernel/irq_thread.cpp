@@ -67,6 +67,18 @@ bool IrqThread::create(uint8_t vector, uint64_t priority,
         __builtin_memcpy(tcb->name, buf, pos + 1);
     }
 
+    // Issue #636: enforced admission BEFORE the instances_ commit, so a
+    // denied task leaves no live-looking slot (ISR notifies would go to
+    // an unscheduled TCB). create() uses period 0, so LUB denial is
+    // unreachable — only table-full/duplicate-id can deny.
+    const errors::SchedulerError adm = Scheduler::add_task_err(*tcb);
+    if (adm != errors::SchedulerError::SCHED_ERR_OK) {
+        Logger::error("IrqThread: admission failed for vector %u (err=%s)",
+                      vector, errors::error_string(adm));
+        TaskControlBlock::destroy(tcb);
+        return false;
+    }
+
     auto &inst = instances_[count_];
     inst.vector_   = vector;
     inst.priority_ = priority;
@@ -83,7 +95,8 @@ bool IrqThread::create(uint8_t vector, uint64_t priority,
     // and reach notify_->wait().  Without this the task is created but never
     // scheduled — ISR notifies go nowhere and threaded IRQs never fire their
     // handler (dead keyboard input in the interactive shell).
-    Scheduler::add_task(*tcb);
+    // (Issue #636: admission already succeeded above; the slot commit and
+    // count_++ run unconditionally because publication is complete.)
 
     Logger::info("IrqThread: vector %u created (prio=%lu, tcb=%x)",
                  vector, priority, tcb->id);

@@ -6,8 +6,8 @@
 2026-10-02 22:49:51 syscall_fuzz PASSED: 4 FAILED: 0 TIME: 152ms
 2026-10-07 19:35:00 syscall_core-release PASSED: 0 FAILED: 0 TIME: 0ms (vacuous: no TF_RELEASE tests in class)
 2026-10-12 23:28:24 syscall_fuzz PASSED: 4 FAILED: 0 TIME: 541ms
-2026-10-22 20:17:00 syscall_core PASSED: 30 FAILED: 0 TIME: 925ms STATUS: #353-riscv64-vehicle-regression
 2026-10-22 20:17:00 syscall_core PASSED: 30 FAILED: 0 TIME: 895ms STATUS: #353-aarch64-vehicle-regression
+2026-10-22 20:17:00 syscall_core PASSED: 30 FAILED: 0 TIME: 925ms STATUS: #353-riscv64-vehicle-regression
 2026-11-27 09:34:39 syscall_core PASSED: 34 FAILED: 0 TIME: 5138ms
 2026-11-27 09:36:19 syscall_core PASSED: 1 FAILED: 0 TIME: 14ms
 2026-11-27 09:36:53 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 341ms

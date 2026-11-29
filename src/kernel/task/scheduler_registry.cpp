@@ -679,10 +679,11 @@ void Scheduler::add_task(TaskControlBlock &task) {
     Logger::info("Scheduler: task '%s' (ID=%u, prio=%u) started", task.name,
                  task.id, task.priority);
 
-    // Issue #20: legacy ADVISORY path — warn-only by design (void return
+    // Issue #636: fixtures-only path — warn-only by design (void return
     // cannot report denial; silently deferring would break every caller
-    // that assumes enqueue).  New production paths (fork, exec) and all
-    // admission-sensitive code must use add_task_err(), the enforced gate.
+    // that assumes enqueue). No production caller remains; production
+    // publication is add_task_err(), enforced by the admission_path style
+    // gate. Retained for test fixtures, with advisory LUB logging.
     // Liu-Leyland LUB admission test
     if (task.period_ticks > 0 && task.period_ticks <= 100) {
         uint64_t total_util = 0;
