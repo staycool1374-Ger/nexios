@@ -119,7 +119,9 @@ void PMM::init(uint64_t mem_size, uint64_t kernel_start, uint64_t kernel_end,
                uint64_t window_base) {
     sync::IrqSpinLockGuard lock(pmm_lock_);
     total_pages_ = mem_size / PAGE_SIZE;
-    free_pages_ = total_pages_;
+    // INV-PMM-1 (issue #639): window-scoped accounting — derived by the
+    // in-window census below, never by span arithmetic.
+    free_pages_ = 0;
 
     WindowPages win = compute_window_pages(mem_size, window_base);
     window_base_page_ = win.base_page;
@@ -150,13 +152,11 @@ void PMM::init(uint64_t mem_size, uint64_t kernel_start, uint64_t kernel_end,
     for (uint64_t i = 0; i < kernel_start_page; ++i) {
         bitmap_set(i);
         owner_set_kernel(i);
-        --free_pages_;
     }
 
     for (uint64_t i = kernel_start_page; i < reserved_end_page; ++i) {
         bitmap_set(i);
         owner_set_kernel(i);
-        --free_pages_;
     }
 
     // Place the page-table pool at the end of the allocatable window
@@ -184,10 +184,31 @@ void PMM::init(uint64_t mem_size, uint64_t kernel_start, uint64_t kernel_end,
             if (!bitmap_test(i)) {
                 bitmap_set(i);
                 owner_set_kernel(i);
-                --free_pages_;
             }
         }
     }
+
+    // INV-PMM-1 (issue #639): single in-window census — the last statement
+    // that may look at the bitmap in init(). Ordered after kernel/reserved
+    // marking, pool placement, and the span-end 16-page reserve above (the
+    // reserve is in-window only when the span fits inside the window end,
+    // e.g. the x86 -m64M fallback; a census before it would over-count).
+    free_pages_ = count_free_pages_in_window();
+    ENSURE(free_pages_ <= window_end_page_ - window_base_page_);
+#if defined(CONFIG_DEBUG)
+    {
+        uint64_t span_free = 0;
+        for (uint64_t idx = 0; idx < total_pages_; ++idx) {
+            if (!bitmap_test(idx)) {
+                ++span_free;
+            }
+        }
+        kernel::Logger::info(
+            "[PMM] span=%lu window=[%lu,%lu) window_free=%lu out=%lu",
+            total_pages_, window_base_page_, window_end_page_, free_pages_,
+            span_free - free_pages_);
+    }
+#endif
 
     // Build the O(1) free list (pages within the allocatable window only).
     rebuild_free_list();
@@ -1034,7 +1055,10 @@ uint64_t PMM::alloc_page_table() {
 void PMM::free_page(uint64_t phys_addr) {
     sync::IrqSpinLockGuard lock(pmm_lock_);
     uint64_t index = phys_addr / PAGE_SIZE;
-    if (index >= total_pages_ || index < window_base_page_)
+    // INV-PMM-1 (issue #639): window-contained — out-of-window bitmap bits
+    // carry no meaning; clearing one would inflate a counter the drain can
+    // never repay.
+    if (index < window_base_page_ || index >= window_end_page_)
         return;
     // M4 (#563): a handed-over frame is owned by the mem-mgr Untyped set,
     // not by the PMM free pool. Freeing it would resurrect it as PMM memory
@@ -1198,7 +1222,9 @@ errors::PmmError PMM::init_err(uint64_t mem_size, uint64_t kernel_start,
                                uint64_t kernel_end, uint64_t window_base) {
     sync::IrqSpinLockGuard lock(pmm_lock_);
     total_pages_ = mem_size / PAGE_SIZE;
-    free_pages_ = total_pages_;
+    // INV-PMM-1 (issue #639): window-scoped accounting — derived by the
+    // in-window census below, never by span arithmetic.
+    free_pages_ = 0;
 
     WindowPages win = compute_window_pages(mem_size, window_base);
     window_base_page_ = win.base_page;
@@ -1226,13 +1252,11 @@ errors::PmmError PMM::init_err(uint64_t mem_size, uint64_t kernel_start,
     for (uint64_t i = 0; i < kernel_start_page; ++i) {
         bitmap_set(i);
         owner_set_kernel(i);
-        --free_pages_;
     }
 
     for (uint64_t i = kernel_start_page; i < reserved_end_page; ++i) {
         bitmap_set(i);
         owner_set_kernel(i);
-        --free_pages_;
     }
 
     uint64_t window_pages = window_end_page_ - window_base_page_;
@@ -1252,10 +1276,14 @@ errors::PmmError PMM::init_err(uint64_t mem_size, uint64_t kernel_start,
             if (!bitmap_test(i)) {
                 bitmap_set(i);
                 owner_set_kernel(i);
-                --free_pages_;
             }
         }
     }
+
+    // INV-PMM-1 (issue #639): mirror of the init() census — bitmap-derived,
+    // ordered after the span-end 16-page reserve above.
+    free_pages_ = count_free_pages_in_window();
+    ENSURE(free_pages_ <= window_end_page_ - window_base_page_);
 
     return errors::PMM_ERR_OK;
 }
@@ -1458,7 +1486,9 @@ errors::PmmError PMM::alloc_page_table_err(uint64_t &out_phys_addr) {
 errors::PmmError PMM::free_page_err(uint64_t phys_addr) {
     sync::IrqSpinLockGuard lock(pmm_lock_);
     uint64_t index = phys_addr / PAGE_SIZE;
-    if (index >= total_pages_ || index < window_base_page_) {
+    // INV-PMM-1 (issue #639): window-contained — reject before any counter
+    // or tracker mutation (fail-closed, tracker-neutral).
+    if (index < window_base_page_ || index >= window_end_page_) {
         return errors::PMM_ERR_INVALID;
     }
     // M4 (#563): handover-owned frames are not PMM memory (see free_page).
@@ -1576,6 +1606,20 @@ uint64_t PMM::pool_used_pages() noexcept {
             ++count;
     }
     return count;
+}
+
+uint64_t PMM::count_free_pages_in_window() {
+    uint64_t count = 0;
+    for (uint64_t idx = window_base_page_; idx < window_end_page_; ++idx) {
+        if (!bitmap_test(idx)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+uint64_t PMM::recount_free_pages_in_window() noexcept {
+    return count_free_pages_in_window();
 }
 
 uint64_t PMM::pool_total_pages() noexcept {

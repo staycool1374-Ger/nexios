@@ -113,6 +113,7 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
 - O(1) intrusive free-list (VULN-003) deferred.
 - **INV-R1 [IMPLEMENTED]:** chain from first_free == { freed && !pinned }, acyclic, free_count exact, first_free == SIZE_MAX iff free_count == 0; probed by pop_block_locked's ENSUREs.
 - **INV-R2 [FIXED #638, 2026-11-29]:** every removal from the allocatable set (alloc / reserve) goes through pop_block_locked, every insertion through push_block_locked; bitmap-only mutation is confined to init() and restore_pool_meta()'s rebuild. reserve()'s pre-#638 index-scan left pinned-but-still-chain-linked blocks (!freed && pinned, reachable via stale next pointers) that tripped the pop ENSURE (P179) once the head reached a reserved index.
+- PMM free-page accounting is window-scoped — see §5.1 INV-PMM-1.
 
 ## 5. PMM Owner-Bit & BufferPool Pool Contract (v0.3.11 lessons)
 
@@ -132,6 +133,31 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   3. Buffer VAs MUST be ≥ `0x100000000` (documented convention) — VA
      `0x40000000` collides with the `kUserYieldStubVa` (task.cpp) and orphans
      the stub page on remap.
+
+### 5.1 INV-PMM-1 — free-page accounting is window-scoped (FIXED #639)
+
+- **Invariant:** `free_pages_ == |{p in [window_base_page_,
+  window_end_page_) : bitmap clear}|` at every instant.
+- **Derivation:** by one in-window census at the end of `init()` /
+  `init_err()` — never by span arithmetic. The census is the last
+  statement that may look at the bitmap, ordered after kernel/reserved
+  marking, pool placement, and the span-end 16-page reserve (the reserve
+  is in-window only when the span fits inside the window end, e.g. the
+  x86 `-m64M` fallback — a census before it would over-count by ≤16).
+- **Maintenance:** solely by paired `bitmap_set → --free_pages_` /
+  `bitmap_clear → ++free_pages_` on the same index. Every mutator site is
+  inside the window; `free_page()` / `free_page_err()` reject
+  out-of-window input before any counter, bitmap, or tracker mutation
+  (fail-closed, tracker-neutral).
+- **Bitmap bits outside the window are undefined:** a clear bit there does
+  not mean free. `is_allocated()` callers must combine it with
+  `is_managed_page()` before interpreting (all current callers query
+  allocated, hence window, pages).
+- **Consumer note:** `free_memory()` is the R-MEM waterline input
+  (INV-6) — drainable window bytes. `total_memory()` is the bitmap span,
+  which may include non-HHDM RAM and off-x86 holes below the RAM base.
+  `total − free` is therefore NOT used RAM: off-x86 it overstates "used"
+  by the gap K (procfs `MemTotal` vs `MemFree` show the same split).
 
 ## 6. Snapshot / Restore Isolation Contract
 

@@ -181,8 +181,14 @@ class PMM {
     static void reset_color_cursor() noexcept;
 
     /// @brief Frees a page regardless of ownership.
+    /// Window-contained (INV-PMM-1, issue #639): pages outside
+    /// [window_base_page_, window_end_page_) are a no-op (fail-closed, no
+    /// counter or bitmap change) — outside-window bitmap bits carry no
+    /// meaning and clearing one would inflate an undrainable counter.
     static void free_page(uint64_t phys_addr);
     /// @brief Frees a page with error code.
+    /// Window-contained (INV-PMM-1, issue #639): out-of-window input
+    /// returns PMM_ERR_INVALID with no counter, bitmap, or tracker change.
     /// @param phys_addr Physical address to free.
     /// @return PmmError code.
     [[nodiscard]] static errors::PmmError free_page_err(uint64_t phys_addr);
@@ -197,6 +203,9 @@ class PMM {
     static void reserve_range(uint64_t start_phys, uint64_t end_phys);
 
     /// @brief Returns true if a physical page is currently allocated.
+    /// Bitmap state is defined on the window only (INV-PMM-1, issue #639):
+    /// interpret together with is_managed_page() — a clear bit outside
+    /// the window does not mean free.
     /// @param phys_addr Physical address to check.
     /// @return true if the allocation bit is set.
     static bool is_allocated(uint64_t phys_addr);
@@ -219,10 +228,14 @@ class PMM {
                                              bool &out_is_user);
 
     /// @brief Return the amount of free physical memory in bytes.
+    /// Drainable window bytes only (INV-PMM-1, issue #639): the R-MEM
+    /// waterline input. Not a ratio partner of total_memory() — see §5.1.
     static uint64_t free_memory() noexcept {
         return free_pages_ * arch::PAGE_SIZE;
     }
     /// @brief Return the total physical memory size in bytes.
+    /// Bitmap span bytes — may include non-HHDM RAM and off-x86 holes
+    /// below the RAM base. Never the free denominator (see §5.1).
     static uint64_t total_memory() noexcept {
         return total_pages_ * arch::PAGE_SIZE;
     }
@@ -329,6 +342,13 @@ class PMM {
     /// @note Diagnostic/introspection only — O(pool_size_pages).  Must NOT
     ///       be called from any WCET-budgeted hot path.
     static uint64_t pool_used_pages() noexcept;
+    /// @brief INV-PMM-1 oracle (issue #639): recount of clear bitmap bits
+    /// inside [window_base_page_, window_end_page_).
+    /// @note Diagnostic/test hook only — O(window), lock-free read-only
+    /// scan of the allocation bitmap. Call only with pmm_lock_ held or
+    /// IRQ-masked/quiesced (never on any allocation or reclaim path);
+    /// not WCET-budgeted.
+    static uint64_t recount_free_pages_in_window() noexcept;
     /// @brief Total capacity of the page-table pool in pages.
     /// @note Diagnostic/introspection only — O(1).
     static uint64_t pool_total_pages() noexcept;
@@ -372,6 +392,10 @@ class PMM {
     static constexpr uint64_t PAGE_SIZE = CONFIG_PAGE_SIZE;
 
     static constinit uint64_t total_pages_;
+    /// @brief Window-clear page count only (INV-PMM-1, issue #639):
+    /// |{p in [window_base_page_, window_end_page_) : bitmap clear}|.
+    /// Derived once by census in init()/init_err(); maintained solely by
+    /// paired bitmap_set => -- / bitmap_clear => ++ on the same index.
     static constinit uint64_t free_pages_;
     static constinit uint64_t bitmap_;
     static constinit uint64_t bitmap_size_;
@@ -413,6 +437,14 @@ class PMM {
     /// @param index Page index.
     /// @return true if the page is allocated.
     static bool bitmap_test(size_t index);
+
+    /// @brief O(window) bitmap census of clear bits in the allocatable
+    /// window (INV-PMM-1, issue #639).
+    /// Caller holds pmm_lock_ or runs IRQ-masked; no allocation, no lock
+    /// taken internally.
+    /// @return Count of clear bits in [window_base_page_,
+    /// window_end_page_).
+    static uint64_t count_free_pages_in_window();
 
     /// @brief Mark a page as USER-owned in the owner bitmap.
     /// @param index Page index.
