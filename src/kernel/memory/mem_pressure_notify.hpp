@@ -4,7 +4,9 @@
 /// Single-supervisor slot: a task registers itself via WATCH, the tick
 /// tail pokes it with a pulse when a warning is pending, and RECV copies
 /// the 32-B record out. Fail-closed (taken slot, dead supervisor) and
-/// allocation-free on every path.
+/// allocation-free on every path. The slot is production-persistent (the
+/// boot supervisor registers once, nobody releases it); test boundaries
+/// drop it via supervisor_snapshot_reset() (issue #640).
 #pragma once
 
 #include <types.hpp>
@@ -35,6 +37,14 @@ struct PressureRecord {
 /// for the current occupant; refuses while a different live task holds
 /// the slot; takes over when the occupant is dead. Never blocks.
 bool register_supervisor(TaskControlBlock &caller) noexcept;
+/// @brief Test-isolation seam (issue #640): drop the supervisor-slot
+/// occupant and the poke stamp. Production never calls it (the boot
+/// supervisor registers once in supervisor::main()); the harness calls
+/// it at snapshot boundaries so a stored claim can never fail-close a
+/// later test's register_supervisor(). The waterline baseline is
+/// deliberately kept (INV-6 first-tick capture, stateless across tests).
+/// Arch-neutral, no allocation, tier-free.
+void supervisor_snapshot_reset() noexcept;
 /// @brief Tick-tail service: capture the post-freeze baseline, evaluate
 /// the waterline, and poke a registered supervisor when pending.
 /// No locks, no allocation. Callable from the on_tick lock-free tail.

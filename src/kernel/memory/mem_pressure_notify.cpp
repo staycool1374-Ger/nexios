@@ -60,6 +60,26 @@ bool register_supervisor(TaskControlBlock &caller) noexcept {
     return true;
 }
 
+/// @brief Test-isolation seam (issue #640): drop the slot occupant and
+/// the poke stamp. Leaf-locked (the slot's only other writer holds the
+/// same lock); tier-free otherwise (no find_task, no scheduler, no
+/// allocation) so it is safe at quiesced snapshot boundaries.
+void supervisor_snapshot_reset() noexcept {
+    SpinLockGuard<sync::SpinLock> guard(g_supervisor_lock_);
+    // Fail-closed publish order (mirror of registration, which publishes
+    // id, gen, then used=true): used=false first, so a lock-free reader
+    // fail-closes on used alone and can never pair a cleared id with a
+    // stale generation.
+    __atomic_store_n(&g_supervisor_used, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_supervisor_id, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_supervisor_gen, 0, __ATOMIC_RELAXED);
+    // snapshot_restore() rewinds ticks(), so a stamp stored by an earlier
+    // test is ahead of the clock: the Q4 poll (observed_tick >=
+    // latched_at) would accept a foreign stamp. Wipe it with the slot.
+    // g_waterline_baseline is intentionally kept (INV-6).
+    __atomic_store_n(&g_observed_tick, 0, __ATOMIC_RELAXED);
+}
+
 void service_pending() noexcept {
     // (a) Post-freeze baseline capture (once).
     if (PMM::is_frozen() &&
@@ -87,13 +107,15 @@ void service_pending() noexcept {
         // Snapshot the slot without holding the lock across the poke.
         // The slot is only mutated under the Leaf lock above; a torn
         // read here resolves to no-supervisor (fail-closed) because the
-        // generation re-check fails.
+        // generation re-check fails. Defence in depth (issue #640): id 0
+        // is the valid idle task, so a cleared slot must never resolve
+        // to it on any store interleaving — zero cost, still lock-free.
         uint64_t sup_id =
             __atomic_load_n(&g_supervisor_id, __ATOMIC_RELAXED);
         uint32_t sup_gen =
             __atomic_load_n(&g_supervisor_gen, __ATOMIC_RELAXED);
         bool used = __atomic_load_n(&g_supervisor_used, __ATOMIC_RELAXED);
-        if (used) {
+        if (used && sup_id != 0) {
             TaskControlBlock *cand = Scheduler::find_task(sup_id);
             if (cand != nullptr && cand->generation == sup_gen &&
                 task_live_supervisor(cand)) {

@@ -133,6 +133,10 @@ the guard keeps it that way.
    snapshot_reset() — release registry pins BEFORE the PMM/MemPool rewind
    below (a post-rewind release over-releases → premature dispose of a
    slot-referenced cap; issue #320)
+7c stored-claim registries (arch-neutral): derivation/VSpace/Carve/
+   ForeignFrame/proc_tcb_caps plus the mem_pressure supervisor slot
+   (supervisor_snapshot_reset, #640) — drop stored claims before any
+   rewind so a live boot occupant can never fail-close a later test
 8  PMM bitmap + owner + free count
 9  PtPoolSnapshot restore
 10 PMM::rebuild_free_list()
