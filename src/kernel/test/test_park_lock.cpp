@@ -80,11 +80,20 @@ void holder_entry() {
     if (!hold.owned())
         return;
     g_holder_has_lock = true;
-    // Hold ~10 ms while BLOCKED so the contender can run and park.  The
-    // BLOCKED transition with a lock held trips the INV-C1 WARN (warn-only
+    // Hold one quarter of the park window while BLOCKED so the contender
+    // can run and park (issue #637, owner option (c)): the old 10 ms hold
+    // left only ~6 ticks of slack against the 8x2 window, which KVM
+    // dispatch latency flips (fb/exh exact pins). The ratio pin keeps
+    // ~12 ticks of slack on every arch while the contender still always
+    // engages the park path (hold >> contender startup).  The BLOCKED
+    // transition with a lock held trips the INV-C1 WARN (warn-only
     // at ASSERT=1) — expected here; it proves the check is live.
-    const uint64_t ns =
-        10ULL * 1000000000ULL / static_cast<uint64_t>(CONFIG_TICK_HZ);
+    constexpr uint64_t k_hold_ticks =
+        (CONFIG_LOCK_PARK_MAX_ATTEMPTS * CONFIG_LOCK_PARK_TICKS) / 4;
+    static_assert(k_hold_ticks >= 2,
+                  "holder hold must span contender park engagement");
+    const uint64_t ns = k_hold_ticks * 1000000000ULL /
+                        static_cast<uint64_t>(CONFIG_TICK_HZ);
     if (time::PosixTime::sleep_arm(*self, ns)) {
         g_holder_armed = true;
         {
@@ -126,8 +135,9 @@ void contender_entry() {
 
 // Runmode: kernel
 // Testidea: Contended ParkLockGuard parks (not spins) then acquires.
-// Input: Holder task holds a Queue-ranked rendezvous lock across a 10 ms
-//        wheel sleep; contender ParkLockGuards it (holder releases on wake).
+// Input: Holder task holds a Queue-ranked rendezvous lock across a
+//        ratio-pinned wheel sleep (park window / 4, issue #637); contender
+//        ParkLockGuards it (holder releases on wake).
 //        (Static MessageQueue is impossible in a freestanding TU — no
 //        __cxa_atexit — so a Queue-ranked SpinLock stands in; the park path
 //        under test does not consult the rank.)
@@ -644,8 +654,9 @@ void retry_contender_entry() {
 // Runmode: kernel
 // Testidea: #578 QE: contended ParkLockGuard under the depth-0 seam parks
 // (never denied-spins) then acquires; seam-active + zero rescue/unexpected.
-// Input: Holder task holds a Queue-ranked rendezvous lock across a 10 ms
-// wheel sleep; contender ParkLockGuards it (TF_PARK_DEPTH0, seam armed by
+// Input: Holder task holds a Queue-ranked rendezvous lock across a
+// ratio-pinned wheel sleep (park window / 4, issue #637); contender
+// ParkLockGuards it (TF_PARK_DEPTH0, seam armed by
 // run_one so the contender is marked at creation).
 // Expect: seam active; contender acquires; park delta >= 1 — or the
 // documented bounded ArmFailed fallback (sleep_arm failed: wheel full or
