@@ -54,6 +54,7 @@
 #include <kernel/arch/hal/context_id.hpp>
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/eventgroup.hpp>
+#include <kernel/sync/sync_srv.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/mutex.hpp>
 #include <kernel/sync/queue.hpp>
@@ -2996,6 +2997,12 @@ void TaskControlBlock::complete_teardown() noexcept {
     // Issue #241: latch the dead owner for the timer-srv tombstone ring
     // (lock-free write, no IPC — cleanup holds no scheduler lock).
     time::timer_srv::note_dead_owner(static_cast<uint32_t>(id), generation);
+#endif
+#if CONFIG_SYNC_SRV
+    // Issue #565 F12: latch the dead owner for the sync-srv tombstone
+    // ring (lock-free write, no IPC — same discipline as the timer-srv
+    // latch directly above).
+    sync::sync_srv::note_dead_owner(static_cast<uint32_t>(id), generation);
 #endif
     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
 

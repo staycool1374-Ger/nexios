@@ -3,7 +3,7 @@
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                             \
     CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                          \
-    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV
+    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
 
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -726,4 +726,4 @@ bool console_test_pump() {
 } // namespace driver_pds
 } // namespace kernel
 
-#endif // any CONFIG_DRIVER_PD_* / CONFIG_TIMER_SRV
+#endif // any CONFIG_DRIVER_PD_* / CONFIG_TIMER_SRV / CONFIG_SYNC_SRV
