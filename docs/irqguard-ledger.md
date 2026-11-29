@@ -163,6 +163,7 @@ is corrected to state the truth: `remove` is lock-free; the enclosing
 ## Excluded / not-a-site
 
 - **#590 waitpid scan-to-publish seam** — no row: seam guard is `CONFIG_DEBUG`-only, release-compiled-out, UP-only, no ISR accessor; omission deliberate (`audits/plan-590-seam-guard.md:103`).
+- **#556 direct-switch test seam** — no row: waiver is `CONFIG_DEBUG`-only, release-compiled-out, evaluated only at `try_direct_switch`'s depth conjunct, and adds no IrqGuard instantiation; omission deliberate (class-A, same as #590, `audits/plan-590-seam-guard.md:103`).
 - **#611 AP boot CR4.SMAP/SMEP** — not IrqGuard change: no instantiation added on any arch (x86_64 sites only `hal/smp.cpp:215`, `hal/shootdown_ipi.cpp:57`).
 - **#582 / #601 / #602 / #607 attribution** — sites, not exclusions: `#582`→`ready_queue_manager.cpp:39`, `#600 Part4`→`:200`, `#601`→`scheduler_queue.cpp:792`, `#602`→`:134/:141/:151`, `#607`→`proc_svc.cpp:328`.
 - **Test-only sites: 310** (298 `src/kernel/test/**`, 12 `arch/{aarch64,riscv64}/test_*.cpp`) — out of scope; `test_irqguard_audit.cpp` remains behavioural guard.

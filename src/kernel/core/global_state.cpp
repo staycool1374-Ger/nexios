@@ -199,6 +199,8 @@ uint64_t g_kernel_entry_ns = 0;
 bool g_park_test_ctx[CONFIG_MAX_CPUS] = {};
 uint64_t g_park_test_ctx_waive_count = 0;
 uint64_t g_park_test_ctx_unexpected_count = 0;
+// Issue #556: direct-switch seam storage (same DEBUG-only discipline).
+bool g_direct_test_ctx[CONFIG_MAX_CPUS] = {};
 #endif
 } // namespace test
 
@@ -355,6 +357,27 @@ bool set_park_test_ctx(bool value) noexcept {
     if (!Scheduler::is_test_active())
         return false;
     test::g_park_test_ctx[arch::cpu_index() % CONFIG_MAX_CPUS] = value;
+    return true;
+#else
+    (void)value;
+    return false;
+#endif
+}
+
+bool get_direct_test_ctx() noexcept {
+#if defined(CONFIG_DEBUG)
+    return test::g_direct_test_ctx[arch::cpu_index() % CONFIG_MAX_CPUS];
+#else
+    return false;
+#endif
+}
+
+bool set_direct_test_ctx(bool value) noexcept {
+#if defined(CONFIG_DEBUG)
+    // Same arming discipline as the park flag: suite-owned teardown only.
+    if (!Scheduler::is_test_active())
+        return false;
+    test::g_direct_test_ctx[arch::cpu_index() % CONFIG_MAX_CPUS] = value;
     return true;
 #else
     (void)value;

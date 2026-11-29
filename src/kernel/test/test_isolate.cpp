@@ -913,6 +913,12 @@ void snapshot_restore(const char *test_name) {
         Logger::raw_write(test_name ? test_name : "?");
         Logger::raw_write("\"\n");
     }
+    // Issue #556: same boundary rule for the direct-switch seam.
+    if (kernel::gs::get_direct_test_ctx()) {
+        Logger::raw_write("[IRQ-INV] snapshot_restore with direct-switch seam armed at \"");
+        Logger::raw_write(test_name ? test_name : "?");
+        Logger::raw_write("\"\n");
+    }
 #endif
 
     // Check canaries around nu field — corruption means a stray write

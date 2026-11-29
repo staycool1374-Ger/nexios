@@ -86,12 +86,26 @@ Reading: under TCG each blocking hop costs exactly one tick
 limit is directly visible. The M3 direct-switch comparison must beat
 this record on HW.
 
+### 4.1 M3 direct-switched (x86_64 debug, `bench`, TCG)
+
+M3 relay shape (#556: REPLY_RECV server loop, `TF_DIRECT_DEPTH0` seam):
+per-depth p50/p99/pmax + per-hop slope + engagement counters, appended
+(not edited) per the frozen-§4 rule. Each `bench` run logs
+`[MK-BASELINE] slope_ticks_per_hop_x100` with the medians plus
+`armed_delta` (fast-path engagements) and `waived_delta`
+(seam-carried engagements). Structural gate (enforced in `bench`, FAIL):
+`slope_x100 < 100` with both engagement deltas > 0. Date + measured
+table to be filled on the first green post-M3 run; the M0 rows above
+stay immutable.
+
 ## 5. Target contract
 
 No target is frozen in M0. Q3 numeric targets (per-hop and end-to-end,
 direct-switch scope per the Q3 decision) are set against §4 at M3, using
 R-HW rows once recorded. The TCG rows above are the comparison method
-reference, never the gate.
+reference. The structural gate (`slope_ticks_per_hop < 1.0`) is enforced
+by `bench` FAIL on TCG-debug (owner decision OQ-2, #556); the normative
+R-HW record on one agreed machine stays owner-gated per §3.4.
 
 ## 6. Threats to validity
 

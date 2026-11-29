@@ -901,9 +901,30 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
     {
         auto *early_cur = Scheduler::current_task();
         if (early_cur) {
-            __atomic_store_n(&early_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&early_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&early_cur->reply_wait, false, __ATOMIC_RELEASE);
+            auto *early_dest = Scheduler::find_task(dest_id);
+            if (early_dest != nullptr) {
+                // Issue #556 (bench gate find): arm the wait tags BEFORE
+                // send, not in the loop publish — a tick can otherwise
+                // dispatch the server between send and the loop publish;
+                // the server's reply then observes a live ticket with
+                // zeroed tags and the token rule falls through to legacy
+                // push (reply_recv STALE). The loop re-asserts the same
+                // values (idempotent); the send-failure path below
+                // disarms (fail-closed).
+                __atomic_store_n(&early_cur->reply_wait_dest_id, dest_id,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait_dest_gen,
+                                 early_dest->generation, __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait, true,
+                                 __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&early_cur->reply_wait_dest_id, 0,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait_dest_gen, 0,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait, false,
+                                 __ATOMIC_RELEASE);
+            }
             __atomic_store_n(&early_cur->reply_ticket, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&early_cur->reply_ticket, token | kReplyTicketLive, __ATOMIC_RELEASE);
         }
@@ -912,6 +933,9 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
     if (!send(dest_id, msg)) {
         auto *fail_cur = Scheduler::current_task();
         if (fail_cur) {
+            __atomic_store_n(&fail_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&fail_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&fail_cur->reply_wait, false, __ATOMIC_RELEASE);
             __atomic_store_n(&fail_cur->reply_ticket, 0, __ATOMIC_RELEASE);
         }
         return errors::IPC_ERR_NO_REPLY;
@@ -1194,9 +1218,22 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
     {
         auto *early_cur = Scheduler::current_task();
         if (early_cur) {
-            __atomic_store_n(&early_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&early_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&early_cur->reply_wait, false, __ATOMIC_RELEASE);
+            auto *early_dest = Scheduler::find_task(dest_id);
+            if (early_dest != nullptr) {
+                // Issue #556: same wait-tag pre-arm as send_sync_err —
+                // a tick can dispatch the server between send and the
+                // loop publish (see above). Loop re-asserts idempotently.
+                __atomic_store_n(&early_cur->reply_wait_dest_id, dest_id,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait_dest_gen,
+                                 early_dest->generation, __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait, true,
+                                 __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&early_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&early_cur->reply_wait, false, __ATOMIC_RELEASE);
+            }
             __atomic_store_n(&early_cur->reply_ticket, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&early_cur->reply_ticket, token | kReplyTicketLive, __ATOMIC_RELEASE);
         }
@@ -1204,6 +1241,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
     if (!send(dest_id, msg)) {
         auto *fail_cur = Scheduler::current_task();
         if (fail_cur) {
+            __atomic_store_n(&fail_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&fail_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&fail_cur->reply_wait, false, __ATOMIC_RELEASE);
             __atomic_store_n(&fail_cur->reply_ticket, 0, __ATOMIC_RELEASE);
         }
         return errors::IPC_ERR_NO_REPLY;
@@ -1214,6 +1254,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
     }
     if (timeout_ticks != 0) {
         if (!recv_wait_arm(*cur, timeout_ticks)) {
+            __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&cur->reply_wait, false, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
             return errors::IPC_ERR_NO_REPLY; // fail-closed: no arm, no block
         }

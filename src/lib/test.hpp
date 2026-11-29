@@ -43,6 +43,11 @@ enum TestFlags : uint8_t {
     // (depth-0 timed-park coverage). DEBUG-only; never combined with
     // class/aggregate semantics — per-test opt-in, asserted by run_one.
     TF_PARK_DEPTH0 = 1 << 3,
+    // #556 direct-switch seam: run the body inside an armed
+    // DirectSeamScope (depth-0 direct-switch coverage). DEBUG-only;
+    // same opt-in discipline as TF_PARK_DEPTH0. May be combined with
+    // TF_PARK_DEPTH0 (park scope outer, direct scope inner).
+    TF_DIRECT_DEPTH0 = 1 << 4,
 };
 
 class TestBase;

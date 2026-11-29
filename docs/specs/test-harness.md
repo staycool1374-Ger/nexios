@@ -210,7 +210,6 @@ the guard keeps it that way.
   for the suite (base 0 = background reaper).
 
 ### 5.1 Park-test seam (issue #578)
-
 - The suite runs at `irq_guard_depth >= 1` everywhere, so the timed-park
   path is unreachable in-harness (only denied legs are covered). Tests that
   opt in with `TF_PARK_DEPTH0` run inside an armed `ParkSeamScope`.
@@ -238,6 +237,26 @@ the guard keeps it that way.
   state: the rv64 baseline is normalized at kernel handover (one BOOT_ONLY
   write plus a read-only `[NEST]` tripwire); the carve-out is retained as
   fail-safe defense-in-depth — redundant, not dead.
+
+### 5.2 Direct-switch seam (issue #556)
+
+- The suite runs at `irq_guard_depth >= 1` everywhere, so the
+  direct-switch fast path (`try_direct_switch` depth conjunct) is
+  unreachable in-harness (only the refused legs are covered). Tests that
+  opt in with `TF_DIRECT_DEPTH0` run inside an armed `DirectSeamScope`.
+- Same waiver-not-mutation contract as §5.1. Waiver predicate (single
+  definition, `kernel/test/park_seam.hpp::direct_switch_ctx_waivable`):
+  `CONFIG_DEBUG` + armed on this CPU + suite active + live non-idle task
+  + marked member + depth exactly 1 + non-own owner + no held spinlock +
+  not in a syscall-trap level. Two deliberate deviations from the park
+  predicate: no `IF==1` (the direct switch never enables interrupts and
+  never `hlt`s, so the IF-based "no live guard" proof is not the relevant
+  one — the owner-token mismatch is) and no RUNNING requirement (the
+  direct-switch caller parks BLOCKED+dequeued by construction).
+- Membership is creation-time state (same four sites as §5.1 read the
+  armed flag through `seam_mark_on_create()`); scopes may nest (park
+  outer, direct inner); `snapshot_restore` asserts seam-inactive
+  (log-only). Release inertness identical to §5.1.
 
 ## 6. Watchdog & QEMU Verdict
 

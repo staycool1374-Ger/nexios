@@ -298,6 +298,30 @@ class Scheduler {
     ///        epilogue applies the arm at depth 2 (INV-MK-5).
     static bool try_direct_switch(TaskControlBlock &cur) noexcept;
 
+    /// @brief Direct-switch oracles snapshot (issue #556, M3 hardening).
+    ///        One exact counter per try_direct_switch decision site
+    ///        (INV-DS-4: post-decision, relaxed atomics, DEBUG-only, never
+    ///        read by any gate). Field semantics = exact site; see the
+    ///        note() call sites in scheduler_switch.cpp.
+    struct DirectSwitchOracles {
+        uint64_t attempted;
+        uint64_t armed;
+        uint64_t refused_in_flight;
+        uint64_t refused_isr;
+        uint64_t refused_irq_guard;
+        uint64_t waived_depth_guard;
+        uint64_t refused_sched_lock;
+        uint64_t refused_lock_contract;
+        uint64_t refused_no_candidate;
+        uint64_t refused_not_dispatchable;
+        uint64_t unexpected_unmarked;
+    };
+    /// @brief Lock-free snapshot of all eleven oracles (test/diagnostic).
+    [[nodiscard]] static DirectSwitchOracles
+    read_direct_switch_oracles() noexcept;
+    /// @brief Test-only reset of all eleven oracles (single rewind).
+    static void reset_direct_switch_oracles_for_test() noexcept;
+
     /// @brief F1 diagnostics: reschedule() park denials of BLOCKED
     ///        callers (cumulative) and the last denial's gate bitmap
     ///        (bit N = gate condition N failed; task bits start at 8).
@@ -1694,6 +1718,21 @@ struct SwSlots {
     ///        stuck_rescue_count_ (never rewound by snapshot restore);
     ///        reset via SchedOracles family (reset_sched_oracles_for_test()).
     static uint64_t ipc_wake_rescue_count_;
+#if defined(CONFIG_DEBUG)
+    // Issue #556: direct-switch oracle storage (INV-DS-4/INV-DS-5).
+    // DEBUG-only; release has no storage and no increments.
+    static uint64_t ds_attempted_;
+    static uint64_t ds_armed_;
+    static uint64_t ds_refused_in_flight_;
+    static uint64_t ds_refused_isr_;
+    static uint64_t ds_refused_irq_guard_;
+    static uint64_t ds_waived_depth_guard_;
+    static uint64_t ds_refused_sched_lock_;
+    static uint64_t ds_refused_lock_contract_;
+    static uint64_t ds_refused_no_candidate_;
+    static uint64_t ds_refused_not_dispatchable_;
+    static uint64_t ds_unexpected_unmarked_;
+#endif
     // Per-counter ipc_wake_rescue removed — use SchedOracles family (#609).
     /// @brief Starvation-breaker trigger (issue #598; was top-identity,
     ///        issue #242): consecutive ticks the victim band was denied
