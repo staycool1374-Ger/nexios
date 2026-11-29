@@ -1,4 +1,3 @@
-2026-09-15 20:10:55 task_init PASSED: 5 FAILED: 0 TIME: 20s
 2026-09-17 11:53:18 task_metering PASSED: 7 FAILED: 0 TIME: 349ms
 2026-09-17 12:42:38 task_metering PASSED: 7 FAILED: 0 TIME: 345ms
 2026-10-07 20:59:00 task_tcb_log-release PASSED: 0 FAILED: 0 TIME: 0ms (vacuous standalone; batch TIMEOUT was runner stall)
@@ -44,3 +43,4 @@
 2026-11-26 11:32:02 task_tcb_log PASSED: 1 FAILED: 0 TIME: 355ms
 2026-11-26 11:33:24 task_fpu PASSED: 0 FAILED: 0 TIME: 81895ms STATUS: NO_TESTS_REGISTERED
 2026-11-29 09:28:52 task_init PASSED: 5 FAILED: 0 TIME: 366ms
+2026-11-29 10:41:38 task_init PASSED: 5 FAILED: 0 TIME: 794ms
