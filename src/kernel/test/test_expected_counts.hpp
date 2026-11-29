@@ -248,7 +248,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"memory_checked_ptr_api", 10,  0,       0      },  // CheckedPtr/safe-copy instantiations + fault recovery
     {"memory_integrity",      3,    0,       0      },  // section markers, text CRC, stack-marker span
     {"profiler_sampler",     6,    0,       0      },  // sampling profiler API
-    {"shell_commands",       34,    0,       0      },  // shell command surface
+    {"shell_commands",       35,    0,       0      },  // shell command surface
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
     {"ui_framebuffer",        6,    0,       0      },  // framebuffer init/draw/clear/scroll + render pin
     {"path_tracer",           7,    0,       0      },  // PathTracer core primitive
@@ -295,7 +295,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"timer_wheel",           8,    0,       0      },  // event-timer wheel
     {"task_metering",         9,    0,       0      },  // per-task exec-ns metering
     {"sched_edf",             7,    0,       0      },  // deadline-aware preemptive scheduling
-    {"sched_admission",       11,   0,       0      },  // enforced admission + fork guards
+    {"sched_admission",       12,   0,       0      },  // enforced admission + fork guards
     {"sched_admission_verify", 7,   0,       0      },  // admission journeys
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"srv_timer",             3,    0,       0      },  // timer-srv stubs for #194

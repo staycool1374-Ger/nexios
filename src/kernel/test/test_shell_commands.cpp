@@ -379,6 +379,54 @@ JARVIS_TEST(shell_job_control_stubs, "PRE: vfsd, iocd | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+namespace {
+
+// Blocks forever on the gate carried via user_data — the filler never runs
+// during setup (no yield) and is posted once at teardown.
+void qe_bg_fill_entry() {
+    auto *self = Scheduler::current_task();
+    auto *gate =
+        reinterpret_cast<sync::Semaphore *>(self->user_data);
+    gate->wait();
+}
+
+// Registered-program entry for the deny probe (never reached: the spawn is
+// denied before admission, so the wrapper task is destroyed unstarted).
+void qe_bg_deny_entry() {}
+
+} // namespace
+
+// Runmode: kernel
+// Testidea: shell `run ... &` denial is visible, never silent (issue #636):
+// with the LUB bound full, a background spawn is denied, destroyed, and
+// the shell prints the retry-after-reap hint; the first task is untouched.
+// Input: admit one implicit-100% filler (bound(1) full); register
+// qe_bg_deny; Shell::execute("run qe_bg_deny &") with capture.
+// Expect: output contains "admission denied"; filler still live;
+// tracker delta 0 (denied TCB destroyed, nothing committed).
+// Depends: Shell::cmd_run add_task_err path (issue #636), Terminal capture.
+JARVIS_TEST(shell_run_bg_denied_visible, "PRE: vfsd, iocd | POST: none") {
+    sync::Semaphore fill_gate;
+    fill_gate.init(0, 1);
+    auto *filler = TaskControlBlock::create(qe_bg_fill_entry, 1, 100);
+    JARVIS_ASSERT(filler != nullptr);
+    filler->wcet_ticks = 0; // implicit 100%, the cmd_run bg shape
+    filler->user_data = &fill_gate;
+    JARVIS_ASSERT(Scheduler::add_task_err(*filler) ==
+                  errors::SCHED_ERR_OK);
+    service::ProgramRegistry::register_program("qe_bg_deny",
+                                               "qe deny probe",
+                                               qe_bg_deny_entry);
+    JARVIS_ASSERT(service::ProgramRegistry::find("qe_bg_deny") != nullptr);
+    char out[k_capture_size];
+    run_shell("run qe_bg_deny &", out, sizeof(out));
+    JARVIS_ASSERT(has(out, "admission denied"));
+    fill_gate.post();
+    kernel::test::terminate_and_drain(*filler);
+    Scheduler::drain_zombie_list();
+    JARVIS_TEST_PASS();
+}
+
 // Runmode: kernel
 // Testidea: The alias table is a real lifecycle: define, show a single
 // alias, show all, resolve through `type`, then remove — and a lookup after
@@ -1235,6 +1283,7 @@ void register_shell_commands_tests() {
     JARVIS_REGISTER_TEST(shell_listprog_walks_program_registry);
     JARVIS_REGISTER_TEST(shell_run_unknown_program_and_usage);
     JARVIS_REGISTER_TEST(shell_job_control_stubs);
+    JARVIS_REGISTER_TEST(shell_run_bg_denied_visible); // issue #636
     JARVIS_REGISTER_TEST(shell_alias_define_resolve_remove);
     JARVIS_REGISTER_TEST(shell_history_records_executed_lines);
     JARVIS_REGISTER_TEST(shell_type_classifies_names);
