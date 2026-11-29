@@ -28,6 +28,7 @@
 #include <kernel/driver/iocd.hpp>
 #include <kernel/ramdisk/ramdiskd.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
+#include <kernel/daemon/supervisor.hpp> // issue #191: supervisor::main row
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/driver/block_srv.hpp>
@@ -491,6 +492,17 @@ constexpr TaskDef g_task_defs[] = {
      pd_set_proc_mgr, pd_pid_proc_mgr, 1, 0, false,
      ServerMode::SPORADIC, pd_restart_proc_mgr, 13},
 #endif
+#if CONFIG_SUPERVISOR
+    // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
+    // after every SPORADIC_SERVER row so the daemon set is complete when
+    // it first reconciles; earlier PIDs stay stable (appended, not
+    // inserted). Prio 30 = highest SDF priority (max row 20, harness
+    // 10, ceiling 127); period 0 ⇒ aperiodic (no deadline entry, exempt
+    // by I-4); wake sources are the death/R-MEM pulses plus the
+    // tick-tail poke. SDF role SUPERVISOR (= 15, watch quota 16).
+    {"supervisor", TaskType::KERNEL, true, kernel::supervisor::main,
+     nullptr, 30, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, 1, 0, false},
+#endif
     // shell: interactive kernel debug shell.  Disabled in the table — the
     // real shell is created aperiodic by init_task_main at prio 2; values
     // kept here for documentation/validation parity.
@@ -555,7 +567,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
         if (d.on_restart_fn == nullptr)
             return false;
         if (d.sdf_role >
-            static_cast<uint64_t>(sdf::PdRole::TIMER_SRV))
+            static_cast<uint64_t>(sdf::PdRole::SUPERVISOR))
             return false;
     }
     return true;
@@ -580,8 +592,12 @@ template <size_t N> constexpr bool validate_all(const TaskDef (&t)[N]) {
 
         // period must be positive for enabled periodic tasks; aperiodic
         // USER_ELF tasks (period 0) and disabled (informational) entries are
-        // exempt.
-        if (d.period_ticks == 0 && d.enabled && d.type != TaskType::USER_ELF)
+        // exempt. The enabled M5 supervisor row is the one deliberate KERNEL
+        // exception: an aperiodic supervisor (period 0, prio 30, wake =
+        // death/R-MEM pulse + tick-tail poke) would otherwise trip this
+        // check — keyed on its entry point, never a name.
+        if (d.period_ticks == 0 && d.enabled && d.type != TaskType::USER_ELF &&
+            d.kernel_entry != kernel::supervisor::main)
             return false;
 
         // type-specific requirements
@@ -759,6 +775,26 @@ void reboot_from_table() {
         }
     }
 
+    // Declarative composition gate (issue #191, M5): refuse the whole
+    // description when declared demand exceeds any §7.3 system bound
+    // (INV-MK-2) before a single task spawns. Fail closed per row below:
+    // per-row sdf_compose still refuses individually, so nothing starts
+    // on an unchecked composition. The call is legal in every build
+    // (bound helpers compile unconditionally).
+    {
+        errors::SdfError comp_err = errors::SDF_ERR_OK;
+        if (!sdf::sdf_check_composition(comp_err)) {
+            kernel::log::dmesg_push_sev(
+                kernel::log::ErrorSubsystem::DAEMON,
+                kernel::log::kDmesgBase_DAEMON + 19,
+                kernel::log::LogSeverity::ERROR, "sdf composition",
+                static_cast<uint64_t>(comp_err));
+            Logger::warn("reboot: SDF composition exceeds a bound (%s)",
+                         errors::error_string(comp_err));
+            // Continue boot: per-row compose refuses individually below.
+        }
+    }
+
     // 4. Spawn all enabled tasks from the table
     for (auto &def : g_task_defs) {
         if (!def.enabled)
@@ -770,6 +806,14 @@ void reboot_from_table() {
         case TaskType::KERNEL:
             task = TaskControlBlock::create(def.kernel_entry, def.priority,
                                             def.period_ticks);
+            if (task != nullptr &&
+                def.kernel_entry == kernel::supervisor::main) {
+                // Issue #191: the KERNEL arm never runs sdf_compose, so
+                // install the row's object budget explicitly (256, Q7).
+                task->set_object_budget(
+                    sdf::sdf_role_bounds(sdf::PdRole::SUPERVISOR)
+                        .object_budget);
+            }
             break;
 
         case TaskType::USER_ELF:
@@ -872,7 +916,8 @@ void reboot_from_table() {
             if (def.on_restart_fn != nullptr) {
                 daemon::register_daemon_ex(
                     def.daemon_name, def.elf_path, def.set_pid_fn,
-                    def.get_pid_fn, def.ss_budget, def.on_restart_fn);
+                    def.get_pid_fn, def.ss_budget, def.on_restart_fn,
+                    def.sdf_role);
             } else {
                 daemon::register_daemon(def.daemon_name, def.elf_path,
                                         def.set_pid_fn, def.get_pid_fn);

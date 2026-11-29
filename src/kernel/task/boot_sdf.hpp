@@ -89,6 +89,7 @@ enum class PdRole : uint8_t {
     PROCFS_SRV = 12,
     PROC_MGR = 13,
     TIMER_SRV = 14, ///< Timer/Event externalization PD (issue #194).
+    SUPERVISOR = 15, ///< In-kernel M5 supervisor skeleton (issue #191).
 };
 
 /// @brief Maximum CapSpecs per role row (== CONFIG_DRIVER_PD_MAX_CAPS).
@@ -116,15 +117,41 @@ static_assert(kConsoleMaxScanoutChunks == 4,
               "userspace/driver_pd.h CONSOLE_MAX_SCANOUT_CHUNKS mirrors "
               "this");
 
-/// @brief Number of PdRole entries (issue #47 step-b1): role tables are
+/// @brief Number of PdRole entries: role tables are
 /// sized by this, not by a hardcoded 6 (roles ≥ 6 share the compose
 /// path but previously skipped slot persistence). F11 (#564) adds
-/// PROC_MGR as the 14th row; #194 appends TIMER_SRV as the 15th.
-/// Appending last keeps kPdRoleCount = TIMER_SRV + 1 a truncation-safe
+/// PROC_MGR as the 14th row; #194 appends TIMER_SRV as the 15th; #191
+/// appends SUPERVISOR as the 16th (M5 skeleton, in-kernel task).
+/// Appending last keeps kPdRoleCount = SUPERVISOR + 1 a truncation-safe
 /// single point of change (S2-6: unknown roles fail closed downstream).
 inline constexpr uint64_t kPdRoleCount =
-    static_cast<uint64_t>(PdRole::TIMER_SRV) + 1;
-static_assert(kPdRoleCount == 15, "PdRole grew — revisit role tables");
+    static_cast<uint64_t>(PdRole::SUPERVISOR) + 1;
+static_assert(kPdRoleCount == 16, "PdRole grew — revisit role tables");
+
+/// @brief Restart class per SDF row (§9.3, issue #191): who restarts a
+/// dead member and how. Client is declared for completeness; applications
+/// are not composed so no role maps to it here.
+enum class RestartClass : uint8_t {
+    Critical = 0,   ///< No restart (supervisor/mem-mgr: Q12 two-phase at M12)
+    Restartable = 1,///< Interim restart (dispose own slots + sdf_rebind)
+    Client = 2,     ///< Unused in composition (applications are not rows)
+};
+
+/// @brief Channel kinds a row may declare (issue #191): the row declares
+/// the channel, M12 mints it; at M5 the only channel is carried on the
+/// task's embedded notify.
+enum class ChannelKind : uint8_t {
+    DEATH_NOTIFY = 0, ///< Death/record observation channel
+};
+
+/// @brief One declared channel (issue #191).
+struct ChannelSpec {
+    ChannelKind kind = ChannelKind::DEATH_NOTIFY; ///< Channel kind
+    uint32_t reserved = 0;                        ///< Must be zero
+};
+
+/// @brief Max declared channels per role (issue #191, M5: one).
+inline constexpr uint64_t kMaxChannelsPerRole = 1;
 
 /// @brief TX-ring element size in bytes (issue #51 step-c-prime).
 /// Fixed 8: {uint8 len, char data[7]}. Multiple of 8 per the SPSC
@@ -160,6 +187,13 @@ struct RowBounds {
     uint32_t object_budget = 0; ///< TCB object budget for the composed task
     uint32_t untyped_quota = 0; ///< Untyped live-object quota for the row
     uint32_t death_watches = 0; ///< death-watch quota for the row
+    // --- Declared demand (issue #191, INV-MK-2 close): what §7.1 requires
+    // the row to state. Bounds above are ceilings; these are the row's own
+    // demand, checked by sdf_check_composition().
+    uint32_t declared_caps = 0;     ///< caps the row declares (== max_caps)
+    uint32_t declared_channels = 0; ///< declared ChannelSpec count
+    uint32_t declared_watches = 0;  ///< declared death-watch demand
+    uint32_t declared_untyped = 0;  ///< declared Untyped live-object demand
 };
 
 /// @brief Reserved CSlots per SDF row beyond the composed caps (handover
@@ -169,13 +203,41 @@ inline constexpr uint32_t kRowReservedSlots = 0;
 
 /// @brief Demand bounds for @p role (values-only over the existing
 ///        rows: max_caps = kMaxCapsPerRole, object_budget =
-///        CONFIG_MAX_PER_TASK_OBJECTS, quotas 0; the mem-mgr/supervisor
-///        CONFIG_MAX_PER_TASK_OBJECTS, quotas 0; the mem-mgr/supervisor
-///        256 / Untyped-quota tuning lands with the M5/M12 rows that need
+///        CONFIG_MAX_PER_TASK_OBJECTS, quotas 0; the mem-mgr 256 /
+///        Untyped-quota tuning lands with the M5/M12 rows that need
 ///        them). F11 (#564): PROC_MGR reads the same defaults (hold
 ///        releases run from the death funnel, never a death watch).
+///        M5 (#191): SUPERVISOR reads object_budget =
+///        CONFIG_MAX_PER_TASK_OBJECTS_INFRA (256, Q7), watches = 16.
 ///        Unknown roles read zero bounds. Pure: no locks, no state.
 RowBounds sdf_role_bounds(PdRole role);
+
+/// @brief Restart class for @p role (§9.3, issue #191): SUPERVISOR is
+///        Critical (no restart; Q12 two-phase at M12); every other
+///        composed role is Restartable; out-of-enum values answer
+///        Critical (fail closed, never Restartable). Pure.
+RestartClass sdf_role_restart_class(PdRole role);
+
+/// @brief Fail-safe declaration probe (issue #191): whether the row
+///        declares a fail-safe contribution for §9.3 R-MEM.
+/// @param[out] bit_out Opaque declaration bit (M12 payload columns later).
+/// @return True when declared; false otherwise.
+bool sdf_role_failsafe(PdRole role, uint32_t &bit_out);
+
+/// @brief Declared channels for @p role (issue #191): SUPERVISOR returns
+///        one DEATH_NOTIFY entry, every other role zero.
+/// @param[out] out Caller-provided buffer (≥ kMaxChannelsPerRole).
+/// @return Declared channel count.
+uint64_t sdf_role_channels(PdRole role, ChannelSpec *out);
+
+/// @brief Composition-wide demand check (issue #191, the exact INV-MK-2
+///        close): sums every role's declared demand against the §7.3
+///        system bounds and requires a restart class per role plus a
+///        fail-safe contribution per Critical/Restartable row.
+///        Pure, no locks, no state.
+/// @param[out] err_out Specific SdfError on refusal (untouched on success).
+/// @return True when the composed description fits; false otherwise.
+bool sdf_check_composition(errors::SdfError &err_out);
 
 /// @brief Compose-time demand check (INV-MK-2): the row's declared demand
 ///        (cap count, object budget, slot footprint, Untyped quota, death
@@ -230,13 +292,13 @@ bool pd_owns_device(PdRole role);
 /// @brief Structural policy-only predicate (issues #47/#51): true only
 /// for roles whose SDF row MUST NOT carry device caps (IRQ/MSIX/MMIO/
 /// DMA) — VFS_SRV by design, TERM_SRV/LOG_SRV/CAP_BROKER/WDOG_MON/
-/// PROCFS_SRV/PROC_MGR policy PDs. Memory caps (FRAME/SHM/DMA_REGION —
-/// fresh user frames, no device authority) are allowed: VFS_SRV carries
-/// its step-b3 data window this way. Used by compose to reject
-/// device-cap rows for these roles, and by #48's SDF boundary test to
-/// prove the emulation side holds no device caps.
+/// PROCFS_SRV/PROC_MGR/TIMER_SRV/SUPERVISOR policy PDs. Memory caps
+/// (FRAME/SHM/DMA_REGION — fresh user frames, no device authority) are
+/// allowed: VFS_SRV carries its step-b3 data window this way. Used by
+/// compose to reject device-cap rows for these roles, and by #48's SDF
+/// boundary test to prove the emulation side holds no device caps.
 /// @return True for VFS_SRV, TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON,
-/// PROCFS_SRV, PROC_MGR; false otherwise.
+/// PROCFS_SRV, PROC_MGR, TIMER_SRV, SUPERVISOR; false otherwise.
 bool sdf_policy_only(PdRole role);
 
 /// @brief Capture block topology for the BLOCK_SRV row (issue #47 S2):

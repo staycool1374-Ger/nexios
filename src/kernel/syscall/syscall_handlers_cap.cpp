@@ -26,6 +26,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/cap/cap.hpp>
+#include <kernel/cap/cap_broker.hpp>
 #include <kernel/cap/cap_errors.hpp>
 #include <kernel/cap/cap_types.hpp>
 #include <lib/logger.hpp>
@@ -48,6 +49,20 @@ uint64_t Syscall::sys_cap_grant(uint64_t src_handle, uint64_t dst_handle,
     cap::CNode *src = current_cspace();
     if (!src)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE
+    // Issue #515: enforced consult — deny on cache miss (fail closed).
+    // The cache is supervisor-filled and read-only here (INV-S6); at
+    // ENFORCE=0 this block does not compile (no dead code, OFF build
+    // unchanged). Right bit 0x1 = GRANT.
+    {
+        auto *cur = Scheduler::current_task();
+        if (cur == nullptr ||
+            !cap::cap_broker::policy_allows(
+                static_cast<uint64_t>(cur->id), cur->generation, 0x1U)) {
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        }
+    }
+#endif
     // Destination CNode is addressed by a CapCNode handle in the caller's
     // own CSpace.  The dest CNode must itself be a capability we hold.
     KernelObject *dst_obj =

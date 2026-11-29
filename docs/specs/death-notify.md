@@ -96,6 +96,14 @@ by ordering is possible.
 
 ## Supervisor Protocol
 
+First implementation (M5, issue #191): the in-kernel supervisor task
+(`daemon/supervisor.*`, prio 30, aperiodic). It reconciles watches every
+pass (INV-S4: derived live state, no test-isolation hook), drains
+`SYS_DEATH_RECV` to exhaustion on every wake, and restarts Critical-never
+/ Restartable-via-`restart_index`. Watch failure is reported (DAEMON+17)
+and covered by the tick-tail poke — liveness never depends on free
+registry slots (INV-S10).
+
 1. `SYS_DEATH_WATCH(server_pid, 0)` — the supervisor registers itself for the
    server it manages.
 2. Block on the supervisor's `Notify` (e.g. `sys_notify_wait`), or poll

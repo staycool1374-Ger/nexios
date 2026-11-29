@@ -56,7 +56,8 @@ struct CapBrokerRpc {
     uint32_t owner_gen; ///< requesting task generation
     uint64_t target_id; ///< policy target task id (SET/GET/CLEAR)
     uint32_t mask;      ///< delegation mask bits (SET/CLEAR)
-    uint32_t rsvd2;     ///< reserved (zero)
+    uint32_t target_gen;///< policy target generation (SET/GET/CLEAR;
+                        ///< a mismatch reads as absent, issue #191)
     uint64_t arg0;      ///< LOOPBACK echo payload
     uint16_t status_op; ///< echoed op for mismatch detection
     uint16_t status;    ///< reply: negated errno (0 = ok)
@@ -80,6 +81,22 @@ void cap_broker_bump_epoch();
 void cap_broker_on_restart(uint64_t pid);
 /// @brief Teardown hook: latch a dead owner's id+generation (lock-free).
 void cap_broker_note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
+/// @brief Consult the cached policy word (issue #191, INV-S6): read-only
+/// fast path — never IPC, never blocks. Valid only while the entry epoch
+/// matches both epochs and the generation matches; otherwise deny
+/// (fail closed) and latch a miss for supervisor refresh.
+/// @return true when @p bit is allowed for (@p target_id, @p target_gen).
+bool policy_allows(uint64_t target_id, uint32_t target_gen, uint32_t bit);
+/// @brief Fill one cache entry from the broker (issue #191): supervisor
+/// context only (documented). GET_POLICY via cap_broker_rpc bounded by
+/// kRpcGuardTicks; stamps both epochs; on RPC failure the entry stays
+/// invalid (fail closed) + DAEMON+22 WARN.
+/// @return true when an entry was filled.
+bool policy_refresh(uint64_t target_id, uint32_t target_gen);
+/// @brief Invalidate the whole policy cache (epoch bump / owner death).
+void policy_invalidate_all();
+/// @brief True when enforcement is compiled in and the broker is live.
+bool enforce_available();
 /// @brief Generic RPC: validate server, bounded wait, validated reply.
 /// @return true with *reply filled on a validated reply, false fail-closed
 ///         (server down, timeout, or reply mismatch) with no block held.

@@ -44,6 +44,23 @@ struct DaemonEntry {
     /// @brief Supervisor hook on (re)spawn: re-derive caps (issue #48:
     /// sdf_rebind; #191 pattern). Null = pid-cell only (legacy daemons).
     void (*on_restart_fn)(uint64_t) = nullptr;
+    /// @brief SDF role index for the supervisor (issue #191, M5):
+    /// 0xFF = no SDF row (non-composed daemons vfsd/iocd/watchdogd/
+    /// ramdiskd keep pre-M5 behaviour).
+    uint64_t sdf_role = 0xFF;
+};
+
+/// @brief Restart outcome (issue #191): every exit of the single restart
+/// mutator is named — no silent path.
+enum class RestartOutcome : uint8_t {
+    OK = 0,          ///< Restarted (or entry already live: NOT_STALE).
+    NOT_STALE = 1,   ///< Entry live — no action taken.
+    LIMIT = 2,       ///< restart_count hit MAX_RESTART_COUNT.
+    MISSING_IMAGE = 3, ///< No initrd image registered for the entry.
+    BAD_ELF = 4,     ///< ELF load failed (invalid image).
+    LOAD_FAILED = 5, ///< Spawn/admission failed after load.
+    ADMISSION_DENIED = 6, ///< add_task_err denied publication (#636).
+    INDEX_RANGE = 7, ///< Entry index out of range.
 };
 
 /// @brief Initialize the daemon manager and spawn registered daemons.
@@ -64,10 +81,13 @@ bool register_daemon(const char *name, const char *initrd_path,
 /// restart hook (issue #48 driver PDs; timer-srv pattern generalized).
 /// @param ss_budget Sporadic-server budget (0 = legacy name-based default).
 /// @param on_restart Supervisor hook run after every (re)spawn (may be null).
+/// @param sdf_role SDF role index for the supervisor (issue #191, M5);
+///        0xFF = no SDF row (default, preserves all current callers).
 /// @return true if registered successfully.
 bool register_daemon_ex(const char *name, const char *initrd_path,
                         void (*set_pid)(uint64_t), uint64_t (*get_pid)(),
-                        uint64_t ss_budget, void (*on_restart)(uint64_t));
+                        uint64_t ss_budget, void (*on_restart)(uint64_t),
+                        uint64_t sdf_role = 0xFF);
 /// @brief Notify the daemon manager that a daemon has exited.
 /// @param pid      PID of the daemon that died.
 /// @param log_only If true, skip dmesg push (test isolation cleanup).
@@ -77,6 +97,16 @@ void notify_death(uint64_t pid, bool log_only = false);
 void set_suppress_death_msg(bool v);
 /// @brief Restart any daemons that have died (up to MAX_RESTART_COUNT each).
 void restart_stale_daemons();
+/// @brief Restart the entry at @p index (issue #191): the single restart
+/// mutator — both the tick poll and the supervisor call this; there is
+/// no second copy of the body. Re-entrancy is benign: a live entry
+/// answers NOT_STALE.
+/// @return Named outcome for every exit (no silent path).
+RestartOutcome restart_index(uint64_t index);
+/// @brief Number of registered daemon entries.
+uint64_t entry_count();
+/// @brief True when @p pid names a live managed daemon task.
+bool daemon_alive(uint64_t pid);
 
 /// @brief Ensure a daemon is running.  If its PID is 0 or the task is no
 ///        longer valid, reload it from the initrd ELF immediately.

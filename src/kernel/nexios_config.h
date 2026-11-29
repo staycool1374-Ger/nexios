@@ -1686,8 +1686,36 @@ extern "C" void panic(const char *msg);
 #define CONFIG_CARVE_MAX_TABLES 24
 #endif
 
+/// In-kernel M5 supervisor skeleton (issue #191): watches all PDs,
+/// interim restart (dispose own slots + sdf_rebind, epoch publish),
+/// R-MEM observation sink. The supervisor is a kernel task (prio 30,
+/// aperiodic); the PD form lands at M12. Default: 1 on DEBUG, 0 on
+/// release (mirrors the CONFIG_PROC_MGR precedent).
+#ifndef CONFIG_SUPERVISOR
+#if defined(CONFIG_DEBUG)
+#define CONFIG_SUPERVISOR 1
+#else
+#define CONFIG_SUPERVISOR 0
+#endif
+#endif
+
+/// Cap-broker enforcement hook (issue #515): when 1, sys_cap_grant
+/// consults the cached policy word and denies on miss (fail closed).
+/// Default 0: consult stays observation-only until sender-matched RPC
+/// exists (LEARNINGS #296). Both values compile (ENFORCE=0 emits no
+/// enforcement code).
+#ifndef CONFIG_CAP_BROKER_ENFORCE
+#define CONFIG_CAP_BROKER_ENFORCE 0
+#endif
+
 #if CONFIG_PROCFS_SRV != 0 && CONFIG_PROCFS_SRV != 1
 #error "CONFIG_PROCFS_SRV must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SUPERVISOR != 0 && CONFIG_SUPERVISOR != 1
+#error "CONFIG_SUPERVISOR must be 0 or 1 (default 1 on DEBUG, 0 on release)"
+#endif
+#if CONFIG_CAP_BROKER_ENFORCE != 0 && CONFIG_CAP_BROKER_ENFORCE != 1
+#error "CONFIG_CAP_BROKER_ENFORCE must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_PROC_MGR != 0 && CONFIG_PROC_MGR != 1
 #error "CONFIG_PROC_MGR must be 0 or 1 (default 0)"

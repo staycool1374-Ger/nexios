@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/daemon/supervisor.hpp> // issue #191: owns_restart gate + tick poke
 #include <kernel/task/scheduler_tick_internal.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp>    // issue #323 tick/dispatch diagnostics
 #include <kernel/task/scheduler_queue_internal.hpp>     // issue #323 edf_* dispatch helpers
@@ -1110,7 +1111,24 @@ void Scheduler::on_tick() noexcept {
             if (zcount > CONFIG_ZOMBIE_STARVATION_LIMIT) {
                 flush_zombies(CONFIG_ZOMBIE_STARVATION_LIMIT / 2);
             }
-            daemon::restart_stale_daemons();
+            // Issue #191 (INV-S1): single restart authority — while the
+            // supervisor owns restarts, the legacy tick poll must not run
+            // (a double respawn would double-bump epochs). One atomic
+            // read, never a lock.
+            if (!kernel::supervisor::owns_restart()) {
+                daemon::restart_stale_daemons();
+            } else {
+                // Backstop cadence (100 ticks, legacy-poll parity): the
+                // poke only re-covers a lost death pulse or a
+                // never-spawned entry — the death pulse itself wakes the
+                // supervisor immediately, so Q4 observability does not
+                // depend on this cadence. Matching the legacy envelope
+                // keeps supervisor-driven heals out of the synchronous
+                // windows the M1 exact-count tests assert (their direct
+                // restart_stale_daemons() call wins deterministically,
+                // as it did when the tick poll ran here).
+                kernel::supervisor::service_pending();
+            }
         }
     }  // end: gated tail sections (gated on lock_acquired && IrqGuard;
        // NOTE (issue #369 T2a): gated on the *bool*, but the adopted
@@ -1139,6 +1157,8 @@ void Scheduler::on_tick() noexcept {
     // (no scheduler lock is held here; the Notify poke reaches
     // set_task_ready, so it must never run under scheduler_lock_).
     kernel::mem_pressure::service_pending();
+    // (Issue #191 poke lives in the %100 gated block above, as the
+    // else-branch of the restart gate — same lock-free tail discipline.)
 
     // Issue #582 §4.4 S2: tick service point — immediately before the
     // RMS call below (same tick => same-tick dispatch after the clear).
