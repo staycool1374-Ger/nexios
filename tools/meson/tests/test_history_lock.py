@@ -6,7 +6,7 @@ Usage:
 
 Spawns N concurrent test_history.py writers against a scratch history
 file and asserts N intact rows (no interleaving, no loss). Uses a
-throwaway directory — never the real test-history.txt.
+throwaway directory — never the real per-prefix history files.
 """
 
 import subprocess

@@ -2,7 +2,9 @@
 # Full test-base runner (issue #173, replaces the removed `all` class).
 # Runs the 22 structural/semantic aggregates plus the 4 standalone
 # specials, one reboot per class, and records PASS/FAIL/abnormal
-# termination per class into <repo>/test-history.txt using the mandatory
+# termination per class into src/kernel/test/<prefix>-testhistory.txt
+# (prefix = class name up to the first '_' or '-', e.g. scheduler_core
+# -> src/kernel/test/scheduler-testhistory.txt) using the mandatory
 # AGENTS.md row format:
 #   <YYYY-MM-DD HH:MM:SS> <test-class> PASSED: <n> FAILED: <n> TIME: <consumed-time>
 #   (abnormal termination appends STATUS: <TIMEOUT|PANIC|NO_SUMMARY>)
@@ -243,9 +245,11 @@ for c in $RUN; do
         failed_classes=$((failed_classes+1))
     fi
 
-    printf '%s\n' "$row" >> test-history.txt
+    # Per-prefix history (2026-11-29): test_history.py resolves
+    # auto:<class> to src/kernel/test/<prefix>-testhistory.txt and trims
+    # that exact class to its last 5 rows. SUMMARY goes to stdout only.
+    python3 tools/meson/test_history.py "auto:$c" "$row"
     printf '[%s] %s\n' "$verdict" "$row"
 done
 
-printf '\nSUMMARY: total=%d ok=%d fail=%d ARCH=%s\n' "$total" "$passed_classes" "$failed_classes" "$ARCH" >> test-history.txt
 printf '\n=== SUMMARY total=%d ok=%d fail=%d ARCH=%s ===\n' "$total" "$passed_classes" "$failed_classes" "$ARCH"

@@ -1,0 +1,1 @@
+2026-10-05 16:58:00 o1_scheduler PASSED: 0 FAILED: 0 TIME: 3000ms STATUS: QEMU_EXIT-invalid-class-name (correct class is scheduler_o1)

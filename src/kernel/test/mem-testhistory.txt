@@ -1,0 +1,5 @@
+2026-11-28 13:32:58 mem_handover PASSED: 13 FAILED: 2 TIME: 7032ms STATUS: watermark-agreement-probe + observes-hang (see #575)
+2026-11-28 13:32:58 mem_handover PASSED: 0 FAILED: 0 TIME: 242s STATUS: TIMEOUT-STALL-AT-13/15-retry (observes, identical binary)
+2026-11-28 13:44:09 mem_handover PASSED: 14 FAILED: 1 TIME: 6761ms STATUS: watermark-agreement-assert names PMM counter/bitmap mismatch; observes PASS this run (prior 3x hang: timing-sensitive, see #575)
+2026-11-28 14:04:58 mem_handover PASSED: 14 FAILED: 1 TIME: 7438ms STATUS: watermark agreement assert names PMM counter/bitmap gap (drained=19355 reported=48029); observes+takeover green
+2026-11-28 14:29:41 mem_handover PASSED: 14 FAILED: 1 TIME: 7262ms STATUS: observes 4th consecutive PASS (blocking-supervisor fix holds); watermark agreement-assert only fail

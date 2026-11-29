@@ -1,0 +1,45 @@
+2026-08-12 13:31:18 synchronization_lock_validator PASSED: 6 FAILED: 0 TIME: 198ms
+2026-08-12 13:31:31 synchronization_irq_guard PASSED: 4 FAILED: 0 TIME: 143ms
+2026-08-12 13:31:44 synchronization_pip PASSED: 10 FAILED: 0 TIME: 332ms
+2026-08-12 13:31:57 synchronization_pcp PASSED: 8 FAILED: 0 TIME: 292ms
+2026-08-12 13:32:10 synchronization_pi_donation PASSED: 5 FAILED: 0 TIME: 341ms
+2026-08-25 10:15:00 synchronization_pip PASSED: 10 FAILED: 0 TIME: 430ms (P1)
+2026-08-25 10:15:30 synchronization_pcp PASSED: 8 FAILED: 0 TIME: 1564ms (P1)
+2026-08-25 10:16:00 synchronization_pi_donation PASSED: 5 FAILED: 0 TIME: 408ms (P1)
+2026-08-25 10:41:00 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 433ms (P2)
+2026-08-25 10:41:30 synchronization_pcp PASSED: 8 FAILED: 0 TIME: 378ms (P2)
+2026-08-25 10:42:00 synchronization_pi_donation PASSED: 5 FAILED: 0 TIME: 436ms (P2)
+2026-08-25 10:42:30 synchronization_pip PASSED: 10 FAILED: 0 TIME: 424ms (P2)
+2026-08-25 12:31:00 synchronization_pip PASSED: 10 FAILED: 0 TIME: 424ms (P8)
+2026-08-25 12:31:30 synchronization_pcp PASSED: 8 FAILED: 0 TIME: 378ms (P8)
+2026-08-25 12:32:00 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 433ms (P8)
+2026-08-25 12:32:30 synchronization_pi_donation PASSED: 5 FAILED: 0 TIME: 436ms (P8)
+2026-09-08 16:18:10 synchronization_err_api PASSED: 6 FAILED: 0 TIME: 597ms
+2026-09-08 16:20:27 synchronization_err_api PASSED: 6 FAILED: 0 TIME: 140ms
+2026-09-08 16:23:37 synchronization_err_api PASSED: 7 FAILED: 0 TIME: 161ms
+2026-09-08 16:25:35 synchronization_locking PASSED:19
+2026-09-08 16:25:44 synchronization_pip PASSED:10
+2026-09-08 16:25:53 synchronization_pcp PASSED:8
+2026-09-08 16:26:02 synchronization_spinlock PASSED:10
+2026-09-08 16:26:11 synchronization_irq_guard PASSED:4
+2026-09-08 16:26:28 synchronization_lock_validator PASSED:6
+2026-09-08 16:26:37 synchronization_pi_donation PASSED:5
+2026-10-23 16:58:08 synchronization_irq_guard PASSED: 4 FAILED: 0 TIME: 271ms
+2026-11-25 08:15:00 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1834ms
+2026-11-26 15:44:57 synchronization_irq_guard PASSED: 4 FAILED: 0 TIME: 302ms
+2026-11-26 15:45:12 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 702ms
+2026-11-26 15:50:09 synchronization_irq_guard PASSED: 0 FAILED: 0 TIME: 1ms
+2026-11-26 15:50:20 synchronization_spinlock PASSED: 0 FAILED: 0 TIME: 4ms
+2026-11-26 15:50:31 synchronization_lock_order PASSED: 0 FAILED: 0 TIME: 1ms
+2026-11-26 17:16:42 synchronization_lock_order PASSED: 16 FAILED: 0 TIME: 1192ms
+2026-11-26 17:16:56 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1434ms
+2026-11-26 17:17:09 synchronization_locking PASSED: 19 FAILED: 0 TIME: 1648ms
+2026-11-26 17:28:19 synchronization_lock_order PASSED: 16 FAILED: 0 TIME: 1200ms
+2026-11-26 17:28:33 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1456ms
+2026-11-26 17:30:47 synchronization_locking PASSED: 19 FAILED: 0 TIME: 1570ms
+2026-11-26 17:31:09 synchronization_lock_order PASSED: 16 FAILED: 0 TIME: 1203ms
+2026-11-26 17:31:22 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1653ms
+2026-11-26 17:31:35 synchronization_locking PASSED: 19 FAILED: 0 TIME: 1564ms
+2026-11-26 17:31:52 synchronization_lock_order PASSED: 16 FAILED: 0 TIME: 1584ms
+2026-11-26 17:32:05 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1464ms
+2026-11-26 17:34:19 synchronization_locking PASSED: 19 FAILED: 0 TIME: 1563ms

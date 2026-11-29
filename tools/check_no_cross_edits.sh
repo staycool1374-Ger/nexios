@@ -190,14 +190,14 @@ dev|src/kernel/test/nested/deep/probe.tmp|VIOLATION
 dev|src/test/foo.cpp|VIOLATION
 dev|src/kernel/sched/probe.tmp|OK
 dev|tools/meson/gdb_run.py|OK
-dev|test-history.txt|OK
+dev|src/kernel/test/ipc-testhistory.txt|VIOLATION
 qe|src/kernel/sched/probe.tmp|VIOLATION
 qe|src/kernel/sched/nested/probe.tmp|VIOLATION
 qe|src/kernel/test/probe.tmp|OK
 qe|src/kernel/test/nested/deep/probe.tmp|OK
 qe|src/test/foo.cpp|OK
 qe|tools/check_no_cross_edits.sh|OK
-qe|test-history.txt|OK
+qe|src/kernel/test/ipc-testhistory.txt|OK
 CASES
     # --- integration: the change-set builder, in a hermetic scratch repo -----
     # Proves the parts the classifier cases cannot: untracked files are in scope
