@@ -1,0 +1,5 @@
+2026-11-28 22:13:24 proc_elf PASSED: 116 FAILED: 0 TIME: 4395ms
+2026-11-28 21:02:43 proc_elf PASSED: 147 FAILED: 0 TIME: 96317ms STATUS: KVM-STATION STALL-RECOVERED x1 fixed-tree run1/4 wedge-absent
+2026-11-28 21:04:17 proc_elf PASSED: 146 FAILED: 1 TIME: 78812ms STATUS: KVM-STATION fixed-tree run2/4 cross_boundary IRQ 50-tick bound flake
+2026-11-28 21:05:59 proc_elf PASSED: 147 FAILED: 0 TIME: 86271ms STATUS: KVM-STATION fixed-tree run3/4 clean
+2026-11-28 21:07:25 proc_elf PASSED: 147 FAILED: 0 TIME: 91465ms STATUS: KVM-STATION fixed-tree run4/4 clean

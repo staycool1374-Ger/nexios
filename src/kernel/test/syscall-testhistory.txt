@@ -1,0 +1,1 @@
+2026-11-28 14:18:11 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 2404ms STATUS: TIP-d3aab014c+QE-c435d366d (PAUSE retired from FAST set, slot-36 ENOSYS verified by dev gates + QE pin)
