@@ -449,9 +449,10 @@ The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
 (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
 DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
 TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
-SUPERVISOR (16; timer-srv #194 and supervisor #191 landed).
+SUPERVISOR, SYNC_SRV (17; timer-srv #194, supervisor #191 and sync-srv
+#565 landed — sync-srv knob 0, flip at M15).
 REQUIRED additions: rows for mem-mgr, irq-mux,
-sync-srv, entropy-srv, SHM-manager, sched-policy; per row a
+entropy-srv, SHM-manager, sched-policy; per row a
 priority, a budget/period, an Untyped quota, its channels, and its restart
 class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
 any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
@@ -952,6 +953,7 @@ Only these are valid:
 | `mk_ring_epoch_reject` | D5 |
 | `mk_irq_slot_death_drain` | D3 |
 | `cap_schedctx`, `mm_usermgr`, `irq_mux`, `srv_supervisor`, `srv_timer` | §8.1–§8.4, §8.7 |
+| `srv_sync` | §8.10, T-1 29/30 (F12 #565; flips at M15) |
 | `revoke_cascade`, `stale_use_fails`, `death_drain` | #50 |
 | `core_footprint`, `no_kernel_fs` | #49 kernel minimality (#89 tracker) |
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
@@ -990,7 +992,7 @@ before every kernel deletion.
 | M12 | mem-mgr policy: retype-only creation; retire FRAME_CREATE; supervisor switches to the full §8.7 item 3 restart protocol | M4, M5, M11 | `core_memory`, `capability`, `servers` |
 | M13 | SchedContext donation or enforced priority rule (#190, Q1) | M3, M11 | `cap_schedctx`, `core_sched` |
 | M14 | proc-mgr | M11, M12 | `proc_elf`, `core_task` |
-| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | named classes |
+| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv landed knob 0; rest TBD) |
 | M16 | Per-subsystem kernel deletion after its gate, then 2×3 matrix | each flip | 2×3 matrix |
 
 Rationale: mem-mgr is bootstrap-early and policy-late because every server
@@ -1012,7 +1014,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F9 | #562 | Static bound re-sizing (Untyped, per-task objects, CNode slots, IOPB, death watches) | `nexios_config.h` |
 | F10 | #563 | mem-mgr bootstrap handover | #193 part a |
 | F11 | #564 | proc-mgr PD | in-progress (Stage C landed: carve fork + N10/N11; release default 0 until the 2x3 matrix) |
-| F12 | #565 | sync-srv PD | new |
+| F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
 | F13 | #566 | entropy-srv PD | new |
 | F14 | #567 | SHM-manager PD + ring epoch | new |
 | F15 | #568 | Scheduler-policy server | new |
@@ -1057,3 +1059,4 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | Stage B (#564 F11) | proc-mgr PD + MOVE of 20–24/31–32 behind CONFIG_PROC_MGR (knob OFF until parity green; release stays 0); kernel-composed `clone` fork retained (fresh generation per child, INV-PROC-13); carve composition in Stage C below (F11a superseded) |
 | Stage C (#564 F11) | carve-composed fork: N10 as syscall 103 (VSPACE_FRAME_MAP — FrameCap into a non-caller VSpace), N11 as syscall 104 (VSPACE_ACTIVATE — carved root onto the unpublished composer child), retype + top-down VSPACE_MAP composition, no kernel deep copy (INV-CARVE-2), Stage B interim waiver LIFTED |
 | uncommitted | #191/#515 M5 supervisor skeleton + cap-broker policy: SUPERVISOR SDF row + sdf_check_composition (INV-MK-2 close), in-kernel supervisor task (prio 30, aperiodic; watch all PDs, interim restart, epoch publish), cap-broker policy cache + consult + epoch/owner-death invalidation |
+| uncommitted | #565 F12 sync-srv PD: SYNC_SRV SDF row + restart class, policy-only, zero caps (INV-MK-2 sums unchanged); Notify::remove_waiter; in-kernel proxy (PID cell, epoch, tombstone ring, bounded RPC, tagged-notify park with reply_wait death cover + foreign-pulse hold-aside); taskdefs row + CONFIG_SYNC_SRV knob (debug 0 / release 0, OFF leg byte-identical); userspace/sync-srv.c (static group table, sticky + clear-on-exit, BIND/SET/WAIT_ARM/WAIT_CANCEL/OWNER_DEAD); docs/specs/sync-srv.md |
