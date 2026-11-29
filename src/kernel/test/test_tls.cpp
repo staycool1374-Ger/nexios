@@ -345,8 +345,12 @@ JARVIS_TEST(tls_not_fast, "PRE: none | POST: none") {
 //           only sets need_resched; the tick arms via switch_to_task).
 //           Part A: a synthetic-user task observes its live base after
 //           genuine dispatch. Part B: a kernel task carrying a nonzero
-//           field must publish 0 — observed at Kk's own dispatch entry
-//           (daemon activity after the read is noise, retried in budget).
+//           field must publish 0 — observed at Kk's own dispatch entry.
+//           The set->observe window runs under IrqGuard (#633): the
+//           harness sits below daemon priority, so an untimely tick
+//           lets a prio-20 daemon publish over X between tls_call and
+//           the read (load-correlated budget exhaustion). Frozen ticks
+//           make a non-X read mean a real publish defect, not noise.
 //           The leak signature is live==k_base_b at Kk entry.
 // Input: Ku (synthetic-user, base B) records live FS on dispatch; then
 //        harness sets live X and dispatches kernel Kk (field B).
@@ -405,11 +409,21 @@ JARVIS_TEST(tls_publish_applies, "PRE: none | POST: none") {
     while (partb_attempts < k_partb_max_attempts &&
            (arch::Timer::ticks() - partb_tick0) < k_partb_tick_cap) {
         ++partb_attempts;
-        JARVIS_ASSERT_EQ(0ULL, tls_call(k_base_x));
-        if (read_live_tls() != k_base_x) {
-            ++partb_noise_iters;
-            if (partb_first_noise == 0)
+        // #633: publish->observe under frozen ticks. tls_call stages X
+        // and the check must see it: with IRQs held no timer tick can
+        // dispatch a daemon in between, so a non-X read is a genuine
+        // publish defect (or a never-dispatched 0), never load noise.
+        // The pre-existing retry loop stays as defense in depth.
+        bool partb_quiet = false;
+        {
+            arch::IrqGuard partb_guard{};
+            JARVIS_ASSERT_EQ(0ULL, tls_call(k_base_x));
+            partb_quiet = (read_live_tls() == k_base_x);
+            if (!partb_quiet && partb_first_noise == 0)
                 partb_first_noise = read_live_tls();
+        }
+        if (!partb_quiet) {
+            ++partb_noise_iters;
             continue;
         }
         g_live_at_kk = 0;
