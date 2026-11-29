@@ -9,10 +9,10 @@
 2026-10-22 20:17:00 syscall_core PASSED: 30 FAILED: 0 TIME: 925ms STATUS: #353-riscv64-vehicle-regression
 2026-10-22 20:17:00 syscall_core PASSED: 30 FAILED: 0 TIME: 895ms STATUS: #353-aarch64-vehicle-regression
 2026-11-27 09:34:39 syscall_core PASSED: 34 FAILED: 0 TIME: 5138ms
-2026-11-27 09:36:07 syscall_fastpath PASSED: 0 FAILED: 0 TIME: 4ms
 2026-11-27 09:36:19 syscall_core PASSED: 1 FAILED: 0 TIME: 14ms
 2026-11-27 09:36:53 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 341ms
 2026-11-27 09:41:19 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 353ms
 2026-11-27 10:53:37 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 674ms
 2026-11-27 10:53:53 syscall_core PASSED: 33 FAILED: 1 TIME: 1923ms
 2026-11-28 14:18:11 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 2404ms STATUS: TIP-d3aab014c+QE-c435d366d (PAUSE retired from FAST set, slot-36 ENOSYS verified by dev gates + QE pin)
+2026-11-28 14:18:11 syscall_fastpath PASSED: 5 FAILED: 0 TIME: 2404ms

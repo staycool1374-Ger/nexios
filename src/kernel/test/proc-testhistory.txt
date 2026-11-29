@@ -1,8 +1,8 @@
 2026-10-18 17:12:51 proc_elf-release PASSED: 1 FAILED: 0 TIME: 1ms
 2026-11-19 21:52:02 proc_elf-aarch64 PASSED: 103 FAILED: 1 TIME: 3682ms STATUS: same-loader_cap_smoke-pre-exists
 2026-11-19 21:52:52 proc_elf-riscv64 PASSED: 103 FAILED: 1 TIME: 3990ms STATUS: same-loader_cap_smoke-pre-exists
-2026-11-26 12:53:54 proc_elf PASSED: 143 FAILED: 0 TIME: 57583ms
-2026-11-28 12:33:21 proc_elf PASSED: 0 FAILED: 0 TIME: 240000ms STATUS: TIMEOUT-STALL-UNRECOVERED at 116/147 (libc_verify dispatch silent; harness retried 1x); host load 0.25 at check
-2026-11-28 12:37:58 proc_elf PASSED: 0 FAILED: 0 TIME: 241000ms STATUS: TIMEOUT-STALL-UNRECOVERED rerun-identical at 116/147 post-secure_exec_regression_audit (libc_verify dispatched silent); harness retried 1x
-2026-11-28 12:43:36 proc_elf PASSED: 0 FAILED: 0 TIME: 240000ms STATUS: TIMEOUT-STALL-UNRECOVERED pristine-control identical at 116/147 (patch reverted, my change exonerated)
-2026-11-28 12:55:48 proc_elf PASSED: 0 FAILED: 0 TIME: 242s STATUS: TIMEOUT-STALL-AT-117/147 on merged-main+T3 (T3 moved prior 116-stall to 117; 116 libc_verify_printf_write PASS with PMM+28 leak WARN)
+2026-11-28 21:07:25 proc_elf PASSED: 147 FAILED: 0 TIME: 91465ms STATUS: KVM-STATION fixed-tree run4/4 clean
+2026-11-28 12:33:21 proc_elf PASSED: 0 FAILED: 0 TIME: 0ms STATUS: TIMEOUT
+2026-11-28 12:37:58 proc_elf PASSED: 0 FAILED: 0 TIME: 0ms STATUS: TIMEOUT
+2026-11-28 12:43:36 proc_elf PASSED: 0 FAILED: 0 TIME: 0ms STATUS: TIMEOUT
+2026-11-28 12:55:48 proc_elf PASSED: 0 FAILED: 0 TIME: 0ms STATUS: TIMEOUT

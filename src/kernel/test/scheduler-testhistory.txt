@@ -41,7 +41,6 @@
 2026-11-12 14:58:38 scheduler_idle PASSED: 40 FAILED: 0 TIME: 1387ms
 2026-11-20 21:38:31 scheduler_zombie PASSED: 6 FAILED: 0 TIME: 2660ms
 2026-11-20 21:38:52 scheduler_zombie PASSED: 6 FAILED: 0 TIME: 2660ms
-2026-11-21 00:31:53 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 1750ms
 2026-11-21 13:01:48 scheduler_starvation PASSED: 3 FAILED: 0 TIME: 306ms
 2026-11-21 13:02:03 scheduler_budget PASSED: 6 FAILED: 0 TIME: 447ms
 2026-11-24 09:59:10 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 1440ms
@@ -60,3 +59,4 @@
 2026-11-27 10:43:13 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 1515ms
 2026-11-27 10:58:32 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 537ms
 2026-11-28 14:28:32 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 3717ms STATUS: TIP-d3aab014c+QE-c435d366d
+2026-11-28 14:28:32 scheduler_preemption PASSED: 13 FAILED: 0 TIME: 3717ms
