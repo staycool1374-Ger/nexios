@@ -705,7 +705,14 @@ void init_task_main() {
     {
         auto *shell = kernel::TaskControlBlock::create(
             service::Shell::shell_task_main, 2, 0);
-        if (shell) {
+        // Issue #636: enforced admission — set_shell_task and the INIT+17
+        // milestone run only on OK; destroy-on-deny reuses the existing
+        // creation-failure branch (shell is period 0, so LUB denial is
+        // unreachable — only table-full/duplicate-id can deny).
+        const auto adm =
+            shell ? kernel::Scheduler::add_task_err(*shell)
+                  : kernel::errors::SchedulerError::SCHED_ERR_TABLE_FULL;
+        if (shell && adm == kernel::errors::SchedulerError::SCHED_ERR_OK) {
             const char *src = "shell";
             size_t i = 0;
             while (src[i] && i < CONFIG_TASK_NAME_LEN - 1) {
@@ -713,7 +720,6 @@ void init_task_main() {
                 ++i;
             }
             shell->name[i] = '\0';
-            kernel::Scheduler::add_task(*shell);
             kernel::Scheduler::set_shell_task(shell);
             // Issue #244: the scheduler already logs the spawn above —
             // no duplicate line.
@@ -723,6 +729,9 @@ void init_task_main() {
                                         kernel::log::LogSeverity::INFO,
                                         "shell started", shell->id);
         } else {
+            if (shell) {
+                kernel::TaskControlBlock::destroy(shell);
+            }
             kernel::Logger::warn("init: failed to create shell task");
             // Issue #234: no shell = degraded system, enters the ring.
             kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::INIT,

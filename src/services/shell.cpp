@@ -2767,7 +2767,17 @@ void Shell::cmd_run(int argc, const char** argv) {
             }
         }
         if (task) {
-            kernel::Scheduler::add_task(*task);
+            // Issue #636: enforced admission. The background program is
+            // created as a periodic period=100 task (implicit 100 %
+            // utilization), so under enforcement only one such task fits
+            // bound(1)=1.0 at a time; the corpse keeps its budget until
+            // reaped — denial is visible, never silent.
+            const auto adm = kernel::Scheduler::add_task_err(*task);
+            if (adm != kernel::errors::SchedulerError::SCHED_ERR_OK) {
+                kernel::TaskControlBlock::destroy(task);
+                shell_error("run", "admission denied (retry after reap)");
+                return;
+            }
             Terminal::write("Task #");
             char buf[16];
             int pos = 0;

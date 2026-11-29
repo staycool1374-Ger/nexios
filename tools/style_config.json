@@ -47,6 +47,9 @@
     },
     "global_state_api": {
       "severity": "error"
+    },
+    "admission_path": {
+      "severity": "error"
     }
   },
   "kernel_only_rules": {

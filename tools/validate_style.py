@@ -1151,6 +1151,45 @@ class GlobalStateApiChecker(Checker):
 
 
 # ---------------------------------------------------------------------------
+# 18. Admission path (issue #636: void add_task is fixtures-only)
+# ---------------------------------------------------------------------------
+
+class AdmissionPathChecker(Checker):
+    name = "admission_path"
+    severity = "error"
+
+    # Matches the void call only — never add_task_err( (the "_" after
+    # "add_task" defeats the \s*\( tail) and never add_task_named(.
+    _void_call = re.compile(r"\badd_task\s*\(")
+
+    # Sanctioned occurrences outside the test tree: the declaration, the
+    # definition, and the src/lib/test.cpp fixture helper (INV-ADM-1:
+    # void path = test tree + src/lib/test.cpp; collect_source_files
+    # already skips any path with a "test" component, but src/lib/test.cpp
+    # has no such component and needs the explicit allow).
+    ALLOW = {
+        "src/kernel/task/scheduler.hpp",
+        "src/kernel/task/scheduler_registry.cpp",
+        "src/lib/test.cpp",
+    }
+
+    def check_file(self, rel_path: str, text: str) -> None:
+        if rel_path in self.ALLOW:
+            return
+        # Fixture files by naming convention: arch test files live outside
+        # src/kernel/test/ (which collect_source_files already skips), e.g.
+        # src/kernel/arch/aarch64/test_aarch64.cpp.
+        if os.path.basename(rel_path).startswith("test_"):
+            return
+        strip = GlobalStateApiChecker._strip_comment
+        for i, line in enumerate(text.split("\n")):
+            if self._void_call.search(strip(line)):
+                self.add(rel_path, i + 1,
+                         "void Scheduler::add_task is fixtures-only (#636) — "
+                         "production callers must use add_task_err")
+
+
+# ---------------------------------------------------------------------------
 # Scanner
 # ---------------------------------------------------------------------------
 
@@ -1217,6 +1256,7 @@ def main() -> int:
         DescriptiveNamesChecker(cfg),
         NoConstCastChecker(cfg),
         GlobalStateApiChecker(cfg),
+        AdmissionPathChecker(cfg),
     ]
 
     root = os.path.abspath(args.root)

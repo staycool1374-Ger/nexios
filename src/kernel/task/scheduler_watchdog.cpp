@@ -186,9 +186,20 @@ void Scheduler::ensure_monitor() noexcept {
     if (tcb) {
         __builtin_strncpy(tcb->name, "monitor", CONFIG_TASK_NAME_LEN - 1);
         tcb->name[CONFIG_TASK_NAME_LEN - 1] = '\0';
+        // Issue #636: enforced admission — s_monitor_task_ assigned only
+        // after OK (a deny keeps need_spawn true so the next
+        // ensure_monitor() retries); the s_scan_requested_ clear moves
+        // post-verdict too (no pre-admission commitment). NO_PERIOD makes
+        // LUB denial unreachable — only table-full/duplicate-id can deny.
+        const errors::SchedulerError adm = add_task_err(*tcb);
+        if (adm != errors::SchedulerError::SCHED_ERR_OK) {
+            Logger::error("[MON] admission failed (err=%s)",
+                          errors::error_string(adm));
+            TaskControlBlock::destroy(tcb);
+            return;
+        }
         s_monitor_task_ = tcb;
         __atomic_store_n(&s_scan_requested_, 0, __ATOMIC_RELEASE);
-        add_task(*tcb);
         SchedulerLockGuard guard(scheduler_lock_);
         tcb->state = TaskState::BLOCKED;
         Scheduler::note_block_transition("watchdog_monitor_spawn", tcb);

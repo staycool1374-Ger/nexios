@@ -138,6 +138,11 @@ class Scheduler {
     static void register_task(TaskControlBlock &task);
 
     /// @brief Adds a task to the scheduler's run queue.
+    /// **Fixtures only (issue #636).** Production code SHALL publish
+    /// runnable tasks via add_task_err; this overload is confined to the
+    /// test tree (and src/lib/test.cpp) and is statically enforced by
+    /// tools/validate_style.py (admission_path). Retains advisory
+    /// warn-only LUB logging for fixture observability. See deadline.md I-8.
     /// @param task Reference to the task to add.
     static void add_task(TaskControlBlock &task);
     /// @brief Error-returning overload for add_task().

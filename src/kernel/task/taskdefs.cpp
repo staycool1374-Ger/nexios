@@ -844,7 +844,24 @@ void reboot_from_table() {
         }
         task->wcet_ticks = def.wcet_ticks;
 
-        Scheduler::add_task(*task);
+        // Issue #636: enforced admission — fail-closed row skip (continue)
+        // with destroy, mirroring the creation-failure skip above, strictly
+        // before is_shell/set_pid_fn/register_daemon*/sdf_compose. Boot
+        // denial is unreachable with the shipped table (init/reaper util
+        // 1 %, SS rows edf_exempt, USER_ELF period=0); the branch exists
+        // for future rows — fail-closed (skip, boot continues), no wedge.
+        const errors::SchedulerError adm = Scheduler::add_task_err(*task);
+        if (adm != errors::SchedulerError::SCHED_ERR_OK) {
+            Logger::warn("reboot: admission failed for task '%s': %s",
+                         def.name, errors::error_string(adm));
+            kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::INIT,
+                                        kernel::log::kDmesgBase_INIT + 14,
+                                        kernel::log::LogSeverity::ERROR,
+                                        def.name,
+                                        static_cast<uintptr_t>(adm));
+            TaskControlBlock::destroy(task);
+            continue;
+        }
 
         if (def.is_shell) {
             Scheduler::set_shell_task(task);

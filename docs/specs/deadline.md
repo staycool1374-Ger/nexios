@@ -132,10 +132,13 @@ Distinct from deadline miss: a blocked task past its real deadline fires the
   `SCHED_ERR_ADMISSION_DENIED` fail-closed (zero side effects; the caller
   retries later = defer, or frees the TCB = reject).  Scope: periodic
   non-exempt tasks only (idle, corrupt-magic, edf-exempt, aperiodic /
-  NO_PERIOD, zero-deadline excluded).  The void `add_task()` legacy path
-  stays advisory warn-only (cannot fail); wakeups of admitted tasks
-  (`set_task_ready`) are never re-gated — the per-tick O(n_tasks) scan
-  cost stays bounded.
+  NO_PERIOD, zero-deadline excluded).  The void `add_task()` is
+  fixtures-only (issue #636): no production caller remains (shell,
+  irq-thread, boot-table, elf-loader, monitor, daemon paths migrated to
+  `add_task_err()`), enforced by the `admission_path` style gate; gate
+  math, numerator and exemption order unchanged.  Wakeups of admitted
+  tasks (`set_task_ready`) are never re-gated — the per-tick O(n_tasks)
+  scan cost stays bounded.
   Issue #22 addendum: DEFERRABLE/BACKGROUND server budgets plug into the
   numerator identically (`max_budget()==C`, mode-agnostic helper
   `server_budget_for_admission`); exemption-before-WCET and
