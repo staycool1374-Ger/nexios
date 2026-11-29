@@ -448,12 +448,15 @@ suite premise unchanged for unflagged tests): timed-park entry asserts
 The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
 (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
 DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
-TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR (14).
-REQUIRED additions: rows for supervisor, mem-mgr, irq-mux, timer-srv,
-proc-mgr, sync-srv, entropy-srv, SHM-manager, sched-policy; per row a
+TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
+SUPERVISOR (16; timer-srv #194 and supervisor #191 landed).
+REQUIRED additions: rows for mem-mgr, irq-mux,
+sync-srv, entropy-srv, SHM-manager, sched-policy; per row a
 priority, a budget/period, an Untyped quota, its channels, and its restart
 class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
-any bound in §7.3. Each row additionally carries a core-affinity mask
+any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
+composed description's declared demand is now checked). Each row
+additionally carries a core-affinity mask
 (Q11-A: placement hint for future #167 pinning only; no cross-core
 donation semantics in v0.6.1).
 
@@ -667,10 +670,14 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
 ### 8.7 Supervisor and death notification (#191, #516)
 
-1. **State.** In-kernel `daemon_mgr` restarts up to 10 times without backoff,
-   polled from `on_tick`. Death records latch only in
-   `TaskControlBlock::cleanup()`; fault-path kills bypass `notify_death`
-   (#516). Syscalls: keeps 49, 50, 66–68; adds N2 (100), N3 (101); receives 35.
+1. **State.** M5 supervisor skeleton LANDED (issue #191): in-kernel
+   supervisor task (prio 30, aperiodic, `CONFIG_SUPERVISOR` debug-1 /
+   release-0) watches all PDs, restarts per SDF restart class (interim:
+   dispose own slots + `sdf_rebind`, epoch publish), and sinks the R-MEM
+   observation; in-kernel `daemon_mgr` remains the restart driver while
+   `owns_restart()` is false. Death records latch at the funnel incl.
+   fault kills (#516). Syscalls: keeps 49, 50, 66–68; adds N2 (100),
+   N3 (101); receives 35.
    TCB_CONFIGURE (99) is the N1 companion: one cap-gated invocation for
    priority, affinity, SchedContext binding and fault endpoint (schedctx
    and endpoint fields UNSUPPORTED at F4 — typed refusal, never silent).
@@ -1049,3 +1056,4 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | `27842ffa2` | #51 console PD substrate (SDF FB row, fb-pd render, `fb_bounded_render`) |
 | Stage B (#564 F11) | proc-mgr PD + MOVE of 20–24/31–32 behind CONFIG_PROC_MGR (knob OFF until parity green; release stays 0); kernel-composed `clone` fork retained (fresh generation per child, INV-PROC-13); carve composition in Stage C below (F11a superseded) |
 | Stage C (#564 F11) | carve-composed fork: N10 as syscall 103 (VSPACE_FRAME_MAP — FrameCap into a non-caller VSpace), N11 as syscall 104 (VSPACE_ACTIVATE — carved root onto the unpublished composer child), retype + top-down VSPACE_MAP composition, no kernel deep copy (INV-CARVE-2), Stage B interim waiver LIFTED |
+| uncommitted | #191/#515 M5 supervisor skeleton + cap-broker policy: SUPERVISOR SDF row + sdf_check_composition (INV-MK-2 close), in-kernel supervisor task (prio 30, aperiodic; watch all PDs, interim restart, epoch publish), cap-broker policy cache + consult + epoch/owner-death invalidation |

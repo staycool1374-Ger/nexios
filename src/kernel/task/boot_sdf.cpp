@@ -579,30 +579,37 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // RTC device stays owned by drv-rtc via its own row); the row
         // is the empty set by structural rule (see sdf_policy_only).
         return 0;
+    case PdRole::SUPERVISOR:
+        // Policy-only skeleton (issue #191, M5): the in-kernel supervisor
+        // holds no device caps; its channels ride the task notify.
+        // Zero-cap by structural rule (see sdf_policy_only).
+        return 0;
     }
     return 0;
 }
 
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
-    // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV (empty sets by design)
-    // and degraded BLOCK_SRV (no controller/IOMMU captured) may start
-    // capless. Every other zero-cap row is a compose failure.
+    // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR (empty
+    // sets by design) and degraded BLOCK_SRV (no controller/IOMMU
+    // captured) may start capless. Every other zero-cap row is a compose
+    // failure.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::BLOCK_SRV ||
            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
-           role == PdRole::TIMER_SRV;
+           role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR;
 }
 
 bool sdf_policy_only(PdRole role) {
     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
-    // #54, #564, #194): policy-only roles must never hold device caps.
-    // The #48 SDF boundary test consumes this predicate directly.
+    // #54, #564, #194, #191): policy-only roles must never hold device
+    // caps. The #48 SDF boundary test consumes this predicate directly.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::CAP_BROKER ||
            role == PdRole::WDOG_MON || role == PdRole::PROCFS_SRV ||
-           role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV;
+           role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV ||
+           role == PdRole::SUPERVISOR;
 }
 
 bool capture_block_topology() {
@@ -711,9 +718,11 @@ namespace kernel {
 namespace sdf {
 
 RowBounds sdf_role_bounds(PdRole role) {
-    // Values-only over the existing rows (F10 mechanism; the per-row
-    // 256 / Untyped-quota tuning lands with the M5/M12 rows that need
-    // them). Unknown roles read zero bounds (fail closed downstream).
+    // Values-only over the existing rows (F10 mechanism). Unknown roles
+    // read zero bounds (fail closed downstream). M5 (#191): the
+    // SUPERVISOR row reads the infra object budget (256, Q7) and a
+    // 16-watch quota (the watched set is the daemon table, §10 D8
+    // spares); declared_* values state the row's own demand.
     RowBounds row{};
     const uint64_t idx = static_cast<uint64_t>(role);
     if (idx >= kPdRoleCount) {
@@ -723,6 +732,17 @@ RowBounds sdf_role_bounds(PdRole role) {
     row.object_budget = static_cast<uint32_t>(CONFIG_MAX_PER_TASK_OBJECTS);
     row.untyped_quota = 0;
     row.death_watches = 0;
+    row.declared_caps = static_cast<uint32_t>(kMaxCapsPerRole);
+    row.declared_channels = 0;
+    row.declared_watches = 0;
+    row.declared_untyped = 0;
+    if (role == PdRole::SUPERVISOR) {
+        row.object_budget =
+            static_cast<uint32_t>(CONFIG_MAX_PER_TASK_OBJECTS_INFRA);
+        row.death_watches = static_cast<uint32_t>(CONFIG_MAX_DAEMONS);
+        row.declared_channels = 1;
+        row.declared_watches = static_cast<uint32_t>(CONFIG_MAX_DAEMONS);
+    }
     return row;
 }
 
@@ -738,23 +758,153 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
         err_out = errors::SDF_ERR_ROW_TOO_WIDE;
         return false;
     }
-    if (count > row.object_budget) {
-        err_out = errors::SDF_ERR_OBJECTS_EXCEEDED;
-        return false;
-    }
     if (count + kRowReservedSlots >
         static_cast<uint64_t>(CONFIG_CSLOT_COUNT)) {
         err_out = errors::SDF_ERR_CSPACE_EXCEEDED;
         return false;
     }
-    if (row.untyped_quota >
+    // Issue #191: the old `count > row.object_budget` line compared a cap
+    // count against an object budget — removed (that conflation is why
+    // INV-MK-2 reads PARTIAL). The row ceiling is checked against the
+    // set_object_budget clamp instead (check d below).
+    if (row.object_budget >
+        static_cast<uint32_t>(CONFIG_MAX_PER_TASK_OBJECTS_INFRA)) {
+        err_out = errors::SDF_ERR_OBJECTS_EXCEEDED;
+        return false;
+    }
+    if (row.declared_watches >
+        static_cast<uint32_t>(CONFIG_CAP_MAX_DEATH_WATCHES)) {
+        err_out = errors::SDF_ERR_BOUND_EXCEEDED;
+        return false;
+    }
+    if (row.declared_untyped >
         static_cast<uint32_t>(CONFIG_CAP_MAX_UNTYPED)) {
         err_out = errors::SDF_ERR_BOUND_EXCEEDED;
         return false;
     }
-    if (row.death_watches >
-        static_cast<uint32_t>(CONFIG_CAP_MAX_DEATH_WATCHES)) {
+    if (row.declared_channels > kMaxChannelsPerRole) {
         err_out = errors::SDF_ERR_BOUND_EXCEEDED;
+        return false;
+    }
+    return true;
+}
+
+RestartClass sdf_role_restart_class(PdRole role) {
+    // §9.3 classes, issue #191. SUPERVISOR is Critical (no restart; the
+    // Q12 two-phase lands at M12). Every other composed role is
+    // Restartable. Out-of-enum values answer Critical (fail closed).
+    switch (role) {
+    case PdRole::SUPERVISOR:
+        return RestartClass::Critical;
+    case PdRole::SERIAL:
+    case PdRole::KBD:
+    case PdRole::RTC:
+    case PdRole::FB:
+    case PdRole::BLOCK:
+    case PdRole::NET:
+    case PdRole::VFS_SRV:
+    case PdRole::BLOCK_SRV:
+    case PdRole::TERM_SRV:
+    case PdRole::LOG_SRV:
+    case PdRole::CAP_BROKER:
+    case PdRole::WDOG_MON:
+    case PdRole::PROCFS_SRV:
+    case PdRole::PROC_MGR:
+    case PdRole::TIMER_SRV:
+        return RestartClass::Restartable;
+    }
+    return RestartClass::Critical;
+}
+
+bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
+    // Issue #191: declaration probe for §9.3 R-MEM. Every composed role
+    // declares a fail-safe contribution at M5 (the safe-output/quiesce
+    // payload columns land at M12 — see the M12 marker below).
+    // M12: payload columns (safe outputs, quiesce order) hang off this bit.
+    bit_out = 1;
+    switch (role) {
+    case PdRole::SERIAL:
+    case PdRole::KBD:
+    case PdRole::RTC:
+    case PdRole::FB:
+    case PdRole::BLOCK:
+    case PdRole::NET:
+    case PdRole::VFS_SRV:
+    case PdRole::BLOCK_SRV:
+    case PdRole::TERM_SRV:
+    case PdRole::LOG_SRV:
+    case PdRole::CAP_BROKER:
+    case PdRole::WDOG_MON:
+    case PdRole::PROCFS_SRV:
+    case PdRole::PROC_MGR:
+    case PdRole::TIMER_SRV:
+    case PdRole::SUPERVISOR:
+        return true;
+    }
+    return false;
+}
+
+uint64_t sdf_role_channels(PdRole role, ChannelSpec *out) {
+    // Issue #191: SUPERVISOR declares one DEATH_NOTIFY channel; every
+    // other role declares none at M5 (channels mint at M12).
+    if (role == PdRole::SUPERVISOR) {
+        if (out != nullptr) {
+            out[0].kind = ChannelKind::DEATH_NOTIFY;
+            out[0].reserved = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+bool sdf_check_composition(errors::SdfError &err_out) {
+    // Issue #191: the exact INV-MK-2 close. Pure, no locks, no state.
+    // Sums every role's declared demand against the §7.3 system bounds
+    // and requires a restart class per role plus a fail-safe
+    // contribution per Critical/Restartable row (§9.3 R-MEM).
+    err_out = errors::SDF_ERR_OK;
+    uint64_t sum_untyped = 0;
+    uint64_t sum_watches = 0;
+    for (uint64_t r = 0; r < kPdRoleCount; ++r) {
+        const PdRole role = static_cast<PdRole>(r);
+        const RowBounds bounds = sdf_role_bounds(role);
+        sum_untyped += bounds.declared_untyped;
+        sum_watches += bounds.declared_watches;
+        if (bounds.declared_caps + kRowReservedSlots >
+            static_cast<uint64_t>(CONFIG_CSLOT_COUNT)) {
+            err_out = errors::SDF_ERR_CSPACE_EXCEEDED;
+            return false;
+        }
+        if (bounds.object_budget >
+            static_cast<uint32_t>(CONFIG_MAX_PER_TASK_OBJECTS_INFRA)) {
+            err_out = errors::SDF_ERR_OBJECTS_EXCEEDED;
+            return false;
+        }
+        // Every role has a restart class by construction (the switch is
+        // total: known roles map, unknown answer Critical) — the refusal
+        // below fires only if a future role is left unmapped.
+        const RestartClass cls = sdf_role_restart_class(role);
+        if (cls != RestartClass::Critical &&
+            cls != RestartClass::Restartable && cls != RestartClass::Client) {
+            err_out = errors::SDF_ERR_RESTART_CLASS_MISSING;
+            return false;
+        }
+        if (cls == RestartClass::Critical ||
+            cls == RestartClass::Restartable) {
+            uint32_t bit = 0;
+            if (!sdf_role_failsafe(role, bit)) {
+                err_out = errors::SDF_ERR_FAILSAFE_MISSING;
+                return false;
+            }
+        }
+    }
+    if (sum_untyped > static_cast<uint64_t>(CONFIG_CAP_MAX_UNTYPED)) {
+        err_out = errors::SDF_ERR_COMPOSITION_EXCEEDED;
+        return false;
+    }
+    if (sum_watches >
+        static_cast<uint64_t>(CONFIG_CAP_MAX_DEATH_WATCHES)) {
+        err_out = errors::SDF_ERR_COMPOSITION_EXCEEDED;
         return false;
     }
     return true;
@@ -806,6 +956,22 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
                 kind == CapKind::MMIO || kind == CapKind::DMA) {
                 return false;
             }
+        }
+    }
+    // Issue #191 (S1 defect): clear the persisted slot cells at (re)compose
+    // start — they are written only on success below, so a failed rebind
+    // would otherwise leave the dead PD's (slot, gen) pairs published and
+    // sdf_role_cap() would keep conveying them. After any failed compose
+    // the role publishes nothing and BIND keeps its raw fallback. Runs
+    // before the count == 0 return so zero-cap roles clear too.
+    {
+        const uint64_t clear_idx = static_cast<uint64_t>(role);
+        if (clear_idx < kPdRoleCount) {
+            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+                g_role_slots[clear_idx][i] = -1;
+                g_role_gens[clear_idx][i] = 0;
+            }
+            g_role_slot_count[clear_idx] = 0;
         }
     }
     if (count == 0) {
@@ -915,6 +1081,7 @@ bool pd_owns_device(PdRole role) {
     case PdRole::PROCFS_SRV:
     case PdRole::PROC_MGR:
     case PdRole::TIMER_SRV:
+    case PdRole::SUPERVISOR:
         // Policy-only PDs never own devices (structural rule).
         return false;
     }

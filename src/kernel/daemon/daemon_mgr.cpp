@@ -55,6 +55,28 @@ static bool daemon_task_live(uint64_t pid) {
 }
 /// Number of registered daemons.
 static uint64_t num_daemons_ = 0;
+/// @brief Per-entry restart claim bits (issue #191, INV-S2, F-S1-3):
+/// restart_index has two callers (tick poll, supervisor task) that
+/// interleave when the tick preempts the supervisor between the
+/// live-check and the pid update. The claim makes the second entrant
+/// answer NOT_STALE (the next pass retries) instead of double-spawning.
+/// ISR-safe atomics, no lock — the tick path is preemption context. One
+/// word covers MAX_DAEMONS (checked).
+static uint64_t g_restart_busy_mask = 0;
+static_assert(MAX_DAEMONS <= 64, "restart claim mask is one word");
+
+/// @brief RAII release for one restart claim (covers every exit path).
+struct RestartClaim {
+    uint64_t bit = 0;
+    bool armed = false;
+    ~RestartClaim() {
+        if (armed) {
+            __atomic_fetch_and(&g_restart_busy_mask, ~bit,
+                               __ATOMIC_RELEASE);
+        }
+    }
+};
+
 /// Suppress [DAEMON] died serial output (e.g. during reboot_from_table
 /// teardown).
 static bool suppress_death_msg_ = false;
@@ -81,6 +103,7 @@ bool register_daemon(const char *name, const char *initrd_path,
     entries_[num_daemons_].get_pid_fn = get_pid;
     entries_[num_daemons_].ss_budget = 0;
     entries_[num_daemons_].on_restart_fn = nullptr;
+    entries_[num_daemons_].sdf_role = 0xFF;
     ++num_daemons_;
 
     Logger::info("daemon_mgr: registered '%s' at path '%s' (PID=%d)", name,
@@ -90,12 +113,14 @@ bool register_daemon(const char *name, const char *initrd_path,
 
 bool register_daemon_ex(const char *name, const char *initrd_path,
                         void (*set_pid)(uint64_t), uint64_t (*get_pid)(),
-                        uint64_t ss_budget, void (*on_restart)(uint64_t)) {
+                        uint64_t ss_budget, void (*on_restart)(uint64_t),
+                        uint64_t sdf_role) {
     if (!register_daemon(name, initrd_path, set_pid, get_pid)) {
         return false;
     }
     entries_[num_daemons_ - 1].ss_budget = ss_budget;
     entries_[num_daemons_ - 1].on_restart_fn = on_restart;
+    entries_[num_daemons_ - 1].sdf_role = sdf_role;
     return true;
 }
 
@@ -170,10 +195,25 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
     num_daemons_ = num_in;
 }
 
-/// @brief Restart any daemons whose PID is 0 (crashed / never started).
-/// Respects MAX_RESTART_COUNT per daemon; logs warnings on failure.
-void restart_stale_daemons() {
-    for (uint64_t i = 0; i < num_daemons_; ++i) {
+/// @brief Restart the entry at @p index — the single restart mutator
+/// (issue #191, INV-S2). Both the tick poll and the supervisor call
+/// this; re-entrancy is benign (a live entry answers NOT_STALE).
+RestartOutcome restart_index(uint64_t index) {
+    if (index >= num_daemons_) {
+        return RestartOutcome::INDEX_RANGE;
+    }
+    RestartClaim claim{};
+    claim.bit = 1ULL << index;
+    if ((__atomic_fetch_or(&g_restart_busy_mask, claim.bit,
+                           __ATOMIC_ACQUIRE) &
+         claim.bit) != 0) {
+        // A restart for this entry is already in progress on the other
+        // caller (tick vs supervisor): skip benignly, next pass retries.
+        return RestartOutcome::NOT_STALE;
+    }
+    claim.armed = true;
+    const uint64_t i = index;
+    {
         if (entries_[i].pid != 0) {
             // M1/F6 (#516): PID cell liveness self-heal.  A funnel death
             // clears the cell synchronously, but anything that ever missed
@@ -183,7 +223,7 @@ void restart_stale_daemons() {
             // through into the restart body below; a live id keeps the
             // skip.  Restart-count semantics unchanged.
             if (daemon_task_live(entries_[i].pid)) {
-                continue;
+                return RestartOutcome::NOT_STALE;
             }
             log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                                 log::kDmesgBase_DAEMON + 12,
@@ -202,7 +242,7 @@ void restart_stale_daemons() {
                                 log::kDmesgBase_DAEMON + 7,
                                 log::LogSeverity::ERROR, entries_[i].name,
                                 entries_[i].restart_count);
-            continue;
+            return RestartOutcome::LIMIT;
         }
 
         // Try to find the initrd file
@@ -228,7 +268,7 @@ void restart_stale_daemons() {
             log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                                 log::kDmesgBase_DAEMON + 8,
                                 log::LogSeverity::ERROR, entries_[i].name, 0);
-            continue;
+            return RestartOutcome::MISSING_IMAGE;
         }
 
         auto *hdr = reinterpret_cast<const kernel::elf::ELF64Header *>(f.data);
@@ -238,7 +278,7 @@ void restart_stale_daemons() {
             log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                                 log::kDmesgBase_DAEMON + 8,
                                 log::LogSeverity::ERROR, entries_[i].name, 0);
-            continue;
+            return RestartOutcome::BAD_ELF;
         }
 
         auto *task = kernel::elf::load(hdr, f.data, f.size);
@@ -248,7 +288,7 @@ void restart_stale_daemons() {
             log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                                 log::kDmesgBase_DAEMON + 8,
                                 log::LogSeverity::ERROR, entries_[i].name, 0);
-            continue;
+            return RestartOutcome::LOAD_FAILED;
         }
 
         task->priority = 20;
@@ -295,7 +335,7 @@ void restart_stale_daemons() {
                          entries_[i].name,
                          kernel::errors::error_string(adm));
             kernel::TaskControlBlock::destroy(task);
-            continue;
+            return RestartOutcome::ADMISSION_DENIED;
         }
 
         ++entries_[i].restart_count;
@@ -325,7 +365,26 @@ void restart_stale_daemons() {
         log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                             log::kDmesgBase_DAEMON + 2, log::LogSeverity::INFO,
                             entries_[i].name, task->id);
+        return RestartOutcome::OK;
     }
+}
+
+/// @brief Restart any daemons whose PID is 0 (crashed / never started).
+/// Respects MAX_RESTART_COUNT per daemon; logs warnings on failure.
+/// Thin loop over restart_index() — no behavioural delta for the legacy
+/// tick path (issue #191, INV-S2).
+void restart_stale_daemons() {
+    for (uint64_t i = 0; i < num_daemons_; ++i) {
+        (void)restart_index(i);
+    }
+}
+
+uint64_t entry_count() {
+    return num_daemons_;
+}
+
+bool daemon_alive(uint64_t pid) {
+    return daemon_task_live(pid);
 }
 
 /// @brief Ensure a daemon is running — reload from initrd ELF if needed.

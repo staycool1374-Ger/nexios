@@ -2144,6 +2144,13 @@ void reload_daemon_tasks() {
             // shell/harness): it must survive cleanup_test_tasks, or every
             // test boundary reaps it and the loader never processes requests.
             __builtin_strcmp(t->name, "elf-load") != 0 &&
+            // Issue #191: the M5 supervisor is persistent boot
+            // infrastructure (like shell/harness/elf-load). It is pinned
+            // at the snapshot baseline while live; terminating it here
+            // strands a pinned corpse the drain skips forever (pinned
+            // rotate-skip), poisoning every exact zombie-count assert.
+            // Survives; quiesces via snapshot_reset (g_ready).
+            __builtin_strcmp(t->name, "supervisor") != 0 &&
             t->magic == TaskControlBlock::TCB_MAGIC) {
             to_kill[num_to_kill++] = t;
         }

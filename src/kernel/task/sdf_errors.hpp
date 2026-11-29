@@ -33,7 +33,10 @@ namespace kernel::errors {
     X(BOUND_EXCEEDED, 1, "SDF row demand exceeds a configured bound")            \
     X(ROW_TOO_WIDE, 2, "SDF row wider than the compose stack array")             \
     X(OBJECTS_EXCEEDED, 3, "SDF row exceeds the task object budget")             \
-    X(CSPACE_EXCEEDED, 4, "SDF row exceeds the CSpace slot bound")
+    X(CSPACE_EXCEEDED, 4, "SDF row exceeds the CSpace slot bound")           \
+    X(RESTART_CLASS_MISSING, 5, "SDF role has no restart class")          \
+    X(FAILSAFE_MISSING, 6, "SDF restartable/critical role declares no fail-safe contribution") \
+    X(COMPOSITION_EXCEEDED, 7, "SDF composed demand exceeds a system bound")
 
 /// @brief SDF compose-time bound errors.
 // NOLINTNEXTLINE(performance-enum-size)

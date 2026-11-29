@@ -41,13 +41,17 @@ namespace kernel::tcb_control {
 // row, no Untyped possession, no SUPERVISOR scope) and adds no new
 // exclusion either — the gate stays property-based (pid cell + Untyped
 // possession), never a role list.
+// #191 revisit, recorded here: the M5 supervisor is a kernel task, so
+// Q9's "never kernel tasks" exclusion already refuses TCB_SUSPEND/
+// RESUME against it, and it gains no Untyped possession so layer (b)
+// does not fire either — no predicate change.
 static_assert(
-    static_cast<uint64_t>(sdf::PdRole::TIMER_SRV) + 1 == sdf::kPdRoleCount,
+    static_cast<uint64_t>(sdf::PdRole::SUPERVISOR) + 1 == sdf::kPdRoleCount,
     "INV-ADM-15(c): PdRole grew — revisit tcb_control_role_protected");
 
-// INV-ADM-15(c), second anchor: the count literal itself (15 today).
+// INV-ADM-15(c), second anchor: the count literal itself (16 today).
 // A row addition moves this number and breaks the build here too.
-static_assert(sdf::kPdRoleCount == 15,
+static_assert(sdf::kPdRoleCount == 16,
               "INV-ADM-15(c): kPdRoleCount moved — revisit the gate");
 
 // File-static mem-mgr pid cell (M4/F10 hook).  0 today: no user-space
