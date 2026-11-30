@@ -1,5 +1,5 @@
-2026-11-29 13:24:57 mem_handover PASSED: 0 FAILED: 0 TIME: 1ms
-2026-11-29 13:24:13 mem_handover PASSED: 14 FAILED: 1 TIME: 7907ms STATUS: arch-riscv64 post-#640-seam :1287 parked (test-side bare-spin TCG timing, QE-owned)
-2026-11-29 13:24:57 mem_handover PASSED: 0 FAILED: 0 TIME: 1ms STATUS: x86_64 release link+boot, no TF_RELEASE tests (seam inert)
-2026-11-30 07:19:27 mem_handover PASSED: 16 FAILED: 0 TIME: 9263ms
-2026-11-30 07:30:01 mem_handover PASSED: 16 FAILED: 0 TIME: 27259ms
+2026-11-30 08:16:24 mem_handover PASSED: 20 FAILED: 0 TIME: 1942ms
+2026-11-30 08:20:12 mem_handover PASSED: 20 FAILED: 0 TIME: 23997ms
+2026-11-30 08:21:51 mem_handover PASSED: 20 FAILED: 0 TIME: 28208ms
+2026-11-30 08:26:37 mem_handover PASSED: 20 FAILED: 0 TIME: 23992ms
+2026-11-30 08:27:58 mem_handover PASSED: 20 FAILED: 0 TIME: 30244ms
