@@ -3,3 +3,8 @@
 2026-11-29 08:54:14 mem_handover PASSED: 13 FAILED: 2 TIME: 7073ms
 2026-11-29 12:26:39 mem_handover PASSED: 14 FAILED: 2 TIME: 10327ms
 2026-11-29 12:30:20 mem_handover PASSED: 14 FAILED: 2 TIME: 24695ms
+2026-11-29 13:23:49 mem_handover PASSED: 14 FAILED: 1 TIME: 7536ms STATUS: arch-riscv64 post-#640-seam
+2026-11-29 13:24:13 mem_handover PASSED: 14 FAILED: 1 TIME: 7907ms
+2026-11-29 13:24:57 mem_handover PASSED: 0 FAILED: 0 TIME: 1ms
+2026-11-29 13:24:13 mem_handover PASSED: 14 FAILED: 1 TIME: 7907ms STATUS: arch-riscv64 post-#640-seam :1287 parked (test-side bare-spin TCG timing, QE-owned)
+2026-11-29 13:24:57 mem_handover PASSED: 0 FAILED: 0 TIME: 1ms STATUS: x86_64 release link+boot, no TF_RELEASE tests (seam inert)

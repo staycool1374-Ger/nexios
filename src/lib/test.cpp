@@ -361,31 +361,67 @@ static void run_one(const TestCase& tc, const char* test_class, size_t test_num,
     // armed window never crosses a test boundary (snapshot_restore
     // asserts the same). A flagged test in a build without the seam
     // (release) is a harness error, recorded — never silently skipped.
+    // #556 direct-switch seam: same discipline; both flags may combine
+    // (park scope outer, direct scope inner).
     const bool want_seam =
         (tc.flags & kernel::test::TF_PARK_DEPTH0) != 0;
+    const bool want_direct =
+        (tc.flags & kernel::test::TF_DIRECT_DEPTH0) != 0;
+    auto run_body = [&]() {
+        if (tc.factory) {
+            TestBase* t = tc.factory();
+            t->execute();
+            delete t;
+        } else {
+            tc.func();
+        }
+    };
     if (want_seam && !kernel::test::park_seam_supported()) {
         Registry::record_failure("run_one", 0, "TF_PARK_DEPTH0 without seam");
-    } else if (want_seam) {
+    } else if (want_direct && !kernel::test::direct_seam_supported()) {
+        Registry::record_failure("run_one", 0,
+                                 "TF_DIRECT_DEPTH0 without seam");
+    } else if (want_seam || want_direct) {
         const uint64_t seam_depth_entry = arch::irq_guard_depth_own();
-        {
+        if (want_seam) {
             kernel::test::ParkSeamScope seam;
             if (!seam.armed()) {
                 Registry::record_failure("run_one", 0,
                                          "park seam failed to arm");
-            } else if (tc.factory) {
-                TestBase* t = tc.factory();
-                t->execute();
-                delete t;
+            } else if (want_direct) {
+                kernel::test::DirectSeamScope direct_seam;
+                if (!direct_seam.armed()) {
+                    Registry::record_failure("run_one", 0,
+                                             "direct seam failed to arm");
+                } else {
+                    run_body();
+                }
+                if (kernel::test::direct_seam_active()) {
+                    Registry::record_failure("run_one", 0,
+                                             "direct seam leaked armed");
+                }
             } else {
-                tc.func();
+                run_body();
             }
-        } // dtor disarms here, before the after_rsrc capture below
+        } else {
+            kernel::test::DirectSeamScope seam;
+            if (!seam.armed()) {
+                Registry::record_failure("run_one", 0,
+                                         "direct seam failed to arm");
+            } else {
+                run_body();
+            }
+        } // dtors disarm here, before the after_rsrc capture below
         if (kernel::test::park_seam_active()) {
             Registry::record_failure("run_one", 0, "park seam leaked armed");
         }
+        if (kernel::test::direct_seam_active()) {
+            Registry::record_failure("run_one", 0,
+                                     "direct seam leaked armed");
+        }
         if (arch::irq_guard_depth_own() != seam_depth_entry) {
             Registry::record_failure("run_one", 0,
-                                     "park seam depth not restored");
+                                     "seam depth not restored");
         }
     } else if (tc.factory) {
         TestBase* t = tc.factory();

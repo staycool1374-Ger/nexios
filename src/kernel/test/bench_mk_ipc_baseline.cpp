@@ -133,22 +133,26 @@ static void relay_entry() {
     auto *ctx = reinterpret_cast<RelayCtx *>(self->user_data);
     Message msg{};
     Message inner{};
-    Message reply{};
-    // NOTE (M3 #556 QE): the server-side REPLY_RECV conversion is parked
-    // until the deliver-side generation-check kernel fix lands (see #545
-    // 2026-11-18: PushedReply unreachable, reply_recv always STALE). The
-    // classic recv + trailing send shape below is the pre-M3 baseline.
-    for (uint64_t trip = 0; trip < ctx->trips; ++trip) {
-        bool got = false;
-        for (int wait = 0; wait < 500; ++wait) {
-            if (IPC::recv(msg)) {
-                got = true;
-                break;
-            }
-            Scheduler::reschedule();
-            arch::hlt();
+    // M3 (#556): the server loop is REPLY_RECV end-to-end — each call
+    // both replies to the kernel-held last caller (no peer-named dest)
+    // and consumes the next request (PushedReply reachable, #581 find_task
+    // sender-generation; see ipc.cpp:1404). The first request arrives via
+    // plain recv (no live triple yet); every later request rides the
+    // reply_recv return path, which exercises the direct-switch fast
+    // path (Scheduler::try_direct_switch) on every hop. The final
+    // reply_recv parks for a request that never comes; teardown_chain()
+    // terminates the parked relay (standard BLOCKED-teardown path).
+    bool got = false;
+    for (int wait = 0; wait < 500; ++wait) {
+        if (IPC::recv(msg)) {
+            got = true;
+            break;
         }
-        JARVIS_ASSERT(got);
+        Scheduler::reschedule();
+        arch::hlt();
+    }
+    JARVIS_ASSERT(got);
+    for (uint64_t trip = 0; trip < ctx->trips; ++trip) {
         JARVIS_ASSERT_EQ(k_tag_req(ctx->index), msg.type);
         if (ctx->index + 1 < ctx->depth) {
             Message fwd = msg;
@@ -158,17 +162,30 @@ static void relay_entry() {
             bool ok = IPC::send_sync(ctx->next_id, fwd, inner);
             JARVIS_ASSERT(ok);
             JARVIS_ASSERT_EQ(k_tag_rep(ctx->index + 1), inner.type);
-            reply = inner;
         } else {
             JARVIS_ASSERT_EQ(k_payload_bytes, msg.data_size);
-            reply = msg;
+            inner = msg;
         }
-        reply.sender_id = self->id;
-        reply.type = k_tag_rep(ctx->index);
-        reply.priority = 0;
         __atomic_fetch_add(&g_dispatch_events, 1ULL, __ATOMIC_RELAXED);
-        bool ok = IPC::send(msg.sender_id, reply);
-        JARVIS_ASSERT(ok);
+        if (trip + 1 == ctx->trips) {
+            // Last trip: plain-send the reply and return so the task
+            // terminates (run_chain waits for termination). A final
+            // reply_recv would park forever waiting for a request that
+            // never comes; the earlier trips already exercised the fast
+            // path. (Deviates from the filed plan's per-trip reply_recv
+            // shape for exactly this termination leg.)
+            Message last = inner;
+            last.sender_id = self->id;
+            last.type = k_tag_rep(ctx->index);
+            last.priority = 0;
+            bool ok = IPC::send(msg.sender_id, last);
+            JARVIS_ASSERT(ok);
+            break;
+        }
+        const errors::IpcError reply_err = IPC::reply_recv_err(
+            inner, static_cast<uint32_t>(k_tag_rep(ctx->index)),
+            static_cast<uint32_t>(k_payload_bytes), msg, 0);
+        JARVIS_ASSERT_EQ(errors::IPC_ERR_OK, reply_err);
     }
     drain_inbox();
 }
@@ -326,11 +343,22 @@ JARVIS_TEST(mk_baseline_workload_shape, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: Per-hop trip latency (ticks + raw-counter ns, p50/p99/pmax, slope).
 // Input: Relay-chain depths 1..4, 100 trips per depth via send_sync.
-// Expect: Trip accounting exact, monotone percentiles, p50 >= 1 tick,
-//         wedge ceiling, deeper chains not faster; slope published.
-// Depends: IPC::send_sync, arch::Timer::ticks/raw_counter (M0 observes only)
+// Expect: Trip accounting exact, monotone percentiles, p50 may be 0
+//         post-M3 (the direct switch removes the tick wait —
+//         systemically wrong premise, test-sanctity rule (1)-(3)),
+//         wedge ceiling, deeper chains not faster; slope published;
+//         direct-switch engaged (armed delta > 0), every arm by a marked
+//         task (unmarked delta == 0 — the seam-carried engagement proof;
+//         this depth-0 flow never takes the waiver branch, which stays
+//         as defense-in-depth for depth>=1 interleavings),
+//         slope_ticks_per_hop < 1.0 (structural FAIL).
+// Depends: IPC::send_sync + REPLY_RECV fast path, arch::Timer::ticks/raw_counter
 JARVIS_TEST(mk_baseline_hop_latency, "PRE: none | POST: none") {
     uint64_t medians[4] = {};
+    uint64_t armed_total_delta = 0;
+    uint64_t unmarked_total_delta = 0;
+    Scheduler::DirectSwitchOracles oracles_before =
+        Scheduler::read_direct_switch_oracles();
     for (size_t d = 0; d < 4; ++d) {
         size_t depth = k_depths[d];
         for (size_t idx = 0; idx < k_samples; ++idx) {
@@ -340,6 +368,13 @@ JARVIS_TEST(mk_baseline_hop_latency, "PRE: none | POST: none") {
         bool ok = run_chain(depth, k_trips, true, 0, 0);
         JARVIS_ASSERT(ok);
         JARVIS_ASSERT_EQ(k_trips, g_trips_done);
+        Scheduler::DirectSwitchOracles oracles_after =
+            Scheduler::read_direct_switch_oracles();
+        armed_total_delta +=
+            oracles_after.armed - oracles_before.armed;
+        unmarked_total_delta +=
+            oracles_after.unexpected_unmarked - oracles_before.unexpected_unmarked;
+        oracles_before = oracles_after;
         Stats tick_stats = summarize(g_trip_ticks, k_samples);
         Stats ns_stats = summarize(g_trip_ns, k_samples);
         medians[d] = tick_stats.p50;
@@ -347,7 +382,6 @@ JARVIS_TEST(mk_baseline_hop_latency, "PRE: none | POST: none") {
         JARVIS_ASSERT(tick_stats.p99 >= tick_stats.p50);
         JARVIS_ASSERT(ns_stats.pmax >= ns_stats.p99);
         JARVIS_ASSERT(ns_stats.p99 >= ns_stats.p50);
-        JARVIS_ASSERT(tick_stats.p50 >= 1);
         uint64_t hops = 2 * depth;
         JARVIS_ASSERT(tick_stats.p50 <= hops * 8 + 8);
         uint64_t per_hop_x100 = tick_stats.p50 * 100 / hops;
@@ -369,9 +403,14 @@ JARVIS_TEST(mk_baseline_hop_latency, "PRE: none | POST: none") {
         "[MK-BASELINE] slope_ticks_per_hop_x100=%lu median_d1=%lu "
         "median_d4=%lu",
         slope_x100, medians[0], medians[3]);
+    Logger::info("[MK-BASELINE] direct_switch armed_delta=%lu unmarked_delta=%lu",
+                 armed_total_delta, unmarked_total_delta);
+    JARVIS_ASSERT(armed_total_delta > 0);
+    JARVIS_ASSERT(unmarked_total_delta == 0);
+    JARVIS_ASSERT(slope_x100 < 100);
     // NOTE (M3 #556 QE): the slope_ticks_per_hop_x100 < 100 structural
-    // gate rides with the parked REPLY_RECV relay (see relay_entry);
-    // re-enable together with it once PushedReply works.
+    // gate rides with the M3 REPLY_RECV relay above; the TCG-debug pass
+    // is the structural consequence (§5.6/Q3), R-HW stays owner-gated.
     JARVIS_TEST_PASS();
 }
 
@@ -465,7 +504,7 @@ JARVIS_TEST(mk_baseline_core_locality, "PRE: none | POST: none") {
 
 void register_bench_mk_baseline_tests() {
     JARVIS_REGISTER_TEST_FLAGS(mk_baseline_workload_shape, kernel::test::TF_BENCH);
-    JARVIS_REGISTER_TEST_FLAGS(mk_baseline_hop_latency, kernel::test::TF_BENCH);
+    JARVIS_REGISTER_TEST_FLAGS(mk_baseline_hop_latency, kernel::test::TF_BENCH | kernel::test::TF_DIRECT_DEPTH0);
     JARVIS_REGISTER_TEST_FLAGS(mk_baseline_switch_rate, kernel::test::TF_BENCH);
     JARVIS_REGISTER_TEST_FLAGS(mk_baseline_core_locality, kernel::test::TF_BENCH);
 }

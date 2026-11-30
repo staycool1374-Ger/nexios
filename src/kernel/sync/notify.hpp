@@ -68,6 +68,14 @@ class Notify {
     /// SYNC_ERR_ALREADY_WAITING if already has a waiter.
     errors::SyncError wait_err(uint64_t *out_value);
 
+    /// @brief Detach a task from the waiter slot (lock-safe). Verifies
+    /// pointer AND generation match so a recycled TCB now occupying the
+    /// slot is never removed. Detach path for wake sources that
+    /// READY-flip a notify waiter outside notify() (sync-srv death wake,
+    /// issue #565 F12), mirroring EventGroup::remove_waiter.
+    /// @return true if the task was registered and is now detached.
+    bool remove_waiter(TaskControlBlock &task);
+
     /// @brief Check if notified without blocking.
     /// @param[out] value Receives the notification value if available.
     /// @return true if a notification was pending.

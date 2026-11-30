@@ -62,6 +62,7 @@
 #include <kernel/cap/frame_map.hpp>
 #include <kernel/ipc/death_notify.hpp>
 #include <kernel/memory/mem_pressure.hpp>
+#include <kernel/memory/mem_pressure_notify.hpp>
 #include <kernel/debug/debug_stop.hpp>
 #include <kernel/debug/debug_bind.hpp>
 #if CONFIG_BLOCK_SRV
@@ -520,6 +521,11 @@ bool snapshot_create() {
     }
 #endif
 
+    // Issue #640: the R-MEM supervisor slot is never captured, so clear
+    // it before the first test as well — a wipe here makes a
+    // first-position registering test valid.
+    kernel::mem_pressure::supervisor_snapshot_reset();
+
     // ---- MemPool ----
     {
         auto *meta = reinterpret_cast<MemPool::PoolMeta *>(g_snapshot +
@@ -904,6 +910,12 @@ void snapshot_restore(const char *test_name) {
     // regardless, so this is detection, not enforcement.
     if (kernel::gs::get_park_test_ctx()) {
         Logger::raw_write("[IRQ-INV] snapshot_restore with park seam armed at \"");
+        Logger::raw_write(test_name ? test_name : "?");
+        Logger::raw_write("\"\n");
+    }
+    // Issue #556: same boundary rule for the direct-switch seam.
+    if (kernel::gs::get_direct_test_ctx()) {
+        Logger::raw_write("[IRQ-INV] snapshot_restore with direct-switch seam armed at \"");
         Logger::raw_write(test_name ? test_name : "?");
         Logger::raw_write("\"\n");
     }
@@ -1305,6 +1317,13 @@ void snapshot_restore(const char *test_name) {
     // MemPool objects rewound below, so drop the index HERE with the
     // other registries (contract: wrappers already gone at rewind).
     kernel::proc::proc_tcb_caps::snapshot_reset();
+    // Issue #640: the R-MEM supervisor slot is a stored claim outside
+    // the snapshot; the M5 boot supervisor registers once, so an un-reset
+    // slot fail-closes every later register_supervisor() while the
+    // occupant stays live. Arch-neutral (mem_handover runs on all three
+    // arches).
+
+    kernel::mem_pressure::supervisor_snapshot_reset();
 
     // ---- PMM ----
     {
@@ -1937,10 +1956,12 @@ void snapshot_restore(const char *test_name) {
         // snapshot cycles.
         kernel::ipc::DeathNotify::snapshot_reset();
         // Reset the R-MEM pressure latch (issue #575) so a latched
-        // warning can never leak into the next test cycle. The
-        // supervisor slot/baseline in mem_pressure_notify are
-        // monotonic by design (no reset seam) and harmless: pokes
-        // only fire while a latch is pending.
+        // warning can never leak into the next test cycle. The latch
+        // reset itself stays x86-grouped here (pre-existing arch-parity
+        // gap, own follow-up); the supervisor slot/poke stamp are reset
+        // in the arch-neutral block above (issue #640) — the old claim
+        // that the slot is "monotonic by design (no reset seam)" was the
+        // false premise behind #640.
         kernel::mem_pressure::snapshot_reset();
         // Reset the debugger bindings, stop queue, and breakpoint shadows
         // (issues #225/#226) so a debug test can never leak a live handle,

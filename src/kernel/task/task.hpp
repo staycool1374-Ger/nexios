@@ -723,6 +723,18 @@ struct TaskControlBlock {
     /// @brief Ownership class of this task's address space (see
     ///        VspaceKind).
     VspaceKind vspace_kind_ = VspaceKind::CLONE;
+    /// @brief Sync-srv wait token (F12, issue #565): per-syscall stamp
+    ///        distinguishing consecutive EVENT_WAIT arms of one task, so a
+    ///        stale tagged-notify wake can never satisfy a newer wait.
+    ///        32-bit like the M3 reply_ticket (single-outstanding per
+    ///        waiter — wrap-aliasing a live token is impossible). Written
+    ///        only by the owner's own syscall context; 0 = disarmed.
+    ///        Placed in the FPU preamble: lands in the alignas(64)
+    ///        padding ahead of fpu_state (like tcb_storage_ above), so
+    ///        the debug TCB stays within the 8192 pool class (F21).
+    ///        Transient wait state: never added to TaskFields (MemPool
+    ///        rewind covers it, same treatment as reply_ticket).
+    uint32_t sync_srv_wait_token = 0;
 #if defined(CONFIG_ARCH_X86_64)
     alignas(64) uint8_t fpu_state[512];
 #else

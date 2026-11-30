@@ -80,6 +80,7 @@ Entry guard: `ENSURE(task.blocked_on_queue == &q)`.
   issue #581). A reply without a live token is dropped, never
   queued (counter `ipc_reply_dropped_count`); a consumed token never
   matches again. Closes the same-sender-stale residual above for Calls.
+- **Reply + wait (REPLY_RECV, N5 = syscall 97, M3 #556, IMPLEMENTED):** the server replies to its kernel-held last-caller triple (never a peer-named destination; missing triple ⇒ REPLY_NO_TOKEN, stale generation or consumed ticket ⇒ REPLY_STALE before any queue mutation) and immediately re-blocks for the next request. The reply rides the same one-shot token rule (atomic consume + stamp + push) and mirrors the plain-send wake gates; the triple is not cleared on success, so a second reply without an intervening request fails STALE. Both legs enter the direct-switch fast path (`Scheduler::try_direct_switch`).
 - **Spin-wait:** the reply wait is a `hlt()` loop (not a bare pause-spin).
 - **Userspace reply buffer (issue #317 option b, IMPLEMENTED):** the
   `SYS_SEND_SYNC` syscall threads a real reply-buffer address through the 5th

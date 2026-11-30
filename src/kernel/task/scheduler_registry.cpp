@@ -88,6 +88,20 @@ TaskControlBlock *Scheduler::idle_tasks_[CONFIG_MAX_CPUS] = {};
 uint64_t Scheduler::migration_count_[CONFIG_MAX_CPUS] = {};
 uint64_t Scheduler::stuck_rescue_count_ = {};
 uint64_t Scheduler::orphan_rescue_count_ = {};
+#if defined(CONFIG_DEBUG)
+// Issue #556: direct-switch oracle storage (see hpp; INV-DS-4/INV-DS-5).
+uint64_t Scheduler::ds_attempted_ = {};
+uint64_t Scheduler::ds_armed_ = {};
+uint64_t Scheduler::ds_refused_in_flight_ = {};
+uint64_t Scheduler::ds_refused_isr_ = {};
+uint64_t Scheduler::ds_refused_irq_guard_ = {};
+uint64_t Scheduler::ds_waived_depth_guard_ = {};
+uint64_t Scheduler::ds_refused_sched_lock_ = {};
+uint64_t Scheduler::ds_refused_lock_contract_ = {};
+uint64_t Scheduler::ds_refused_no_candidate_ = {};
+uint64_t Scheduler::ds_refused_not_dispatchable_ = {};
+uint64_t Scheduler::ds_unexpected_unmarked_ = {};
+#endif
 // Issue #600 Parts 1-3 oracles (see hpp): corrected-reporter observations,
 // EDF-orphan rescues, EDF chain drops. Same discipline as above.
 uint64_t Scheduler::runq_nowhere_linked_count_ = {};

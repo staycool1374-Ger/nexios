@@ -343,6 +343,23 @@ constexpr DmesgRecord kDmesgCatalog_SCHED[] = {
      "Sched: live-root tag mismatch (issue #564)"},
 };
 
+/// @brief Sync-srv records (canonical base kDmesgBase_SYNC, issue #565
+///        F12): the externalized EVENT_SET/EVENT_WAIT path.  Offsets start
+///        at +20 — the low offsets alias SyncError enum raws (3/7/9/12/13/14
+///        are WARN in lookup_severity below) and must never be pushed as
+///        dmesg rows.  NOTE: same shape as the SCHED table (registered for
+///        catalog_text(); severities mirrored in lookup_severity's SYNC
+///        arm — the shared validator excludes the 1000 window, so no
+///        static_assert here).
+constexpr DmesgRecord kDmesgCatalog_SYNC[] = {
+    {ErrorSubsystem::SYNC, kDmesgBase_SYNC + 20, LogSeverity::WARN,
+     "Sync: sync-srv RPC bound expired"},
+    {ErrorSubsystem::SYNC, kDmesgBase_SYNC + 21, LogSeverity::WARN,
+     "Sync: stale sync-srv wake rejected"},
+    {ErrorSubsystem::SYNC, kDmesgBase_SYNC + 22, LogSeverity::WARN,
+     "Sync: sync-srv tombstone dropped (ring full)"},
+};
+
 /// @brief Resolve a canonical (subsystem, error-nr) pair to its record.
 /// @return Pointer to the matching record, or nullptr when the pair is not
 ///         catalogued (caller falls back to ERROR/unknown-text).
@@ -394,6 +411,12 @@ inline const DmesgRecord *catalog_lookup(ErrorSubsystem subsys,
         // window, so no static_assert — see the table comment).
         table = kDmesgCatalog_SCHED;
         count = sizeof(kDmesgCatalog_SCHED) / sizeof(kDmesgCatalog_SCHED[0]);
+        break;
+    case ErrorSubsystem::SYNC:
+        // Issue #565 F12: same shape as SCHED (text registry + mirrored
+        // severities; the shared validator excludes the 1000 window).
+        table = kDmesgCatalog_SYNC;
+        count = sizeof(kDmesgCatalog_SYNC) / sizeof(kDmesgCatalog_SYNC[0]);
         break;
     case ErrorSubsystem::PMM:
         table = kDmesgCatalog_PMM;
@@ -453,6 +476,11 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         case 12:
         case 13:
         case 14:
+            return LogSeverity::WARN;
+        case 20:
+        case 21:
+        case 22:
+            // Issue #565 F12: sync-srv rows (mirror kDmesgCatalog_SYNC).
             return LogSeverity::WARN;
         default:
             return LogSeverity::ERROR;

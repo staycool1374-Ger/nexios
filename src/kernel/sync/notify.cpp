@@ -94,6 +94,22 @@ errors::SyncError Notify::notify_err(uint64_t value) {
     return errors::SYNC_ERR_NO_WAITER;
 }
 
+/// @brief Detach a task from the waiter slot (lock-safe).  Verifies
+/// pointer AND generation match so a recycled TCB that now occupies
+/// the slot is never removed.  Detach path for wake sources that
+/// READY-flip a notify waiter outside notify() (sync-srv death wake,
+/// issue #565 F12): without it the stale self-registration deadlocks
+/// the next wait().  Mirrors EventGroup::remove_waiter.
+bool Notify::remove_waiter(TaskControlBlock &task) {
+    ParkLockGuard guard(lock_, "notify:remove_waiter");
+    if (same_waiter(waiter_, waiter_gen_, task)) {
+        waiter_ = nullptr;
+        waiter_gen_ = 0;
+        return true;
+    }
+    return false;
+}
+
 /// @brief Block until notified. Returns the notifier's value.
 ///
 /// Waiter registered + BLOCKED under the lock, lock released before any

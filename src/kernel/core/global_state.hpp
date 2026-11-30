@@ -274,6 +274,14 @@ void note_park_test_ctx_waive() noexcept;
 ///        invisible; only actual unmarked parks count here.
 uint64_t park_test_ctx_unexpected_count() noexcept;
 void note_park_test_ctx_unexpected() noexcept;
+/// @brief #556 direct-switch seam flag (own CPU). True while a
+///        DirectSeamScope is armed on this CPU. DEBUG-only; always false
+///        in release. Same single-definition-point rule as the park flag.
+bool get_direct_test_ctx() noexcept;
+/// @brief Set the own-CPU direct-switch seam flag. Rejected (returns
+///        false) unless the test suite is active; meaningful only inside
+///        an armed DirectSeamScope on the arming CPU.
+bool set_direct_test_ctx(bool value) noexcept;
 
 // ---------------------------------------------------------------------------
 // SchedGateState — issue #582 apply-gate + park-latch state (production)

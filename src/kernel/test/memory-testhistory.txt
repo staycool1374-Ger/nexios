@@ -54,6 +54,8 @@
 2026-11-25 20:40:48 memory_vmm PASSED: 0 FAILED: 0 TIME: 2ms
 2026-11-25 20:40:50 memory_page_tables PASSED: 0 FAILED: 0 TIME: 2ms
 2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms STATUS: TIP-d3aab014c+QE-c435d366d
+2026-11-29 01:11:49 memory_static_pools PASSED: 7 FAILED: 0 TIME: 16ms
+2026-11-29 01:12:07 memory_static_pools PASSED: 5 FAILED: 0 TIME: 355ms
 2026-11-29 01:12:44 memory_mempool PASSED: 6 FAILED: 0 TIME: 420ms
 2026-11-29 01:13:00 memory_isolation PASSED: 3 FAILED: 0 TIME: 313ms
 2026-11-29 01:13:15 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 460ms
@@ -79,3 +81,7 @@
 2026-11-29 12:33:50 memory_page_tables PASSED: 13 FAILED: 0 TIME: 3741ms
 2026-11-29 12:35:51 memory_mempool PASSED: 9 FAILED: 0 TIME: 1136ms
 2026-11-29 12:45:13 memory_static_pools PASSED: 9 FAILED: 0 TIME: 973ms
+2026-11-29 08:52:53 memory_pmm PASSED: 24 FAILED: 0 TIME: 4338ms
+2026-11-29 08:54:47 memory_pmm PASSED: 23 FAILED: 1 TIME: 7533ms
+2026-11-29 13:08:43 memory_static_pools PASSED: 7 FAILED: 0 TIME: 22ms
+2026-11-29 13:08:43 memory_static_pools PASSED: 7 FAILED: 0 TIME: 22ms STATUS: pools1 x86_64 post-#638 verify

@@ -23,6 +23,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/eventgroup.hpp>
+#include <kernel/sync/sync_srv.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/memory/checked_ptr.hpp>
 
@@ -67,6 +68,11 @@ uint64_t Syscall::sys_notify_wait(uint64_t arg0, uint64_t, uint64_t, uint64_t,
 
 uint64_t Syscall::sys_event_set(uint64_t arg0, uint64_t arg1, uint64_t,
                                 uint64_t, uint64_t *) {
+#if CONFIG_SYNC_SRV
+    // F12 (#565): behavior moves to the sync-srv PD; the kernel keeps
+    // the mechanism (Notify wake, death/restart machinery) only.
+    return sync::sync_srv::sys_event_set_srv(arg0, arg1);
+#else
     uint64_t target_id = arg0;
     uint64_t bits = arg1;
     auto *t = Scheduler::find_task(target_id);
@@ -74,10 +80,16 @@ uint64_t Syscall::sys_event_set(uint64_t arg0, uint64_t arg1, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     t->event_group.set_bits(bits);
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
+#endif
 }
 
 uint64_t Syscall::sys_event_wait(uint64_t arg0, uint64_t arg1, uint64_t,
                                  uint64_t, uint64_t *) {
+#if CONFIG_SYNC_SRV
+    // F12 (#565): behavior moves to the sync-srv PD (tagged-notify park
+    // with reply_wait death cover); OFF leg below stays the comparator.
+    return sync::sync_srv::sys_event_wait_srv(arg0, arg1);
+#else
     uint64_t wanted = arg0;
     uint64_t clear_on_exit = arg1;
     auto *cur = syscall_task();
@@ -85,6 +97,7 @@ uint64_t Syscall::sys_event_wait(uint64_t arg0, uint64_t arg1, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     cur->event_group.wait_bits(wanted, clear_on_exit != 0);
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
+#endif
 }
 
 uint64_t Syscall::sys_alarm(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,

@@ -30,6 +30,7 @@
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/daemon/supervisor.hpp> // issue #191: supervisor::main row
 #include <kernel/time/timer_srv.hpp>
+#include <kernel/sync/sync_srv.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/driver/block_srv.hpp>
 #include <kernel/term/term_srv.hpp>
@@ -85,7 +86,8 @@ uint64_t g_debugd_pid_cell = 0;
 namespace {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
-    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||     \
+    CONFIG_SYNC_SRV
 void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
     auto *t = kernel::Scheduler::find_task(pid);
     if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
@@ -144,6 +146,15 @@ void pd_set_rtc(uint64_t pid) {
 void pd_restart_timer_srv(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::TIMER_SRV, pid);
     kernel::time::timer_srv::on_restart(pid);
+}
+#endif
+#if CONFIG_SYNC_SRV
+// sync-srv: Sync externalization PD (issue #565, F12 strangler a).
+// Restart rebinds the role row, then the proxy records the pid and
+// bumps the epoch (a restart voids all outstanding WAIT arms).
+void pd_restart_sync_srv(uint64_t pid) {
+    pd_rebind_role(kernel::sdf::PdRole::SYNC_SRV, pid);
+    kernel::sync::sync_srv::on_restart(pid);
 }
 #endif
 #if CONFIG_DRIVER_PD_FB
@@ -492,6 +503,21 @@ constexpr TaskDef g_task_defs[] = {
      pd_set_proc_mgr, pd_pid_proc_mgr, 1, 0, false,
      ServerMode::SPORADIC, pd_restart_proc_mgr, 13},
 #endif
+#if CONFIG_SYNC_SRV
+    // sync-srv: Sync externalization PD (issue #565, F12 strangler a).
+    // Sporadic server SS(1,10,0); policy only, no device caps (SDF row is
+    // the empty set by structural rule). Guarded row: absent at OFF
+    // (shipped default), so the boot table is unchanged when 0. Placed
+    // before supervisor so the daemon set is complete when it first
+    // reconciles (same append discipline as every PD row: earlier PIDs
+    // stay stable).
+    {"sync-srv", TaskType::SPORADIC_SERVER, true, nullptr,
+     "bin/sync-srv.c.elf", 20, 10, 0, 1, 10, 0, "sync-srv",
+     kernel::sync::sync_srv::set_sync_srv_pid,
+     kernel::sync::sync_srv::get_sync_srv_pid, 1, 0, false,
+     ServerMode::SPORADIC, pd_restart_sync_srv,
+     static_cast<uint64_t>(sdf::PdRole::SYNC_SRV)},
+#endif
 #if CONFIG_SUPERVISOR
     // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
     // after every SPORADIC_SERVER row so the daemon set is complete when
@@ -567,7 +593,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
         if (d.on_restart_fn == nullptr)
             return false;
         if (d.sdf_role >
-            static_cast<uint64_t>(sdf::PdRole::SUPERVISOR))
+            static_cast<uint64_t>(sdf::PdRole::SYNC_SRV))
             return false;
     }
     return true;
@@ -927,7 +953,8 @@ void reboot_from_table() {
     CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
-    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
+    CONFIG_SYNC_SRV
             if (def.sdf_role != 0xFF) {
                 // SDF compose (issues #47/#48/#51/#240/#390/#54): mint the
                 // role caps into the fresh task. Fail-closed: compose failure

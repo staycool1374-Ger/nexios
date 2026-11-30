@@ -45,13 +45,17 @@ namespace kernel::tcb_control {
 // Q9's "never kernel tasks" exclusion already refuses TCB_SUSPEND/
 // RESUME against it, and it gains no Untyped possession so layer (b)
 // does not fire either — no predicate change.
+// #565 revisit, recorded here: sync-srv is message-only (zero-cap SDF
+// row, no Untyped possession, no SUPERVISOR scope) and adds no exclusion
+// either — the gate stays property-based (pid cell + Untyped
+// possession), never a role list.
 static_assert(
-    static_cast<uint64_t>(sdf::PdRole::SUPERVISOR) + 1 == sdf::kPdRoleCount,
+    static_cast<uint64_t>(sdf::PdRole::SYNC_SRV) + 1 == sdf::kPdRoleCount,
     "INV-ADM-15(c): PdRole grew — revisit tcb_control_role_protected");
 
-// INV-ADM-15(c), second anchor: the count literal itself (16 today).
+// INV-ADM-15(c), second anchor: the count literal itself (17 today).
 // A row addition moves this number and breaks the build here too.
-static_assert(sdf::kPdRoleCount == 16,
+static_assert(sdf::kPdRoleCount == 17,
               "INV-ADM-15(c): kPdRoleCount moved — revisit the gate");
 
 // File-static mem-mgr pid cell (M4/F10 hook).  0 today: no user-space

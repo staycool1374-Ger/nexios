@@ -104,6 +104,19 @@ Latch/clear: one latched warning per boot; production never clears
 test-isolation seams only. A pending Notify with no registered
 supervisor is retained, never dropped.
 
+Supervisor slot (issue #640): single stored claim (`register_supervisor`
+idempotent for the live occupant, fail-closed for a different live one,
+takeover on death). Production never releases it — the M5 boot
+supervisor registers once in `supervisor::main()`. The only release is
+the boundary-only, arch-neutral test seam
+`supervisor_snapshot_reset()` (drops occupant + poke stamp; the
+waterline baseline is kept). Consequence, test-only: after any snapshot
+boundary no supervisor is registered until a test registers its own, so
+the boot supervisor stops being the poke sink for the remainder of a
+debug test session. The latch itself is never dropped by the seam
+(`service_pending()` returns before `take_pending()` when nobody
+resolves).
+
 Bounds: waterline baseline is post-freeze free memory (never total RAM —
 handover would trip every bootstrap boot); trip iff
 `free_now * 100 <= baseline * (100 - threshold_pct())`,

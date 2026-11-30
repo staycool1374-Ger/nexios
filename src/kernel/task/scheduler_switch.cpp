@@ -36,6 +36,7 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/spinlock_order.hpp> // M3: INV-C1 gate for try_direct_switch
+#include <kernel/test/park_seam.hpp> // Issue #556: direct-switch seam waiver
 #include <kernel/arch/hal/iopb.hpp>
 #include <lib/logger.hpp>
 #include <assert.hpp>
@@ -1154,29 +1155,129 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 ///        mark-after-take / clear-before-release: an observer must never
 ///        see a taken-but-unmarked slot (a same-CPU re-take then trips the
 ///        entry ENSUREs deterministically instead of deadlocking).
+/// @brief Post-decision oracle tick (issue #556, INV-DS-4/INV-DS-5).
+/// In DEBUG, atomically bumps the named DirectSwitchOracles counter;
+/// in release compiles to a no-op WITHOUT referencing the (absent)
+/// storage, so no call site needs its own guard.
+#if defined(CONFIG_DEBUG)
+#define DS_NOTE(field)                                                         \
+    __atomic_fetch_add(&Scheduler::ds_##field##_, 1, __ATOMIC_RELAXED)
+#else
+#define DS_NOTE(field) ((void)0)
+#endif
+
 bool Scheduler::try_direct_switch(TaskControlBlock &cur) noexcept {
-    if (__atomic_load_n(&SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) != 0)
+#if defined(CONFIG_DEBUG)
+    // Issue #556 (INV-DS-4): entry tick; post-decision by construction.
+    __atomic_fetch_add(&ds_attempted_, 1, __ATOMIC_RELAXED);
+#endif
+    if (__atomic_load_n(&SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) != 0) {
+        DS_NOTE(refused_in_flight);
         return false; // Arm in flight: never publish a second one (H2).
-    if (kernel::isr_nesting_own() != 0)
+    }
+    if (kernel::isr_nesting_own() != 0) {
+        DS_NOTE(refused_isr);
         return false; // ISR context: the tick owns dispatch.
-    if (arch::irq_guard_depth_own() != 0)
+    }
+    if (arch::irq_guard_depth_own() != 0) {
+        // Issue #556 (INV-DS-2/INV-DS-3): in-harness waiver for the
+        // single depth conjunct. The publish stays IRQ-off under the
+        // guard below; the waiver replaces the #578 IF-based staleness
+        // proof with the owner-token proof (foreign/stale scope, never
+        // own). All other conjuncts stay hard and evaluate unchanged.
+#if defined(CONFIG_DEBUG)
+        if (kernel::test::direct_switch_ctx_waivable(cur)) {
+            __atomic_fetch_add(&ds_waived_depth_guard_, 1,
+                               __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&ds_refused_irq_guard_, 1, __ATOMIC_RELAXED);
+            return false; // Caller guard live: arming would widen window.
+        }
+#else
         return false; // Caller guard live: arming would widen its window.
-    if (scheduler_lock_depth_own() != 0)
+#endif
+    }
+    if (scheduler_lock_depth_own() != 0) {
+        DS_NOTE(refused_sched_lock);
         return false; // Scheduler lock held: never arm under it.
-    if (!sync::spinlock_contract_check_clean("direct switch"))
+    }
+    if (!sync::spinlock_contract_check_clean("direct switch")) {
+        DS_NOTE(refused_lock_contract);
         return false; // INV-C1: a lock holder must never direct-switch.
+    }
     SchedulerLockGuard guard(scheduler_lock_);
     TaskControlBlock *next = next_task();
-    if (next == nullptr || next == &cur)
+    if (next == nullptr || next == &cur) {
+        DS_NOTE(refused_no_candidate);
         return false; // Nothing (new) to switch to: keep the tick path.
-    if (next->state != TaskState::READY && next->state != TaskState::RUNNING)
+    }
+    if (next->state != TaskState::READY && next->state != TaskState::RUNNING) {
+        DS_NOTE(refused_not_dispatchable);
         return false; // Not dispatchable (BLOCKED/TERMINATED/...).
+    }
     switch_to_task(&cur, *next, nullptr);
+#if defined(CONFIG_DEBUG)
+    __atomic_fetch_add(&ds_armed_, 1, __ATOMIC_RELAXED);
+    // #578 OQ3 tripwire mirror (scheduler_tick.cpp:1551-1554): an armed
+    // window with an unmarked caller falsifies the per-TCB narrowing
+    // claim. Counted after the arm so it can never precede a decision.
+    if (!cur.park_test_member && kernel::test::park_ctx_window_open())
+        __atomic_fetch_add(&ds_unexpected_unmarked_, 1, __ATOMIC_RELAXED);
+#endif
     // Issue #582 B.3: the arm above was published under this function's
     // guard (depth != 0 here by construction) — count the legal window.
     if (scheduler_lock_depth_own() != 0)
         Scheduler::note_arm_under_lock();
     return __atomic_load_n(&SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) != 0;
+}
+
+/// @brief Lock-free snapshot of all eleven direct-switch oracles
+/// (issue #556, test/diagnostic only). Release returns a zero family.
+Scheduler::DirectSwitchOracles
+Scheduler::read_direct_switch_oracles() noexcept {
+#if defined(CONFIG_DEBUG)
+    DirectSwitchOracles out{};
+    out.attempted = __atomic_load_n(&ds_attempted_, __ATOMIC_RELAXED);
+    out.armed = __atomic_load_n(&ds_armed_, __ATOMIC_RELAXED);
+    out.refused_in_flight =
+        __atomic_load_n(&ds_refused_in_flight_, __ATOMIC_RELAXED);
+    out.refused_isr = __atomic_load_n(&ds_refused_isr_, __ATOMIC_RELAXED);
+    out.refused_irq_guard =
+        __atomic_load_n(&ds_refused_irq_guard_, __ATOMIC_RELAXED);
+    out.waived_depth_guard =
+        __atomic_load_n(&ds_waived_depth_guard_, __ATOMIC_RELAXED);
+    out.refused_sched_lock =
+        __atomic_load_n(&ds_refused_sched_lock_, __ATOMIC_RELAXED);
+    out.refused_lock_contract =
+        __atomic_load_n(&ds_refused_lock_contract_, __ATOMIC_RELAXED);
+    out.refused_no_candidate =
+        __atomic_load_n(&ds_refused_no_candidate_, __ATOMIC_RELAXED);
+    out.refused_not_dispatchable =
+        __atomic_load_n(&ds_refused_not_dispatchable_, __ATOMIC_RELAXED);
+    out.unexpected_unmarked =
+        __atomic_load_n(&ds_unexpected_unmarked_, __ATOMIC_RELAXED);
+    return out;
+#else
+    return DirectSwitchOracles{};
+#endif
+}
+
+/// @brief Test-only reset of all eleven oracles (issue #556, single
+/// rewind; INV-DS-8). Release: no-op.
+void Scheduler::reset_direct_switch_oracles_for_test() noexcept {
+#if defined(CONFIG_DEBUG)
+    __atomic_store_n(&ds_attempted_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_armed_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_in_flight_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_isr_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_irq_guard_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_waived_depth_guard_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_sched_lock_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_lock_contract_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_no_candidate_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_refused_not_dispatchable_, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&ds_unexpected_unmarked_, 0ULL, __ATOMIC_RELAXED);
+#endif
 }
 
 }  // namespace kernel
