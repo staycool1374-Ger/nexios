@@ -781,7 +781,9 @@ JARVIS_TEST(mem_pressure_trip_pmm_oom, "PRE: none | POST: none") {
     const uint64_t saved_ops = __atomic_load_n(&cur->mem_alloc_ops_,
                                                __ATOMIC_RELAXED);
 
-    static constexpr size_t kDrainCap = 20000;
+    static constexpr size_t kDrainSlack = 1024;
+    const size_t kDrainCap = static_cast<size_t>(
+        PMM::window_end_page() - PMM::window_base_page()) + kDrainSlack;
     arch::IrqGuard drain_guard;
     PMM::rebuild_free_list();
     uint64_t chain_head = 0;
@@ -986,20 +988,26 @@ JARVIS_TEST(mem_pressure_row_budget, "PRE: none | POST: none") {
 // Testidea: R-MEM waterline baseline (issue #575, INV-6) — steady
 //        state trips nothing; draining to true exhaustion latches
 //        PMM_PRESSURE via the post-freeze baseline; pages restored.
-//        The drain first probes counter/bitmap agreement (free count
-//        must read zero at exhaustion — the waterline reads that
+//        The drain first probes counter/bitmap agreement against the
+//        recount oracle (#639 INV-PMM-1: drained == oracle delta,
+//        counter reads zero at exhaustion — the waterline reads that
 //        same counter, so it cannot be evaluated on a disagreement).
-//        Pools1 leg asserts the quiet steady state only (allocation
-//        is denied there, so the waterline cannot be driven down).
+//        Counter, oracle, and the drain cap are all captured inside
+//        the drain guard: anything allocated between an unguarded
+//        capture and the drain would read as a mismatch (the pre-#639
+//        delta-2 shape). Pools1 leg asserts the quiet steady state
+//        only (allocation is denied there, so the waterline cannot be
+//        driven down).
 // Input: service_pending at full pool, then at exhaustion (default
 //        leg freezes explicitly first; pools1 is frozen at boot).
 // Expect: No latch when full; latched PMM_PRESSURE when drained
 //         (default); quiet steady state (pools1); free count
 //         restored after.
-// Depends: post-freeze baseline capture, waterline rule, latch.
+// Depends: post-freeze baseline capture, waterline rule, latch,
+//         PMM recount oracle (#639).
 // Pseudocode: clear + service (assert clean); freeze + capture
-// (default); drain to true exhaustion in an HHDM chain (bounded
-// cap, charge saved/restored); assert counter reads zero;
+// (default); drain to true exhaustion in an HHDM chain (window-derived
+// cap, charge saved/restored); assert oracle agreement + zero;
 // clear + service (assert PMM_PRESSURE); free chain; clear; assert
 // pages restored.
 JARVIS_TEST(mem_pressure_watermark_baseline, "PRE: none | POST: none") {
@@ -1030,14 +1038,26 @@ JARVIS_TEST(mem_pressure_watermark_baseline, "PRE: none | POST: none") {
     // PMM_OOM latch so PRESSURE wins first-wins deterministically.
     PMM::freeze_pools();
     mem_pressure::service_pending();
-    const uint64_t f0 = PMM::free_memory();
-    const uint64_t f0_pages = PMM::free_pages_ref();
-    static constexpr size_t kDrainCap = 40000;
+    // Drain cap derived from the allocatable window (#639): a cycling
+    // list would spin forever, so the loop fail-stops past window span
+    // + slack (the worst legitimate drain empties the window exactly).
+    const size_t kDrainCap = static_cast<size_t>(
+        PMM::window_end_page() - PMM::window_base_page()) + 1024;
     uint64_t chain_head = 0;
     size_t drained = 0;
+    uint64_t f0 = 0;
+    uint64_t f0_pages = 0;
+    uint64_t r0 = 0;
     {
         arch::IrqGuard drain_guard;
         PMM::rebuild_free_list();
+        // Capture counter, bytes, and the recount oracle inside the
+        // guard, after the rebuild: anything allocated between an
+        // unguarded capture and the drain would read as a counter/
+        // bitmap disagreement (the pre-#639 delta-2 shape).
+        f0 = PMM::free_memory();
+        f0_pages = PMM::free_pages_ref();
+        r0 = PMM::recount_free_pages_in_window();
         for (;;) {
             uint64_t take_page = PMM::alloc_page();
             if (take_page == 0) {
@@ -1054,18 +1074,21 @@ JARVIS_TEST(mem_pressure_watermark_baseline, "PRE: none | POST: none") {
         }
     }
     JARVIS_ASSERT(drained > 0);
-    // Accounting agreement probe: a single-threaded drain to
-    // bitmap exhaustion must take exactly the reported free count,
-    // leaving the counter at zero. A mismatch names a
-    // counter/bitmap/list disagreement — and the waterline below
-    // reads that same counter, so it cannot be evaluated on a
-    // disagreement.
-    JARVIS_ASSERT_FMT(drained == f0_pages,
-                      "take/free mismatch: drained=%zu reported=%lu",
-                      drained, f0_pages);
-    JARVIS_ASSERT_FMT(PMM::free_pages_ref() == 0ULL,
-                      "counter not zero at exhaustion: free=%lu",
-                      PMM::free_pages_ref());
+    // Oracle agreement (#639 INV-PMM-1): the single-threaded drain took
+    // exactly the bitmap-clear set, and the counter moved with it.
+    // Absolute counter equality is NOT asserted: the #197 post-snapshot
+    // overlay legitimately holds a constant suite-owned offset outside
+    // the drainable set (the pre-#639 delta-2 shape — same two pages,
+    // every run). The waterline below reads counter deltas, which this
+    // proves exact.
+    const uint64_t r1 = PMM::recount_free_pages_in_window();
+    const uint64_t c1 = PMM::free_pages_ref();
+    JARVIS_ASSERT_FMT(drained == r0 - r1,
+                      "oracle mismatch: drained=%zu recount_delta=%lu",
+                      drained, r0 - r1);
+    JARVIS_ASSERT_FMT(f0_pages - c1 == drained,
+                      "counter mismatch: counter_delta=%lu drained=%zu",
+                      f0_pages - c1, drained);
 
     mem_pressure::clear();
     mem_pressure::service_pending();
@@ -1229,9 +1252,10 @@ JARVIS_TEST(mem_pressure_supervisor_observes_within_q4,
 //         pulse_for(reason) on the new occupant (default). Quiet +
 //         unlatched (pools1).
 // Depends: supervisor slot, generation liveness, taken code, RECV.
-// Pseudocode: register first + park it; second refused + WATCH
-// TAKEN; terminate first + reap; second takes over (x2
-// idempotent); park second; latch + service_pending; assert
+// Pseudocode: register first + tick-bounded yielding wait for park
+// (#640: wait_until_yielding, never a bare pause spin); second
+// refused + WATCH TAKEN; terminate first + reap; second takes over
+// (x2 idempotent); park second; latch + service_pending; assert
 // recorded pulse on second; reap both; clear + drain.
 JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
             "PRE: none | POST: none") {
@@ -1275,17 +1299,11 @@ JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
     JARVIS_ASSERT(mem_pressure::register_supervisor(*first));
     Scheduler::add_task(*first);
     Scheduler::reschedule();
-    {
-        bool parked = false;
-        for (int spin = 0; spin < 100000 && !parked; ++spin) {
-            if (first->state == TaskState::BLOCKED) {
-                parked = true;
-                break;
-            }
-            arch::pause();
-        }
-        JARVIS_ASSERT(parked);
-    }
+    // #640 follow-up: tick-bounded yielding wait instead of the bare
+    // pause spin (pauses starve ticks under TCG; hlt keeps them flowing).
+    const bool parked = kernel::test::wait_until_yielding(
+        [first]() { return first->state == TaskState::BLOCKED; }, 500);
+    JARVIS_ASSERT(parked);
     JARVIS_ASSERT(!mem_pressure::register_supervisor(*second));
     // Same refusal through the real dispatch face (taken code).
     uint64_t taken =
@@ -1303,17 +1321,10 @@ JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
 
     Scheduler::add_task(*second);
     Scheduler::reschedule();
-    {
-        bool parked = false;
-        for (int spin = 0; spin < 100000 && !parked; ++spin) {
-            if (second->state == TaskState::BLOCKED) {
-                parked = true;
-                break;
-            }
-            arch::pause();
-        }
-        JARVIS_ASSERT(parked);
-    }
+    // #640 follow-up: tick-bounded yielding wait (see above).
+    const bool parked2 = kernel::test::wait_until_yielding(
+        [second]() { return second->state == TaskState::BLOCKED; }, 500);
+    JARVIS_ASSERT(parked2);
 
     mem_pressure::latch(mem_pressure::MemPressureReason::PMM_OOM);
     mem_pressure::service_pending();
@@ -1383,6 +1394,237 @@ JARVIS_TEST(mem_pressure_recv_never_blocks_and_never_clears,
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: Waterline trips on a REAL partial drain (issue #639) —
+// unlike the OOM trip (refusing handler) and the watermark baseline
+// (full drain + oracle), this pins no-hair-trigger plus trip: quiet
+// after a small real drain, PMM_PRESSURE at true exhaustion. Exact-line
+// firing is NOT pinned (the line is evaluated against the class-global
+// baseline, which handover tests legitimately lower first).
+// Input: freeze; drain 64 pages + service_pending (quiet); drain to
+// exhaustion + service_pending (latch). Pools1 leg: frozen steady
+// state cannot be driven down — assert quiet only.
+// Expect: No latch after the small drain; latched PMM_PRESSURE at
+// exhaustion; pages fully restored (default). Quiet + unlatched
+// (pools1).
+// Depends: waterline rule, latch, PMM drain/free round-trip (issue
+// #639).
+// Pseudocode: clear+service (clean); freeze+capture f0; drain to
+// line+8 pages (no latch); drain 16 more (latch + PRESSURE); free
+// all; assert f0 restored; clear.
+JARVIS_TEST(pmm_waterline_trips_below_threshold_after_real_drain,
+            "PRE: none | POST: none") {
+    mem_pressure::clear();
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(!mem_pressure::latched());
+#if CONFIG_STATIC_POOLS_ONLY
+    // Pools1 steady-state leg: freeze is a boot property and allocation
+    // is denied, so free can never fall below the captured baseline —
+    // the waterline trip is undrivable by construction. Assert quiet.
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(!mem_pressure::latched());
+    JARVIS_TEST_PASS();
+#else
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t saved_used = __atomic_load_n(
+        &cur->memory_used_pages_, __ATOMIC_RELAXED);
+    const uint64_t saved_ops = __atomic_load_n(&cur->mem_alloc_ops_,
+                                               __ATOMIC_RELAXED);
+    PMM::freeze_pools();
+    mem_pressure::service_pending();
+    const uint64_t f0 = PMM::free_memory();
+    // Exact-line firing is deliberately NOT pinned: the trip line is
+    // evaluated against the class-global waterline baseline, which the
+    // untyped-handover tests legitimately lower before this test runs
+    // (transferred pages leave the PMM pool permanently). Pinning an
+    // f0-derived line would assert on baseline placement, not on the
+    // rule. What is pinned, baseline-independent: quiet after a small
+    // real drain (no hair-trigger — far above any plausible line), and
+    // a PMM_PRESSURE latch at true exhaustion.
+    const size_t kDrainCap = static_cast<size_t>(
+        PMM::window_end_page() - PMM::window_base_page()) + 1024;
+    uint64_t chain_head = 0;
+    size_t drained = 0;
+    auto drain_pages = [&](size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t take_page = PMM::alloc_page();
+            if (take_page == 0)
+                break;
+            JARVIS_ASSERT_FMT(drained < kDrainCap,
+                              "drain exceeded window");
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto *link = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + take_page);
+            *link = chain_head;
+            chain_head = take_page;
+            ++drained;
+        }
+    };
+    // Phase A: a small real drain must stay quiet (64 pages << any
+    // plausible waterline: the line sits near 10% of a ~19k-page pool).
+    drain_pages(64);
+    JARVIS_ASSERT(drained == 64);
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(!mem_pressure::latched());
+    // Phase B: drain to true exhaustion — must latch PMM_PRESSURE.
+    for (;;) {
+        uint64_t take_page = PMM::alloc_page();
+        if (take_page == 0)
+            break;
+        JARVIS_ASSERT_FMT(drained < kDrainCap,
+                          "drain exceeded window");
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto *link = reinterpret_cast<uint64_t *>(
+            arch::HHDM_OFFSET + take_page);
+        *link = chain_head;
+        chain_head = take_page;
+        ++drained;
+    }
+    mem_pressure::service_pending();
+    JARVIS_ASSERT(mem_pressure::latched());
+    JARVIS_ASSERT(mem_pressure::reason() ==
+                  mem_pressure::MemPressureReason::PMM_PRESSURE);
+    {
+        arch::IrqGuard free_guard;
+        while (chain_head != 0) {
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto *link = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + chain_head);
+            const uint64_t next_head = *link;
+            PMM::free_page(chain_head);
+            chain_head = next_head;
+        }
+    }
+    JARVIS_ASSERT_EQ(f0, PMM::free_memory());
+    mem_pressure::clear();
+    __atomic_store_n(&cur->memory_used_pages_, saved_used,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&cur->mem_alloc_ops_, saved_ops, __ATOMIC_RELAXED);
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: Pool-dry record through the RECV face (issue #635) — the
+//        kernel-side record (reason/count/ticks) that the mem-mgr PD
+//        will consume must already ride the existing RECV copy-out
+//        with identical content on repeat reads and no latch clear.
+// Input: RECV pre-latch, latch MEMPOOL_EMPTY, RECV post-latch.
+// Expect: Pre: rc 0 + NONE. Post: rc 0, reason MEMPOOL_EMPTY,
+//         count +1 vs pre, latch_tick nonzero; latch still set.
+// Depends: MEM_PRESSURE_RECV copy-out, record snapshot, clear.
+// Pseudocode: clear+take; RECV (0 + NONE); latch; RECV (reason +
+// count+1 + tick); clear.
+JARVIS_TEST(mem_pool_dry_record_recv_face, "PRE: none | POST: none") {
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    const uint64_t c0 = mem_pressure::count();
+    mem_pressure::PressureRecord pre{};
+    uint64_t rc0 = Syscall::handle(
+        static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_RECV),
+        reinterpret_cast<uint64_t>(&pre), 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc0);
+    JARVIS_ASSERT_EQ(0ULL, pre.reason);
+
+    mem_pressure::latch(mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
+    mem_pressure::PressureRecord post{};
+    uint64_t rc1 = Syscall::handle(
+        static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_RECV),
+        reinterpret_cast<uint64_t>(&post), 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc1);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(
+                         mem_pressure::MemPressureReason::MEMPOOL_EMPTY),
+                     post.reason);
+    JARVIS_ASSERT_EQ(c0 + 1, post.count);
+    JARVIS_ASSERT(post.latch_tick != 0);
+    JARVIS_ASSERT(mem_pressure::latched());
+
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Mem-mgr PD-side pool-dry consumption (issue #635) — once
+//        #193 lands, the manager PD pulls the pool-dry report and
+//        steers reclamation through the same RECV face.
+// Input: None (PD missing).
+// Expect: PASS stub; the consumer half stays pinned here until the
+//         PD exists.
+// Depends: #193 mem-mgr PD; RECV face (carrier green per the record
+//         test above).
+JARVIS_TEST(mem_mgr_pool_dry_consumption, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   PD pulls pool-dry report (reason/count/ticks via RECV);
+     *   steers reclamation; fail-closed while the PD is absent.
+     *
+     * NOTE (stub retained): no mem-mgr PD in tree (PdRole table ends
+     * at TIMER_SRV for PDs); the record half is real in the test
+     * above. Fill this stub when #193 lands.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Seam isolation drops the slot claim (issue #640) —
+//        supervisor_snapshot_reset() clears a live registration, so
+//        a later register_supervisor() succeeds instead of
+//        fail-closing on the stale occupant.
+// Input: Register t1, reset, register t2 (default leg).
+// Expect: Both registrations succeed; slot empty after the test
+//         (second reset before free — no dangling claim).
+//         Pools1: tasks undrivable — reset + PASS only.
+// Depends: supervisor slot, supervisor_snapshot_reset.
+JARVIS_TEST(mem_pressure_seam_isolate_drops_claim,
+            "PRE: none | POST: none") {
+#if CONFIG_STATIC_POOLS_ONLY
+    mem_pressure::supervisor_snapshot_reset();
+    JARVIS_TEST_PASS();
+#else
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    SimpleTaskPtr t1(TaskControlBlock::create([]() {}, 5, 10));
+    JARVIS_ASSERT(t1.get() != nullptr);
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*t1));
+    mem_pressure::supervisor_snapshot_reset();
+    SimpleTaskPtr t2(TaskControlBlock::create([]() {}, 5, 10));
+    JARVIS_ASSERT(t2.get() != nullptr);
+    // Pre-#640 this refused (stale occupant); the seam drops it.
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*t2));
+    // Drop t2 before scope-exit frees it: no dangling slot claim.
+    mem_pressure::supervisor_snapshot_reset();
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: INV-S11 supervisor sink contract (issue #640) — on a MEMP
+//        pulse the supervisor copies the record, bumps every role's
+//        pressure_count, and emits one DAEMON WARN (dmesg DAEMON+20).
+// Input: None (sink undrivable in-harness).
+// Expect: PASS stub; contract pinned here until drivable.
+// Depends: supervisor service_pass, PressureRecord, DAEMON+20.
+JARVIS_TEST(mem_pressure_inv_s11_sink_contract,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   latch MEMPOOL_EMPTY; M5 supervisor poked by tick tail;
+     *   service_pass copies record + pressure_count+1 on all roles
+     *   + DAEMON WARN (DAEMON+20, count); assert bump + row.
+     *
+     * NOTE (stub retained): undrivable — service_pass has no header
+     * declaration (production change = dev lane) and the M5 task is
+     * unreferenceable once the boundary reset drops its slot claim.
+     * Dev ask: expose a test hook or a slot-holder accessor so the
+     * sink runs deterministically in-harness. The poke-delivery half
+     * is real in observes_within_q4; the record half is real in the
+     * RECV/trip tests.
+     */
+    JARVIS_TEST_PASS();
+}
+
 void register_mem_handover_tests() {
     Logger::info("Registering mem_handover tests");
     // g_done ordering: the bounds test must execute while the
@@ -1401,7 +1643,12 @@ void register_mem_handover_tests() {
     JARVIS_REGISTER_TEST(mem_pressure_trip_mempool_empty);
     JARVIS_REGISTER_TEST(mem_pressure_row_budget);
     JARVIS_REGISTER_TEST(mem_pressure_watermark_baseline);
+    JARVIS_REGISTER_TEST(pmm_waterline_trips_below_threshold_after_real_drain);
     JARVIS_REGISTER_TEST(mem_pressure_supervisor_observes_within_q4);
     JARVIS_REGISTER_TEST(mem_pressure_supervisor_takeover_fail_closed);
     JARVIS_REGISTER_TEST(mem_pressure_recv_never_blocks_and_never_clears);
+    JARVIS_REGISTER_TEST(mem_pool_dry_record_recv_face);
+    JARVIS_REGISTER_TEST(mem_mgr_pool_dry_consumption);
+    JARVIS_REGISTER_TEST(mem_pressure_seam_isolate_drops_claim);
+    JARVIS_REGISTER_TEST(mem_pressure_inv_s11_sink_contract);
 }

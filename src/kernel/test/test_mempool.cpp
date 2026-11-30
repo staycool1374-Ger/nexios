@@ -178,6 +178,96 @@ JARVIS_TEST(mempool_top_class_matches_tcb_pin, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Drain hold for the unlink proof below: sized by the PoolMeta bitmap
+// bound (320 blocks covers the largest pool class). File-static: a
+// stack array this large would pressure the test kstack.
+static void *g_reserve_drain_hold[320];
+
+// Runmode: kernel
+// Testidea: #638 INV-R2 — reserve() removes blocks from the free list
+// (pop-then-pin); a reserved block must never surface from a later alloc.
+// Input: alloc+free one pool-0 block (LIFO head = known ptr), reserve(0,1).
+// Expect: reserve OK, free_count -1, block pinned, and a full drain of
+// pool 0 never returns the reserved pointer (unlinked, not reachable);
+// drained == free-1 exactly; all drained blocks freed (tracker delta 0).
+// Depends: MemPool reserve/pop/push, PoolMeta block bound (issue #638).
+// Pseudocode: alloc/free A (head); reserve 1; assert pinned + count;
+// drain to empty counting + watching for A; free all; assert counts.
+JARVIS_TEST(mempool_reserve_unlinks_head_block, "PRE: none | POST: none") {
+    void *a = MemPool::alloc(16);
+    JARVIS_ASSERT(a != nullptr);
+    MemPool::free(a);
+    size_t before = MemPool::pool_free_count(0);
+    JARVIS_ASSERT(MemPool::reserve(0, 1) ==
+                  errors::MemPoolError::MEMPOOL_ERR_OK);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == before - 1);
+    JARVIS_ASSERT(MemPool::is_block_pinned(a));
+    MemPool::PoolMeta meta{};
+    MemPool::capture_pool_meta(0, meta);
+    JARVIS_ASSERT(meta.block_count <= 320);
+    bool saw_reserved = false;
+    size_t drained = 0;
+    for (size_t i = 0; i < meta.block_count; ++i) {
+        void *p = MemPool::alloc(16);
+        if (p == nullptr)
+            break;
+        if (p == a)
+            saw_reserved = true;
+        g_reserve_drain_hold[drained++] = p;
+    }
+    for (size_t i = 0; i < drained; ++i)
+        MemPool::free(g_reserve_drain_hold[i]);
+    JARVIS_ASSERT(!saw_reserved);
+    JARVIS_ASSERT(drained == before - 1);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == before - 1);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Near-total drain via reserve (issue #638): reserving the whole
+// pool empties it exactly, and alloc then fails clean (the P179 shape —
+// a drain after reserve must never trip the pop ENSURE).
+// Input: reserve(0, total) on pool 0.
+// Expect: reserve OK, free_count exactly 0, two allocs return nullptr
+// with count pinned at 0; no panic.
+// Depends: MemPool reserve pre-check + pop ENSUREs (issue #638).
+// Pseudocode: reserve all; assert 0; alloc x2 null; assert still 0.
+JARVIS_TEST(mempool_reserve_then_drain_count, "PRE: none | POST: none") {
+    size_t total = MemPool::pool_free_count(0);
+    JARVIS_ASSERT(total > 0);
+    JARVIS_ASSERT(MemPool::reserve(0, total) ==
+                  errors::MemPoolError::MEMPOOL_ERR_OK);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == 0);
+    void *p = MemPool::alloc(16);
+    JARVIS_ASSERT(p == nullptr);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == 0);
+    void *q = MemPool::alloc(16);
+    JARVIS_ASSERT(q == nullptr);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == 0);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Over-count reserve is atomic OOM (dev shorthand o2_exhaustion,
+// issue #638): the count > free_count pre-check fires before any mutation,
+// so a failed reserve pins nothing and the pool stays fully usable.
+// Input: reserve(0, total + 1).
+// Expect: MEMPOOL_ERR_OOM, free_count unchanged, a follow-up reserve(0, 1)
+// succeeds (no partial pinning).
+// Depends: MemPool reserve pre-check (issue #638).
+// Pseudocode: over-reserve -> OOM + count same; reserve 1 -> OK.
+JARVIS_TEST(mempool_reserve_over_count_fails_clean, "PRE: none | POST: none") {
+    size_t total = MemPool::pool_free_count(0);
+    JARVIS_ASSERT(total > 0);
+    JARVIS_ASSERT(MemPool::reserve(0, total + 1) ==
+                  errors::MemPoolError::MEMPOOL_ERR_OOM);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == total);
+    JARVIS_ASSERT(MemPool::reserve(0, 1) ==
+                  errors::MemPoolError::MEMPOOL_ERR_OK);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == total - 1);
+    JARVIS_TEST_PASS();
+}
+
 void register_mempool_tests() {
     Logger::info("Registering MemPool tests");
     JARVIS_REGISTER_TEST(mempool_alloc_free);
@@ -186,4 +276,7 @@ void register_mempool_tests() {
     JARVIS_REGISTER_TEST(mempool_reuse);
     JARVIS_REGISTER_TEST(mempool_err_and_pool_helpers);
     JARVIS_REGISTER_TEST(mempool_top_class_matches_tcb_pin);
+    JARVIS_REGISTER_TEST(mempool_reserve_unlinks_head_block);
+    JARVIS_REGISTER_TEST(mempool_reserve_then_drain_count);
+    JARVIS_REGISTER_TEST(mempool_reserve_over_count_fails_clean);
 }

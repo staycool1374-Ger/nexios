@@ -32,6 +32,7 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
+#include <kernel/arch/hal/timer.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/sync/park_lock.hpp>
@@ -142,6 +143,96 @@ void cont_waiter_entry() {
 }
 
 } // namespace ipc_inv4b
+
+// --- soak hammer (issue #579): publish-vs-arrival window under load ---
+// Pinger P send_syncs kSoakRounds to server S over the ticket reply
+// path; every round traverses the in-guard Dekker probe under tick
+// preemption (race window exercised opportunistically).  Counters
+// sampled at the edges: wake_gate_missed / orphan-rescue /
+// park-unexpected must stay zero (any advance fails: missed>0 is the
+// standing dev-bug condition, orphans/unexpected the #545 watchlist);
+// hit/contended/pend are logged but NOT asserted — on UP a try-probe
+// can only contend with a not-running holder while the waiter's own
+// parking loop-top check serializes first, so counter hits are pure
+// tick-window luck (measured 0 over 6000 rounds) and must never gate.
+// pend (publish-with-reply-queued) is benign traffic.  Every loop is
+// bounded: a regression fails the asserts, never hangs the harness.
+
+namespace ipc_soak {
+
+constexpr uint64_t kSoakRounds = 3000;
+constexpr uint32_t kSoakCallType = 600;
+constexpr uint32_t kSoakReplyType = 700;
+
+TaskControlBlock *g_soak_server = nullptr;
+TaskControlBlock *g_soak_client = nullptr;
+volatile bool g_soak_client_ok = true;
+volatile uint64_t g_soak_rounds_done = 0;
+volatile uint64_t g_soak_server_replies = 0;
+
+void soak_server_entry() {
+    Message call;
+    bool ok = false;
+    for (int i = 0; i < 100000 && !ok; ++i) {
+        ok = IPC::recv(call);
+        if (!ok) {
+            Scheduler::reschedule();
+            arch::hlt();
+        }
+    }
+    if (!ok) {
+        return;
+    }
+    for (uint64_t s = 0; s < kSoakRounds; ++s) {
+        Message reply{};
+        Message next{};
+        // STALE ride-through like a production server loop: a racing
+        // client Call reads STALE until its ticket publishes.  Generous
+        // bound for soak load; exhaustion breaks out and fails the
+        // round-count assert instead of hanging.
+        errors::IpcError err = errors::IPC_ERR_REPLY_STALE;
+        for (int t = 0; t < 200 && err == errors::IPC_ERR_REPLY_STALE;
+             ++t) {
+            if (t > 0) {
+                Scheduler::reschedule();
+                arch::hlt();
+            }
+            err = IPC::reply_recv_err(reply, kSoakReplyType, 0, next, 0);
+        }
+        if (err != errors::IPC_ERR_OK)
+            break;
+        __atomic_fetch_add(&g_soak_server_replies, 1, __ATOMIC_RELAXED);
+    }
+}
+
+void soak_client_entry() {
+    auto *self = Scheduler::current_task();
+    for (uint64_t r = 0; r < kSoakRounds; ++r) {
+        Message msg;
+        msg.sender_id = self->id;
+        msg.type = kSoakCallType;
+        msg.priority = 0;
+        msg.data_size = 0;
+        Message reply{};
+        const errors::IpcError err =
+            IPC::send_sync_err(g_soak_server->id, msg, reply);
+        if (err != errors::IPC_ERR_OK || reply.type != kSoakReplyType) {
+            g_soak_client_ok = false;
+            break;
+        }
+        __atomic_fetch_add(&g_soak_rounds_done, 1, __ATOMIC_RELAXED);
+        if ((r % 64) == 63)
+            Scheduler::reschedule();
+    }
+}
+
+// (No churn task: on UP a try-probe can only contend with a
+// NOT-running holder, and the waiter's parking loop-top check always
+// serializes first — a release-before-yield churn measured cont=0
+// over 3000 rounds, while hold-across-yield churn wedges the
+// scheduler.  Contended/Hit stay opportunistic; see test body.)
+
+} // namespace ipc_soak
 
 // Runmode: kernel
 // Testidea: Cycle D QE (issue #545, INV-4b): a reply queued before the
@@ -355,9 +446,128 @@ JARVIS_TEST(lock_park_block_sender_release, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #579 soak — send_sync hammer pair (P x N ticket
+// round-trips to S over the reply_recv chain).  Every round traverses
+// the in-guard Dekker probe under tick preemption, exercising the
+// loop-top-check vs publish race window opportunistically.  Five
+// holder/churn designs were tried and REVERTED, all test defects (not
+// kernel bugs — see git log): a churn holder with peers parked on its
+// held lock (PARK-exhausted); a concurrent hammer + yield-spanning
+// pair (starved waiter + WARN backpressure eating the budget); a
+// sequential yield-spanning pair (silent hang, not root-caused); a
+// release-before-yield churn and an hlt-paced churn (UP mutual
+// exclusion: a parking loop-top check always serializes before the
+// probe, so both measured cont=0 — a try-probe can only contend with
+// a not-running holder).  S's trailing reply_recv wait parks forever
+// by design — the driver observes and terminates it (mirrors
+// ipc_reply_recv_roundtrip).
+// Input: P send_syncs N rounds to S.
+// Expect: all N replies OK with the right type; server parked in its
+// trailing wait with N-1 served; wake_gate_missed / orphan-rescue /
+// park-unexpected deltas all 0 (any advance fails: missed>0 is the
+// standing dev-bug condition, orphans/unexpected the #545 watchlist).
+// hit/cont/pend are logged, never asserted (timing-only by UP
+// construction — see above).
+// Depends: send_sync ticket wait + in-guard probe, reply_recv chain,
+// probe/contended/missed/pending counters, orphan + unexpected oracles.
+// Input bounds: every task loop bounded; early exits fail the asserts,
+// never hang the harness (S's trailing wait is terminated, not waited).
+JARVIS_TEST(ipc_probe_soak_hammer, "PRE: none | POST: none") {
+    ipc_soak::g_soak_server = nullptr;
+    ipc_soak::g_soak_client = nullptr;
+    ipc_soak::g_soak_client_ok = true;
+    ipc_soak::g_soak_rounds_done = 0;
+    ipc_soak::g_soak_server_replies = 0;
+    const uint64_t hit0 = IPC::ipc_probe_hit_count();
+    const uint64_t cont0 = IPC::ipc_probe_contended_count();
+    const uint64_t miss0 = IPC::ipc_wake_gate_missed_count();
+    const uint64_t pend0 = IPC::ipc_block_with_pending_inbox_count();
+    const uint64_t orph0 =
+        Scheduler::read_sched_oracles().flagged_orphan_rescue;
+    const uint64_t edf0 = Scheduler::read_sched_oracles().edf_orphan_rescue;
+    const uint64_t unexp0 = gs::park_test_ctx_unexpected_count();
+    const uint64_t wresc0 =
+        Scheduler::read_sched_oracles().ipc_wake_rescue;
+    const uint64_t t0 = arch::Timer::ticks();
+    auto *server = TaskControlBlock::create(ipc_soak::soak_server_entry,
+                                            11, 10);
+    JARVIS_ASSERT(server != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*server, SchedPolicy::FIXED));
+    auto *client = TaskControlBlock::create(ipc_soak::soak_client_entry,
+                                            12, 10);
+    JARVIS_ASSERT(client != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*client, SchedPolicy::FIXED));
+    ipc_soak::g_soak_server = server;
+    ipc_soak::g_soak_client = client;
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*server);
+        Scheduler::add_task(*client);
+    }
+    test::yield_as(*server);
+    Scheduler::reschedule();
+    test::wait_for_termination_safe(client);
+    // Server parks in its reply_recv trailing wait by design (the wait
+    // is forever — no timeout arm); observe, then terminate (mirrors
+    // ipc_reply_recv_roundtrip).  A gone server fails the served
+    // assert below.
+    bool s_blocked = false;
+    for (uint64_t i = 0; i < 200000ULL; ++i) {
+        if (!TaskControlBlock::is_valid(server) ||
+            server->state == TaskState::TERMINATED) {
+            break;
+        }
+        if (server->state == TaskState::BLOCKED) {
+            s_blocked = true;
+            break;
+        }
+        Scheduler::reschedule();
+        arch::hlt();
+    }
+    const uint64_t d_hit = IPC::ipc_probe_hit_count() - hit0;
+    const uint64_t d_cont = IPC::ipc_probe_contended_count() - cont0;
+    const uint64_t d_miss = IPC::ipc_wake_gate_missed_count() - miss0;
+    const uint64_t d_pend = IPC::ipc_block_with_pending_inbox_count() - pend0;
+    const uint64_t d_orph =
+        Scheduler::read_sched_oracles().flagged_orphan_rescue - orph0;
+    const uint64_t d_edf =
+        Scheduler::read_sched_oracles().edf_orphan_rescue - edf0;
+    const uint64_t d_unexp =
+        gs::park_test_ctx_unexpected_count() - unexp0;
+    Logger::info("[IPC-INV4B] soak rounds=%lu/%lu replies=%lu "
+                 "hit=%lu cont=%lu miss=%lu pend=%lu orph=%lu edf=%lu "
+                 "unexp=%lu twait=%lu wresc=%lu ticks=%lu",
+                 ipc_soak::g_soak_rounds_done,
+                 ipc_soak::kSoakRounds, ipc_soak::g_soak_server_replies,
+                 d_hit, d_cont, d_miss, d_pend, d_orph, d_edf, d_unexp,
+                 static_cast<uint64_t>(s_blocked),
+                 Scheduler::read_sched_oracles().ipc_wake_rescue - wresc0,
+                 arch::Timer::ticks() - t0);
+    JARVIS_ASSERT(ipc_soak::g_soak_client_ok);
+    JARVIS_ASSERT_EQ(ipc_soak::kSoakRounds, ipc_soak::g_soak_rounds_done);
+    // N calls consumed over N-1 OK returns; the Nth reply_recv parks
+    // in its trailing wait by design (observed above, terminated below).
+    JARVIS_ASSERT_EQ(ipc_soak::kSoakRounds - 1,
+                     ipc_soak::g_soak_server_replies);
+    JARVIS_ASSERT(s_blocked);
+    // Window traversed 3000x (every round probes); hit/cont are
+    // logged, never asserted — timing-only by UP construction.
+    // Health: no lost wakeup, no orphan rescue, no unexpected park.
+    JARVIS_ASSERT_EQ(0ULL, d_miss);
+    JARVIS_ASSERT_EQ(0ULL, d_orph);
+    JARVIS_ASSERT_EQ(0ULL, d_edf);
+    JARVIS_ASSERT_EQ(0ULL, d_unexp);
+    test::terminate_and_drain2(server, client);
+    ipc_soak::g_soak_server = nullptr;
+    ipc_soak::g_soak_client = nullptr;
+    JARVIS_TEST_PASS();
+}
+
 void register_ipc_inv4b_tests() {
     JARVIS_REGISTER_TEST(ipc_send_sync_probe_hit);
     JARVIS_REGISTER_TEST(ipc_blocked_no_take);
     JARVIS_REGISTER_TEST(ipc_probe_contended_wake);
     JARVIS_REGISTER_TEST(lock_park_block_sender_release);
+    JARVIS_REGISTER_TEST(ipc_probe_soak_hammer);
 }

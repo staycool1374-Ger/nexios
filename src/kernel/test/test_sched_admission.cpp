@@ -501,6 +501,36 @@ JARVIS_TEST(validate_id_range_gate, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: shell `run ... &` spawns period-100 implicit-100% tasks, so
+// exactly one fits bound(1): the second is denied, destroyed, invisible.
+// Input: G(p100, wcet 0 → implicit 100) admitted; H identical.
+// Expect: H → SCHED_ERR_ADMISSION_DENIED, absent from id_table_,
+// no leak; retry after drain admits (defer holds no state).
+// Depends: Scheduler::add_task_err LUB gate (issue #636 shell-bg contract).
+JARVIS_TEST(admission_shell_bg_second_denied_destroyed, "PRE: none | POST: none") {
+    sync::Semaphore gate;
+    gate.init(0, 1);
+    auto *g = make_task(0, 100, &gate);
+    JARVIS_ASSERT(g != nullptr);
+    JARVIS_ASSERT(Scheduler::add_task_err(*g) == errors::SCHED_ERR_OK);
+    auto *h = make_task(0, 100, &gate);
+    JARVIS_ASSERT(h != nullptr);
+    JARVIS_ASSERT(Scheduler::add_task_err(*h) ==
+                  errors::SCHED_ERR_ADMISSION_DENIED);
+    destroy_denied(h);
+    gate.post();
+    kernel::test::terminate_and_drain(*g);
+    Scheduler::drain_zombie_list();
+    auto *i = make_task(0, 100, &gate);
+    JARVIS_ASSERT(i != nullptr);
+    JARVIS_ASSERT(Scheduler::add_task_err(*i) == errors::SCHED_ERR_OK);
+    gate.post();
+    kernel::test::terminate_and_drain(*i);
+    Scheduler::drain_zombie_list();
+    JARVIS_TEST_PASS();
+}
+
 void register_sched_admission_tests() {
     Logger::info("Registering sched_admission tests");
     JARVIS_REGISTER_TEST(validate_id_range_gate);
@@ -514,4 +544,5 @@ void register_sched_admission_tests() {
     JARVIS_REGISTER_TEST(admission_fork_from_user_parent_admitted);
     JARVIS_REGISTER_TEST(clone_synthetic_user_parent_rejected_no_leak);
     JARVIS_REGISTER_TEST(admission_memory_budget_denied_at_fork);
+    JARVIS_REGISTER_TEST(admission_shell_bg_second_denied_destroyed);
 }

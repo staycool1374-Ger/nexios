@@ -111,6 +111,79 @@ JARVIS_TEST(static_pools_mempool_reserve_all_then_alloc_fails,
     JARVIS_TEST_PASS();
 }
 
+// Drain hold for the unlink proof below: PoolMeta bitmaps cover 320
+// blocks (largest pool class); file-static to spare the test kstack.
+static void *g_static_reserve_drain_hold[320];
+
+// Runmode: kernel
+// Testidea: #638 INV-R2 on the static-pools path — a reserved block is
+// unlinked from the free list, leg-independent (default + pools1).
+// Input: alloc+free one pool-1 block (LIFO head = known ptr),
+// reserve(1, 1).
+// Expect: reserve OK, free_count -1, block pinned, and a full drain of
+// pool 1 never returns it; drained == free-1; freed back (delta 0).
+// Depends: MemPool reserve/pop/push (issue #638).
+// Pseudocode: alloc/free A (head); reserve 1; assert pinned + count;
+// drain to empty watching for A; free all; assert counts.
+JARVIS_TEST(static_pools_mempool_reserve_unlink_invariant,
+            "PRE: none | POST: none") {
+    void *a = MemPool::alloc(32);
+    JARVIS_ASSERT(a != nullptr);
+    MemPool::free(a);
+    size_t before = MemPool::pool_free_count(1);
+    errors::MemPoolError err = MemPool::reserve(1, 1);
+    JARVIS_ASSERT(err == errors::MemPoolError::MEMPOOL_ERR_OK);
+    JARVIS_ASSERT(MemPool::pool_free_count(1) == before - 1);
+    JARVIS_ASSERT(MemPool::is_block_pinned(a));
+    MemPool::PoolMeta meta{};
+    MemPool::capture_pool_meta(1, meta);
+    JARVIS_ASSERT(meta.block_count <= 320);
+    bool saw_reserved = false;
+    size_t drained = 0;
+    for (size_t i = 0; i < meta.block_count; ++i) {
+        void *p = MemPool::alloc(32);
+        if (p == nullptr)
+            break;
+        if (p == a)
+            saw_reserved = true;
+        g_static_reserve_drain_hold[drained++] = p;
+    }
+    for (size_t i = 0; i < drained; ++i)
+        MemPool::free(g_static_reserve_drain_hold[i]);
+    JARVIS_ASSERT(!saw_reserved);
+    JARVIS_ASSERT(drained == before - 1);
+    JARVIS_ASSERT(MemPool::pool_free_count(1) == before - 1);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: A reserve rolls back across isolate restore (issue #638):
+// restore_pool_meta rewinds pinned bits and rebuilds the chain skipping
+// only still-pinned blocks, so reserved-while-free blocks come back.
+// Input: capture pool-0 meta; reserve(0, 3); restore meta.
+// Expect: free_count drops exactly 3, then returns to baseline; a post-
+// restore alloc succeeds and frees clean (chain functional, delta 0).
+// Depends: MemPool capture/restore_pool_meta (issue #638).
+// Pseudocode: capture; reserve 3; assert -3; restore; assert baseline;
+// alloc/free round-trip.
+JARVIS_TEST(static_pools_reserve_rollback_across_isolate,
+            "PRE: none | POST: none") {
+    MemPool::PoolMeta meta{};
+    MemPool::capture_pool_meta(0, meta);
+    size_t before = MemPool::pool_free_count(0);
+    JARVIS_ASSERT(before >= 3);
+    errors::MemPoolError err = MemPool::reserve(0, 3);
+    JARVIS_ASSERT(err == errors::MemPoolError::MEMPOOL_ERR_OK);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == before - 3);
+    MemPool::restore_pool_meta(0, meta);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == before);
+    void *p = MemPool::alloc(16);
+    JARVIS_ASSERT(p != nullptr);
+    MemPool::free(p);
+    JARVIS_ASSERT(MemPool::pool_free_count(0) == before);
+    JARVIS_TEST_PASS();
+}
+
 void register_static_pools_tests() {
     Logger::info("Registering static pools tests");
 #if CONFIG_STATIC_POOLS_ONLY
@@ -124,4 +197,6 @@ void register_static_pools_tests() {
     JARVIS_REGISTER_TEST(static_pools_mempool_reserve_exhaustion);
     JARVIS_REGISTER_TEST(static_pools_mempool_reserve_then_alloc);
     JARVIS_REGISTER_TEST(static_pools_mempool_reserve_all_then_alloc_fails);
+    JARVIS_REGISTER_TEST(static_pools_mempool_reserve_unlink_invariant);
+    JARVIS_REGISTER_TEST(static_pools_reserve_rollback_across_isolate);
 }

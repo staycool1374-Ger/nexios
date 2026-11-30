@@ -1,5 +1,5 @@
 /*
- * NexIOS RTOS — Capability Broker Policy Verification (Issue #240)
+ * NexIOS RTOS — Capability Broker Policy Verification (Issue #515)
  * Copyright (C) 2026 Arnold Hasshold
  *
  * This program is free software: you can redistribute it and/or modify
@@ -17,83 +17,144 @@
  */
 
 /// @file test_cap_broker.cpp
-/// @brief Capability-broker policy stubs (issue #240, step-a posture).
-/// Step-a ships with CONFIG_CAP_BROKER=0 (OFF shim, default-allow) so
-/// every stub below is a PASS stub with pseudocode per PROMPT-testdev.
-/// Full assertions land once the step-b default-deny flip is gated
-/// under microkernel-transition §7 (separate cycle, needs re-audit).
+/// @brief Capability-broker policy tests (issue #515, follows #240).
+/// Step-a shipped the OFF shim; M5 landed the kernel half (policy cache
+/// + consult/invalidate + SET/GET/CLEAR probes + ENFORCE=0 hook) with no
+/// broker PD in tree. Tests below pin the fail-closed contract that is
+/// drivable today: ENFORCE off (b1), consult-deny + refresh fail-closed
+/// (b2), probe -ENOSYS/-ENOENT (b3), invalidate + epoch (b4), structural
+/// SDF row (b6). Cross-type/race pairs (b5) stay stubs until a live PD
+/// exists. OFF leg (CONFIG_CAP_BROKER=0): broker TU is empty, so the
+/// broker-API legs compile out and PASS by construction.
 
 #include <test.hpp>
 #include <logger.hpp>
+#include <kernel/nexios_config.h>
+#if CONFIG_CAP_BROKER
+#include <kernel/cap/cap_broker.hpp>
+#include <kernel/task/scheduler.hpp>
+#endif
+#include <kernel/task/boot_sdf.hpp>
 
 using namespace kernel;
 
+namespace {
+
+// Probes return negated errnos; no SYS_ERR_NOSYS/NOENT constant exists,
+// so the contract pins them here (naming rule §10.5: no raw -38/-2).
+constexpr int64_t kEnosys = 38;
+constexpr int64_t kEnoent = 2;
+
+} // namespace
+
 // Runmode: kernel
-// Testidea: OFF-shim parity — with CONFIG off the broker word is
-//           all-allow and the SDF row is absent, so every
-//           grant/copy/mint/retype behaves exactly as today.
-// Input: OFF build; exercise grant/copy/mint/retype roundtrips.
-// Expect: Zero behavioral delta; #50 oracle tests stay green.
-// Depends: CONFIG_CAP_BROKER=0 OFF shim (step-a posture)
+// Testidea: ENFORCE-off parity — with CONFIG_CAP_BROKER_ENFORCE=0 the
+//           enforcement hook compiles out, so grant/copy/mint/retype
+//           behave exactly as today (default-allow preserved).
+// Input: OFF leg: nothing to drive (empty TU). ON leg: query the
+//        seam state.
+// Expect: OFF: PASS by construction (byte-identical link). ON:
+//         enforce_available()==false and no live broker; the #50
+//         grant/copy/mint/retype oracles stay authoritative.
+// Depends: CONFIG_CAP_BROKER_ENFORCE, cap_broker::enforce_available.
 JARVIS_TEST(broker_b1_off_shim_parity, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   OFF build: word all-allow + row absent =>
-     *   grant/copy/mint/retype roundtrips == pre-broker behavior;
-     *   assert #50 cascade/stale_use/death_drain green, tracker delta 0.
-     */
+#if CONFIG_CAP_BROKER
+    JARVIS_ASSERT(!cap_broker::enforce_available());
+    JARVIS_ASSERT(!cap_broker::cap_broker_alive());
+#else
+    // OFF: broker TU is empty — parity holds by construction
+    // (byte-identical link); exercised by the #50 oracles.
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Policy-word enforcement — per triple of delegator,
-//           delegatee, op (COPY/GRANT/MINT/RETYPE) and cap-type,
-//           allowed ops install usable authority, denied ops fail
-//           closed with no slot installed and no refcount delta.
-// Input: Allowed triple then denied triple; lookup + exercise.
-// Expect: Allowed installs + exercises; denied errors, no slot,
-//         no refcount delta; gen bump fails stale checks closed.
-// Depends: Cached per-CNode word + policy_gen_ (#266 idiom)
+// Testidea: Policy-word consult denies when nothing is cached, and the
+//           supervisor refresh fails closed with no PD in tree.
+// Input: ON leg: allows() on an uncached triple; refresh() with no PD.
+// Expect: Both false; a miss is latched (fail closed, never allow).
+// Depends: cap_broker policy cache (INV-S6), GET_POLICY RPC face.
 JARVIS_TEST(broker_b2_policy_word_enforcement,
             "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   allowed triple: op succeeds, lookup + exercise right ok;
-     *   denied triple: op errors, no slot, refcount unchanged;
-     *   stale gen: in-flight check fails closed after gen bump.
-     */
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t tid = cur->id;
+    const uint32_t tgen = cur->generation;
+    JARVIS_ASSERT(!cap_broker::policy_allows(tid, tgen, 1U));
+    JARVIS_ASSERT(!cap_broker::policy_refresh(tid, tgen));
+    JARVIS_ASSERT(!cap_broker::policy_allows(tid, tgen, 1U));
+#else
+    // OFF: consult symbols absent — deny-by-absence; the #266
+    // handle-decode fails-closed oracles stay authoritative.
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Broker-ops gating — BROKER_SET_POLICY without cap
-//           authority or with a foreign PID cell fails closed;
-//           read-back matches the last authorized write; the
-//           word+gen store is atomic under the same lock.
-// Input: Unauthorized SET, foreign-PID SET, authorized SET+GET.
-// Expect: First two fail closed; GET returns last authorized
-//         word; no torn read under concurrent grant.
-// Depends: Broker PID-cell check, same-lock atomic store
+// Testidea: Broker-ops gating — SET/GET without a live PD fail with
+//           -ENOSYS; a dead target id fails with -ENOENT before any RPC.
+// Input: ON leg: probe SET/GET on self (live) and on a dead id.
+// Expect: Live target => -ENOSYS (no PD); dead id => -ENOENT.
+// Depends: cap_broker probes, find_task liveness gate.
 JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT_EQ(-kEnosys,
+                     cap_broker::cap_broker_probe_set_policy(cur->id, 1U));
+    uint64_t mask_out = 0;
+    JARVIS_ASSERT_EQ(-kEnosys,
+                     cap_broker::cap_broker_probe_get_policy(cur->id,
+                                                            &mask_out));
+    constexpr uint64_t kDeadId = 0xDEADDEADULL;
+    JARVIS_ASSERT_EQ(-kEnoent,
+                     cap_broker::cap_broker_probe_set_policy(kDeadId, 1U));
+    JARVIS_ASSERT_EQ(-kEnoent,
+                     cap_broker::cap_broker_probe_get_policy(kDeadId,
+                                                            &mask_out));
+#else
+    // OFF: probe symbols absent — every broker op is -ENOSYS by
+    // absence; step-a pseudocode retained for the ON flip.
     /* Pseudocode:
      *   SET without authority => deny; SET foreign pid => deny;
      *   authorized SET then GET => read-back equals write;
      *   concurrent grant observes atomic word+gen (no torn read).
      */
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Lifecycle/revoke — grant/copy then revoke invalidates
-//           ALL copies including in-flight IPC use (fail-closed,
-//           stale_use_fails idiom); dead-broker decisions deny.
-// Input: Grant/copy, exercise, revoke, re-exercise; dead broker.
-// Expect: Post-revoke uses fail; in-flight IPC fails closed;
-//         dead broker denies, never allows.
-// Depends: #50 revoke_cascade/stale_use_fails/death_drain oracle
+// Testidea: Lifecycle/invalidate — purge-all drops cached words and the
+//           epoch bump retires tombstones; consults keep denying after.
+// Input: ON leg: invalidate, note a dead owner, bump epoch.
+// Expect: allows()==false throughout; epoch advances exactly one bump
+//         (monotonic, never rewinds).
+// Depends: policy_invalidate_all, note_dead_owner, bump_epoch.
 JARVIS_TEST(broker_b4_lifecycle_revoke, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    cap_broker::policy_invalidate_all();
+    constexpr uint32_t kFakeOwner = 0xBEEF00U;
+    constexpr uint32_t kFakeGen = 0x1234U;
+    cap_broker::note_dead_owner(kFakeOwner, kFakeGen);
+    JARVIS_ASSERT(!cap_broker::policy_allows(cur->id, cur->generation,
+                                             1U));
+    const uint32_t e0 = cap_broker::cap_broker_epoch();
+    cap_broker::cap_broker_bump_epoch();
+    JARVIS_ASSERT_EQ(e0 + 1, cap_broker::cap_broker_epoch());
+    JARVIS_ASSERT(!cap_broker::policy_allows(cur->id, cur->generation,
+                                             1U));
+#else
+    // OFF: revoke path is the #50 cascade (revoke_cascade /
+    // stale_use_fails / death_drain) — authoritative, not duplicated.
     /* Pseudocode:
      *   grant/copy => exercise ok; revoke => all copies dead,
      *   in-flight IPC use fails closed; dead broker => deny.
      */
+#endif
     JARVIS_TEST_PASS();
 }
 
@@ -113,25 +174,38 @@ JARVIS_TEST(broker_b5_isolation_concurrency,
      *   MmioCap=>irq arm denied; FrameCap=>MMIO denied;
      *   full table => OOM error; racy grant/revoke + set/grant
      *   => single authority, no duplication, tracker delta 0.
+     *
+     * NOTE (stub retained): cross-type legs are covered by the
+     * cap_mmio/cap_irq fail-closed oracles; the racing pairs need a
+     * live broker PD (no PD in tree — probes stay -ENOSYS). Fill
+     * this stub when the PD lands (follow-up to #515).
      */
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: SDF/bind/compat — the broker SDF row exists only when
-//           CONFIG is on (table unchanged when off); BIND and
-//           LOOPBACK are reachable; policy ops return -ENOSYS
-//           pre-flip; replies route per #441 owner_id.
-// Input: OFF vs ON table shape; BIND/LOOPBACK; policy op; reply.
-// Expect: Row present iff ON; BIND+LOOPBACK reachable; policy
-//         ops -ENOSYS; reply owner_id is the broker, never PID 1.
-// Depends: SDF PdRole row, BIND/LOOPBACK, #441 owner_id
+// Testidea: SDF/bind/compat — the broker row is the structurally empty
+//           policy-only set in both legs; BIND/LOOPBACK probes fail
+//           -ENOSYS with no PD (ON leg).
+// Input: sdf_row(CAP_BROKER) + policy-only/zero-caps shape; probes.
+// Expect: Row count 0, policy-only true, zero-caps allowed true;
+//         ON: bind/loopback -ENOSYS. Reply owner_id rule (#441)
+//         stays pseudocode until the PD lands.
+// Depends: sdf row tables, cap_broker probes.
 JARVIS_TEST(broker_b6_sdf_bind_compat, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   OFF: table unchanged, row absent; ON: row present;
-     *   BIND+LOOPBACK reachable; SET/GET => -ENOSYS pre-flip;
-     *   reply owner_id == broker id (never 1, no dead-letter).
+    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+    JARVIS_ASSERT_EQ(0ULL, sdf::sdf_row(sdf::PdRole::CAP_BROKER, specs));
+    JARVIS_ASSERT(sdf::sdf_policy_only(sdf::PdRole::CAP_BROKER));
+    JARVIS_ASSERT(sdf::sdf_zero_caps_allowed(sdf::PdRole::CAP_BROKER));
+#if CONFIG_CAP_BROKER
+    JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
+    uint64_t echo = 0;
+    JARVIS_ASSERT_EQ(-kEnosys,
+                     cap_broker::cap_broker_probe_loopback(0xA5A5, &echo));
+    /* Pseudocode (needs PD): BIND+LOOPBACK reachable; SET/GET live;
+     * reply owner_id == broker id (never 1, no dead-letter).
      */
+#endif
     JARVIS_TEST_PASS();
 }
 

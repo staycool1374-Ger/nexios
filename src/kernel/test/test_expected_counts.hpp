@@ -108,7 +108,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_shm",               7,    0,       0      },  // cap-gated shared-memory rings
     {"cap_death",             9,    0,       0      },  // async task-death notifications
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
-    {"cap_broker",             6,   6,       6      },  // broker policy stubs (issue #240 step-a)
+    {"cap_broker",             6,   6,       6      },  // broker fail-closed pins: ENFORCE-off parity, consult-deny, probe -ENOSYS/-ENOENT, invalidate+epoch, SDF row (b5 isolation stays stub)
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
     {"vfs_procfs",             9,   0,       0      },  // procfs nodes
@@ -150,7 +150,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"initrd_parser",          9,    0,       0      },  // cpio parser
 
     // ipc
-    {"ipc_core",             37,    0,       0      },  // queue, priority, notify, event group, sync roundtrip + #545 INV-4b x4 + M3 reply x10
+    {"ipc_core",             41,    0,       0      },  // queue, priority, notify, event group, sync roundtrip + #545 INV-4b x4 + #579 soak hammer + M3 reply x10 (measured 41: incl. 3 dev-added tests pending dev count update)
     {"ipc_blocking",          5,    0,       0      },  // blocking send_sync/handshake + wake-rescue gate
     {"ipc_timeout",           7,    7,       7      },  // wheel-armed bounded receive
     {"ipc_extended",          13,   0,       0      },  // size limits, removal, wake gates, quiescence, reply
@@ -171,11 +171,12 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_iocd",          7,   0,       0      },  // IOCD daemon boot/IRQ/MMIO/affinity
     {"servers_daemon_restart", 11,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs)
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
+    {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
 
     // memory
-    {"memory_pmm",            9,    0,       0      },  // PMM alloc/free, window geometry, err wrappers
-    {"mem_handover",          15,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8
-    {"memory_mempool",        6,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin
+    {"memory_pmm",            11,   0,       0      },  // PMM alloc/free, window geometry, err wrappers + #639 counter-oracle/out-of-window
+    {"mem_handover",          20,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip + #635 RECV-face + #640 seam-isolate/sink
+    {"memory_mempool",        9,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin + #638 reserve proofs
     {"memory_slab",           5,    0,       0      },  // slab reclaim
     {"memory_safety",        11,    0,       0      },  // MemPool/PMM invariants, red zones, canaries
     {"stack_cookie",          4,    0,       0      },  // stack protector contract pins
@@ -186,9 +187,9 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"memory_stack_alloc",   12,    0,       0      },  // stack alloc, guard pages, overflow hook
     {"memory_stack_profiler", 6,    0,       0      },  // stack depth profiling
 #if CONFIG_STATIC_POOLS_ONLY
-    {"memory_static_pools",   7,    0,       0      },  // static pools + reserve + F21 page-table deny
+    {"memory_static_pools",   9,    0,       0      },  // static pools + reserve + F21 page-table deny + #638 unlink/rollback
 #else
-    {"memory_static_pools",   5,    0,       0      },  // reserve + F21 page-table control (no PMM gating)
+    {"memory_static_pools",   7,    0,       0      },  // reserve + F21 page-table control (no PMM gating) + #638 unlink/rollback
 #endif
     {"memory_no_op_new",      6,    0,       0      },  // no operator new/delete
     {"memory_page_tables",    13,   0,       0      },  // page-table pool, budget, no sharing, NX/W^X
@@ -248,7 +249,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"memory_checked_ptr_api", 10,  0,       0      },  // CheckedPtr/safe-copy instantiations + fault recovery
     {"memory_integrity",      3,    0,       0      },  // section markers, text CRC, stack-marker span
     {"profiler_sampler",     6,    0,       0      },  // sampling profiler API
-    {"shell_commands",       34,    0,       0      },  // shell command surface
+    {"shell_commands",       35,    0,       0      },  // shell command surface
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
     {"ui_framebuffer",        6,    0,       0      },  // framebuffer init/draw/clear/scroll + render pin
     {"path_tracer",           7,    0,       0      },  // PathTracer core primitive
@@ -295,7 +296,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"timer_wheel",           8,    0,       0      },  // event-timer wheel
     {"task_metering",         9,    0,       0      },  // per-task exec-ns metering
     {"sched_edf",             7,    0,       0      },  // deadline-aware preemptive scheduling
-    {"sched_admission",       11,   0,       0      },  // enforced admission + fork guards
+    {"sched_admission",       12,   0,       0      },  // enforced admission + fork guards
     {"sched_admission_verify", 7,   0,       0      },  // admission journeys
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"srv_timer",             3,    0,       0      },  // timer-srv stubs for #194
@@ -308,10 +309,10 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"core_sync",           105,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
     {"core_sched",          135,  0,       0      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
-    {"core_memory",         136,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs (row was stale at 125 vs 129 measured)
+    {"core_memory",         158,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face (measured)
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
-    {"ipc",                110,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
+    {"ipc",                111,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
     {"capability",          203,  0,       0      },  // cap_* excl. iommu_live (155 measured + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3)
     {"proc_elf",            147,  85,      85     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (2 real + 2 stubs) + aggregate lag fixed to dump-counts
     {"libc_verify",          8,    0,       0      },  // hosted Ring-3 verify (x86_64 only)
@@ -322,7 +323,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"libc_syscall",          4,    0,       0      },  // image size, getpid, write-cross, no-corruption
     {"cross_boundary",        3,    0,       0      },  // ring3 vfsd/iocd chains + keyboard delivery (x86_64 only)
     {"storage",             167,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
-    {"servers",             74,   74,      74     },  // servers_* + services_framework + M1 death funnel x8
+    {"servers",             83,   83,      83     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 (measured)
     {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 131,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 81,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb

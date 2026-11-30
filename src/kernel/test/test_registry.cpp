@@ -250,7 +250,8 @@ void register_fpu_inv_tests();
 void register_cap_shm_tests();
 void register_cap_death_tests();
 void register_cap_pager_tests();
-void register_cap_broker_tests(); // issue #240 step-a stubs
+void register_cap_broker_tests(); // issue #240 step-a stubs, #515 M5 pins
+void register_supervisor_tests(); // issues #191 (sup_*) + #634 (failsafe_*)
 void register_ipc_fastpath_tests();
 #if defined(CONFIG_ARCH_X86_64) || defined(CONFIG_ARCH_AARCH64) || \
     defined(CONFIG_ARCH_RISCV64)
@@ -471,6 +472,7 @@ static void run_cap_shm_group() { register_cap_shm_tests(); }
 static void run_cap_death_group() { register_cap_death_tests(); }
 static void run_cap_pager_group() { register_cap_pager_tests(); }
 static void run_cap_broker_group() { register_cap_broker_tests(); }
+static void run_supervisor_group() { register_supervisor_tests(); }
 static void run_ipc_fastpath_group() { register_ipc_fastpath_tests(); }
 static void run_ipc_pipe_blocking_group() {
     register_pipe_blocking_tests();
@@ -860,8 +862,11 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     // -- cap_pager: external pager protocol (issue #107) --
     {"cap_pager", []() { run_cap_pager_group(); }},
 
-    // -- cap_broker: capability-broker policy stubs (issue #240 step-a) --
+    // -- cap_broker: capability-broker policy (issue #240 step-a, #515 M5) --
     {"cap_broker", []() { run_cap_broker_group(); }},
+
+    // -- supervisor: M5 supervisor + fail-safe contracts (#191, #634) --
+    {"supervisor", []() { run_supervisor_group(); }},
 
     // -- ipc_fastpath: in-register IPC fastpath (issue #11) --
     {"ipc_fastpath", []() { run_ipc_fastpath_group(); }},
@@ -1312,6 +1317,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
          run_servers_daemon_restart_group();
          run_servers_health_group();
          run_services_framework_group();
+         run_supervisor_group();
      }},
     {"drivers",
      []() {
