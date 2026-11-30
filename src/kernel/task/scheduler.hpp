@@ -1201,6 +1201,9 @@ class Scheduler {
         uint64_t cpu_affinity;
         uint8_t iopb_slot; ///< I/O permission bitmap pool slot (issue #3)
         uint64_t tls_base; ///< Thread-local-storage base, user VA (issue #74)
+        /// @brief IPC wake-sweep confirmation stamp (#642): rewinds with the
+        ///        snapshot so no cross-test observation survives.
+        uint16_t ipc_wake_obs_tick16;
     };
     static uint64_t snapshot_task_fields_size() {
         return sizeof(TaskFields) * MAX_TASKS;
@@ -1712,6 +1715,17 @@ struct SwSlots {
     /// @brief Rescue scan bound per tick (issue #249, RT budget bound).
     ///        Shared by the stranded-READY and IPC-wake sweeps.
     static constexpr uint64_t STRANDED_RESCUE_SCAN_MAX = CONFIG_MAX_TASKS;
+    /// @brief IPC-wake-sweep deferral backstop (#642): consecutive ticks a
+    ///        parked-with-mail waiter is observed with dispatchable work
+    ///        outstanding before the net confirms anyway.  A queued waker
+    ///        is dispatched at the next dispatch point (<=1 tick); N=5
+    ///        leaves four ticks of margin (harness poll + daemon bursts
+    ///        were observed to stack to 3; erratum 2026-11-30: the v4b
+    ///        plan's N-tuning rule could never fire since elapsed
+    ///        saturates at N-1 — the trigger is backstop confirms in
+    ///        healthy runs, of which 2 were observed at N=3, hence N=5).
+    ///        Cap 8.  Named, no magic number.
+    static constexpr uint8_t kIpcWakeBackstopTicks = 5;
     /// @brief IPC-wake rescues since reset (M2 follow-up #545 SILENT).
     ///        Detection-first: must stay 0 in a healthy run — every firing
     ///        proves a lost wakeup on an IPC wait channel.  Monotonic like

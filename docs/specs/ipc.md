@@ -110,6 +110,53 @@ Entry guard: `ENSURE(task.blocked_on_queue == &q)`.
       ▼ no ──▶ false (queue intact)
 ```
 
+### 2.1 IPC wake sweep: busy-defer + persistence backstop (issue #642,
+IMPLEMENTED)
+
+- **Transient mechanism:** a sender's push becomes visible before its
+  wake-gate check runs (`IPC::send` has no early return between push and
+  gate), so a tick landing in between samples `BLOCKED + blocked_in_recv +
+  non-empty inbox` on a healthy handoff. Fixed-tick persistence is not
+  sufficient either: a preempted waker queued behind higher-priority work
+  stays parked-with-mail for 2+ ticks with its gate merely pending
+  (convicted live — soak client live and queued at every confirming tick).
+- **Rule:** first observation arms the stamp (no count, no wake).
+  Consecutive observation + no dispatchable work outstanding (system idle
+  modulo the waiter) => CONFIRM. Consecutive observation + busy =>
+  DEFER (re-arm, bump elapsed, no count, no wake); elapsed+1>=
+  `kIpcWakeBackstopTicks`(5) => CONFIRM (backstop). Any gap resets.
+- **Busy definition:** exists scanned task with magic OK, non-idle,
+  !=current, own-CPU, state==READY (same filter position as the own-CPU
+  gate). A preempted waker is re-queued as READY
+  (scheduler_switch.cpp:825-828), so a gate-pending waker is visible as
+  busy. RUNNING-non-current is ignored (switch window only; the task is
+  still physically current) — backstop-bounded residual.
+- **Why no sender oracle:** a head-sender field (+8B) trips the pool8
+  static_assert (8256>8192 — the TCB sits exactly on a 64B boundary via
+  alignas(64) fpu_state). Busy-defer subsumes it: a dispatchable sender
+  IS dispatchable work, with no id tracking, no per-queue publication,
+  no ISR-side lookups.
+- **Bounds:** idle confirm at T+2 (<=2 ticks); busy backstop at T+6
+  (<=N+1 general, N=5: two healthy-run backstop confirms were observed at
+  N=3, hence four margin ticks; the v4b plan's N-tuning rule is corrected
+  here — elapsed saturates at N-1 so the trigger is backstop confirms,
+  not an el value). Refusal re-arms (no starvation). Single candidate per
+  tick (busy is system-global); fairness bound k*(N+2) for k stuck
+  waiters (pathological; the gate requires 0 anyway).
+- **Stamp:** `ipc_wake_obs_tick16` packs `[elapsed:8|tick8]`; first
+  observation arms; consecutive busy ticks bump elapsed; gaps re-arm. 8-bit
+  aliasing needs 256 unscanned ticks (genuinely persistent) — fail-safe.
+  Single writer (tick), INV-4b clean, no new locks; debug/release parity.
+  Rewinds with the snapshot (`TaskFields`).
+- **Counter contract:** `ipc_wake_rescue_count_` counts confirmed losses
+  only and MUST read 0 in a healthy run (gate
+  `ipc_wake_rescue_must_be_zero`).
+- **Residuals:** (a) invisible-RUNNING transient confirm (switch-window
+  only, backstop-bounded); (b) permanent-busyness spurious count after
+  N+1 ticks (accepted, tunable N — strictly better than per-tick nets);
+  (c) cross-CPU AP-waker blind spot (bounded, fail-loud; gated by
+  smp_sched + TEMP).
+
 ## 3. Mutex / PCP Contract
 
 - `Mutex::lock()` (void overload): on PCP retry exhaustion

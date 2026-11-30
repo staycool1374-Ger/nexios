@@ -187,6 +187,7 @@ void Scheduler::restore_task_fields(const TaskFields *saved) {
             t->cpu_affinity = saved[j].cpu_affinity;
             t->iopb_slot_ = saved[j].iopb_slot;
             t->tls_base_ = saved[j].tls_base;
+            t->ipc_wake_obs_tick16 = saved[j].ipc_wake_obs_tick16;
             break;
         }
         ++t_idx;
@@ -268,6 +269,7 @@ void Scheduler::capture_task_fields(TaskFields *out) {
         out[idx].cpu_affinity = t->cpu_affinity;
         out[idx].iopb_slot = t->iopb_slot_;
         out[idx].tls_base = t->tls_base_;
+        out[idx].ipc_wake_obs_tick16 = t->ipc_wake_obs_tick16;
         ++idx;
     }
     while (idx < MAX_TASKS)
