@@ -31,6 +31,9 @@
 #include <kernel/task/boot_sdf.hpp>
 
 namespace kernel {
+/// Forward declaration only — keeps the header include-light and OFF
+/// builds independent of task.hpp (mirrors mem_pressure_notify.hpp:17).
+struct TaskControlBlock;
 namespace supervisor {
 
 #if CONFIG_SUPERVISOR
@@ -66,6 +69,26 @@ bool owns_restart() noexcept;
 /// entry looks stale. Mirrors mem_pressure::service_pending().
 void service_pending() noexcept;
 
+/// @brief Full supervisor pass (M5 task's own pass; issue #640 INV-S11
+/// sink seam): drain this task's DeathNotify records to exhaustion (stamps
+/// last_death_tick/last_observed_tick), run the INV-S11 pressure sink,
+/// then the stale-entry restart decision (epoch bump / restart_index).
+/// @param self Non-null live TCB — in production the M5 task itself, in
+/// a test the TCB returned by supervisor::task(). A null or foreign
+/// (dead/recycled) TCB is a caller-contract violation (no guard, no
+/// panic). The pass must not run concurrently with the M5 task's own
+/// pass (two writers to the role slots, two drainers of one notify
+/// queue); prefer the production-shaped drive
+/// (register_supervisor + latch + service_pending) and assert monotone
+/// (not exact) pressure_count growth when driving this directly.
+/// @param pulse Wake pulse; the sink selects on the MEMP prefix
+/// ((pulse & 0xFFFFFFFFFFFF0000) == (kMemPressurePulseBase & ...)), low
+/// 16 bits carry MemPressureReason (see mem_pressure::pulse_for). On a
+/// match: copies mem_pressure::record(), pressure_count += 1 on every
+/// role slot, one Logger::warn + one dmesg DAEMON+20 WARN row. Deliberately
+/// NO fail-safe drive and NO retype (#634 deferral — observation only).
+void service_pass(TaskControlBlock *self, uint64_t pulse);
+
 /// @brief Monotonic restart epoch (starts 1, never rewinds).
 uint32_t epoch() noexcept;
 
@@ -83,6 +106,16 @@ uint64_t watched_count() noexcept;
 
 /// @brief True when the supervisor slot resolves to a live task.
 bool alive() noexcept;
+
+/// @brief Live M5 supervisor TCB re-resolved from the published
+/// id+generation on every call (never a stale pointer; nullptr when
+/// unpublished, dead, or generation-recycled). Shares one resolver with
+/// alive(), so task() != nullptr iff alive(). The pointer is borrowed
+/// (no pin exists) — re-resolve after any blocking point; O(1), so
+/// re-resolution is the cheap correct pattern. Non-const matches the
+/// Scheduler::find_task/current_task precedent (consumers take
+/// non-const; const_cast is forbidden).
+TaskControlBlock *task() noexcept;
 
 /// @brief Test-isolation reset: clears readiness (keeps epoch monotonic,
 /// like the mem_pressure slot — documented).
@@ -106,12 +139,14 @@ struct ServerRecord {
 inline void main() {}
 inline bool owns_restart() noexcept { return false; }
 inline void service_pending() noexcept {}
+inline void service_pass(TaskControlBlock *, uint64_t) {}
 inline uint32_t epoch() noexcept { return 0; }
 inline uint32_t server_epoch(sdf::PdRole) noexcept { return 0; }
 inline ServerRecord record(sdf::PdRole) noexcept { return ServerRecord{}; }
 inline ServerRecord record_at(uint64_t) noexcept { return ServerRecord{}; }
 inline uint64_t watched_count() noexcept { return 0; }
 inline bool alive() noexcept { return false; }
+inline TaskControlBlock *task() noexcept { return nullptr; }
 inline void snapshot_reset() noexcept {}
 
 #endif // CONFIG_SUPERVISOR

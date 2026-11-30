@@ -115,7 +115,10 @@ boundary no supervisor is registered until a test registers its own, so
 the boot supervisor stops being the poke sink for the remainder of a
 debug test session. The latch itself is never dropped by the seam
 (`service_pending()` returns before `take_pending()` when nobody
-resolves).
+resolves). The INV-S11 sink is test-drivable in-harness through
+`supervisor::task()` (live M5 TCB re-resolved by id+generation, `nullptr`
+when absent) and `supervisor::service_pass()` (the full supervisor pass,
+not a sink-only hook; no-ops when `CONFIG_SUPERVISOR=0`).
 
 Bounds: waterline baseline is post-freeze free memory (never total RAM —
 handover would trip every bootstrap boot); trip iff

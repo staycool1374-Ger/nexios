@@ -86,6 +86,12 @@ bool alive() noexcept {
     return resolve_sup() != nullptr;
 }
 
+/// Public face of resolve_sup() (issue #640): id+generation
+/// re-resolution, nullptr when none/dead — no second resolution path.
+TaskControlBlock *task() noexcept {
+    return resolve_sup();
+}
+
 uint32_t epoch() noexcept {
     return __atomic_load_n(&g_epoch, __ATOMIC_RELAXED);
 }
