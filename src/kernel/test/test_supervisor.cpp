@@ -33,6 +33,8 @@
 #include <kernel/cap/cap_broker.hpp>
 #include <kernel/task/scheduler.hpp>
 #endif
+#include <kernel/memory/mem_pressure_notify.hpp>
+#include <kernel/test/task_ptr.hpp>
 
 using namespace kernel;
 
@@ -96,19 +98,29 @@ JARVIS_TEST(sup_epoch_monotonic, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Boundary reset drops the restart claim (issue #640 seam)
-//        — the harness clears the supervisor slot at every snapshot
-//        boundary, so a test entry never inherits a live claim and
-//        the in-kernel supervisor re-arms through the tick tail.
-// Input: None (observe post-boundary state).
-// Expect: alive() false at entry; epoch still monotonic (kept, not
-//         rewound, by the reset seam).
-// Depends: supervisor::alive/epoch, snapshot_reset wiring.
+// Testidea: Boundary discipline (issue #640 seam, #191 M5) — the M5
+//        supervisor task is live in every test context, while the
+//        mem_pressure slot is empty at each test entry (the boundary
+//        reset drops the boot claim). A probe registration must
+//        therefore succeed; the probe claim is reset before free.
+// Input: None (observe entry state + probe register).
+// Expect: alive() true (M5 present); probe register true (slot
+//         empty); slot empty again after the probe reset.
+// Depends: supervisor::alive/epoch, mem_pressure slot +
+//         supervisor_snapshot_reset seam.
 JARVIS_TEST(sup_slot_empty_after_boundary, "PRE: none | POST: none") {
-    JARVIS_ASSERT(!supervisor::alive());
+    JARVIS_ASSERT(supervisor::alive());
 #if CONFIG_SUPERVISOR
     JARVIS_ASSERT(supervisor::epoch() >= 1);
 #endif
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    SimpleTaskPtr probe(TaskControlBlock::create([]() {}, 5, 10));
+    JARVIS_ASSERT(probe.get() != nullptr);
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*probe));
+    mem_pressure::supervisor_snapshot_reset();
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
     JARVIS_TEST_PASS();
 }
 
