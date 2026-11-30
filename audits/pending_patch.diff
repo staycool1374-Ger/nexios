@@ -1,298 +1,249 @@
+diff --git a/docs/irqguard-ledger.md b/docs/irqguard-ledger.md
+index d985c027a..f6c1833e1 100644
+--- a/docs/irqguard-ledger.md
++++ b/docs/irqguard-ledger.md
+@@ -164,6 +164,7 @@ is corrected to state the truth: `remove` is lock-free; the enclosing
+ 
+ - **#590 waitpid scan-to-publish seam** — no row: seam guard is `CONFIG_DEBUG`-only, release-compiled-out, UP-only, no ISR accessor; omission deliberate (`audits/plan-590-seam-guard.md:103`).
+ - **#556 direct-switch test seam** — no row: waiver is `CONFIG_DEBUG`-only, release-compiled-out, evaluated only at `try_direct_switch`'s depth conjunct, and adds no IrqGuard instantiation; omission deliberate (class-A, same as #590, `audits/plan-590-seam-guard.md:103`).
++- **#641 rv64 trap-tail rebase** — no row: 3-instruction accounting write (`la/li/sd`) inside the trap tail with SIE==0; no new guard, no lock, single-hart (class-A).
+ - **#611 AP boot CR4.SMAP/SMEP** — not IrqGuard change: no instantiation added on any arch (x86_64 sites only `hal/smp.cpp:215`, `hal/shootdown_ipi.cpp:57`).
+ - **#582 / #601 / #602 / #607 attribution** — sites, not exclusions: `#582`→`ready_queue_manager.cpp:39`, `#600 Part4`→`:200`, `#601`→`scheduler_queue.cpp:792`, `#602`→`:134/:141/:151`, `#607`→`proc_svc.cpp:328`.
+ - **Test-only sites: 310** (298 `src/kernel/test/**`, 12 `arch/{aarch64,riscv64}/test_*.cpp`) — out of scope; `test_irqguard_audit.cpp` remains behavioural guard.
 diff --git a/docs/specs/ipc.md b/docs/specs/ipc.md
-index bfd18cf3d..710bf5e58 100644
+index 710bf5e58..708ad8bc0 100644
 --- a/docs/specs/ipc.md
 +++ b/docs/specs/ipc.md
-@@ -110,6 +110,53 @@ Entry guard: `ENSURE(task.blocked_on_queue == &q)`.
-       ▼ no ──▶ false (queue intact)
- ```
+@@ -124,7 +124,7 @@ IMPLEMENTED)
+   Consecutive observation + no dispatchable work outstanding (system idle
+   modulo the waiter) => CONFIRM. Consecutive observation + busy =>
+   DEFER (re-arm, bump elapsed, no count, no wake); elapsed+1>=
+-  `kIpcWakeBackstopTicks`(5) => CONFIRM (backstop). Any gap resets.
++  `kIpcWakeBackstopTicks`(8) => CONFIRM (backstop). Any gap resets.
+ - **Busy definition:** exists scanned task with magic OK, non-idle,
+   !=current, own-CPU, state==READY (same filter position as the own-CPU
+   gate). A preempted waker is re-queued as READY
+@@ -136,13 +136,13 @@ IMPLEMENTED)
+   alignas(64) fpu_state). Busy-defer subsumes it: a dispatchable sender
+   IS dispatchable work, with no id tracking, no per-queue publication,
+   no ISR-side lookups.
+-- **Bounds:** idle confirm at T+2 (<=2 ticks); busy backstop at T+6
+-  (<=N+1 general, N=5: two healthy-run backstop confirms were observed at
+-  N=3, hence four margin ticks; the v4b plan's N-tuning rule is corrected
+-  here — elapsed saturates at N-1 so the trigger is backstop confirms,
+-  not an el value). Refusal re-arms (no starvation). Single candidate per
+-  tick (busy is system-global); fairness bound k*(N+2) for k stuck
+-  waiters (pathological; the gate requires 0 anyway).
++- **Bounds:** idle confirm at T+2 (<=2 ticks); busy backstop at T+9
++  (<=N+1 general, N=8: healthy 6-tick busy streaks observed on rv64 TCG
++  (vs <=3 on x86) demand the cap; the v4b plan's N-tuning rule is
++  corrected here — elapsed saturates at N-1 so the trigger is backstop
++  confirms, not an el value). Refusal re-arms (no starvation). Single
++  candidate per tick (busy is system-global); fairness bound k*(N+1) for
++  k stuck waiters (pathological; the gate requires 0 anyway).
+ - **Stamp:** `ipc_wake_obs_tick16` packs `[elapsed:8|tick8]`; first
+   observation arms; consecutive busy ticks bump elapsed; gaps re-arm. 8-bit
+   aliasing needs 256 unscanned ticks (genuinely persistent) — fail-safe.
+diff --git a/docs/specs/irq-early-init.md b/docs/specs/irq-early-init.md
+index ae436cf7e..d0d180cba 100644
+--- a/docs/specs/irq-early-init.md
++++ b/docs/specs/irq-early-init.md
+@@ -14,7 +14,9 @@ IDT::init + IDT::load
  
-+### 2.1 IPC wake sweep: busy-defer + persistence backstop (issue #642,
-+IMPLEMENTED)
-+
-+- **Transient mechanism:** a sender's push becomes visible before its
-+  wake-gate check runs (`IPC::send` has no early return between push and
-+  gate), so a tick landing in between samples `BLOCKED + blocked_in_recv +
-+  non-empty inbox` on a healthy handoff. Fixed-tick persistence is not
-+  sufficient either: a preempted waker queued behind higher-priority work
-+  stays parked-with-mail for 2+ ticks with its gate merely pending
-+  (convicted live — soak client live and queued at every confirming tick).
-+- **Rule:** first observation arms the stamp (no count, no wake).
-+  Consecutive observation + no dispatchable work outstanding (system idle
-+  modulo the waiter) => CONFIRM. Consecutive observation + busy =>
-+  DEFER (re-arm, bump elapsed, no count, no wake); elapsed+1>=
-+  `kIpcWakeBackstopTicks`(5) => CONFIRM (backstop). Any gap resets.
-+- **Busy definition:** exists scanned task with magic OK, non-idle,
-+  !=current, own-CPU, state==READY (same filter position as the own-CPU
-+  gate). A preempted waker is re-queued as READY
-+  (scheduler_switch.cpp:825-828), so a gate-pending waker is visible as
-+  busy. RUNNING-non-current is ignored (switch window only; the task is
-+  still physically current) — backstop-bounded residual.
-+- **Why no sender oracle:** a head-sender field (+8B) trips the pool8
-+  static_assert (8256>8192 — the TCB sits exactly on a 64B boundary via
-+  alignas(64) fpu_state). Busy-defer subsumes it: a dispatchable sender
-+  IS dispatchable work, with no id tracking, no per-queue publication,
-+  no ISR-side lookups.
-+- **Bounds:** idle confirm at T+2 (<=2 ticks); busy backstop at T+6
-+  (<=N+1 general, N=5: two healthy-run backstop confirms were observed at
-+  N=3, hence four margin ticks; the v4b plan's N-tuning rule is corrected
-+  here — elapsed saturates at N-1 so the trigger is backstop confirms,
-+  not an el value). Refusal re-arms (no starvation). Single candidate per
-+  tick (busy is system-global); fairness bound k*(N+2) for k stuck
-+  waiters (pathological; the gate requires 0 anyway).
-+- **Stamp:** `ipc_wake_obs_tick16` packs `[elapsed:8|tick8]`; first
-+  observation arms; consecutive busy ticks bump elapsed; gaps re-arm. 8-bit
-+  aliasing needs 256 unscanned ticks (genuinely persistent) — fail-safe.
-+  Single writer (tick), INV-4b clean, no new locks; debug/release parity.
-+  Rewinds with the snapshot (`TaskFields`).
-+- **Counter contract:** `ipc_wake_rescue_count_` counts confirmed losses
-+  only and MUST read 0 in a healthy run (gate
-+  `ipc_wake_rescue_must_be_zero`).
-+- **Residuals:** (a) invisible-RUNNING transient confirm (switch-window
-+  only, backstop-bounded); (b) permanent-busyness spurious count after
-+  N+1 ticks (accepted, tunable N — strictly better than per-tick nets);
-+  (c) cross-CPU AP-waker blind spot (bounded, fail-loud; gated by
-+  smp_sched + TEMP).
-+
- ## 3. Mutex / PCP Contract
+ Global IRQs stay masked throughout. `early_irq_init()` is idempotent
+ (BOOT_ONLY): a repeat call re-runs the sequence with no hardware
+-side-effect delta and returns the same result.
++side-effect delta and returns the same result. sie line-enables are
++RMW-only (no wholesale `csrw sie`), so the SSIE bit set at controller
++init survives timer/AP re-init.
  
- - `Mutex::lock()` (void overload): on PCP retry exhaustion
+ Success criterion is `Timer::freq_hz() != 0` after calibrate — not the
+ calibrate boolean (x86 calibrate returns false on the nonzero fallback
+@@ -25,7 +27,7 @@ source, which is a success).
+ | Stage | x86_64 | AArch64 | RISC-V |
+ |---|---|---|---|
+ | IDT | IDT init/load (256 entries) | VBAR_EL1 init/load (256 slots) | stvec init/load (256 slots) |
+-| Controller | 8259A cascade (0x20/0x28), then APIC (fail-open to PIC) | GICv2 full init (CTLR, 8 enable banks, IPRIORITY, ITARGETSR=CPU0, ICFGR, GICC PMR, timer PPI INTID 30; v3 path coherent) | PLIC S-context 1 (threshold 0, priorities 1, 3 enable words, SEIE) |
++| Controller | 8259A cascade (0x20/0x28), then APIC (fail-open to PIC) | GICv2 full init (CTLR, 8 enable banks, IPRIORITY, ITARGETSR=CPU0, ICFGR, GICC PMR, timer PPI INTID 30; v3 path coherent) | PLIC S-context 1 (threshold 0, priorities 1, 3 enable words, SEIE + SSIE (#641: the M3 direct-switch self-IPI line; without sie.SSIE the BSP self-trigger pends forever)) |
+ | Controller ready | `is_apic_supported` + MMIO map | `gic_redist_ready()` (v2: CTLR read-back; v3: Children_Online + CTLR) | n/a (no probe register) |
+ | Timer | PIT/APIC timer → TSC calibration | CNTP generic timer, CVAL absolute deadlines | SBI timer → mtime (10 MHz QEMU), absolute deadlines |
+ | AP path | `early_irq_init_ap()`: `APIC::init_ap` + `IDT::load` only | per-core GICR (issue #28) | per-hart PLIC threshold (issue #29) |
+diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
+index d82a68994..dcfbe2717 100644
+--- a/docs/specs/irq-preemption-contract.md
++++ b/docs/specs/irq-preemption-contract.md
+@@ -66,6 +66,13 @@ park wake is the existing level-triggered sleep-expiry scan (no waiter
+ registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
+ dequeue (INV-L2).
+ 
++INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
++trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail
++dec, so the incoming context lands on exactly 0 (x86_64 parity at
++isr_stubs.asm:418-421; aarch64 never increments). Abandoned parked-trap
++frames never leak into task context; resumed absorbed frames saturate the
++dec (expected `g_depth_sat` noise, not an imbalance signal).
++
+ INV-L1' (wedge hunt, #545): the guard returns with the caller's
+ IRQ-enable state restored on **every** exit path (entry snapshot in the
+ ctor; `take_success` repairs after park windows). INV-W1' (strengthened):
+diff --git a/docs/specs/test-harness.md b/docs/specs/test-harness.md
+index 8efad7093..f9377ec37 100644
+--- a/docs/specs/test-harness.md
++++ b/docs/specs/test-harness.md
+@@ -257,6 +257,9 @@ the guard keeps it that way.
+   armed flag through `seam_mark_on_create()`); scopes may nest (park
+   outer, direct inner); `snapshot_restore` asserts seam-inactive
+   (log-only). Release inertness identical to §5.1.
++- rv64 task context reads `isr_nesting_depth == 0` after the #641
++  committed-switch rebase, so the direct-switch ISR conjunct needs no
++  seam waiver; §5.2 constraints unchanged.
+ 
+ ## 6. Watchdog & QEMU Verdict
+ 
+diff --git a/src/kernel/arch/cpu_context.hpp b/src/kernel/arch/cpu_context.hpp
+index 98348a480..735f1cb0a 100644
+--- a/src/kernel/arch/cpu_context.hpp
++++ b/src/kernel/arch/cpu_context.hpp
+@@ -99,6 +99,14 @@ inline uint64_t &isr_nesting_own() {
+ #else
+ extern "C" uint64_t isr_nesting_depth;
+ /// @brief Own-CPU ISR nesting depth (single-core archs: the plain global).
++///        Counter is per-execution-context (issue #641, INV-NEST-2): every
++///        committed trap-tail switch rebases it to 1 so the shared tail
++///        dec lands the incoming context on 0 (x86_64 does the same at
++///        isr_stubs.asm:418-421; aarch64 never increments).  Task context
++///        therefore reads 0; a nonzero task-context read is a stale
++///        aggregate carry (abandoned parked-trap frames), never live
++///        nesting.  Handover normalization (kernel.cpp) zeroes the boot
++///        carry once; the rebase keeps it zero across switches.
+ inline uint64_t &isr_nesting_own() {
+     return isr_nesting_depth;
+ }
+diff --git a/src/kernel/arch/riscv64/interrupt_controller.cpp b/src/kernel/arch/riscv64/interrupt_controller.cpp
+index 6682ecac0..f100918d9 100644
+--- a/src/kernel/arch/riscv64/interrupt_controller.cpp
++++ b/src/kernel/arch/riscv64/interrupt_controller.cpp
+@@ -29,6 +29,13 @@ static uint64_t g_spurious_count = 0;
+ /// @brief Per-tick same-INTID storm limiter (never fed the timer INTID).
+ static IrqStormLimiter g_storm{};
+ 
++/// @brief S-mode interrupt-enable bits owned by this controller (sie CSR).
++///        Named (no raw shifts at use sites — audit S3, #641): SSIP is the
++///        M3 direct-switch self-IPI line (rv64 counterpart of x86 APIC
++///        self-IPI / aarch64 SGI); SEIE is the PLIC external line.
++static constexpr uint64_t kSieSsip = 1ULL << 1U;
++static constexpr uint64_t kSieSeie = 1ULL << 9U;
++
+ /// @brief F8 #561 arch gate: observe + trip-count in one call (the counter
+ /// increment that used to be a separate caller-side note_masked() now runs
+ /// inside, before the controller mask write — no ordering dependency, so the
+@@ -72,7 +79,17 @@ void ArchInterruptController::init() {
+         *reinterpret_cast<volatile uint32_t *>(PLIC_ENABLE_S + w * 4) = 0;
+     }
+     asm volatile("fence iorw, iorw" : : : "memory");
+-    asm volatile("csrs sie, %0" : : "r"((uint64_t)(1ULL << 9)) : "memory");
++    // Issue #641 (M3 direct-switch fast path): enable the S-mode software
++    // interrupt line alongside the PLIC line.  sched_apply_trigger() pends
++    // SSIP (csrs sip bit 1); without sie.SSIE the self-IPI can never trap
++    // on the BSP (only AP bringup set it) and every direct-switch arm
++    // degrades to the next timer tick.  The code==1 trap path clears SSIP
++    // first (level-like) and fans out via the per-hart mailbox; an empty
++    // mailbox is an immediate no-op return, so firmware/spurious SSIPs
++    // are harmless.  Single RMW covering both lines: no wholesale sie
++    // write exists anywhere (timer/AP paths are read-modify-write), so
++    // the bit survives re-init.
++    asm volatile("csrs sie, %0" : : "r"(kSieSsip | kSieSeie) : "memory");
+     g_plic_initialized = true;
+ }
+ 
+diff --git a/src/kernel/arch/riscv64/syscall_entry.S b/src/kernel/arch/riscv64/syscall_entry.S
+index 5d4f67d87..29d0a9de6 100644
+--- a/src/kernel/arch/riscv64/syscall_entry.S
++++ b/src/kernel/arch/riscv64/syscall_entry.S
+@@ -228,8 +228,10 @@ syscall_entry:
+     # daemon-wait + several daemon recv-hlts + tick: live depth 4
+     # observed — any depth cap reintroduces the stall for N blocked
+     # daemons). This is accounting-sound: each apply abandons exactly
+-    # its own trap level (the tail dec below drops it), while held
+-    # outer frames resume intact with their own decs on exit. Frames
++    # its own trap level; the committed-switch rebase below (issue #641)
++    # resets the depth for the incoming task, so abandoned frames never
++    # leak into task context, while held outer frames resume intact with
++    # their own decs on exit. Frames
+     # live on their own tasks' kstacks, so deep nesting cannot overflow
+     # a single stack. Deeper-than-1 non-timer sources still skip. The existing `sd sp` save below is
+     # already correct for the nested case: sp is the nested frame base and
+@@ -373,6 +375,18 @@ apply:
+     ld ra, 0(sp)
+     addi sp, sp, 16
+ 
++    # Issue #641: per-context depth rebase — parity with x86_64
++    # isr_stubs.asm:418-421 ("reset nesting depth ..."). This trap level
++    # has been absorbed by the switch committed at 357-365 (save/sp/load,
++    # save_rsp clear); without the rebase the abandoned frame's +1 carries into the incoming task and
++    # every strict isr_nesting_own()==0 check refuses (M3 direct switch:
++    # refused_isr on rv64). Set 1 so the shared tail dec lands on exactly
++    # 0. Reached only on the committed path (a0==1); abort (a0==0), defer
++    # (a0==2) and gen_skip never touch the counter.
++    la t0, isr_nesting_depth
++    li t1, 1
++    sd t1, 0(t0)
++
+     # Re-derive per-hart offset: scheduler_on_context_switch may
+     # clobber t2 (caller-saved); recompute from tp (reserved).
+     mv t2, tp
+@@ -465,6 +479,10 @@ abort_switch:
+     # stall: harness stranded, rescue cycling, arm never applied). A
+     # saturated counter self-heals on the next trap (at most one apply is
+     # skipped); saturations are counted in g_depth_sat for audit.
++    # Issue #641: after a committed switch the counter was rebased to 1
++    # above, so this dec lands the incoming task on exactly 0. Saturations
++    # on resumed absorbed frames are expected (their +1 was dropped by the
++    # rebase) and are no longer an imbalance signal by themselves.
+     la t0, isr_nesting_depth
+     ld t1, 0(t0)
+     beqz t1, 80f
 diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
-index d8c777067..69564df46 100644
+index 69564df46..e29fc6063 100644
 --- a/src/kernel/task/scheduler.hpp
 +++ b/src/kernel/task/scheduler.hpp
-@@ -1201,6 +1201,9 @@ class Scheduler {
-         uint64_t cpu_affinity;
-         uint8_t iopb_slot; ///< I/O permission bitmap pool slot (issue #3)
-         uint64_t tls_base; ///< Thread-local-storage base, user VA (issue #74)
-+        /// @brief IPC wake-sweep confirmation stamp (#642): rewinds with the
-+        ///        snapshot so no cross-test observation survives.
-+        uint16_t ipc_wake_obs_tick16;
-     };
-     static uint64_t snapshot_task_fields_size() {
-         return sizeof(TaskFields) * MAX_TASKS;
-@@ -1712,6 +1715,17 @@ struct SwSlots {
-     /// @brief Rescue scan bound per tick (issue #249, RT budget bound).
-     ///        Shared by the stranded-READY and IPC-wake sweeps.
-     static constexpr uint64_t STRANDED_RESCUE_SCAN_MAX = CONFIG_MAX_TASKS;
-+    /// @brief IPC-wake-sweep deferral backstop (#642): consecutive ticks a
-+    ///        parked-with-mail waiter is observed with dispatchable work
-+    ///        outstanding before the net confirms anyway.  A queued waker
-+    ///        is dispatched at the next dispatch point (<=1 tick); N=5
-+    ///        leaves four ticks of margin (harness poll + daemon bursts
-+    ///        were observed to stack to 3; erratum 2026-11-30: the v4b
-+    ///        plan's N-tuning rule could never fire since elapsed
-+    ///        saturates at N-1 — the trigger is backstop confirms in
-+    ///        healthy runs, of which 2 were observed at N=3, hence N=5).
-+    ///        Cap 8.  Named, no magic number.
-+    static constexpr uint8_t kIpcWakeBackstopTicks = 5;
+@@ -1718,14 +1718,14 @@ struct SwSlots {
+     /// @brief IPC-wake-sweep deferral backstop (#642): consecutive ticks a
+     ///        parked-with-mail waiter is observed with dispatchable work
+     ///        outstanding before the net confirms anyway.  A queued waker
+-    ///        is dispatched at the next dispatch point (<=1 tick); N=5
+-    ///        leaves four ticks of margin (harness poll + daemon bursts
+-    ///        were observed to stack to 3; erratum 2026-11-30: the v4b
+-    ///        plan's N-tuning rule could never fire since elapsed
+-    ///        saturates at N-1 — the trigger is backstop confirms in
+-    ///        healthy runs, of which 2 were observed at N=3, hence N=5).
+-    ///        Cap 8.  Named, no magic number.
+-    static constexpr uint8_t kIpcWakeBackstopTicks = 5;
++    ///        is dispatched at the next dispatch point (<=1 tick); N=8
++    ///        (cap) because rv64 TCG stretches the same wall-clock waker
++    ///        delay over more ticks than x86 (healthy 6-tick busy streaks
++    ///        on rv64 vs <=3 on x86; erratum 2026-11-30: the v4b plan's
++    ///        N-tuning rule could never fire since elapsed saturates at
++    ///        N-1 — the trigger is backstop confirms in healthy runs).
++    ///        Genuine-loss heal bound <= N+1 ticks.  Named, no magic number.
++    static constexpr uint8_t kIpcWakeBackstopTicks = 8;
      /// @brief IPC-wake rescues since reset (M2 follow-up #545 SILENT).
      ///        Detection-first: must stay 0 in a healthy run — every firing
      ///        proves a lost wakeup on an IPC wait channel.  Monotonic like
-diff --git a/src/kernel/task/scheduler_snapshot_fields.cpp b/src/kernel/task/scheduler_snapshot_fields.cpp
-index b7c0052ec..0061d1b28 100644
---- a/src/kernel/task/scheduler_snapshot_fields.cpp
-+++ b/src/kernel/task/scheduler_snapshot_fields.cpp
-@@ -187,6 +187,7 @@ void Scheduler::restore_task_fields(const TaskFields *saved) {
-             t->cpu_affinity = saved[j].cpu_affinity;
-             t->iopb_slot_ = saved[j].iopb_slot;
-             t->tls_base_ = saved[j].tls_base;
-+            t->ipc_wake_obs_tick16 = saved[j].ipc_wake_obs_tick16;
-             break;
-         }
-         ++t_idx;
-@@ -268,6 +269,7 @@ void Scheduler::capture_task_fields(TaskFields *out) {
-         out[idx].cpu_affinity = t->cpu_affinity;
-         out[idx].iopb_slot = t->iopb_slot_;
-         out[idx].tls_base = t->tls_base_;
-+        out[idx].ipc_wake_obs_tick16 = t->ipc_wake_obs_tick16;
-         ++idx;
-     }
-     while (idx < MAX_TASKS)
 diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
-index ff8b05094..031b813c1 100644
+index eb03ca25f..d30a7a333 100644
 --- a/src/kernel/task/scheduler_tick.cpp
 +++ b/src/kernel/task/scheduler_tick.cpp
-@@ -698,28 +698,65 @@ void Scheduler::on_tick() noexcept {
-         }
- 
- #if CONFIG_IPC_WAKE_SWEEP_ENABLE == 1
--        // M2 follow-up (#545 SILENT): level-triggered IPC wake sweep.
--        // Structural net for ONE lost-wakeup channel: a BLOCKED
--        // recv-waiter whose own inbox is non-empty is re-READied.  Lock
--        // free by construction (is_empty is a relaxed atomic read; no
--        // queue lock is ever taken, so the ISR cannot spin behind an
--        // interrupted holder) and list-free (recv waiters are never
--        // linked anywhere, so set_task_ready is a complete wake: no
--        // unlink, no PI restore, nothing to leak).  Spurious wakes are
--        // impossible (own inbox: only this task consumes it).  Deliberately
--        // EXCLUDED channels: (a) reply-wait (has_from needs the queue lock
--        // — ParkLockGuard in the tick ISR could spin on the interrupted
--        // holder); covered by the death drain plus the publish-side
--        // re-checks.  (b) blocked senders: waking a LISTED waiter without
--        // unlinking it breaks the waiter-list invariant (stale links,
--        // double-link on re-block, priority-order violation — convicted
--        // live: the sweep's wake of lo collapsed IpcPriorityOrderedWake
--        // and cascaded into a teardown use-after-free), and unlinking
--        // needs the queue lock in ISR context; sender-side windows stay
--        // closed structurally (link-before-publish reorder, post-publish
--        // and post-wake re-checks, IF=0 rollback).  Detection-first:
--        // ipc_wake_rescue_count_ must stay 0 in a healthy run.
-+        // Issue #642: level-triggered IPC wake sweep with busy-defer +
-+        // persistence backstop.  The sweep samples a level (BLOCKED +
-+        // recv-wait + non-empty own inbox), but one sample cannot separate
-+        // a genuine loss from a transient: a sender's push becomes visible
-+        // before its wake-gate check runs (IPC::send has no early return
-+        // between push and gate), so a tick landing in between observes a
-+        // healthy handoff as parked-with-mail — and fixed-tick persistence
-+        // is not sufficient either, because a preempted waker queued behind
-+        // higher-priority work stays parked-with-mail for 2+ ticks with its
-+        // gate merely pending (convicted live: soak client live and queued
-+        // at every confirming tick).  The net therefore confirms only when
-+        // the waiter was observed on consecutive ticks AND no dispatchable
-+        // work is outstanding, or when the defer backstop expires:
-+        //   busy = exists scanned task with magic OK, non-idle, !=current,
-+        //   own-CPU, state == READY (same filter position as the own-CPU
-+        //   gate, so the semantics are shared).  A preempted waker is
-+        //   re-queued as READY (scheduler_switch.cpp:825-828), so a
-+        //   gate-pending waker is visible as busy.
-+        //   First observation arms the stamp (elapsed 0, no count, no
-+        //   wake); consecutive observations while busy re-arm with elapsed+1
-+        //   (no count, no wake); idle or backstop (`elapsed + 1 >=
-+        //   kIpcWakeBackstopTicks`) confirms (count + wake, stamp 0).
-+        //   Any gap resets the stamp.
-+        // Heal bounds: idle confirm at T+2 (<= 2 ticks); busy backstop
-+        // confirm at T+4 (<= N+1 ticks general).  A refused set_task_ready
-+        // re-arms, so the heal repeats instead of starving.  Only the first
-+        // candidate per tick is served (busy is system-global; fairness
-+        // bound k*(N+2) for k simultaneous stuck waiters — pathological by
-+        // definition, the gate requires 0 anyway).
-+        // Per-task stamp `ipc_wake_obs_tick16` packs [elapsed:8 | tick8]:
-+        // low byte = `current_tick & 0xFF` of the last observation, high
-+        // byte = consecutive busy-defers since the arm (saturating at N).
-+        // 8-bit tick aliasing is fail-safe (it needs 256 unscanned ticks,
-+        // i.e. a genuinely persistent condition).  Lock free by
-+        // construction (is_empty is a relaxed atomic read; no queue lock
-+        // is ever taken, so the ISR cannot spin behind an interrupted
-+        // holder) and list-free (recv waiters are never linked anywhere,
-+        // so set_task_ready is a complete wake: no unlink, no PI restore,
-+        // nothing to leak).  Spurious wakes are impossible (own inbox:
-+        // only this task consumes it).
-+        // Deliberately EXCLUDED channels: (a) reply-wait (has_from needs
-+        // the queue lock — ParkLockGuard in the tick ISR could spin on
-+        // the interrupted holder); covered by the death drain plus the
-+        // publish-side re-checks.  (b) blocked senders: waking a LISTED waiter without unlinking it breaks the
-+        // waiter-list invariant (stale links, double-link on re-block,
-+        // priority-order violation — convicted live: the sweep's wake of
-+        // lo collapsed IpcPriorityOrderedWake and cascaded into a
-+        // teardown use-after-free), and unlinking needs the queue lock in
-+        // ISR context; sender-side windows stay closed structurally
-+        // (link-before-publish reorder, post-publish and post-wake
-+        // re-checks, IF=0 rollback).  Detection-first:
-+        // ipc_wake_rescue_count_ counts confirmed losses only and must
-+        // stay 0 in a healthy run.
-         uint64_t ipc_sweep_count = 0;
-+        const uint16_t sweep_now8 =
-+            static_cast<uint16_t>(current_tick & 0xFFu);
-+        bool sweep_busy = false;
-+        TaskControlBlock *sweep_cand = nullptr;
-+        uint8_t sweep_cand_elapsed = 0;
-         for (auto *task = all_tasks_.first_ptr();
-              task != nullptr && ipc_sweep_count < STRANDED_RESCUE_SCAN_MAX;
-              task = all_tasks_.next_ptr(task)) {
-@@ -730,20 +767,63 @@ void Scheduler::on_tick() noexcept {
-                 continue;
-             if (queue_target(*task) != sched_cpu())
-                 continue; // issue #25 C1: own-CPU tasks only
-+            // #642 busy leg: any dispatchable own-CPU work means a waker
-+            // may still be pending — evaluated in the same pass, before
-+            // the BLOCKED gate below.
-+            if (task->state == TaskState::READY) {
-+                sweep_busy = true;
-+                continue;
-+            }
-             if (task->state != TaskState::BLOCKED)
-                 continue; // never clobber non-BLOCKED states (H2)
-             if (!task->blocked_in_recv || task->msg_queue.is_empty())
-                 continue;
--            uint64_t rescue_no = ++ipc_wake_rescue_count_;
--            if (rescue_no == 1 ||
--                (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
--                Logger::warn("sched: IPC wake rescued #%lx id=%lx",
--                             rescue_no, task->id);
-+            // #642: persistence leg first — a one-tick transient (push
-+            // visible, sender gate not yet run) arms the stamp but never
-+            // counts and never wakes.
-+            if (static_cast<uint16_t>(
-+                    (task->ipc_wake_obs_tick16 & 0xFFu) + 1u) !=
-+                sweep_now8) {
-+                task->ipc_wake_obs_tick16 = sweep_now8;
-+                continue;
-+            }
-+            // First consecutive candidate only; the decision input (busy)
-+            // is system-global, so serving one per tick loses nothing in
-+            // the common case.  The scan must complete the full pass —
-+            // later READY tasks still set sweep_busy above.
-+            if (sweep_cand == nullptr) {
-+                sweep_cand = task;
-+                sweep_cand_elapsed = static_cast<uint8_t>(
-+                    task->ipc_wake_obs_tick16 >> 8);
-+            }
-+        }
-+        // #642: single post-loop decision (still under the adopted lock).
-+        // Confirm on idle, or when the defer backstop expires; otherwise
-+        // re-arm (no count, no wake).
-+        if (sweep_cand != nullptr) {
-+            const bool backstop =
-+                (static_cast<unsigned>(sweep_cand_elapsed) + 1u) >=
-+                Scheduler::kIpcWakeBackstopTicks;
-+            if (sweep_busy && !backstop) {
-+                sweep_cand->ipc_wake_obs_tick16 = static_cast<uint16_t>(
-+                    ((static_cast<unsigned>(sweep_cand_elapsed) + 1u) << 8) |
-+                    sweep_now8);
-+            } else {
-+                sweep_cand->ipc_wake_obs_tick16 = 0;
-+                const uint64_t rescue_no = ++ipc_wake_rescue_count_;
-+                if (rescue_no == 1 ||
-+                    (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
-+                    Logger::warn("sched: IPC wake rescued (confirmed) #%lx "
-+                                 "id=%lx backstop=%u el=%u",
-+                                 rescue_no, sweep_cand->id,
-+                                 backstop ? 1u : 0u,
-+                                 static_cast<unsigned>(sweep_cand_elapsed));
-+                }
-+                Scheduler::set_task_ready(*sweep_cand);
-+                sweep_cand->remaining_ticks = sweep_cand->period_ticks;
-+                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-+                                 __ATOMIC_RELEASE);
-             }
--            Scheduler::set_task_ready(*task);
--            task->remaining_ticks = task->period_ticks;
--            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
--                             __ATOMIC_RELEASE);
-         }
- #endif
- 
-diff --git a/src/kernel/task/task.hpp b/src/kernel/task/task.hpp
-index af89cdd63..a84902cc8 100644
---- a/src/kernel/task/task.hpp
-+++ b/src/kernel/task/task.hpp
-@@ -1160,6 +1160,19 @@ struct TaskControlBlock {
-     uint64_t last_caller_id = 0;
-     uint32_t last_caller_gen = 0;
-     uint8_t ipc_direct_attempts = 0;
-+    /// @brief IPC wake-sweep confirmation stamp (#642).  Packed
-+    ///        `[elapsed:8 | tick8]`: low 8 bits = `current_tick & 0xFF` at
-+    ///        the last sweep observation of this task parked with a
-+    ///        non-empty inbox; high 8 bits = consecutive busy-deferred
-+    ///        observations since the arm (0 at arm, saturating at
-+    ///        `kIpcWakeBackstopTicks`).  `obs_tick + 1 == now` on the next
-+    ///        tick is the persistence leg; the busy leg decides confirm vs
-+    ///        bounded defer.  0 = never observed.  Sweep-side only, single
-+    ///        writer = the tick under the adopted scheduler_lock_.
-+    ///        Transient scheduler state: captured in TaskFields so it
-+    ///        rewinds with the snapshot.
-+    ///        Packed tail to respect the pool8 static_assert.
-+    uint16_t ipc_wake_obs_tick16 = 0;
- 
-     /// @brief Pointer to the mutex this task is blocked on (as a waiter).
-     /// Used for transitive priority inheritance propagation.
+@@ -722,10 +722,10 @@ void Scheduler::on_tick() noexcept {
+         //   kIpcWakeBackstopTicks`) confirms (count + wake, stamp 0).
+         //   Any gap resets the stamp.
+         // Heal bounds: idle confirm at T+2 (<= 2 ticks); busy backstop
+-        // confirm at T+6 (<= N+1 ticks general, N=5).  A refused set_task_ready
++        // confirm at T+9 (<= N+1 ticks general, N=8).  A refused set_task_ready
+         // re-arms, so the heal repeats instead of starving.  Only the first
+         // candidate per tick is served (busy is system-global; fairness
+-        // bound k*(N+2) for k simultaneous stuck waiters — pathological by
++        // bound k*(N+1) for k simultaneous stuck waiters — pathological by
+         // definition, the gate requires 0 anyway).
+         // Per-task stamp `ipc_wake_obs_tick16` packs [elapsed:8 | tick8]:
+         // low byte = `current_tick & 0xFF` of the last observation, high

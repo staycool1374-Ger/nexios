@@ -722,10 +722,10 @@ void Scheduler::on_tick() noexcept {
         //   kIpcWakeBackstopTicks`) confirms (count + wake, stamp 0).
         //   Any gap resets the stamp.
         // Heal bounds: idle confirm at T+2 (<= 2 ticks); busy backstop
-        // confirm at T+6 (<= N+1 ticks general, N=5).  A refused set_task_ready
+        // confirm at T+9 (<= N+1 ticks general, N=8).  A refused set_task_ready
         // re-arms, so the heal repeats instead of starving.  Only the first
         // candidate per tick is served (busy is system-global; fairness
-        // bound k*(N+2) for k simultaneous stuck waiters — pathological by
+        // bound k*(N+1) for k simultaneous stuck waiters — pathological by
         // definition, the gate requires 0 anyway).
         // Per-task stamp `ipc_wake_obs_tick16` packs [elapsed:8 | tick8]:
         // low byte = `current_tick & 0xFF` of the last observation, high

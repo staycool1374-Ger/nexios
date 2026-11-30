@@ -228,8 +228,10 @@ syscall_entry:
     # daemon-wait + several daemon recv-hlts + tick: live depth 4
     # observed — any depth cap reintroduces the stall for N blocked
     # daemons). This is accounting-sound: each apply abandons exactly
-    # its own trap level (the tail dec below drops it), while held
-    # outer frames resume intact with their own decs on exit. Frames
+    # its own trap level; the committed-switch rebase below (issue #641)
+    # resets the depth for the incoming task, so abandoned frames never
+    # leak into task context, while held outer frames resume intact with
+    # their own decs on exit. Frames
     # live on their own tasks' kstacks, so deep nesting cannot overflow
     # a single stack. Deeper-than-1 non-timer sources still skip. The existing `sd sp` save below is
     # already correct for the nested case: sp is the nested frame base and
@@ -373,6 +375,18 @@ apply:
     ld ra, 0(sp)
     addi sp, sp, 16
 
+    # Issue #641: per-context depth rebase — parity with x86_64
+    # isr_stubs.asm:418-421 ("reset nesting depth ..."). This trap level
+    # has been absorbed by the switch committed at 357-365 (save/sp/load,
+    # save_rsp clear); without the rebase the abandoned frame's +1 carries into the incoming task and
+    # every strict isr_nesting_own()==0 check refuses (M3 direct switch:
+    # refused_isr on rv64). Set 1 so the shared tail dec lands on exactly
+    # 0. Reached only on the committed path (a0==1); abort (a0==0), defer
+    # (a0==2) and gen_skip never touch the counter.
+    la t0, isr_nesting_depth
+    li t1, 1
+    sd t1, 0(t0)
+
     # Re-derive per-hart offset: scheduler_on_context_switch may
     # clobber t2 (caller-saved); recompute from tp (reserved).
     mv t2, tp
@@ -465,6 +479,10 @@ abort_switch:
     # stall: harness stranded, rescue cycling, arm never applied). A
     # saturated counter self-heals on the next trap (at most one apply is
     # skipped); saturations are counted in g_depth_sat for audit.
+    # Issue #641: after a committed switch the counter was rebased to 1
+    # above, so this dec lands the incoming task on exactly 0. Saturations
+    # on resumed absorbed frames are expected (their +1 was dropped by the
+    # rebase) and are no longer an imbalance signal by themselves.
     la t0, isr_nesting_depth
     ld t1, 0(t0)
     beqz t1, 80f

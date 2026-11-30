@@ -66,6 +66,13 @@ park wake is the existing level-triggered sleep-expiry scan (no waiter
 registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
 dequeue (INV-L2).
 
+INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
+trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail
+dec, so the incoming context lands on exactly 0 (x86_64 parity at
+isr_stubs.asm:418-421; aarch64 never increments). Abandoned parked-trap
+frames never leak into task context; resumed absorbed frames saturate the
+dec (expected `g_depth_sat` noise, not an imbalance signal).
+
 INV-L1' (wedge hunt, #545): the guard returns with the caller's
 IRQ-enable state restored on **every** exit path (entry snapshot in the
 ctor; `take_success` repairs after park windows). INV-W1' (strengthened):

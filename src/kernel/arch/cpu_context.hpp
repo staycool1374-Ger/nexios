@@ -99,6 +99,14 @@ inline uint64_t &isr_nesting_own() {
 #else
 extern "C" uint64_t isr_nesting_depth;
 /// @brief Own-CPU ISR nesting depth (single-core archs: the plain global).
+///        Counter is per-execution-context (issue #641, INV-NEST-2): every
+///        committed trap-tail switch rebases it to 1 so the shared tail
+///        dec lands the incoming context on 0 (x86_64 does the same at
+///        isr_stubs.asm:418-421; aarch64 never increments).  Task context
+///        therefore reads 0; a nonzero task-context read is a stale
+///        aggregate carry (abandoned parked-trap frames), never live
+///        nesting.  Handover normalization (kernel.cpp) zeroes the boot
+///        carry once; the rebase keeps it zero across switches.
 inline uint64_t &isr_nesting_own() {
     return isr_nesting_depth;
 }

@@ -124,7 +124,7 @@ IMPLEMENTED)
   Consecutive observation + no dispatchable work outstanding (system idle
   modulo the waiter) => CONFIRM. Consecutive observation + busy =>
   DEFER (re-arm, bump elapsed, no count, no wake); elapsed+1>=
-  `kIpcWakeBackstopTicks`(5) => CONFIRM (backstop). Any gap resets.
+  `kIpcWakeBackstopTicks`(8) => CONFIRM (backstop). Any gap resets.
 - **Busy definition:** exists scanned task with magic OK, non-idle,
   !=current, own-CPU, state==READY (same filter position as the own-CPU
   gate). A preempted waker is re-queued as READY
@@ -136,13 +136,13 @@ IMPLEMENTED)
   alignas(64) fpu_state). Busy-defer subsumes it: a dispatchable sender
   IS dispatchable work, with no id tracking, no per-queue publication,
   no ISR-side lookups.
-- **Bounds:** idle confirm at T+2 (<=2 ticks); busy backstop at T+6
-  (<=N+1 general, N=5: two healthy-run backstop confirms were observed at
-  N=3, hence four margin ticks; the v4b plan's N-tuning rule is corrected
-  here — elapsed saturates at N-1 so the trigger is backstop confirms,
-  not an el value). Refusal re-arms (no starvation). Single candidate per
-  tick (busy is system-global); fairness bound k*(N+2) for k stuck
-  waiters (pathological; the gate requires 0 anyway).
+- **Bounds:** idle confirm at T+2 (<=2 ticks); busy backstop at T+9
+  (<=N+1 general, N=8: healthy 6-tick busy streaks observed on rv64 TCG
+  (vs <=3 on x86) demand the cap; the v4b plan's N-tuning rule is
+  corrected here — elapsed saturates at N-1 so the trigger is backstop
+  confirms, not an el value). Refusal re-arms (no starvation). Single
+  candidate per tick (busy is system-global); fairness bound k*(N+1) for
+  k stuck waiters (pathological; the gate requires 0 anyway).
 - **Stamp:** `ipc_wake_obs_tick16` packs `[elapsed:8|tick8]`; first
   observation arms; consecutive busy ticks bump elapsed; gaps re-arm. 8-bit
   aliasing needs 256 unscanned ticks (genuinely persistent) — fail-safe.

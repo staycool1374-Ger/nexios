@@ -23,7 +23,7 @@ still be pending; idleness with a stuck waiter implies genuine loss.
   stamp=((elapsed+1)<<8)|now8, defer; else confirm (stamp=0, count+wake).
   Gap (not observed) => stamp=0 reset.
 - Single candidate per tick (first only; busy is system-global so nothing
-  is lost in the common case; fairness bound k*(N+2) for k stuck waiters).
+  is lost in the common case; fairness bound k*(N+1) for k stuck waiters).
 - Bounds: idle confirm at T+2 (<=2 ticks); busy backstop confirm at T+4
   (<=N+1 general). Refusal re-arms (no starvation). Counter still
   confirmed-losses-only, must-read-0.
@@ -55,24 +55,26 @@ impact. Rows auto-appended. QE stubs proposed (idle-path + backstop-path
 positive firing); dev writes no tests.
 
 DEVIATION 2026-11-30 (pre-authorized tuning knob, code-audit to confirm):
-kIpcWakeBackstopTicks 3 -> 5. Two backstop confirms observed in ~13 healthy
-soaks at N=3 (residual rate ~5e-5/round, ~14%/class-soak — too high for the
-must-be-0 gate). Max healthy starvation depth observed = 3 ticks, hence N=5
-(four margin ticks; cap stays 8). The v4b artifact's N-tuning rule is
-corrected here: elapsed saturates at N-1, so the trigger is backstop
-confirms in healthy runs, not an el value. Bounds become: idle <=2 ticks,
-busy backstop <=6 ticks (general N+1).
+kIpcWakeBackstopTicks 3 -> 5 -> 8 (cap). At N=5 a healthy rv64 soak
+confirmed once (backstop=1 el=4: 6 consecutive busy ticks): rv64 TCG
+stretches the same wall-clock waker delay over more ticks than x86
+(healthy depth <=3 observed on x86, 6 on rv64). Residual at N=5 ~1/13000
+rounds — still too high for the must-be-0 gate. N=8 covers 8-tick
+healthy starvation (margin 2 over observed); genuine-loss bound <=9 ticks.
+The v4b artifact's N-tuning rule is corrected here: elapsed saturates at
+N-1, so the trigger is backstop confirms in healthy runs, not an el
+value. Bounds: idle <=2 ticks, busy backstop <=9 ticks (general N+1).
 
 ## Risks
 S1: busyness suppresses genuine loss forever (mit: backstop => <=(N+1)t
-heal (N=5: <=6t);
+heal (N=8: <=9t);
 re-arm => repeat; gate + QE backstop stub). Size regression (mit: no fields;
 static_assert gate). Sweep locking (mit: none added; v4b REMOVES ISR
 lookups). Snapshot (mit: none — stamp already wired).
 S2: invisible-RUNNING transient confirm (mit: preemption re-queues READY —
 cited + evidenced; documented residual). Permanent-busyness spurious
-(mit: bounded <=1/N+1t per waiter (N=5), tunable, strictly better than v3). Single-candidate
-unfairness (mit: k*(N+2) bound, pathological state). Pre-gate ParkLock park
+(mit: bounded <=1/N+1t per waiter (N=8, cap), tunable, strictly better than v3). Single-candidate
+unfairness (mit: k*(N+1) bound, pathological state). Pre-gate ParkLock park
 (moot for v4b — no sender inspection; noted).
 S3: TEMP/head_sender leftovers (mit: grep verify); log-string grep
 (checked); comment accuracy (code audit).

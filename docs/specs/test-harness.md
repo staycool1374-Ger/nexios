@@ -257,6 +257,9 @@ the guard keeps it that way.
   armed flag through `seam_mark_on_create()`); scopes may nest (park
   outer, direct inner); `snapshot_restore` asserts seam-inactive
   (log-only). Release inertness identical to §5.1.
+- rv64 task context reads `isr_nesting_depth == 0` after the #641
+  committed-switch rebase, so the direct-switch ISR conjunct needs no
+  seam waiver; §5.2 constraints unchanged.
 
 ## 6. Watchdog & QEMU Verdict
 

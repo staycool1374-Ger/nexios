@@ -1718,14 +1718,14 @@ struct SwSlots {
     /// @brief IPC-wake-sweep deferral backstop (#642): consecutive ticks a
     ///        parked-with-mail waiter is observed with dispatchable work
     ///        outstanding before the net confirms anyway.  A queued waker
-    ///        is dispatched at the next dispatch point (<=1 tick); N=5
-    ///        leaves four ticks of margin (harness poll + daemon bursts
-    ///        were observed to stack to 3; erratum 2026-11-30: the v4b
-    ///        plan's N-tuning rule could never fire since elapsed
-    ///        saturates at N-1 — the trigger is backstop confirms in
-    ///        healthy runs, of which 2 were observed at N=3, hence N=5).
-    ///        Cap 8.  Named, no magic number.
-    static constexpr uint8_t kIpcWakeBackstopTicks = 5;
+    ///        is dispatched at the next dispatch point (<=1 tick); N=8
+    ///        (cap) because rv64 TCG stretches the same wall-clock waker
+    ///        delay over more ticks than x86 (healthy 6-tick busy streaks
+    ///        on rv64 vs <=3 on x86; erratum 2026-11-30: the v4b plan's
+    ///        N-tuning rule could never fire since elapsed saturates at
+    ///        N-1 — the trigger is backstop confirms in healthy runs).
+    ///        Genuine-loss heal bound <= N+1 ticks.  Named, no magic number.
+    static constexpr uint8_t kIpcWakeBackstopTicks = 8;
     /// @brief IPC-wake rescues since reset (M2 follow-up #545 SILENT).
     ///        Detection-first: must stay 0 in a healthy run — every firing
     ///        proves a lost wakeup on an IPC wait channel.  Monotonic like
