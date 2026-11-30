@@ -54,9 +54,6 @@
 2026-11-25 20:40:48 memory_vmm PASSED: 0 FAILED: 0 TIME: 2ms
 2026-11-25 20:40:50 memory_page_tables PASSED: 0 FAILED: 0 TIME: 2ms
 2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms STATUS: TIP-d3aab014c+QE-c435d366d
-2026-11-29 01:11:49 memory_static_pools PASSED: 7 FAILED: 0 TIME: 16ms
-2026-11-29 01:12:07 memory_static_pools PASSED: 5 FAILED: 0 TIME: 355ms
-2026-11-29 01:12:44 memory_mempool PASSED: 6 FAILED: 0 TIME: 420ms
 2026-11-29 01:13:00 memory_isolation PASSED: 3 FAILED: 0 TIME: 313ms
 2026-11-29 01:13:15 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 460ms
 2026-11-29 01:13:32 memory_resource_exhaustion PASSED: 4 FAILED: 1 TIME: 5313ms
@@ -64,19 +61,11 @@
 2026-11-29 08:50:55 memory_page_tables PASSED: 13 FAILED: 0 TIME: 953ms
 2026-11-29 08:51:26 memory_mempool PASSED: 6 FAILED: 0 TIME: 481ms
 2026-11-28 13:51:05 memory_mempool PASSED: 6 FAILED: 0 TIME: 901ms
-2026-11-28 13:58:56 memory_pmm PASSED: 14 FAILED: 10 TIME: 2592ms
-2026-11-28 14:07:08 memory_pmm PASSED: 18 FAILED: 6 TIME: 2195ms
-2026-11-28 14:12:53 memory_static_pools PASSED: 0 FAILED: 0 TIME: 0ms STATUS: PANIC
 2026-11-28 14:23:13 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9618ms
 2026-11-29 11:45:58 memory_mempool PASSED: 9 FAILED: 0 TIME: 1184ms
-2026-11-29 11:47:03 memory_static_pools PASSED: 7 FAILED: 0 TIME: 990ms
-2026-11-29 11:49:47 memory_static_pools PASSED: 9 FAILED: 0 TIME: 888ms
-2026-11-29 11:50:41 memory_static_pools PASSED: 9 FAILED: 0 TIME: 887ms
 2026-11-29 11:51:43 memory_isolation PASSED: 3 FAILED: 0 TIME: 1782ms
 2026-11-29 11:54:45 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 1055ms
 2026-11-29 11:55:49 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9452ms
-2026-11-29 12:24:29 memory_pmm PASSED: 25 FAILED: 2 TIME: 13390ms
-2026-11-29 12:29:12 memory_pmm PASSED: 19 FAILED: 8 TIME: 2696ms
 2026-11-29 12:31:07 memory_pmm PASSED: 25 FAILED: 2 TIME: 23917ms
 2026-11-29 12:33:50 memory_page_tables PASSED: 13 FAILED: 0 TIME: 3741ms
 2026-11-29 12:35:51 memory_mempool PASSED: 9 FAILED: 0 TIME: 1136ms
@@ -85,3 +74,8 @@
 2026-11-29 08:54:47 memory_pmm PASSED: 23 FAILED: 1 TIME: 7533ms
 2026-11-29 13:08:43 memory_static_pools PASSED: 7 FAILED: 0 TIME: 22ms
 2026-11-29 13:08:43 memory_static_pools PASSED: 7 FAILED: 0 TIME: 22ms STATUS: pools1 x86_64 post-#638 verify
+2026-11-30 07:20:29 memory_static_pools PASSED: 7 FAILED: 0 TIME: 943ms
+2026-11-30 07:21:35 memory_pmm PASSED: 27 FAILED: 0 TIME: 11637ms
+2026-11-30 07:23:45 memory_mempool PASSED: 9 FAILED: 0 TIME: 1185ms
+2026-11-30 07:27:01 memory_static_pools PASSED: 9 FAILED: 0 TIME: 997ms
+2026-11-30 07:28:44 memory_pmm PASSED: 19 FAILED: 8 TIME: 3700ms
