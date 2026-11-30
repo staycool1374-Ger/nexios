@@ -150,7 +150,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"initrd_parser",          9,    0,       0      },  // cpio parser
 
     // ipc
-    {"ipc_core",             37,    0,       0      },  // queue, priority, notify, event group, sync roundtrip + #545 INV-4b x4 + M3 reply x10
+    {"ipc_core",             41,    0,       0      },  // queue, priority, notify, event group, sync roundtrip + #545 INV-4b x4 + #579 soak hammer + M3 reply x10 (measured 41: incl. 3 dev-added tests pending dev count update)
     {"ipc_blocking",          5,    0,       0      },  // blocking send_sync/handshake + wake-rescue gate
     {"ipc_timeout",           7,    7,       7      },  // wheel-armed bounded receive
     {"ipc_extended",          13,   0,       0      },  // size limits, removal, wake gates, quiescence, reply
@@ -312,7 +312,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"core_memory",         158,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face (measured)
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
-    {"ipc",                110,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
+    {"ipc",                111,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
     {"capability",          203,  0,       0      },  // cap_* excl. iommu_live (155 measured + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3)
     {"proc_elf",            147,  85,      85     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (2 real + 2 stubs) + aggregate lag fixed to dump-counts
     {"libc_verify",          8,    0,       0      },  // hosted Ring-3 verify (x86_64 only)
