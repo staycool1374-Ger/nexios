@@ -1252,9 +1252,10 @@ JARVIS_TEST(mem_pressure_supervisor_observes_within_q4,
 //         pulse_for(reason) on the new occupant (default). Quiet +
 //         unlatched (pools1).
 // Depends: supervisor slot, generation liveness, taken code, RECV.
-// Pseudocode: register first + park it; second refused + WATCH
-// TAKEN; terminate first + reap; second takes over (x2
-// idempotent); park second; latch + service_pending; assert
+// Pseudocode: register first + tick-bounded yielding wait for park
+// (#640: wait_until_yielding, never a bare pause spin); second
+// refused + WATCH TAKEN; terminate first + reap; second takes over
+// (x2 idempotent); park second; latch + service_pending; assert
 // recorded pulse on second; reap both; clear + drain.
 JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
             "PRE: none | POST: none") {
@@ -1298,17 +1299,11 @@ JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
     JARVIS_ASSERT(mem_pressure::register_supervisor(*first));
     Scheduler::add_task(*first);
     Scheduler::reschedule();
-    {
-        bool parked = false;
-        for (int spin = 0; spin < 100000 && !parked; ++spin) {
-            if (first->state == TaskState::BLOCKED) {
-                parked = true;
-                break;
-            }
-            arch::pause();
-        }
-        JARVIS_ASSERT(parked);
-    }
+    // #640 follow-up: tick-bounded yielding wait instead of the bare
+    // pause spin (pauses starve ticks under TCG; hlt keeps them flowing).
+    const bool parked = kernel::test::wait_until_yielding(
+        [first]() { return first->state == TaskState::BLOCKED; }, 500);
+    JARVIS_ASSERT(parked);
     JARVIS_ASSERT(!mem_pressure::register_supervisor(*second));
     // Same refusal through the real dispatch face (taken code).
     uint64_t taken =
@@ -1326,17 +1321,10 @@ JARVIS_TEST(mem_pressure_supervisor_takeover_fail_closed,
 
     Scheduler::add_task(*second);
     Scheduler::reschedule();
-    {
-        bool parked = false;
-        for (int spin = 0; spin < 100000 && !parked; ++spin) {
-            if (second->state == TaskState::BLOCKED) {
-                parked = true;
-                break;
-            }
-            arch::pause();
-        }
-        JARVIS_ASSERT(parked);
-    }
+    // #640 follow-up: tick-bounded yielding wait (see above).
+    const bool parked2 = kernel::test::wait_until_yielding(
+        [second]() { return second->state == TaskState::BLOCKED; }, 500);
+    JARVIS_ASSERT(parked2);
 
     mem_pressure::latch(mem_pressure::MemPressureReason::PMM_OOM);
     mem_pressure::service_pending();
@@ -1517,6 +1505,126 @@ JARVIS_TEST(pmm_waterline_trips_below_threshold_after_real_drain,
 #endif
 }
 
+// Runmode: kernel
+// Testidea: Pool-dry record through the RECV face (issue #635) — the
+//        kernel-side record (reason/count/ticks) that the mem-mgr PD
+//        will consume must already ride the existing RECV copy-out
+//        with identical content on repeat reads and no latch clear.
+// Input: RECV pre-latch, latch MEMPOOL_EMPTY, RECV post-latch.
+// Expect: Pre: rc 0 + NONE. Post: rc 0, reason MEMPOOL_EMPTY,
+//         count +1 vs pre, latch_tick nonzero; latch still set.
+// Depends: MEM_PRESSURE_RECV copy-out, record snapshot, clear.
+// Pseudocode: clear+take; RECV (0 + NONE); latch; RECV (reason +
+// count+1 + tick); clear.
+JARVIS_TEST(mem_pool_dry_record_recv_face, "PRE: none | POST: none") {
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    const uint64_t c0 = mem_pressure::count();
+    mem_pressure::PressureRecord pre{};
+    uint64_t rc0 = Syscall::handle(
+        static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_RECV),
+        reinterpret_cast<uint64_t>(&pre), 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc0);
+    JARVIS_ASSERT_EQ(0ULL, pre.reason);
+
+    mem_pressure::latch(mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
+    mem_pressure::PressureRecord post{};
+    uint64_t rc1 = Syscall::handle(
+        static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_RECV),
+        reinterpret_cast<uint64_t>(&post), 0, 0, 0, nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK), rc1);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(
+                         mem_pressure::MemPressureReason::MEMPOOL_EMPTY),
+                     post.reason);
+    JARVIS_ASSERT_EQ(c0 + 1, post.count);
+    JARVIS_ASSERT(post.latch_tick != 0);
+    JARVIS_ASSERT(mem_pressure::latched());
+
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Mem-mgr PD-side pool-dry consumption (issue #635) — once
+//        #193 lands, the manager PD pulls the pool-dry report and
+//        steers reclamation through the same RECV face.
+// Input: None (PD missing).
+// Expect: PASS stub; the consumer half stays pinned here until the
+//         PD exists.
+// Depends: #193 mem-mgr PD; RECV face (carrier green per the record
+//         test above).
+JARVIS_TEST(mem_mgr_pool_dry_consumption, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   PD pulls pool-dry report (reason/count/ticks via RECV);
+     *   steers reclamation; fail-closed while the PD is absent.
+     *
+     * NOTE (stub retained): no mem-mgr PD in tree (PdRole table ends
+     * at TIMER_SRV for PDs); the record half is real in the test
+     * above. Fill this stub when #193 lands.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Seam isolation drops the slot claim (issue #640) —
+//        supervisor_snapshot_reset() clears a live registration, so
+//        a later register_supervisor() succeeds instead of
+//        fail-closing on the stale occupant.
+// Input: Register t1, reset, register t2 (default leg).
+// Expect: Both registrations succeed; slot empty after the test
+//         (second reset before free — no dangling claim).
+//         Pools1: tasks undrivable — reset + PASS only.
+// Depends: supervisor slot, supervisor_snapshot_reset.
+JARVIS_TEST(mem_pressure_seam_isolate_drops_claim,
+            "PRE: none | POST: none") {
+#if CONFIG_STATIC_POOLS_ONLY
+    mem_pressure::supervisor_snapshot_reset();
+    JARVIS_TEST_PASS();
+#else
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    SimpleTaskPtr t1(TaskControlBlock::create([]() {}, 5, 10));
+    JARVIS_ASSERT(t1.get() != nullptr);
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*t1));
+    mem_pressure::supervisor_snapshot_reset();
+    SimpleTaskPtr t2(TaskControlBlock::create([]() {}, 5, 10));
+    JARVIS_ASSERT(t2.get() != nullptr);
+    // Pre-#640 this refused (stale occupant); the seam drops it.
+    JARVIS_ASSERT(mem_pressure::register_supervisor(*t2));
+    // Drop t2 before scope-exit frees it: no dangling slot claim.
+    mem_pressure::supervisor_snapshot_reset();
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: INV-S11 supervisor sink contract (issue #640) — on a MEMP
+//        pulse the supervisor copies the record, bumps every role's
+//        pressure_count, and emits one DAEMON WARN (dmesg DAEMON+20).
+// Input: None (sink undrivable in-harness).
+// Expect: PASS stub; contract pinned here until drivable.
+// Depends: supervisor service_pass, PressureRecord, DAEMON+20.
+JARVIS_TEST(mem_pressure_inv_s11_sink_contract,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   latch MEMPOOL_EMPTY; M5 supervisor poked by tick tail;
+     *   service_pass copies record + pressure_count+1 on all roles
+     *   + DAEMON WARN (DAEMON+20, count); assert bump + row.
+     *
+     * NOTE (stub retained): undrivable — service_pass has no header
+     * declaration (production change = dev lane) and the M5 task is
+     * unreferenceable once the boundary reset drops its slot claim.
+     * Dev ask: expose a test hook or a slot-holder accessor so the
+     * sink runs deterministically in-harness. The poke-delivery half
+     * is real in observes_within_q4; the record half is real in the
+     * RECV/trip tests.
+     */
+    JARVIS_TEST_PASS();
+}
+
 void register_mem_handover_tests() {
     Logger::info("Registering mem_handover tests");
     // g_done ordering: the bounds test must execute while the
@@ -1539,4 +1647,8 @@ void register_mem_handover_tests() {
     JARVIS_REGISTER_TEST(mem_pressure_supervisor_observes_within_q4);
     JARVIS_REGISTER_TEST(mem_pressure_supervisor_takeover_fail_closed);
     JARVIS_REGISTER_TEST(mem_pressure_recv_never_blocks_and_never_clears);
+    JARVIS_REGISTER_TEST(mem_pool_dry_record_recv_face);
+    JARVIS_REGISTER_TEST(mem_mgr_pool_dry_consumption);
+    JARVIS_REGISTER_TEST(mem_pressure_seam_isolate_drops_claim);
+    JARVIS_REGISTER_TEST(mem_pressure_inv_s11_sink_contract);
 }

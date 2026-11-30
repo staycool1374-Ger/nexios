@@ -108,7 +108,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_shm",               7,    0,       0      },  // cap-gated shared-memory rings
     {"cap_death",             9,    0,       0      },  // async task-death notifications
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
-    {"cap_broker",             6,   6,       6      },  // broker policy stubs (issue #240 step-a)
+    {"cap_broker",             6,   6,       6      },  // broker fail-closed pins: ENFORCE-off parity, consult-deny, probe -ENOSYS/-ENOENT, invalidate+epoch, SDF row (b5 isolation stays stub)
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
     {"vfs_procfs",             9,   0,       0      },  // procfs nodes
@@ -171,10 +171,11 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_iocd",          7,   0,       0      },  // IOCD daemon boot/IRQ/MMIO/affinity
     {"servers_daemon_restart", 11,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs)
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
+    {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
 
     // memory
     {"memory_pmm",            11,   0,       0      },  // PMM alloc/free, window geometry, err wrappers + #639 counter-oracle/out-of-window
-    {"mem_handover",          16,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip
+    {"mem_handover",          20,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip + #635 RECV-face + #640 seam-isolate/sink
     {"memory_mempool",        9,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin + #638 reserve proofs
     {"memory_slab",           5,    0,       0      },  // slab reclaim
     {"memory_safety",        11,    0,       0      },  // MemPool/PMM invariants, red zones, canaries
@@ -322,7 +323,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"libc_syscall",          4,    0,       0      },  // image size, getpid, write-cross, no-corruption
     {"cross_boundary",        3,    0,       0      },  // ring3 vfsd/iocd chains + keyboard delivery (x86_64 only)
     {"storage",             167,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
-    {"servers",             74,   74,      74     },  // servers_* + services_framework + M1 death funnel x8
+    {"servers",             82,   82,      82     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8
     {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 131,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 81,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
