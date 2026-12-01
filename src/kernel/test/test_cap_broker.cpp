@@ -75,20 +75,6 @@ JARVIS_TEST(broker_b1_off_shim_parity, "PRE: none | POST: none") {
     // and fail-closed (tick-yielded, never a bare pause spin).
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
         [] { return cap_broker::cap_broker_probe_bind() == 0; }, 500));
-    // Drop late BIND replies from timed-out poll iterations: send_sync
-    // pops the oldest queued message with no reply matching (#296), so
-    // a late reply would be eaten as a later RPC's answer. The drain
-    // stops at the first empty poll, but a reply already in flight
-    // lands just after — so drain, yield 50 ticks for stragglers to
-    // land, drain again. Bounded; the inbox is quiescent at class
-    // entry, so only our own leftovers can be here.
-    for (uint64_t round = 0; round < 2; ++round) {
-        Message junk{};
-        for (uint64_t n = 0; n < 32 && IPC::recv(junk); ++n) {
-        }
-        (void)kernel::test::wait_until_yielding([] { return false; },
-                                                50);
-    }
 #else
     // OFF: broker TU is empty — parity holds by construction
     // (byte-identical link); exercised by the #50 oracles.
@@ -134,19 +120,7 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     constexpr uint32_t kMask = 0xA5U;
-    // Sentinel: -ENOENT/-ENOSYS leave mask_out untouched; a status-0
-    // reply overwrites it (stale-reply detector, issue #296 class).
-    uint32_t mask_out = 0xDEADBEEFu;
-    // TEMP-DIAG (#515): print the actual pre-SET GET outcome once;
-    // revert after reading (grep TEMP-DIAG).
-    {
-        const int64_t pre_get =
-            cap_broker::cap_broker_probe_get_policy(cur->id, &mask_out);
-        Logger::info(
-            "TEMP-DIAG b3 pre_get=%ld mask=0x%lx id=%lu gen=%u alive=%d",
-            pre_get, (unsigned long)mask_out, cur->id, cur->generation,
-            (int)cap_broker::cap_broker_alive());
-    }
+    uint32_t mask_out = 0;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
                                                             &mask_out));
