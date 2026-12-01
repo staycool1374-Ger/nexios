@@ -66,11 +66,8 @@
 2026-11-29 11:51:43 memory_isolation PASSED: 3 FAILED: 0 TIME: 1782ms
 2026-11-29 11:54:45 memory_kernel_isolation PASSED: 6 FAILED: 0 TIME: 1055ms
 2026-11-29 11:55:49 memory_resource_exhaustion PASSED: 5 FAILED: 0 TIME: 9452ms
-2026-11-29 12:31:07 memory_pmm PASSED: 25 FAILED: 2 TIME: 23917ms
 2026-11-29 12:33:50 memory_page_tables PASSED: 13 FAILED: 0 TIME: 3741ms
 2026-11-29 12:35:51 memory_mempool PASSED: 9 FAILED: 0 TIME: 1136ms
-2026-11-29 08:52:53 memory_pmm PASSED: 24 FAILED: 0 TIME: 4338ms
-2026-11-29 08:54:47 memory_pmm PASSED: 23 FAILED: 1 TIME: 7533ms
 2026-11-29 13:08:43 memory_static_pools PASSED: 7 FAILED: 0 TIME: 22ms
 2026-11-29 13:08:43 memory_static_pools PASSED: 7 FAILED: 0 TIME: 22ms STATUS: pools1 x86_64 post-#638 verify
 2026-11-30 07:20:29 memory_static_pools PASSED: 7 FAILED: 0 TIME: 943ms
@@ -79,3 +76,6 @@
 2026-11-30 07:27:01 memory_static_pools PASSED: 9 FAILED: 0 TIME: 997ms
 2026-11-30 07:28:44 memory_pmm PASSED: 19 FAILED: 8 TIME: 3700ms
 2026-11-30 08:14:46 memory_static_pools PASSED: 9 FAILED: 0 TIME: 910ms
+2026-12-01 12:25:26 memory_pmm PASSED: 31 FAILED: 0 TIME: 11597ms
+2026-12-01 12:29:18 memory_pmm PASSED: 31 FAILED: 0 TIME: 27033ms STATUS: arch-aarch64 KVM-n/a census-window=[262144,294912)
+2026-12-01 12:31:20 memory_pmm PASSED: 31 FAILED: 0 TIME: 30336ms STATUS: arch-riscv64 census-window=[524288,557056)

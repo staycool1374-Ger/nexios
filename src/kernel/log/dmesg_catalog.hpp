@@ -164,6 +164,8 @@ constexpr DmesgRecord kDmesgCatalog_TASK[] = {
      "Carve fork rolled back"},
     {ErrorSubsystem::TASK, kDmesgBase_TASK + 23, LogSeverity::ERROR,
      "Carved root activation refused"},
+    {ErrorSubsystem::TASK, kDmesgBase_TASK + 24, LogSeverity::ERROR,
+     "Task SDF row declares no fail-safe contribution"},
 };
 
 /// @brief Network records (canonical base kDmesgBase_NET). No producer

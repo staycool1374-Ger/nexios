@@ -1160,6 +1160,20 @@ struct TaskControlBlock {
     uint64_t last_caller_id = 0;
     uint32_t last_caller_gen = 0;
     uint8_t ipc_direct_attempts = 0;
+    /// @brief IPC wake-sweep confirmation stamp (#642).  Packed
+    ///        `[elapsed:8 | tick8]`: low 8 bits = `current_tick & 0xFF` at
+    ///        the last sweep observation of this task parked with a
+    ///        non-empty inbox; high 8 bits = consecutive busy-deferred
+    ///        observations since the arm (0 at arm, saturating at N-1).
+    ///        `obs_tick + 1 == now` on the next tick is the persistence leg; the busy leg decides confirm vs
+    ///        bounded defer.  0 = never observed.  Sweep-side only, single
+    ///        writer = the tick under the adopted scheduler_lock_ (elapsed
+    ///        saturates at N-1; the backstop fires on the Nth consecutive
+    ///        observation).
+    ///        Transient scheduler state: captured in TaskFields so it
+    ///        rewinds with the snapshot.
+    ///        Packed tail to respect the pool8 static_assert.
+    uint16_t ipc_wake_obs_tick16 = 0;
 
     /// @brief Pointer to the mutex this task is blocked on (as a waiter).
     /// Used for transitive priority inheritance propagation.

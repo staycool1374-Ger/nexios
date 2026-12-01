@@ -1303,9 +1303,11 @@
 
 /// Maximum park attempts per acquire before falling back to pure spin
 /// (never blocks forever on a dead holder — the holder may be gone).
-/// Default: 8.
+/// Default: 32 (issue #637: 8 x 2-tick windows = 16 ticks left ~6-tick
+/// slack over a 10-tick holder hold, which KVM timing variance flips;
+/// 32 x 2 = 64 ticks worst-case park latency per acquire).
 #ifndef CONFIG_LOCK_PARK_MAX_ATTEMPTS
-#define CONFIG_LOCK_PARK_MAX_ATTEMPTS 8
+#define CONFIG_LOCK_PARK_MAX_ATTEMPTS 32
 #endif
 
 /// Wedge hunt (#545): re-arm budget for the exhausted fallback.  After
@@ -2004,7 +2006,7 @@ extern "C" void panic(const char *msg);
 #error "CONFIG_RESCHED_PARK_ON_BLOCKED must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_LOCK_PARK_MAX_ATTEMPTS < 1
-#error "CONFIG_LOCK_PARK_MAX_ATTEMPTS must be >= 1 (default 8)"
+#error "CONFIG_LOCK_PARK_MAX_ATTEMPTS must be >= 1 (default 32)"
 #endif
 #if CONFIG_LOCK_PARK_REARM_BUDGET < 1
 #error "CONFIG_LOCK_PARK_REARM_BUDGET must be >= 1 (default 64)"

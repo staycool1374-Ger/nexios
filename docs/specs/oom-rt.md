@@ -115,7 +115,10 @@ boundary no supervisor is registered until a test registers its own, so
 the boot supervisor stops being the poke sink for the remainder of a
 debug test session. The latch itself is never dropped by the seam
 (`service_pending()` returns before `take_pending()` when nobody
-resolves).
+resolves). The INV-S11 sink is test-drivable in-harness through
+`supervisor::task()` (live M5 TCB re-resolved by id+generation, `nullptr`
+when absent) and `supervisor::service_pass()` (the full supervisor pass,
+not a sink-only hook; no-ops when `CONFIG_SUPERVISOR=0`).
 
 Bounds: waterline baseline is post-freeze free memory (never total RAM —
 handover would trip every bootstrap boot); trip iff
@@ -124,10 +127,10 @@ handover would trip every bootstrap boot); trip iff
 overflow for any sane RAM size.
 
 Not covered (explicit boundary): supervisor fail-safe drive and the
-mem-mgr-PD-side pool-dry report (no SUPERVISOR/MEM_MGR `PdRole`, no SDF
-fail-safe validation — follow-ups); per-client OOM policy (typed
-errors stand); `SHORT_RANGE` / `CAP_ERR_OBJECT_EXHAUSTED`
-(client-policy, unlatched by design).
+mem-mgr-PD-side pool-dry report (SUPERVISOR `PdRole` + per-row and
+per-composition SDF fail-safe validation are landed, #191/#634);
+per-client OOM policy (typed errors stand); `SHORT_RANGE` /
+`CAP_ERR_OBJECT_EXHAUSTED` (client-policy, unlatched by design).
 
 ## 5. Gaps
 

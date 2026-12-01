@@ -698,28 +698,65 @@ void Scheduler::on_tick() noexcept {
         }
 
 #if CONFIG_IPC_WAKE_SWEEP_ENABLE == 1
-        // M2 follow-up (#545 SILENT): level-triggered IPC wake sweep.
-        // Structural net for ONE lost-wakeup channel: a BLOCKED
-        // recv-waiter whose own inbox is non-empty is re-READied.  Lock
-        // free by construction (is_empty is a relaxed atomic read; no
-        // queue lock is ever taken, so the ISR cannot spin behind an
-        // interrupted holder) and list-free (recv waiters are never
-        // linked anywhere, so set_task_ready is a complete wake: no
-        // unlink, no PI restore, nothing to leak).  Spurious wakes are
-        // impossible (own inbox: only this task consumes it).  Deliberately
-        // EXCLUDED channels: (a) reply-wait (has_from needs the queue lock
-        // — ParkLockGuard in the tick ISR could spin on the interrupted
-        // holder); covered by the death drain plus the publish-side
-        // re-checks.  (b) blocked senders: waking a LISTED waiter without
-        // unlinking it breaks the waiter-list invariant (stale links,
-        // double-link on re-block, priority-order violation — convicted
-        // live: the sweep's wake of lo collapsed IpcPriorityOrderedWake
-        // and cascaded into a teardown use-after-free), and unlinking
-        // needs the queue lock in ISR context; sender-side windows stay
-        // closed structurally (link-before-publish reorder, post-publish
-        // and post-wake re-checks, IF=0 rollback).  Detection-first:
-        // ipc_wake_rescue_count_ must stay 0 in a healthy run.
+        // Issue #642: level-triggered IPC wake sweep with busy-defer +
+        // persistence backstop.  The sweep samples a level (BLOCKED +
+        // recv-wait + non-empty own inbox), but one sample cannot separate
+        // a genuine loss from a transient: a sender's push becomes visible
+        // before its wake-gate check runs (IPC::send has no early return
+        // between push and gate), so a tick landing in between observes a
+        // healthy handoff as parked-with-mail — and fixed-tick persistence
+        // is not sufficient either, because a preempted waker queued behind
+        // higher-priority work stays parked-with-mail for 2+ ticks with its
+        // gate merely pending (convicted live: soak client live and queued
+        // at every confirming tick).  The net therefore confirms only when
+        // the waiter was observed on consecutive ticks AND no dispatchable
+        // work is outstanding, or when the defer backstop expires:
+        //   busy = exists scanned task with magic OK, non-idle, !=current,
+        //   own-CPU, state == READY (same filter position as the own-CPU
+        //   gate, so the semantics are shared).  A preempted waker is
+        //   re-queued as READY (scheduler_switch.cpp:825-828), so a
+        //   gate-pending waker is visible as busy.
+        //   First observation arms the stamp (elapsed 0, no count, no
+        //   wake); consecutive observations while busy re-arm with elapsed+1
+        //   (no count, no wake); idle or backstop (`elapsed + 1 >=
+        //   kIpcWakeBackstopTicks`) confirms (count + wake, stamp 0).
+        //   Any gap resets the stamp.
+        // Heal bounds: idle confirm at T+2 (<= 2 ticks); busy backstop
+        // confirm at T+9 (<= N+1 ticks general, N=8).  A refused set_task_ready
+        // re-arms, so the heal repeats instead of starving.  Only the first
+        // candidate per tick is served (busy is system-global; fairness
+        // bound k*(N+1) for k simultaneous stuck waiters — pathological by
+        // definition, the gate requires 0 anyway).
+        // Per-task stamp `ipc_wake_obs_tick16` packs [elapsed:8 | tick8]:
+        // low byte = `current_tick & 0xFF` of the last observation, high
+        // byte = consecutive busy-defers since the arm (saturating at N-1,
+        // 8-bit tick aliasing is fail-safe (it needs 256 unscanned ticks,
+        // i.e. a genuinely persistent condition).  Lock free by
+        // construction (is_empty is a relaxed atomic read; no queue lock
+        // is ever taken, so the ISR cannot spin behind an interrupted
+        // holder) and list-free (recv waiters are never linked anywhere,
+        // so set_task_ready is a complete wake: no unlink, no PI restore,
+        // nothing to leak).  Spurious wakes are impossible (own inbox:
+        // only this task consumes it).
+        // Deliberately EXCLUDED channels: (a) reply-wait (has_from needs
+        // the queue lock — ParkLockGuard in the tick ISR could spin on
+        // the interrupted holder); covered by the death drain plus the
+        // publish-side re-checks.  (b) blocked senders: waking a LISTED waiter without unlinking it breaks the
+        // waiter-list invariant (stale links, double-link on re-block,
+        // priority-order violation — convicted live: the sweep's wake of
+        // lo collapsed IpcPriorityOrderedWake and cascaded into a
+        // teardown use-after-free), and unlinking needs the queue lock in
+        // ISR context; sender-side windows stay closed structurally
+        // (link-before-publish reorder, post-publish and post-wake
+        // re-checks, IF=0 rollback).  Detection-first:
+        // ipc_wake_rescue_count_ counts confirmed losses only and must
+        // stay 0 in a healthy run.
         uint64_t ipc_sweep_count = 0;
+        const uint16_t sweep_now8 =
+            static_cast<uint16_t>(current_tick & 0xFFu);
+        bool sweep_busy = false;
+        TaskControlBlock *sweep_cand = nullptr;
+        uint8_t sweep_cand_elapsed = 0;
         for (auto *task = all_tasks_.first_ptr();
              task != nullptr && ipc_sweep_count < STRANDED_RESCUE_SCAN_MAX;
              task = all_tasks_.next_ptr(task)) {
@@ -730,20 +767,63 @@ void Scheduler::on_tick() noexcept {
                 continue;
             if (queue_target(*task) != sched_cpu())
                 continue; // issue #25 C1: own-CPU tasks only
+            // #642 busy leg: any dispatchable own-CPU work means a waker
+            // may still be pending — evaluated in the same pass, before
+            // the BLOCKED gate below.
+            if (task->state == TaskState::READY) {
+                sweep_busy = true;
+                continue;
+            }
             if (task->state != TaskState::BLOCKED)
                 continue; // never clobber non-BLOCKED states (H2)
             if (!task->blocked_in_recv || task->msg_queue.is_empty())
                 continue;
-            uint64_t rescue_no = ++ipc_wake_rescue_count_;
-            if (rescue_no == 1 ||
-                (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
-                Logger::warn("sched: IPC wake rescued #%lx id=%lx",
-                             rescue_no, task->id);
+            // #642: persistence leg first — a one-tick transient (push
+            // visible, sender gate not yet run) arms the stamp but never
+            // counts and never wakes.
+            if (static_cast<uint16_t>(
+                    (task->ipc_wake_obs_tick16 & 0xFFu) + 1u) !=
+                sweep_now8) {
+                task->ipc_wake_obs_tick16 = sweep_now8;
+                continue;
             }
-            Scheduler::set_task_ready(*task);
-            task->remaining_ticks = task->period_ticks;
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            // First consecutive candidate only; the decision input (busy)
+            // is system-global, so serving one per tick loses nothing in
+            // the common case.  The scan must complete the full pass —
+            // later READY tasks still set sweep_busy above.
+            if (sweep_cand == nullptr) {
+                sweep_cand = task;
+                sweep_cand_elapsed = static_cast<uint8_t>(
+                    task->ipc_wake_obs_tick16 >> 8);
+            }
+        }
+        // #642: single post-loop decision (still under the adopted lock).
+        // Confirm on idle, or when the defer backstop expires; otherwise
+        // re-arm (no count, no wake).
+        if (sweep_cand != nullptr) {
+            const bool backstop =
+                (static_cast<unsigned>(sweep_cand_elapsed) + 1u) >=
+                Scheduler::kIpcWakeBackstopTicks;
+            if (sweep_busy && !backstop) {
+                sweep_cand->ipc_wake_obs_tick16 = static_cast<uint16_t>(
+                    ((static_cast<unsigned>(sweep_cand_elapsed) + 1u) << 8) |
+                    sweep_now8);
+            } else {
+                sweep_cand->ipc_wake_obs_tick16 = 0;
+                const uint64_t rescue_no = ++ipc_wake_rescue_count_;
+                if (rescue_no == 1 ||
+                    (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
+                    Logger::warn("sched: IPC wake rescued (confirmed) #%lx "
+                                 "id=%lx backstop=%u el=%u",
+                                 rescue_no, sweep_cand->id,
+                                 backstop ? 1u : 0u,
+                                 static_cast<unsigned>(sweep_cand_elapsed));
+                }
+                Scheduler::set_task_ready(*sweep_cand);
+                sweep_cand->remaining_ticks = sweep_cand->period_ticks;
+                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+                                 __ATOMIC_RELEASE);
+            }
         }
 #endif
 

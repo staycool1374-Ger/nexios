@@ -52,9 +52,14 @@ goes through `ParkLockGuard` (M2), which parks only when INV-L1 holds.
 
 `ParkLockGuard` (sync/park_lock.{hpp,cpp}): try → bounded pause-spin
 (`CONFIG_LOCK_SPIN_ROUNDS=1024`, tick-watchdog checkpoint every 256) → timed
-park (≤ `CONFIG_LOCK_PARK_MAX_ATTEMPTS=8` × `CONFIG_LOCK_PARK_TICKS=2`) →
+park (≤ `CONFIG_LOCK_PARK_MAX_ATTEMPTS=32` × `CONFIG_LOCK_PARK_TICKS=2`,
+64 ticks ≈ 64 ms worst-case park latency per acquire at 1 kHz) →
 park re-arm (≤ `CONFIG_LOCK_PARK_REARM_BUDGET=64` windows, one loud line
-per site when the budget is spent, then re-arming continues). Park
+per site when the budget is spent, then re-arming continues). Counter
+scope (post-#546-B): `lock_park_exhausted_count` has the single park-site
+writer; `lock_spin_fallback_count` has three (deny, re-arm budget,
+exhaustion) — a fallback count without exhaustion is hook/re-arm noise,
+not a park failure. Park
 precondition (all must hold): park enabled, no ISR context
 (`arch::isr_context_park_denied()` — nesting denies only outside a syscall
 trap and only while IF==0; the rv64 nesting count is stale by
@@ -65,6 +70,13 @@ divergence between them is a defect (#583). The
 park wake is the existing level-triggered sleep-expiry scan (no waiter
 registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
 dequeue (INV-L2).
+
+INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
+trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail
+dec, so the incoming context lands on exactly 0 (x86_64 parity at
+isr_stubs.asm:418-421; aarch64 never increments). Abandoned parked-trap
+frames never leak into task context; resumed absorbed frames saturate the
+dec (expected `g_depth_sat` noise, not an imbalance signal).
 
 INV-L1' (wedge hunt, #545): the guard returns with the caller's
 IRQ-enable state restored on **every** exit path (entry snapshot in the

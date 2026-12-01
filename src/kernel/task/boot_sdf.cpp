@@ -833,7 +833,9 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     // declares a fail-safe contribution at M5 (the safe-output/quiesce
     // payload columns land at M12 — see the M12 marker below).
     // M12: payload columns (safe outputs, quiesce order) hang off this bit.
-    bit_out = 1;
+    // Fail-closed (issue #634): the bit reads 0 unless a declared arm
+    // sets it, so an unknown role never inherits a stale declaration.
+    bit_out = 0;
     switch (role) {
     case PdRole::SERIAL:
     case PdRole::KBD:
@@ -852,6 +854,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     case PdRole::TIMER_SRV:
     case PdRole::SUPERVISOR:
     case PdRole::SYNC_SRV:
+        bit_out = 1;
         return true;
     }
     return false;
@@ -987,6 +990,22 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
             g_role_slot_count[clear_idx] = 0;
         }
     }
+    // R-FAILSAFE per-row refusal (issue #634, spec §9.3): a row that
+    // declares no fail-safe contribution never composes. Mirrors the
+    // sdf_check_bounds refusal shape above. Runs after the slot clear
+    // so a refused rebind still drops the dead PD's (slot, gen) pairs
+    // (INV-B: TX-ring/frame cells clear later for rows that proceed).
+    // Payload columns attach at M12; the probe stays a pure switch.
+    uint32_t failsafe_bit = 0;
+    if (!sdf_role_failsafe(role, failsafe_bit)) {
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                             log::kDmesgBase_TASK + 24,
+                             log::LogSeverity::ERROR,
+                             "sdf: no fail-safe contribution",
+                             static_cast<uint64_t>(role));
+        return false;
+    }
+    (void)failsafe_bit; // M12: safe-output/quiesce payload columns attach here.
     if (count == 0) {
         // Zero-cap rows compose empty only on the explicit allowlist
         // (planner S2); anything else is a fail-closed compose failure.

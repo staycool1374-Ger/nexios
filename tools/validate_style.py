@@ -1162,6 +1162,11 @@ class AdmissionPathChecker(Checker):
     # "add_task" defeats the \s*\( tail) and never add_task_named(.
     _void_call = re.compile(r"\badd_task\s*\(")
 
+    # Address-of alias of the void path (#636 residual): &Scheduler::add_task
+    # carries no trailing "(" so _void_call never matches it. The \b after
+    # "task" excludes add_task_err / add_task_named ("_" is a word char).
+    _alias_ref = re.compile(r"&\s*(?:[A-Za-z_]\w*\s*::\s*)*add_task\b")
+
     # Sanctioned occurrences outside the test tree: the declaration, the
     # definition, and the src/lib/test.cpp fixture helper (INV-ADM-1:
     # void path = test tree + src/lib/test.cpp; collect_source_files
@@ -1181,12 +1186,61 @@ class AdmissionPathChecker(Checker):
         # src/kernel/arch/aarch64/test_aarch64.cpp.
         if os.path.basename(rel_path).startswith("test_"):
             return
-        strip = GlobalStateApiChecker._strip_comment
+        in_block = False
         for i, line in enumerate(text.split("\n")):
-            if self._void_call.search(strip(line)):
+            masked, in_block = self._mask_state(line, in_block)
+            if self._void_call.search(masked):
                 self.add(rel_path, i + 1,
                          "void Scheduler::add_task is fixtures-only (#636) — "
                          "production callers must use add_task_err")
+                continue
+            if self._alias_ref.search(masked):
+                self.add(rel_path, i + 1,
+                         "address-of &Scheduler::add_task bypasses the "
+                         "admission_path gate (#636) — use add_task_err")
+
+    @staticmethod
+    def _mask_state(line: str, in_block: bool) -> tuple:
+        # Stateful comment masker (#636 residual): mirrors
+        # GlobalStateApiChecker._strip_comment's char loop but carries an
+        # open /* */ across lines, so a doc-block continuation line such as
+        # " * Scheduler::add_task(*t);" never matches. Only comment spans
+        # are masked; line numbering and non-comment offsets are preserved.
+        out = []
+        i = 0
+        num = len(line)
+        in_str = False
+        depth = 1 if in_block else 0
+        while i < num:
+            char = line[i]
+            if depth > 0:
+                if char == "*" and i + 1 < num and line[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                elif char == "/" and i + 1 < num and line[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_str:
+                if char == '"' and (i == 0 or line[i - 1] != "\\"):
+                    in_str = False
+                i += 1
+                continue
+            if char == '"':
+                in_str = True
+                i += 1
+                continue
+            if char == "/" and i + 1 < num and line[i + 1] == "/":
+                break
+            if char == "/" and i + 1 < num and line[i + 1] == "*":
+                depth = 1
+                i += 2
+                continue
+            out.append(char)
+            i += 1
+        return "".join(out), depth > 0
 
 
 # ---------------------------------------------------------------------------

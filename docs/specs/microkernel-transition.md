@@ -558,7 +558,10 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    answers by driving the §9.3 fail-safe rows. Mechanism LANDED (Increment
    1+2, #575): trip latches in PMM/MemPool/BufferPool/untyped + waterline
    (oom-rt.md §6); supervisor observation seam with ≤ 2-tick bound (§9.1);
-   fail-safe drive itself is a follow-up (no SUPERVISOR PdRole yet).
+   SUPERVISOR `PdRole` landed (#191) with per-row/per-composition
+   fail-safe validation (#634); the residual follow-up is the fail-safe
+   **drive** (safe outputs, quiesce order, Q12-A reboot) + the
+   supervisor PD itself, both M12.
 3. **Protocol.** Clients request memory by RPC (≤ 48 B); mem-mgr retypes from
    its Untyped and grants the resulting cap. The kernel SHALL NOT need memory
    from mem-mgr to deliver mem-mgr's own IPC: every IPC object used by
@@ -691,6 +694,47 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    TCB_CONFIGURE (99) is the N1 companion: one cap-gated invocation for
    priority, affinity, SchedContext binding and fault endpoint (schedctx
    and endpoint fields UNSUPPORTED at F4 — typed refusal, never silent).
+   Static format (INV-MK-2). The composed description is the role-indexed
+   table set in `task/boot_sdf.{hpp,cpp}`: one row per `PdRole`
+   (`kPdRoleCount` = `static_cast<uint64_t>(PdRole::SYNC_SRV) + 1` = 17;
+   `SUPERVISOR` = 15), each row a `CapSpec[kMaxCapsPerRole]` cap list
+   (`kMaxCapsPerRole` = `CONFIG_DRIVER_PD_MAX_CAPS`) plus a `RowBounds`
+   record carrying both the ceilings (`max_caps`, `object_budget`,
+   `untyped_quota`, `death_watches`) and the row's own declared demand
+   (`declared_caps`, `declared_channels`, `declared_watches`,
+   `declared_untyped`). Restart class reads from
+   `sdf_role_restart_class`, the fail-safe declaration from
+   `sdf_role_failsafe`, declared channels from `sdf_role_channels`. Two
+   checks run, both fail closed with a typed `SdfError` and nothing
+   minted: `sdf_check_bounds` (one row against its own bound, before a
+   single cap installs) and `sdf_check_composition` (the composed
+   description against the §7.3 system bounds — `CONFIG_CAP_MAX_UNTYPED`
+   64, `CONFIG_CAP_MAX_DEATH_WATCHES` 32, `CONFIG_CSLOT_COUNT` 64 per
+   CNode — plus a restart class per role and a fail-safe contribution per
+   Critical/Restartable row). Demand ≤ bound is therefore checked, not
+   asserted: that is the INV-MK-2 close. The SUPERVISOR row is
+   policy-only (`sdf_policy_only`: no IRQ/MSIX/MMIO/DMA), zero caps,
+   `object_budget` = `CONFIG_MAX_PER_TASK_OBJECTS_INFRA` (256, Q7),
+   `death_watches` = `declared_watches` = `CONFIG_MAX_DAEMONS` (16 — half
+   of the 32 system-wide watch slots, §7.3 / §10 D8),
+   `declared_channels` = 1 (`DEATH_NOTIFY`), `declared_untyped` = 0, and
+   restart class Critical.
+   Boot derivation. The supervisor row is the last enabled `TaskDef` in
+   `task/taskdefs.cpp` (`{"supervisor", KERNEL, true, supervisor::main}`,
+   prio 30, period 0) and is appended AFTER every `SPORADIC_SERVER` row:
+   the daemon set is complete when the supervisor first reconciles, and
+   earlier PIDs stay stable (vfsd 2, iocd 3, …). Prio 30 is the highest
+   SDF priority (highest PD row 20, harness 10, ceiling 127). Period 0
+   makes the row aperiodic — no deadline entry, I-4-exempt, and the one
+   deliberate KERNEL-type exception to the sporadic-server parameter rule.
+   Wake sources are the death pulse (`DeathNotify` poke at the M1 funnel),
+   the R-MEM pulse (`mem_pressure::pulse_for`) and the tick-tail poke
+   (`supervisor::service_pending`, called from `scheduler_tick.cpp`). The
+   row exists only under `CONFIG_SUPERVISOR` (debug 1 / release 0): at 0
+   no row is appended, the boot table is row-for-row the pre-#191 table,
+   and every entry point resolves to the inline no-op stubs in
+   `daemon/supervisor.hpp` (OFF leg behaviourally identical).
+   `kSupervisorPriority` = 30 mirrors the table value.
 2. **Invariants.** INV-MK-6 and INV-MK-11. The supervisor SHALL hold a
    death watch for every supervised PD (bound §7.3). Restart SHALL revoke the
    dead PD's derivations before re-derive (§10 D4).
@@ -702,13 +746,74 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    M12): dispose the dead PD's own slots, re-mint via `task/boot_sdf.hpp:
    sdf_rebind`, bump the epoch; no revoke of other holders' caps. #515
    (cap-broker policy serving) lands alongside, its kernel consult
-   invalidated by the same epoch bump. Restart policy per SDF row: restart
-   class, maximum restarts, backoff (values `TBD at API freeze`).
+   invalidated by the same epoch bump.
+   Restart policy (M5 interim, landed). One decision pass per wake
+   (`daemon/supervisor.cpp:service_pass`) and a single restart authority
+   (INV-S1): while `supervisor::owns_restart()` holds (knob on, slot
+   published, id + generation revalidated) the tick tail does NOT call
+   `daemon::restart_stale_daemons()`; with `CONFIG_SUPERVISOR` = 0
+   `daemon_mgr` remains the driver unchanged (interim, no behavioural
+   delta).
+
+   | Observed | M5 behaviour |
+   |---|---|
+   | Critical class stale | restart withheld — `Logger::warn` + `DAEMON+15` WARN + role `denied++`; the Q12 fail-safe drive is M12 (R-FAILSAFE, #634), never a silent restart |
+   | Restartable stale | `daemon::restart_index(i)` — the single restart mutator (INV-S2); its per-entry busy mask makes the supervisor/tick-tail overlap benign (`NOT_STALE` skip, next pass retries) |
+   | Restart OK | global `epoch++`, `g_server_epoch[role]++`, slot `epoch` / `restarts++` / `last_observed_tick`, `DAEMON+18` INFO row |
+   | Restart failed | WARN + `DAEMON+16` ERROR carrying the `RestartOutcome` value + role `denied++` |
+   | Bound | interim `MAX_RESTART_COUNT` = 10 per daemon entry, flat, no backoff, `DAEMON+7` on give-up; the interim counter is `DaemonEntry::restart_count`, the supervisor's per-role `restarts` is its own |
+
+   Accounting lives in the per-role `ServerRecord` (`daemon/supervisor.hpp`:
+   `pid`, `generation`, `epoch`, `restarts`, `denied`, `last_death_tick`,
+   `last_observed_tick`, `pressure_count`, `watched`, `restart_class`),
+   read lock-free through `supervisor::record(role)` — the supervisor-side
+   restart accounting at M5 and the surface the QE legs assert on (the
+   interim per-entry bound counter lives in `DaemonEntry::restart_count`).
+   Still owed: per-role maximum restarts and backoff (M5 ships the flat entry bound
+   above), the full revoke-then-retype restart path, and the Q12
+   fail-safe / reboot-loop drive (M12).
+
+   Scope of item 2's revoke clause: revoke-before-re-derive is M12. The M5
+   interim path disposes only the dead PD's own slots and re-mints that
+   row, so no other holder's caps are revoked (INV-MK-7's D4 leg is
+   M12-scoped), which is exactly the interim/full split item 3 states.
+   Client-rebind contract (M5 interim). Published per role and per restart:
+   `g_server_epoch[role]` (`supervisor::server_epoch`), the role slot's
+   `epoch`, its `last_observed_tick`, and the new endpoint identity (pid +
+   TCB generation). Clients SHALL treat that epoch as the rebind trigger: a
+   bump means the row was re-minted and any authority derived from the old
+   instance is stale. A rebind re-derives and never inherits —
+   `task/boot_sdf.hpp:sdf_rebind` re-mints the row from the static table
+   (fresh mints, all-or-nothing, typed `SDF_ERR_*` refusal) and the role's
+   PID cell is republished by its per-role `on_restart_fn`
+   (`taskdefs.cpp:pd_rebind_role` → `driver_pds::pd_on_restart`). A stale
+   (pid, generation) pair fails closed at IPC and at scheduler lookup, so a
+   client that has not yet observed the bump cannot reach the new instance
+   by luck; and no rebind occurs without an epoch change, since a withheld
+   or failed restart leaves the epoch untouched.
+
+   #515 (cap-broker policy serving) shares that trigger: the broker's
+   policy cache is invalidated by the same per-role epoch bump and by owner
+   death, so a cached word stamped with a superseded epoch never
+   authorizes. Death observation: the supervisor holds one `DEATH_NOTIFY`
+   watch per supervised PD (bound §7.3, §10 D8), fed by syscalls 66–68 and
+   drained through 67 (`SYS_DEATH_RECV`) to exhaustion on every wake — the
+   record carries id + generation + cause + tick — with stop authority
+   (N2/100, N3/101) coming from a compose-minted TcbCap held by the
+   supervisor, never from a watch slot (Q9).
 4. **Failure.** Supervisor death and mem-mgr death are critical (§9.3,
    Q12). Watch-table exhaustion fails the restart closed and is reported.
-5. **Verification.** `srv_supervisor`: crash-restart loop with tracker delta
-   0; `mk_death_visible_bounded` under full CPU load; fault-killed PD is
-   reported (#516); boot composition grants exactly the SDF caps.
+5. **Verification.** M5 (landed): class `supervisor` (8 tests,
+   `test_supervisor.cpp`) — `sup_composition_holds` (boot composition
+   grants exactly the SDF caps) and `sup_sdf_rows_declared` (the static
+   format above), `sup_epoch_monotonic`, `sup_slot_empty_after_boundary`,
+   `sup_refresh_fail_closed`, plus `failsafe_row_declaration`,
+   `failsafe_watch_table_bounded`, `failsafe_two_phase_drive`;
+   `mk_death_visible_bounded` (§13.3, class `servers`) under full CPU
+   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515, planned — §13.3).
+   M12 (planned, §13.3): `srv_supervisor` — crash-restart loop with
+   tracker delta 0, restart-count and backoff legs, Q12 fail-safe drive
+   and reboot-loop guard.
 
 ### 8.8 Process manager (F11)
 

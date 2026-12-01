@@ -14,7 +14,9 @@ IDT::init + IDT::load
 
 Global IRQs stay masked throughout. `early_irq_init()` is idempotent
 (BOOT_ONLY): a repeat call re-runs the sequence with no hardware
-side-effect delta and returns the same result.
+side-effect delta and returns the same result. sie line-enables are
+RMW-only (no wholesale `csrw sie`), so the SSIE bit set at controller
+init survives timer/AP re-init.
 
 Success criterion is `Timer::freq_hz() != 0` after calibrate — not the
 calibrate boolean (x86 calibrate returns false on the nonzero fallback
@@ -25,7 +27,7 @@ source, which is a success).
 | Stage | x86_64 | AArch64 | RISC-V |
 |---|---|---|---|
 | IDT | IDT init/load (256 entries) | VBAR_EL1 init/load (256 slots) | stvec init/load (256 slots) |
-| Controller | 8259A cascade (0x20/0x28), then APIC (fail-open to PIC) | GICv2 full init (CTLR, 8 enable banks, IPRIORITY, ITARGETSR=CPU0, ICFGR, GICC PMR, timer PPI INTID 30; v3 path coherent) | PLIC S-context 1 (threshold 0, priorities 1, 3 enable words, SEIE) |
+| Controller | 8259A cascade (0x20/0x28), then APIC (fail-open to PIC) | GICv2 full init (CTLR, 8 enable banks, IPRIORITY, ITARGETSR=CPU0, ICFGR, GICC PMR, timer PPI INTID 30; v3 path coherent) | PLIC S-context 1 (threshold 0, priorities 1, 3 enable words, SEIE + SSIE (#641: the M3 direct-switch self-IPI line; without sie.SSIE the BSP self-trigger pends forever)) |
 | Controller ready | `is_apic_supported` + MMIO map | `gic_redist_ready()` (v2: CTLR read-back; v3: Children_Online + CTLR) | n/a (no probe register) |
 | Timer | PIT/APIC timer → TSC calibration | CNTP generic timer, CVAL absolute deadlines | SBI timer → mtime (10 MHz QEMU), absolute deadlines |
 | AP path | `early_irq_init_ap()`: `APIC::init_ap` + `IDT::load` only | per-core GICR (issue #28) | per-hart PLIC threshold (issue #29) |

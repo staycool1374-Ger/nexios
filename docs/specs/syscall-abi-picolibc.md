@@ -140,6 +140,21 @@ errno mapping per §2. Coexists with existing `src/libc/*.c`
   `switch_to_task` alongside CR3, apply in the ISR epilogue before
   user return (AGENTS-KERNEL-BRIEFING.md:21-30,126-132). The apply
   takes no lock and never runs across a reschedule (CODING_STYLE §11.1).
+- Zero-publish and restore semantics, per arch (#633): `switch_to_task`
+  publishes `next.is_user_ ? next.tls_base_ : 0`
+  (`scheduler_switch.cpp:761-762`, `:1045-1046`; mirrored `:785-786`,
+  `:1056-1057`); each arch epilogue arms a skip on 0. Effect table:
+  x86_64 `FS_BASE` stale value survives (`isr_stubs.asm:451`
+  `jz .tls_done`); aarch64 `TPIDR_EL0` stale value survives
+  (`vectors.S:371` `cbz x3, 8f`); riscv64 `tp` reads 0 from the fresh
+  Kk frame (`syscall_entry.S:474-475` `beqz t1, 8f` skips the consume,
+  `:514` `ld x4, OFF_TP(sp)` restores frame TP = 0). INV-TLS-1: a
+  kernel task's nonzero `tls_base_` never reaches the live TLS
+  register (`!= k_base_b` asserted on every arch). Forcing X on rv64
+  would preserve a user `tp` across a kernel dispatch (leak
+  direction), so the asymmetry is deliberate. Evidence: V1 static
+  proof + V2 MI-interrupt census in `audits/plan-633.md` (plan audit
+  APPROVED, S3-only).
 - Test snapshot must capture/reset `tls_base_` (test_isolate parity).
 
 ## 8. Verify (#75)

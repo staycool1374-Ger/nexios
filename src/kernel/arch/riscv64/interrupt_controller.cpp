@@ -29,6 +29,13 @@ static uint64_t g_spurious_count = 0;
 /// @brief Per-tick same-INTID storm limiter (never fed the timer INTID).
 static IrqStormLimiter g_storm{};
 
+/// @brief S-mode interrupt-enable bits owned by this controller (sie CSR).
+///        Named (no raw shifts at use sites — audit S3, #641): SSIP is the
+///        M3 direct-switch self-IPI line (rv64 counterpart of x86 APIC
+///        self-IPI / aarch64 SGI); SEIE is the PLIC external line.
+static constexpr uint64_t kSieSsip = 1ULL << 1U;
+static constexpr uint64_t kSieSeie = 1ULL << 9U;
+
 /// @brief F8 #561 arch gate: observe + trip-count in one call (the counter
 /// increment that used to be a separate caller-side note_masked() now runs
 /// inside, before the controller mask write — no ordering dependency, so the
@@ -72,7 +79,17 @@ void ArchInterruptController::init() {
         *reinterpret_cast<volatile uint32_t *>(PLIC_ENABLE_S + w * 4) = 0;
     }
     asm volatile("fence iorw, iorw" : : : "memory");
-    asm volatile("csrs sie, %0" : : "r"((uint64_t)(1ULL << 9)) : "memory");
+    // Issue #641 (M3 direct-switch fast path): enable the S-mode software
+    // interrupt line alongside the PLIC line.  sched_apply_trigger() pends
+    // SSIP (csrs sip bit 1); without sie.SSIE the self-IPI can never trap
+    // on the BSP (only AP bringup set it) and every direct-switch arm
+    // degrades to the next timer tick.  The code==1 trap path clears SSIP
+    // first (level-like) and fans out via the per-hart mailbox; an empty
+    // mailbox is an immediate no-op return, so firmware/spurious SSIPs
+    // are harmless.  Single RMW covering both lines: no wholesale sie
+    // write exists anywhere (timer/AP paths are read-modify-write), so
+    // the bit survives re-init.
+    asm volatile("csrs sie, %0" : : "r"(kSieSsip | kSieSeie) : "memory");
     g_plic_initialized = true;
 }
 

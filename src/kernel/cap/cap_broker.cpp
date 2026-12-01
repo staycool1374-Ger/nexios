@@ -38,10 +38,6 @@ struct Tombstone {
 Tombstone g_tombstones[16] = {};
 uint64_t g_tombstone_count = 0;
 
-// Forward: defined with the policy cache below; called from the epoch
-// bump and the dead-owner hook.
-void policy_invalidate_all();
-
 /// @brief Bounded wait for one server RPC (coarse ticks).
 /// Fail-closed `-EAGAIN` past this; never parks a kernel task forever.
 constexpr uint64_t kRpcGuardTicks = 5000;
@@ -210,7 +206,7 @@ bool policy_refresh(uint64_t target_id, uint32_t target_gen) {
     // (release). No IPC while held. Re-check the tombstone ring first: a
     // death that landed during the RPC above must not be resurrected by
     // this fill — fail closed on a hit (F-S2-2).
-    sync::SpinLockGuard<sync::SpinLock> guard(g_policy_fill_lock);
+    SpinLockGuard<sync::SpinLock> guard(g_policy_fill_lock);
     {
         const uint64_t dead =
             __atomic_load_n(&g_tombstone_count, __ATOMIC_RELAXED);
