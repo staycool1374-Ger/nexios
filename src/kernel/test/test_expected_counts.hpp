@@ -174,7 +174,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
 
     // memory
-    {"memory_pmm",            11,   0,       0      },  // PMM alloc/free, window geometry, err wrappers + #639 counter-oracle/out-of-window
+    {"memory_pmm",            31,   0,       0      },  // 11 pmm (counter-oracle/out-of-window #639) + 20 mem_handover (window-derived kDrainCap + watermark)
     {"mem_handover",          20,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip + #635 RECV-face + #640 seam-isolate/sink
     {"memory_mempool",        9,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin + #638 reserve proofs
     {"memory_slab",           5,    0,       0      },  // slab reclaim
