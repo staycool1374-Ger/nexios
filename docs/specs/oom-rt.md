@@ -127,10 +127,10 @@ handover would trip every bootstrap boot); trip iff
 overflow for any sane RAM size.
 
 Not covered (explicit boundary): supervisor fail-safe drive and the
-mem-mgr-PD-side pool-dry report (no SUPERVISOR/MEM_MGR `PdRole`, no SDF
-fail-safe validation — follow-ups); per-client OOM policy (typed
-errors stand); `SHORT_RANGE` / `CAP_ERR_OBJECT_EXHAUSTED`
-(client-policy, unlatched by design).
+mem-mgr-PD-side pool-dry report (SUPERVISOR `PdRole` + per-row and
+per-composition SDF fail-safe validation are landed, #191/#634);
+per-client OOM policy (typed errors stand); `SHORT_RANGE` /
+`CAP_ERR_OBJECT_EXHAUSTED` (client-policy, unlatched by design).
 
 ## 5. Gaps
 

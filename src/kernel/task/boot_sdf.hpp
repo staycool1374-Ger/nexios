@@ -222,7 +222,8 @@ RestartClass sdf_role_restart_class(PdRole role);
 
 /// @brief Fail-safe declaration probe (issue #191): whether the row
 ///        declares a fail-safe contribution for §9.3 R-MEM.
-/// @param[out] bit_out Opaque declaration bit (M12 payload columns later).
+/// @param[out] bit_out 1 when declared, 0 when not — written on every
+///        return (fail-closed, issue #634).
 /// @return True when declared; false otherwise.
 bool sdf_role_failsafe(PdRole role, uint32_t &bit_out);
 
@@ -251,6 +252,9 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
 
 /// @brief Compose a PD's caps: mint every CapSpec of @p role and install
 /// into the task's CSpace (all-or-nothing; rollback on any failure).
+/// Refuses a row that declares no fail-safe contribution (§9.3
+/// R-FAILSAFE, issue #634; refusal clears the persisted slot cells
+/// and mints nothing).
 /// @return true when every cap minted+installed, false otherwise (nothing
 /// installed on failure — partial installs are unwound first).
 bool sdf_compose(TaskControlBlock &task, PdRole role);

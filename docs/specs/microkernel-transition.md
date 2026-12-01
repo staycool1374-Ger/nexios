@@ -558,7 +558,10 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    answers by driving the §9.3 fail-safe rows. Mechanism LANDED (Increment
    1+2, #575): trip latches in PMM/MemPool/BufferPool/untyped + waterline
    (oom-rt.md §6); supervisor observation seam with ≤ 2-tick bound (§9.1);
-   fail-safe drive itself is a follow-up (no SUPERVISOR PdRole yet).
+   SUPERVISOR `PdRole` landed (#191) with per-row/per-composition
+   fail-safe validation (#634); the residual follow-up is the fail-safe
+   **drive** (safe outputs, quiesce order, Q12-A reboot) + the
+   supervisor PD itself, both M12.
 3. **Protocol.** Clients request memory by RPC (≤ 48 B); mem-mgr retypes from
    its Untyped and grants the resulting cap. The kernel SHALL NOT need memory
    from mem-mgr to deliver mem-mgr's own IPC: every IPC object used by

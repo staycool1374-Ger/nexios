@@ -1,26 +1,118 @@
-diff --git a/docs/specs/syscall-abi-picolibc.md b/docs/specs/syscall-abi-picolibc.md
-index f8298fc12..64f80f268 100644
---- a/docs/specs/syscall-abi-picolibc.md
-+++ b/docs/specs/syscall-abi-picolibc.md
-@@ -140,6 +140,21 @@ errno mapping per §2. Coexists with existing `src/libc/*.c`
-   `switch_to_task` alongside CR3, apply in the ISR epilogue before
-   user return (AGENTS-KERNEL-BRIEFING.md:21-30,126-132). The apply
-   takes no lock and never runs across a reschedule (CODING_STYLE §11.1).
-+- Zero-publish and restore semantics, per arch (#633): `switch_to_task`
-+  publishes `next.is_user_ ? next.tls_base_ : 0`
-+  (`scheduler_switch.cpp:761-762`, `:1045-1046`; mirrored `:785-786`,
-+  `:1056-1057`); each arch epilogue arms a skip on 0. Effect table:
-+  x86_64 `FS_BASE` stale value survives (`isr_stubs.asm:451`
-+  `jz .tls_done`); aarch64 `TPIDR_EL0` stale value survives
-+  (`vectors.S:371` `cbz x3, 8f`); riscv64 `tp` reads 0 from the fresh
-+  Kk frame (`syscall_entry.S:474-475` `beqz t1, 8f` skips the consume,
-+  `:514` `ld x4, OFF_TP(sp)` restores frame TP = 0). INV-TLS-1: a
-+  kernel task's nonzero `tls_base_` never reaches the live TLS
-+  register (`!= k_base_b` asserted on every arch). Forcing X on rv64
-+  would preserve a user `tp` across a kernel dispatch (leak
-+  direction), so the asymmetry is deliberate. Evidence: V1 static
-+  proof + V2 MI-interrupt census in `audits/plan-633.md` (plan audit
-+  APPROVED, S3-only).
- - Test snapshot must capture/reset `tls_base_` (test_isolate parity).
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index e12551865..b152928fc 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -558,7 +558,10 @@ Each subsection gives: (1) current vs end state and syscall mapping,
+    answers by driving the §9.3 fail-safe rows. Mechanism LANDED (Increment
+    1+2, #575): trip latches in PMM/MemPool/BufferPool/untyped + waterline
+    (oom-rt.md §6); supervisor observation seam with ≤ 2-tick bound (§9.1);
+-   fail-safe drive itself is a follow-up (no SUPERVISOR PdRole yet).
++   SUPERVISOR `PdRole` landed (#191) with per-row/per-composition
++   fail-safe validation (#634); the residual follow-up is the fail-safe
++   **drive** (safe outputs, quiesce order, Q12-A reboot) + the
++   supervisor PD itself, both M12.
+ 3. **Protocol.** Clients request memory by RPC (≤ 48 B); mem-mgr retypes from
+    its Untyped and grants the resulting cap. The kernel SHALL NOT need memory
+    from mem-mgr to deliver mem-mgr's own IPC: every IPC object used by
+diff --git a/docs/specs/oom-rt.md b/docs/specs/oom-rt.md
+index a1d1aa831..fe7e5b1ec 100644
+--- a/docs/specs/oom-rt.md
++++ b/docs/specs/oom-rt.md
+@@ -127,10 +127,10 @@ handover would trip every bootstrap boot); trip iff
+ overflow for any sane RAM size.
  
- ## 8. Verify (#75)
+ Not covered (explicit boundary): supervisor fail-safe drive and the
+-mem-mgr-PD-side pool-dry report (no SUPERVISOR/MEM_MGR `PdRole`, no SDF
+-fail-safe validation — follow-ups); per-client OOM policy (typed
+-errors stand); `SHORT_RANGE` / `CAP_ERR_OBJECT_EXHAUSTED`
+-(client-policy, unlatched by design).
++mem-mgr-PD-side pool-dry report (SUPERVISOR `PdRole` + per-row and
++per-composition SDF fail-safe validation are landed, #191/#634);
++per-client OOM policy (typed errors stand); `SHORT_RANGE` /
++`CAP_ERR_OBJECT_EXHAUSTED` (client-policy, unlatched by design).
+ 
+ ## 5. Gaps
+ 
+diff --git a/src/kernel/log/dmesg_catalog.hpp b/src/kernel/log/dmesg_catalog.hpp
+index 0c003319a..5a4959874 100644
+--- a/src/kernel/log/dmesg_catalog.hpp
++++ b/src/kernel/log/dmesg_catalog.hpp
+@@ -164,6 +164,8 @@ constexpr DmesgRecord kDmesgCatalog_TASK[] = {
+      "Carve fork rolled back"},
+     {ErrorSubsystem::TASK, kDmesgBase_TASK + 23, LogSeverity::ERROR,
+      "Carved root activation refused"},
++    {ErrorSubsystem::TASK, kDmesgBase_TASK + 24, LogSeverity::ERROR,
++     "Task SDF row declares no fail-safe contribution"},
+ };
+ 
+ /// @brief Network records (canonical base kDmesgBase_NET). No producer
+diff --git a/src/kernel/task/boot_sdf.cpp b/src/kernel/task/boot_sdf.cpp
+index 518376db6..7df6381c9 100644
+--- a/src/kernel/task/boot_sdf.cpp
++++ b/src/kernel/task/boot_sdf.cpp
+@@ -833,7 +833,9 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
+     // declares a fail-safe contribution at M5 (the safe-output/quiesce
+     // payload columns land at M12 — see the M12 marker below).
+     // M12: payload columns (safe outputs, quiesce order) hang off this bit.
+-    bit_out = 1;
++    // Fail-closed (issue #634): the bit reads 0 unless a declared arm
++    // sets it, so an unknown role never inherits a stale declaration.
++    bit_out = 0;
+     switch (role) {
+     case PdRole::SERIAL:
+     case PdRole::KBD:
+@@ -852,6 +854,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
+     case PdRole::TIMER_SRV:
+     case PdRole::SUPERVISOR:
+     case PdRole::SYNC_SRV:
++        bit_out = 1;
+         return true;
+     }
+     return false;
+@@ -987,6 +990,22 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
+             g_role_slot_count[clear_idx] = 0;
+         }
+     }
++    // R-FAILSAFE per-row refusal (issue #634, spec §9.3): a row that
++    // declares no fail-safe contribution never composes. Mirrors the
++    // sdf_check_bounds refusal shape above. Runs after the slot clear
++    // so a refused rebind still drops the dead PD's (slot, gen) pairs
++    // (INV-B: TX-ring/frame cells clear later for rows that proceed).
++    // Payload columns attach at M12; the probe stays a pure switch.
++    uint32_t failsafe_bit = 0;
++    if (!sdf_role_failsafe(role, failsafe_bit)) {
++        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
++                             log::kDmesgBase_TASK + 24,
++                             log::LogSeverity::ERROR,
++                             "sdf: no fail-safe contribution",
++                             static_cast<uint64_t>(role));
++        return false;
++    }
++    (void)failsafe_bit; // M12: safe-output/quiesce payload columns attach here.
+     if (count == 0) {
+         // Zero-cap rows compose empty only on the explicit allowlist
+         // (planner S2); anything else is a fail-closed compose failure.
+diff --git a/src/kernel/task/boot_sdf.hpp b/src/kernel/task/boot_sdf.hpp
+index 611e055e7..08b0adf21 100644
+--- a/src/kernel/task/boot_sdf.hpp
++++ b/src/kernel/task/boot_sdf.hpp
+@@ -222,7 +222,8 @@ RestartClass sdf_role_restart_class(PdRole role);
+ 
+ /// @brief Fail-safe declaration probe (issue #191): whether the row
+ ///        declares a fail-safe contribution for §9.3 R-MEM.
+-/// @param[out] bit_out Opaque declaration bit (M12 payload columns later).
++/// @param[out] bit_out 1 when declared, 0 when not — written on every
++///        return (fail-closed, issue #634).
+ /// @return True when declared; false otherwise.
+ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out);
+ 
+@@ -251,6 +252,9 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
+ 
+ /// @brief Compose a PD's caps: mint every CapSpec of @p role and install
+ /// into the task's CSpace (all-or-nothing; rollback on any failure).
++/// Refuses a row that declares no fail-safe contribution (§9.3
++/// R-FAILSAFE, issue #634; refusal clears the persisted slot cells
++/// and mints nothing).
+ /// @return true when every cap minted+installed, false otherwise (nothing
+ /// installed on failure — partial installs are unwound first).
+ bool sdf_compose(TaskControlBlock &task, PdRole role);
