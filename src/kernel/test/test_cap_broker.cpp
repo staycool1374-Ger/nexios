@@ -137,6 +137,16 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
     // Sentinel: -ENOENT/-ENOSYS leave mask_out untouched; a status-0
     // reply overwrites it (stale-reply detector, issue #296 class).
     uint32_t mask_out = 0xDEADBEEFu;
+    // TEMP-DIAG (#515): print the actual pre-SET GET outcome once;
+    // revert after reading (grep TEMP-DIAG).
+    {
+        const int64_t pre_get =
+            cap_broker::cap_broker_probe_get_policy(cur->id, &mask_out);
+        Logger::info(
+            "TEMP-DIAG b3 pre_get=%ld mask=0x%lx id=%lu gen=%u alive=%d",
+            pre_get, (unsigned long)mask_out, cur->id, cur->generation,
+            (int)cap_broker::cap_broker_alive());
+    }
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
                                                             &mask_out));
