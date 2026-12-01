@@ -121,8 +121,18 @@ JARVIS_TEST(failsafe_undeclared_role_fails_closed,
     JARVIS_TEST_PASS();
 }
 
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||           \
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+// Consumed only by the compose drive below (same TU guard); without
+// it -Werror=unused-variable fires on all-PD-off builds (#643).
 static uint64_t g_fs_refused = 0;
 static uint64_t g_fs_slot_seen = 0;
+#endif
 
 // Runmode: kernel
 // Testidea: Per-row fail-safe refusal (issue #634): composing an
@@ -132,11 +142,22 @@ static uint64_t g_fs_slot_seen = 0;
 //        TASK+24 emission is what proves the per-row gate ran).
 // Input: dispatched fixture task runs sdf_compose(0xFF).
 // Expect: compose false; sdf_role_cap(0xFF, 0) false; exactly one new
-//         TASK/(BASE+24) ring entry.
+//         TASK/(BASE+24) ring entry. OFF (compose TU compiled out,
+//         e.g. release): PASS by absence, link-clean (#643).
 // Depends: sdf_compose, sdf_role_failsafe, sdf_role_cap,
 //          DmesgService::instance().for_each.
 JARVIS_TEST(failsafe_compose_refuses_undeclared_row,
             "PRE: none | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||           \
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+    // sdf_compose/sdf_role_cap live in the PD compose TU (boot_sdf.cpp
+    // guard, mirrored here): with every PD knob off the references
+    // below would not link (#643).
     g_fs_refused = 0;
     g_fs_slot_seen = 0;
     auto &db = log::DmesgService::instance();
@@ -183,6 +204,10 @@ JARVIS_TEST(failsafe_compose_refuses_undeclared_row,
     JARVIS_ASSERT_EQ(1ULL, g_fs_refused);
     JARVIS_ASSERT_EQ(0ULL, g_fs_slot_seen);
     JARVIS_ASSERT_EQ(before + 1, after);
+#else
+    // Compose TU compiled out with the PD tables — the undeclared row
+    // cannot exist where no rows exist; refusal by absence (#643).
+#endif
     JARVIS_TEST_PASS();
 }
 

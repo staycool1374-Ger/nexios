@@ -37,6 +37,7 @@
 #include <kernel/arch/serial.hpp>
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/task/boot_sdf.hpp>
+#include <kernel/nexios_config.h>
 #include <kernel/driver/driver_pds.hpp>
 #include <kernel/ipc/shm_ring.hpp>
 #include <services/terminal/framebuffer.hpp>
