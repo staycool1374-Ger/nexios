@@ -518,11 +518,24 @@ uint64_t g_tx_slot_ok = 0;
 // sized kSerialTxRingPages.
 // Input: sdf_row(SERIAL)
 // Expect: count == 2; specs[0].kind == MMIO; specs[1].kind == SHM with
-// byte size kSerialTxRingPages * PAGE_SIZE
+// byte size kSerialTxRingPages * PAGE_SIZE. Row TU compiled out
+// (all-PD-off): PASS by absence, link-clean (#643).
 // Depends: boot_sdf row table (knob-gated; compiled only when the SHM
 // TX knob is on — the OFF build has no SHM spec by design)
 #if CONFIG_SERIAL_TX_SHM
 JARVIS_TEST(serial_tx_sdf_row_shape, "PRE: none | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||           \
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+    // sdf_row lives in the PD compose TU (boot_sdf.cpp guard, mirrored
+    // here): with every PD knob off the TU compiles to the seam
+    // helpers only and the reference below would not link (#643).
+    // SHM=1 already implies the TU is present; the nested guard pins
+    // the dependency so a future TU-guard edit fails loud here.
     kernel::sdf::CapSpec specs[kernel::sdf::kMaxCapsPerRole] = {};
     const uint64_t count =
         kernel::sdf::sdf_row(kernel::sdf::PdRole::SERIAL, specs);
@@ -536,6 +549,10 @@ JARVIS_TEST(serial_tx_sdf_row_shape, "PRE: none | POST: none") {
         specs[1].size ==
             kernel::sdf::kSerialTxRingPages * arch::PAGE_SIZE,
         "SHM size %lu", specs[1].size);
+#else
+    // Row tables compiled out with the PD compose TU — the shape is
+    // asserted by absence (link-clean by construction, #643).
+#endif
     JARVIS_TEST_PASS();
 }
 #endif
@@ -551,6 +568,15 @@ JARVIS_TEST(serial_tx_sdf_row_shape, "PRE: none | POST: none") {
 // Depends: boot_sdf compose, FrameCap dispose, PMM user-contiguous alloc
 #if CONFIG_SERIAL_TX_SHM
 JARVIS_TEST(serial_tx_sdf_compose_shm, "PRE: none | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||           \
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+    // sdf_compose/shm_tx_phys/role_cap live in the PD compose TU
+    // (same guard as the row-shape test above, #643).
     g_tx_compose_ok = 0;
     g_tx_phys_ok = 0;
     g_tx_slot_ok = 0;
@@ -592,6 +618,9 @@ JARVIS_TEST(serial_tx_sdf_compose_shm, "PRE: none | POST: none") {
     JARVIS_ASSERT_FMT(g_tx_compose_ok == 1, "sdf_compose(SERIAL) failed");
     JARVIS_ASSERT_FMT(g_tx_phys_ok == 1, "shm_tx_phys record missing");
     JARVIS_ASSERT_FMT(g_tx_slot_ok == 1, "role_cap idx1 missing");
+#else
+    // Compose helpers compiled out with the PD TU — PASS by absence.
+#endif
     JARVIS_TEST_PASS();
 }
 #endif

@@ -37,6 +37,8 @@
 #include <kernel/arch/irq_guard.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/memory/mem_pressure_notify.hpp>
+#include <kernel/daemon/supervisor.hpp>
+#include <kernel/task/boot_sdf.hpp>
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/syscall/syscall_errors.hpp>
 #include <scope_guard.hpp>
@@ -1601,28 +1603,90 @@ JARVIS_TEST(mem_pressure_seam_isolate_drops_claim,
 }
 
 // Runmode: kernel
-// Testidea: INV-S11 supervisor sink contract (issue #640) — on a MEMP
-//        pulse the supervisor copies the record, bumps every role's
-//        pressure_count, and emits one DAEMON WARN (dmesg DAEMON+20).
-// Input: None (sink undrivable in-harness).
-// Expect: PASS stub; contract pinned here until drivable.
-// Depends: supervisor service_pass, PressureRecord, DAEMON+20.
+// Testidea: INV-S11 supervisor sink live (issues #635/#640) — direct
+//        service_pass drive on the live M5 TCB (no tick dependence):
+//        a MEMP pulse copies the record, bumps every role's
+//        pressure_count by exactly one, and emits exactly one
+//        DAEMON+20 WARN; a non-MEMP pulse moves nothing. Restarts,
+//        denies and epochs stay frozen (observation only — the
+//        fail-safe drive is #634 scope, deferred to M12).
+// Input: supervisor::task() + MEMP pulse for MEMPOOL_EMPTY +
+//        non-MEMP pulse; per-role record() + dmesg ring scans, all
+//        under IrqGuard so the M5 task's own pass cannot interleave.
+// Expect: ON: per-role +1 each and DAEMON+20 rows +1 after the MEMP
+//         drive; zero delta after the non-MEMP drive; restart/deny/
+//         epoch untouched. OFF: task() null, PASS by construction.
+// Depends: supervisor service_pass/task/record, PressureRecord,
+//         DAEMON+20 catalog row, IrqGuard freeze.
 JARVIS_TEST(mem_pressure_inv_s11_sink_contract,
             "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   latch MEMPOOL_EMPTY; M5 supervisor poked by tick tail;
-     *   service_pass copies record + pressure_count+1 on all roles
-     *   + DAEMON WARN (DAEMON+20, count); assert bump + row.
-     *
-     * NOTE (stub retained): undrivable — service_pass has no header
-     * declaration (production change = dev lane) and the M5 task is
-     * unreferenceable once the boundary reset drops its slot claim.
-     * Dev ask: expose a test hook or a slot-holder accessor so the
-     * sink runs deterministically in-harness. The poke-delivery half
-     * is real in observes_within_q4; the record half is real in the
-     * RECV/trip tests.
-     */
+#if !CONFIG_SUPERVISOR
+    // OFF: the seam compiles to no-op inlines (task() null) — the
+    // contract is vacuous; the ON leg above pins it.
+    JARVIS_ASSERT(supervisor::task() == nullptr);
     JARVIS_TEST_PASS();
+#else
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    TaskControlBlock *sup = supervisor::task();
+    JARVIS_ASSERT(sup != nullptr);
+    JARVIS_ASSERT(supervisor::alive());
+
+    constexpr uint64_t kNonMempPulse = 0x1234;
+    constexpr uint64_t kSinkCode = log::kDmesgBase_DAEMON + 20;
+    uint64_t pre_count[sdf::kPdRoleCount] = {};
+    uint64_t pre_restarts[sdf::kPdRoleCount] = {};
+    uint64_t pre_denied[sdf::kPdRoleCount] = {};
+    for (uint64_t r = 0; r < sdf::kPdRoleCount; ++r) {
+        const supervisor::ServerRecord rec =
+            supervisor::record(static_cast<sdf::PdRole>(r));
+        pre_count[r] = rec.pressure_count;
+        pre_restarts[r] = rec.restarts;
+        pre_denied[r] = rec.denied;
+    }
+    const uint32_t pre_epoch = supervisor::epoch();
+    const uint64_t pre_rows =
+        dmesg_row_count(log::ErrorSubsystem::DAEMON, kSinkCode);
+    {
+        // Ticks frozen: the M5 task's own pass cannot interleave, so
+        // the bumps below are exactly this drive's (monotone by
+        // contract, exact under the freeze).
+        arch::IrqGuard guard{};
+        mem_pressure::latch(
+            mem_pressure::MemPressureReason::MEMPOOL_EMPTY);
+        supervisor::service_pass(
+            sup,
+            mem_pressure::pulse_for(
+                mem_pressure::MemPressureReason::MEMPOOL_EMPTY));
+    }
+    for (uint64_t r = 0; r < sdf::kPdRoleCount; ++r) {
+        const supervisor::ServerRecord rec =
+            supervisor::record(static_cast<sdf::PdRole>(r));
+        JARVIS_ASSERT_EQ(pre_count[r] + 1, rec.pressure_count);
+        JARVIS_ASSERT_EQ(pre_restarts[r], rec.restarts);
+        JARVIS_ASSERT_EQ(pre_denied[r], rec.denied);
+    }
+    JARVIS_ASSERT_EQ(pre_epoch, supervisor::epoch());
+    JARVIS_ASSERT_EQ(pre_rows + 1,
+                     dmesg_row_count(log::ErrorSubsystem::DAEMON,
+                                     kSinkCode));
+    {
+        // A non-MEMP pulse selects no sink: counts and rows frozen.
+        arch::IrqGuard guard{};
+        supervisor::service_pass(sup, kNonMempPulse);
+    }
+    for (uint64_t r = 0; r < sdf::kPdRoleCount; ++r) {
+        const supervisor::ServerRecord rec =
+            supervisor::record(static_cast<sdf::PdRole>(r));
+        JARVIS_ASSERT_EQ(pre_count[r] + 1, rec.pressure_count);
+    }
+    JARVIS_ASSERT_EQ(pre_rows + 1,
+                     dmesg_row_count(log::ErrorSubsystem::DAEMON,
+                                     kSinkCode));
+    mem_pressure::clear();
+    (void)mem_pressure::take_pending();
+    JARVIS_TEST_PASS();
+#endif
 }
 
 void register_mem_handover_tests() {

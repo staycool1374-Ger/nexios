@@ -96,14 +96,15 @@ JARVIS_TEST(broker_b2_policy_word_enforcement,
 //           -ENOSYS; a dead target id fails with -ENOENT before any RPC.
 // Input: ON leg: probe SET/GET on self (live) and on a dead id.
 // Expect: Live target => -ENOSYS (no PD); dead id => -ENOENT.
-// Depends: cap_broker probes, find_task liveness gate.
+// Depends: cap_broker probes (mask width uint32_t per the probe
+//         signature, #515), find_task liveness gate.
 JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT_EQ(-kEnosys,
                      cap_broker::cap_broker_probe_set_policy(cur->id, 1U));
-    uint64_t mask_out = 0;
+    uint32_t mask_out = 0;
     JARVIS_ASSERT_EQ(-kEnosys,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
                                                             &mask_out));
@@ -131,7 +132,8 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
 // Input: ON leg: invalidate, note a dead owner, bump epoch.
 // Expect: allows()==false throughout; epoch advances exactly one bump
 //         (monotonic, never rewinds).
-// Depends: policy_invalidate_all, note_dead_owner, bump_epoch.
+// Depends: cap_broker_note_dead_owner, policy_invalidate_all, bump_epoch
+//         (owner-death entry point renamed per #515).
 JARVIS_TEST(broker_b4_lifecycle_revoke, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
@@ -139,7 +141,7 @@ JARVIS_TEST(broker_b4_lifecycle_revoke, "PRE: none | POST: none") {
     cap_broker::policy_invalidate_all();
     constexpr uint32_t kFakeOwner = 0xBEEF00U;
     constexpr uint32_t kFakeGen = 0x1234U;
-    cap_broker::note_dead_owner(kFakeOwner, kFakeGen);
+    cap_broker::cap_broker_note_dead_owner(kFakeOwner, kFakeGen);
     JARVIS_ASSERT(!cap_broker::policy_allows(cur->id, cur->generation,
                                              1U));
     const uint32_t e0 = cap_broker::cap_broker_epoch();
@@ -189,14 +191,30 @@ JARVIS_TEST(broker_b5_isolation_concurrency,
 //           -ENOSYS with no PD (ON leg).
 // Input: sdf_row(CAP_BROKER) + policy-only/zero-caps shape; probes.
 // Expect: Row count 0, policy-only true, zero-caps allowed true;
-//         ON: bind/loopback -ENOSYS. Reply owner_id rule (#441)
-//         stays pseudocode until the PD lands.
+//         ON: bind/loopback -ENOSYS. OFF (row TU compiled out, e.g.
+//         release): asserts compile out, PASS by absence (#643).
+//         Reply owner_id rule (#441) stays pseudocode until the PD
+//         lands.
 // Depends: sdf row tables, cap_broker probes.
 JARVIS_TEST(broker_b6_sdf_bind_compat, "PRE: none | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||           \
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+    // Row helpers exist only when the compose TU is compiled in: the
+    // condition mirrors boot_sdf.cpp's TU guard, so all-PD-off builds
+    // (release) carry no reference and link clean (#643).
     sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
     JARVIS_ASSERT_EQ(0ULL, sdf::sdf_row(sdf::PdRole::CAP_BROKER, specs));
     JARVIS_ASSERT(sdf::sdf_policy_only(sdf::PdRole::CAP_BROKER));
     JARVIS_ASSERT(sdf::sdf_zero_caps_allowed(sdf::PdRole::CAP_BROKER));
+#else
+    // Row tables compiled out with the PD compose TU — the shape is
+    // asserted by absence (link-clean by construction).
+#endif
 #if CONFIG_CAP_BROKER
     JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
     uint64_t echo = 0;
