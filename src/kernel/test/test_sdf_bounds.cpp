@@ -25,6 +25,8 @@
 #include <logger.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/sdf_errors.hpp>
+#include <kernel/test/test_sched_helpers.hpp>
+#include <kernel/log/dmesg.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/test/resource_tracker.hpp>
 
@@ -102,7 +104,91 @@ JARVIS_TEST(sdf_bounds_reject_over_demand, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: Fail-safe declaration probe is fail-closed (issue #634): an
+//        out-of-enum role answers false AND leaves bit == 0 (pre-#634
+//        the false arm left bit == 1, a stale declaration).
+// Input: static_cast<PdRole>(sdf::kPdRoleCount) with bit preset to 1.
+// Expect: returns false; bit == 0.
+// Depends: sdf_role_failsafe.
+JARVIS_TEST(failsafe_undeclared_role_fails_closed,
+            "PRE: none | POST: none") {
+    uint32_t bit = 1;
+    const bool ok = sdf::sdf_role_failsafe(
+        static_cast<sdf::PdRole>(sdf::kPdRoleCount), bit);
+    JARVIS_ASSERT(!ok);
+    JARVIS_ASSERT_EQ(0U, bit);
+    JARVIS_TEST_PASS();
+}
+
+static uint64_t g_fs_refused = 0;
+static uint64_t g_fs_slot_seen = 0;
+
+// Runmode: kernel
+// Testidea: Per-row fail-safe refusal (issue #634): composing an
+//        undeclared row fails closed — the compose returns false, no
+//        (slot, gen) is published, and the refusal emits the TASK+24
+//        dmesg marker (the zero-cap path would also refuse, so the
+//        TASK+24 emission is what proves the per-row gate ran).
+// Input: dispatched fixture task runs sdf_compose(0xFF).
+// Expect: compose false; sdf_role_cap(0xFF, 0) false; exactly one new
+//         TASK/(BASE+24) ring entry.
+// Depends: sdf_compose, sdf_role_failsafe, sdf_role_cap,
+//          DmesgService::instance().for_each.
+JARVIS_TEST(failsafe_compose_refuses_undeclared_row,
+            "PRE: none | POST: none") {
+    g_fs_refused = 0;
+    g_fs_slot_seen = 0;
+    auto &db = log::DmesgService::instance();
+    uint64_t before = 0;
+    db.for_each([&before](const log::LogEntry &entry) {
+        if (entry.subsystem == log::ErrorSubsystem::TASK &&
+            entry.error_code == log::kDmesgBase_TASK + 24) {
+            ++before;
+        }
+    });
+    auto *task = TaskControlBlock::create(
+        []() {
+            auto *cur = Scheduler::current_task();
+            if (cur == nullptr) {
+                Scheduler::terminate(*Scheduler::current_task(), 1);
+                return;
+            }
+            if (!kernel::sdf::sdf_compose(
+                    *cur, static_cast<kernel::sdf::PdRole>(0xFF))) {
+                g_fs_refused = 1;
+            }
+            int slot = -1;
+            uint32_t gen = 0;
+            if (kernel::sdf::sdf_role_cap(
+                    static_cast<kernel::sdf::PdRole>(0xFF), 0, slot,
+                    gen)) {
+                g_fs_slot_seen = 1;
+            }
+            Scheduler::terminate(*cur, 0);
+        },
+        11, 10);
+    JARVIS_ASSERT(task != nullptr);
+    Scheduler::add_task(*task);
+    Scheduler::reschedule();
+    kernel::test::wait_for_termination_safe(task);
+    Scheduler::drain_zombie_list();
+    uint64_t after = 0;
+    db.for_each([&after](const log::LogEntry &entry) {
+        if (entry.subsystem == log::ErrorSubsystem::TASK &&
+            entry.error_code == log::kDmesgBase_TASK + 24) {
+            ++after;
+        }
+    });
+    JARVIS_ASSERT_EQ(1ULL, g_fs_refused);
+    JARVIS_ASSERT_EQ(0ULL, g_fs_slot_seen);
+    JARVIS_ASSERT_EQ(before + 1, after);
+    JARVIS_TEST_PASS();
+}
+
 void register_sdf_bounds_tests() {
     Logger::info("Registering sdf_bounds tests");
     JARVIS_REGISTER_TEST(sdf_bounds_reject_over_demand);
+    JARVIS_REGISTER_TEST(failsafe_undeclared_role_fails_closed);
+    JARVIS_REGISTER_TEST(failsafe_compose_refuses_undeclared_row);
 }
