@@ -11,10 +11,10 @@
 2026-10-17 21:02:51 sched_affinity PASSED: 7 FAILED: 0 TIME: 465ms
 2026-10-17 22:41:13 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 451ms
 2026-10-18 15:58:40 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 475ms
-2026-10-21 17:53:36 sched_admission PASSED: 10 FAILED: 0 TIME: 708ms STATUS: post-S3-cleanup
 2026-10-23 00:24:05 sched_admission PASSED: 10 FAILED: 0 TIME: 4s STATUS: #400-guard-plus-fixture-port
 2026-10-23 08:54:21 sched_admission PASSED: 11 FAILED: 0 TIME: 4s STATUS: #400-QE-hardening-plus-negative-test
 2026-11-29 09:28:38 sched_admission PASSED: 11 FAILED: 0 TIME: 833ms
 2026-11-29 09:29:41 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 596ms
 2026-11-29 10:37:15 sched_admission PASSED: 12 FAILED: 0 TIME: 1822ms
 2026-11-29 10:39:32 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 1160ms
+2026-12-01 18:58:36 sched_admission PASSED: 12 FAILED: 0 TIME: 2085ms
