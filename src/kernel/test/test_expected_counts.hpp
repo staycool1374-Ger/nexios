@@ -108,7 +108,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_shm",               7,    0,       0      },  // cap-gated shared-memory rings
     {"cap_death",             9,    0,       0      },  // async task-death notifications
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
-    {"cap_broker",             6,   6,       6      },  // broker fail-closed pins: ENFORCE-off parity, consult-deny, probe -ENOSYS/-ENOENT, invalidate+epoch, SDF row (b5 isolation stays stub)
+    {"cap_broker",             7,   7,       7      },  // broker pins: ENFORCE-off parity, consult-deny, SET/GET round-trip, invalidate+epoch, SDF row + live BIND/LOOPBACK, refresh echo-gap tripwire (b5 isolation stays stub)
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
     {"vfs_procfs",             9,   0,       0      },  // procfs nodes
