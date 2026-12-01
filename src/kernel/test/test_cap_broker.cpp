@@ -39,6 +39,7 @@
 #include <kernel/task/scheduler.hpp>
 #endif
 #include <kernel/task/boot_sdf.hpp>
+#include <kernel/test/test_sched_helpers.hpp>
 
 using namespace kernel;
 
@@ -58,14 +59,21 @@ constexpr int64_t kEnoent = 2;
 // Input: OFF leg: nothing to drive (empty TU). ON leg: query the
 //        seam state (the step-a broker PD runs, bound at boot).
 // Expect: OFF: PASS by construction (byte-identical link). ON:
-//         enforce_available()==false (ENFORCE off) and a live broker;
-//         the #50 grant/copy/mint/retype oracles stay authoritative.
+//         enforce_available()==false (ENFORCE off) and a live broker
+//         whose BIND announce answers within 500 ticks (serving, not
+//         just published); the #50 grant/copy/mint/retype oracles stay
+//         authoritative.
 // Depends: CONFIG_CAP_BROKER_ENFORCE, cap_broker::enforce_available,
-//         cap_broker_alive.
+//         cap_broker_alive, BIND readiness poll.
 JARVIS_TEST(broker_b1_off_shim_parity, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     JARVIS_ASSERT(!cap_broker::enforce_available());
     JARVIS_ASSERT(cap_broker::cap_broker_alive());
+    // Readiness: pid publication races the PD's first recv (ELF load);
+    // poll the idempotent BIND announce until the PD serves, bounded
+    // and fail-closed (tick-yielded, never a bare pause spin).
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return cap_broker::cap_broker_probe_bind() == 0; }, 500));
 #else
     // OFF: broker TU is empty — parity holds by construction
     // (byte-identical link); exercised by the #50 oracles.
