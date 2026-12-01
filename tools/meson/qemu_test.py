@@ -486,6 +486,13 @@ def run_attempt(arch, build, cls, builddir, paths, tag, logdir):
                 encoding="utf-8").strip()
         except OSError:
             verdict = "RESULT: UNKNOWN (no verdict file — expect aborted)"
+        if (not verdict.startswith("RESULT: PASS")
+                and not verdict.startswith("RESULT: FAIL")):
+            recovered = recover_summary_from_serial(paths["serial"])
+            if recovered is not None:
+                print("[HOST] verdict recovered from serial summary "
+                      "(expect: %s)" % verdict)
+                verdict = recovered
         if verdict.startswith("RESULT: PASS"):
             if stall_seen:
                 stall_status = "STALL-RECOVERED"
@@ -636,6 +643,51 @@ def dump_counts(arch, build, builddir, paths, tag):
     except OSError:
         pass
     return 0
+
+
+_SUMMARY_LINE = re.compile(
+    r"^\s*(PLANNED|EXECUTED|TIME_ELAPSED_MS|PASSED|FAILED):\s*(\d+)\s*$")
+
+
+def recover_summary_from_serial(serial_path):
+    """Re-derive the verdict from the guest serial log (issue #573).
+
+    The expect driver matches the TEST SUMMARY block contiguously, so an
+    interleaved kernel line turns a green run into RESULT: QEMU_EXIT and
+    burns a wasted identical-binary retry. The class log parsed by
+    classify_verdict is already interleave-tolerant; this only repairs
+    the printed verdict and the retry decision. Returns a RESULT string
+    with a [serial-recovered] marker, or None when no usable summary
+    exists (missing/truncated block, EXECUTED == 0). Never fabricates:
+    all four count keys are required and PLANNED/EXECUTED are integers.
+    """
+    try:
+        text = Path(serial_path).read_text(encoding="utf-8",
+                                            errors="replace")
+    except OSError:
+        return None
+    idx = text.rfind(" TEST SUMMARY")
+    if idx < 0:
+        return None
+    found = {}
+    for line in text[idx:].splitlines():
+        if re.match(r"^=+\s*$", line):
+            break
+        match = _SUMMARY_LINE.match(line)
+        if match:
+            found[match.group(1)] = int(match.group(2))
+    for key in ("PLANNED", "EXECUTED", "PASSED", "FAILED"):
+        if key not in found:
+            return None
+    if found["EXECUTED"] <= 0:
+        return None
+    elapsed = found.get("TIME_ELAPSED_MS", 0)
+    if found["PLANNED"] == found["EXECUTED"] and found["FAILED"] == 0:
+        return ("RESULT: PASS (%d tests, test=%d ms, failed=0) "
+                "[serial-recovered]" % (found["PLANNED"], elapsed))
+    return ("RESULT: FAIL (planned=%d executed=%d failed=%d) "
+            "[serial-recovered]" % (found["PLANNED"], found["EXECUTED"],
+                                    found["FAILED"]))
 
 
 def classify_verdict(text, cls):

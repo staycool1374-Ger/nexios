@@ -14,10 +14,11 @@ duplicated logic) over synthetic transcripts:
 """
 
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from qemu_test import classify_verdict  # noqa: E402
+from qemu_test import classify_verdict, recover_summary_from_serial  # noqa: E402
 
 SUMMARY_PASS = """\
  ==============================
@@ -73,10 +74,65 @@ def main():
         if got != want:
             print("FAIL %s: got %r want %r" % (name, got, want))
             failures += 1
+    recover_cases = [
+        ("recover clean summary",
+         SUMMARY_PASS,
+         "RESULT: PASS (22 tests, test=3665 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover interleaved summary",
+         SUMMARY_PASS.replace(
+             "   EXECUTED:        22",
+             "daemon_mgr: 'vfsd' elf::load denied, cannot restart\n"
+             "   EXECUTED:        22\n"
+             "elf::load denied for 'vfsd'",
+         ),
+         "RESULT: PASS (22 tests, test=3665 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover failing summary never passes",
+         SUMMARY_FAIL,
+         "RESULT: FAIL (planned=22 executed=22 failed=1) "
+         "[serial-recovered]"),
+        ("recover planned mismatch fails",
+         SUMMARY_PASS.replace("   PLANNED:         22",
+                              "   PLANNED:         27"),
+         "RESULT: FAIL (planned=27 executed=22 failed=0) "
+         "[serial-recovered]"),
+        ("recover truncated block is no recovery",
+         SUMMARY_PASS.split("   PASSED:")[0],
+         None),
+        ("recover no banner is no recovery",
+         "S: x foo 1/1: PASS\n",
+         None),
+        ("recover empty file is no recovery", "", None),
+        ("recover missing file is no recovery", None, None),
+        ("recover ignores spam field after block",
+         SUMMARY_FAIL + "\n==============================\n"
+         "daemon: FAILED: 0\n",
+         "RESULT: FAIL (planned=22 executed=22 failed=1) "
+         "[serial-recovered]"),
+    ]
+    for name, text, want in recover_cases:
+        if text is None:
+            path = "/nonexistent-jarvis-recover-probe-%d" % len(name)
+        else:
+            with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".log", delete=False,
+                    encoding="utf-8") as handle:
+                handle.write(text)
+                path = handle.name
+        try:
+            got = recover_summary_from_serial(path)
+        finally:
+            if text is not None:
+                Path(path).unlink()
+        if got != want:
+            print("FAIL %s: got %r want %r" % (name, got, want))
+            failures += 1
+    total = len(cases) + len(recover_cases)
     if failures:
-        print("verdict-contract FAILED: %d/%d" % (failures, len(cases)))
+        print("verdict-contract FAILED: %d/%d" % (failures, total))
         return 1
-    print("verdict-contract PASSED: %d/%d" % (len(cases), len(cases)))
+    print("verdict-contract PASSED: %d/%d" % (total, total))
     return 0
 
 
