@@ -39,7 +39,6 @@
 #include <kernel/task/scheduler.hpp>
 #endif
 #include <kernel/task/boot_sdf.hpp>
-#include <kernel/ipc/ipc.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
 
 using namespace kernel;
