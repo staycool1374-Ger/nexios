@@ -77,13 +77,17 @@ JARVIS_TEST(broker_b1_off_shim_parity, "PRE: none | POST: none") {
         [] { return cap_broker::cap_broker_probe_bind() == 0; }, 500));
     // Drop late BIND replies from timed-out poll iterations: send_sync
     // pops the oldest queued message with no reply matching (#296), so
-    // a late reply would be eaten as a later RPC's answer. Bounded;
-    // the inbox is quiescent at class entry, so only our own
-    // leftovers can be here.
-    {
+    // a late reply would be eaten as a later RPC's answer. The drain
+    // stops at the first empty poll, but a reply already in flight
+    // lands just after — so drain, yield 50 ticks for stragglers to
+    // land, drain again. Bounded; the inbox is quiescent at class
+    // entry, so only our own leftovers can be here.
+    for (uint64_t round = 0; round < 2; ++round) {
         Message junk{};
         for (uint64_t n = 0; n < 32 && IPC::recv(junk); ++n) {
         }
+        (void)kernel::test::wait_until_yielding([] { return false; },
+                                                50);
     }
 #else
     // OFF: broker TU is empty — parity holds by construction
