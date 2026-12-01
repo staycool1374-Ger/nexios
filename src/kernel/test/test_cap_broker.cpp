@@ -39,6 +39,7 @@
 #include <kernel/task/scheduler.hpp>
 #endif
 #include <kernel/task/boot_sdf.hpp>
+#include <kernel/ipc/ipc.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
 
 using namespace kernel;
@@ -74,6 +75,16 @@ JARVIS_TEST(broker_b1_off_shim_parity, "PRE: none | POST: none") {
     // and fail-closed (tick-yielded, never a bare pause spin).
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
         [] { return cap_broker::cap_broker_probe_bind() == 0; }, 500));
+    // Drop late BIND replies from timed-out poll iterations: send_sync
+    // pops the oldest queued message with no reply matching (#296), so
+    // a late reply would be eaten as a later RPC's answer. Bounded;
+    // the inbox is quiescent at class entry, so only our own
+    // leftovers can be here.
+    {
+        Message junk{};
+        for (uint64_t n = 0; n < 32 && IPC::recv(junk); ++n) {
+        }
+    }
 #else
     // OFF: broker TU is empty — parity holds by construction
     // (byte-identical link); exercised by the #50 oracles.
@@ -119,7 +130,9 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     constexpr uint32_t kMask = 0xA5U;
-    uint32_t mask_out = 0;
+    // Sentinel: -ENOENT/-ENOSYS leave mask_out untouched; a status-0
+    // reply overwrites it (stale-reply detector, issue #296 class).
+    uint32_t mask_out = 0xDEADBEEFu;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
                                                             &mask_out));
