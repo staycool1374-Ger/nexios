@@ -2,6 +2,7 @@
 #include <logger.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/memory/pmm.hpp>
 
 using namespace kernel;
 
@@ -98,6 +99,72 @@ JARVIS_TEST(budget_priority_independent, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: Issue #649 (INV-PMM-1): window_capacity_pages matches the
+// frozen window geometry (end - base), is positive, and is a strict
+// sub-span of the bitmap total on x86 (off-x86 the window is the whole
+// usable span by design).
+// Input: read window_base_page/window_end_page/window_capacity_pages.
+// Expect: capacity == end - base, capacity > 0.
+// Depends: PMM::window_capacity_pages (pure geometry, no alloc)
+JARVIS_TEST(pmm_window_capacity_pages_matches_geometry,
+            "PRE: none | POST: none") {
+    const uint64_t base = PMM::window_base_page();
+    const uint64_t end = PMM::window_end_page();
+    const uint64_t cap = PMM::window_capacity_pages();
+    JARVIS_ASSERT(end >= base);
+    JARVIS_ASSERT_EQ(end - base, cap);
+    JARVIS_ASSERT(cap > 0);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Issue #649: the boot memory budget is window-scoped, not
+// span-scoped — remaining budget fits inside the window capacity and is
+// non-zero after boot handover.
+// Input: read remaining_memory_budget + window_capacity_pages.
+// Expect: 0 < remaining <= capacity.
+// Depends: Scheduler::init_memory_budget(window_pages) call site
+JARVIS_TEST(admission_budget_window_scoped, "PRE: none | POST: none") {
+#if CONFIG_MEMORY_BUDGET
+    const uint64_t cap = PMM::window_capacity_pages();
+    const uint64_t remaining = Scheduler::remaining_memory_budget();
+    JARVIS_ASSERT(cap > 0);
+    JARVIS_ASSERT(remaining > 0);
+    JARVIS_ASSERT(remaining <= cap);
+#else
+    JARVIS_TEST_PASS();
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Issue #649: the window capacity anchors reservation —
+// reserving capacity+1 fails, reserving the observed available succeeds,
+// releasing restores it (CAS round-trip, no leak).
+// Input: remaining = remaining_memory_budget; reserve(cap+1) /
+// reserve(avail) / release(avail).
+// Expect: over-reserve false; exact reserve true with remaining dropping
+// by avail; release restores the start value.
+// Depends: Scheduler::reserve/release_memory_pages (lock-free CAS)
+JARVIS_TEST(admission_budget_capacity_anchor_roundtrip,
+            "PRE: none | POST: none") {
+#if CONFIG_MEMORY_BUDGET
+    const uint64_t cap = PMM::window_capacity_pages();
+    const uint64_t start = Scheduler::remaining_memory_budget();
+    JARVIS_ASSERT(cap > 0);
+    JARVIS_ASSERT(!Scheduler::reserve_memory_pages(cap + 1));
+    JARVIS_ASSERT_EQ(start, Scheduler::remaining_memory_budget());
+    if (start > 0) {
+        JARVIS_ASSERT(Scheduler::reserve_memory_pages(start));
+        JARVIS_ASSERT_EQ(0ULL, Scheduler::remaining_memory_budget());
+        Scheduler::release_memory_pages(start);
+        JARVIS_ASSERT_EQ(start, Scheduler::remaining_memory_budget());
+    }
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_budget_tests() {
     Logger::info("Registering budget tests");
     JARVIS_REGISTER_TEST(budget_initial_remaining);
@@ -106,4 +173,7 @@ void register_budget_tests() {
     JARVIS_REGISTER_TEST(budget_large_period);
     JARVIS_REGISTER_TEST(budget_varying_periods);
     JARVIS_REGISTER_TEST(budget_priority_independent);
+    JARVIS_REGISTER_TEST(pmm_window_capacity_pages_matches_geometry);
+    JARVIS_REGISTER_TEST(admission_budget_window_scoped);
+    JARVIS_REGISTER_TEST(admission_budget_capacity_anchor_roundtrip);
 }

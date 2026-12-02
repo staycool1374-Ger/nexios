@@ -251,7 +251,9 @@ void register_cap_shm_tests();
 void register_cap_death_tests();
 void register_cap_pager_tests();
 void register_cap_broker_tests(); // issue #240 step-a stubs, #515 M5 pins
+void register_cap_broker_live_tests(); // issue #515 live PD contract (QE)
 void register_supervisor_tests(); // issues #191 (sup_*) + #634 (failsafe_*)
+void register_proc_mgr_tests(); // issue #564 Stage E C2 loopback (QE)
 void register_ipc_fastpath_tests();
 #if defined(CONFIG_ARCH_X86_64) || defined(CONFIG_ARCH_AARCH64) || \
     defined(CONFIG_ARCH_RISCV64)
@@ -472,7 +474,9 @@ static void run_cap_shm_group() { register_cap_shm_tests(); }
 static void run_cap_death_group() { register_cap_death_tests(); }
 static void run_cap_pager_group() { register_cap_pager_tests(); }
 static void run_cap_broker_group() { register_cap_broker_tests(); }
+static void run_cap_broker_live_group() { register_cap_broker_live_tests(); }
 static void run_supervisor_group() { register_supervisor_tests(); }
+static void run_proc_mgr_group() { register_proc_mgr_tests(); }
 static void run_ipc_fastpath_group() { register_ipc_fastpath_tests(); }
 static void run_ipc_pipe_blocking_group() {
     register_pipe_blocking_tests();
@@ -865,8 +869,14 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     // -- cap_broker: capability-broker policy (issue #240 step-a, #515 M5) --
     {"cap_broker", []() { run_cap_broker_group(); }},
 
+    // -- cap_broker_live: live PD policy contract (issue #515, QE) --
+    {"cap_broker_live", []() { run_cap_broker_live_group(); }},
+
     // -- supervisor: M5 supervisor + fail-safe contracts (#191, #634) --
     {"supervisor", []() { run_supervisor_group(); }},
+
+    // -- proc_mgr: proc-mgr PD loopback (issue #564 Stage E C2, QE) --
+    {"proc_mgr", []() { run_proc_mgr_group(); }},
 
     // -- ipc_fastpath: in-register IPC fastpath (issue #11) --
     {"ipc_fastpath", []() { run_ipc_fastpath_group(); }},

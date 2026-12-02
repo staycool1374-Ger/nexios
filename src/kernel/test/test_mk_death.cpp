@@ -35,6 +35,7 @@
 #include <kernel/log/dmesg.hpp>
 #include <kernel/sync/spinlock_order.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/scheduler_debug_internal.hpp>
 #include <kernel/task/task.hpp>
 #include "test_sched_helpers.hpp"
 
@@ -304,15 +305,22 @@ JARVIS_TEST(mk_death_visible_bounded, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: M1 QE (#516): fault-killing a daemon task clears its PID cell
-// synchronously (same tick) via the funnel, then the restart pass
-// respawns it.
+// Testidea: M1 QE (#516) + #650 B1: fault-killing a daemon task clears its
+// PID cell synchronously (same tick, same IrqGuard-masked window) via the
+// funnel, then the restart pass respawns it. The kill/clear reads run under
+// one IrqGuard so a host preemption cannot stretch the tick delta (rv64 TCG
+// wall-quantization, issue #650); the strict kill_tick == clear_tick bar
+// plus the same-slice asserts (current task + DEBUG switch count unchanged)
+// prove the window is synchronous, and the non-gating raw_counter delta is
+// diagnostic only.
 // Input: Scratch daemon qe_mk1 on vfsd's initrd path; ensure_running;
-// fault-kill the daemon task.
-// Expect: get_pid_fn()==0 and entry.pid==0 immediately (tick delta<=1);
-// exactly one DAEMON+1 record; restart_stale_daemons() respawns (pid!=0,
-// restart_count==1); teardown drains both tasks; tracker delta 0.
-// Depends: daemon funnel clear, notify_death, restart_stale_daemons
+// fault-kill the daemon task inside the masked window.
+// Expect: get_pid_fn()==0 and entry.pid==0 immediately (kill_tick ==
+// clear_tick, same task, no switch inside the window); exactly one DAEMON+1
+// record; restart_stale_daemons() respawns (pid!=0, restart_count==1);
+// teardown drains both tasks; tracker delta 0.
+// Depends: daemon funnel clear, notify_death, restart_stale_daemons,
+// arch::IrqGuard, arch::Timer::raw_counter (diagnostic)
 JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
     const char *path = mk_death::vfsd_path();
     JARVIS_ASSERT(path != nullptr);
@@ -329,19 +337,38 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
     const uint64_t d1_0 =
         mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                               log::kDmesgBase_DAEMON + 1);
-    const uint64_t kill_tick = arch::Timer::ticks();
-    JARVIS_ASSERT(Scheduler::terminate_err(
-                      *daemon_task, 0, ipc::DeathCause::Fault) ==
-                  errors::SCHED_ERR_OK);
-    const uint64_t clear_tick = arch::Timer::ticks();
+    auto *self0 = Scheduler::current_task();
+#if defined(CONFIG_DEBUG)
+    const uint64_t sw0 = sched_debug::g_diag_switch_count;
+#endif
+    const uint64_t c0 = arch::Timer::raw_counter();
+    uint64_t kill_tick = 0;
+    uint64_t clear_tick = 0;
+    {
+        arch::IrqGuard window{};
+        kill_tick = arch::Timer::ticks();
+        JARVIS_ASSERT(Scheduler::terminate_err(
+                          *daemon_task, 0, ipc::DeathCause::Fault) ==
+                      errors::SCHED_ERR_OK);
+        clear_tick = arch::Timer::ticks();
+    }
+    const uint64_t c1 = arch::Timer::raw_counter();
     Logger::info("[MK-DEATH] cell pid=%lu cell_fn=%lu entry=%lu d1=%lu",
                  pid, mk_death::g_cell_pid,
                  mk_death::scratch_pid_of("qe_mk1"),
                  mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                                        log::kDmesgBase_DAEMON + 1) - d1_0);
+    Logger::info("[MK-DEATH] window raw_delta=%llu kill=%llu clear=%llu",
+                 (unsigned long long)(c1 >= c0 ? c1 - c0 : 0),
+                 (unsigned long long)kill_tick,
+                 (unsigned long long)clear_tick);
     JARVIS_ASSERT_EQ(0ULL, mk_death::g_cell_pid);
     JARVIS_ASSERT_EQ(0ULL, mk_death::scratch_pid_of("qe_mk1"));
-    JARVIS_ASSERT(clear_tick - kill_tick <= 1);
+    JARVIS_ASSERT_EQ(kill_tick, clear_tick);
+    JARVIS_ASSERT(Scheduler::current_task() == self0);
+#if defined(CONFIG_DEBUG)
+    JARVIS_ASSERT(sched_debug::g_diag_switch_count == sw0);
+#endif
     JARVIS_ASSERT_EQ(d1_0 + 1,
                      mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                                            log::kDmesgBase_DAEMON + 1));

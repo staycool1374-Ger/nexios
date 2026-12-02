@@ -647,7 +647,38 @@ JARVIS_TEST(resched_park_at0_gate_bits_premise, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: Issue #556 F4 structural claim (negative leg): the direct-switch
+// waiver requires a marked TCB, so an unmarked task can never take the
+// waiver. Inside an armed DirectSeamScope, direct_switch_ctx_waivable is
+// false for a valid non-idle TCB with park_test_member == false; after the
+// scope's destructor direct_seam_active is false and the call is still
+// false. Negative leg only, so no TF_DIRECT_DEPTH0 premise is needed.
+// Input: fixture TCB created before the scope (unmarked by construction),
+// DirectSeamScope armed on the harness.
+// Expect: waivable false inside the scope; seam inactive + waivable false
+// after the scope.
+// Depends: park_seam DirectSeamScope, TaskControlBlock::is_valid
+JARVIS_TEST(direct_seam_waiver_requires_marked, "PRE: none | POST: none") {
+    auto *probe =
+        TaskControlBlock::create([]() {}, 11, 10);
+    JARVIS_ASSERT(probe != nullptr);
+    probe->park_test_member = false;
+    JARVIS_ASSERT(TaskControlBlock::is_valid(probe));
+    JARVIS_ASSERT(!Scheduler::is_idle_task(probe));
+    {
+        test::DirectSeamScope scope{};
+        JARVIS_ASSERT(!test::direct_switch_ctx_waivable(*probe));
+    }
+    JARVIS_ASSERT(!test::direct_seam_active());
+    JARVIS_ASSERT(!test::direct_switch_ctx_waivable(*probe));
+    probe->cleanup();
+    delete probe;
+    JARVIS_TEST_PASS();
+}
+
 void register_resched_park_tests() {
+    JARVIS_REGISTER_TEST(direct_seam_waiver_requires_marked);
     JARVIS_REGISTER_TEST(resched_park_running_fastpath);
     JARVIS_REGISTER_TEST(resched_park_denied_irqguard);
     JARVIS_REGISTER_TEST(resched_park_denied_single_task);

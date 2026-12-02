@@ -12,7 +12,6 @@
 2026-09-17 11:17:05 scheduler_atomic PASSED: 6 FAILED: 0 TIME: 180ms
 2026-09-17 11:28:49 scheduler_sporadic PASSED: 25 FAILED: 0 TIME: 549ms
 2026-09-17 11:51:52 scheduler_sporadic PASSED: 25 FAILED: 0 TIME: 497ms
-2026-09-17 12:42:38 scheduler_budget PASSED: 6 FAILED: 0 TIME: 739ms
 2026-09-25 03:20:00 scheduler_zombie-riscv64 PASSED: 5 FAILED: 0 TIME: 200s STATUS: manual-boot-bonus
 2026-10-05 17:27:00 scheduler_o1-clean2 PASSED: 0 FAILED: 0 TIME: 120000ms STATUS: TIMEOUT-no-summary (CLEAN TREE stalls too: my-diff hypothesis REJECTED)
 2026-10-06 11:15:00 scheduler_o1 PASSED: 13 FAILED: 0 TIME: 3000ms (long-budget run, fast pass)
@@ -54,9 +53,10 @@
 2026-11-29 11:33:37 scheduler_zombie PASSED: 6 FAILED: 0 TIME: 3661ms
 2026-11-29 11:33:41 scheduler_zombie PASSED: 6 FAILED: 0 TIME: 2146ms
 2026-11-29 15:11:48 scheduler_core PASSED: 43 FAILED: 0 TIME: 4633ms
-2026-11-29 15:11:48 scheduler_core PASSED: 43 FAILED: 0 TIME: 4633ms
 2026-12-02 14:21:56 scheduler_core PASSED: 43 FAILED: 0 TIME: 7435ms
 2026-12-02 14:26:14 scheduler_core PASSED: 43 FAILED: 0 TIME: 4754ms
 2026-12-02 14:26:24 scheduler_core PASSED: 43 FAILED: 0 TIME: 4936ms
 2026-12-02 15:17:23 scheduler_budget PASSED: 6 FAILED: 0 TIME: 491ms
 2026-12-02 15:25:31 scheduler_budget PASSED: 6 FAILED: 0 TIME: 548ms
+2026-12-02 22:49:41 scheduler_budget PASSED: 9 FAILED: 0 TIME: 633ms
+2026-12-02 22:50:01 scheduler_core PASSED: 44 FAILED: 0 TIME: 6725ms

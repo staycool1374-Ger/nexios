@@ -140,8 +140,10 @@ static void relay_entry() {
     // plain recv (no live triple yet); every later request rides the
     // reply_recv return path, which exercises the direct-switch fast
     // path (Scheduler::try_direct_switch) on every hop. The final
-    // reply_recv parks for a request that never comes; teardown_chain()
-    // terminates the parked relay (standard BLOCKED-teardown path).
+    // trip plain-sends the reply and returns, so the relay terminates on
+    // its own (run_chain waits for termination); a trailing reply_recv
+    // would park forever. Every earlier trip rides the reply_recv return
+    // path and so exercises the direct-switch fast path.
     bool got = false;
     for (int wait = 0; wait < 500; ++wait) {
         if (IPC::recv(msg)) {

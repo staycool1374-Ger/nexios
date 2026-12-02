@@ -50,14 +50,14 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"synchronization_pi_donation",  5, 0,   0      },  // PI donation mutex + semaphore
 
     // scheduler
-    {"scheduler_core",       43,    43,      43     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624)
+    {"scheduler_core",       44,    44,      44     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624) + #556 F4 direct_seam_waiver_requires_marked
     {"scheduler_o1",         13,    0,       0      },  // O(1) priority map / ready queue
     {"scheduler_atomic",      6,    0,       0      },  // atomic context-switch invariants
     {"scheduler_sporadic",   25,    0,       0      },  // sporadic server policy
     {"scheduler_idle",       40,    0,       0      },  // idle task, cleanup, monitor, mem accounting
     {"scheduler_zombie",      6,    6,       6      },  // zombie cleanup + wcet cleanup + #593 refusal guard (stubs)
     {"scheduler_preemption", 13,    0,       0      },  // preemption, under-syscall, block-arm
-    {"scheduler_budget",      6,    0,       0      },  // task budget accounting
+    {"scheduler_budget",      9,    0,       0      },  // task budget accounting + #649 window-capacity x3
     {"scheduler_cpu_load",    5,    0,       0      },  // idle/CPU load metrics
     {"scheduler_starvation",  3,    0,       0      },  // starvation, inversion chain, nested-mutex deadlock load
     {"scheduler_hrt",         4,    0,       0      },  // hard-RT dispatch: rdtsc canary, wake latency, jitter
@@ -109,6 +109,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_death",             9,    0,       0      },  // async task-death notifications
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
     {"cap_broker",             7,   7,       7      },  // broker pins: ENFORCE-off parity, consult-deny, SET/GET round-trip, invalidate+epoch, SDF row + live BIND/LOOPBACK, refresh echo-gap tripwire (b5 isolation stays stub)
+    {"cap_broker_live",       11,  11,      11     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, PD-restart fallback
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
     {"vfs_procfs",             9,   0,       0      },  // procfs nodes
@@ -169,9 +170,10 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
     {"servers_vfsd_auth",    27,   27,      27     },  // daemon auth, dup/pipe, fs handlers, gates
     {"servers_iocd",          7,   0,       0      },  // IOCD daemon boot/IRQ/MMIO/affinity
-    {"servers_daemon_restart", 11,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs)
+    {"servers_daemon_restart", 16,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
+    {"proc_mgr",              1,   1,       1      },  // #564 Stage E C2 loopback (QE): proc-mgr PD BIND/LOOPBACK seam
 
     // memory
     {"memory_pmm",            31,   0,       0      },  // 11 pmm (counter-oracle/out-of-window #639) + 20 mem_handover (window-derived kDrainCap + watermark)
@@ -307,7 +309,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     // measured `dump-counts` output; 0 disables validation.
     {"core_basic",          98,   0,       0      },  // basic + data_structures + stack_cookie + pointer_isolation
     {"core_sync",           105,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
-    {"core_sched",          135,  0,       0      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2
+    {"core_sched",          139,  0,       0      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 + #556 F4 direct_seam_waiver_requires_marked + #649 x3
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
     {"core_memory",         158,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face (measured)
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
@@ -323,7 +325,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"libc_syscall",          4,    0,       0      },  // image size, getpid, write-cross, no-corruption
     {"cross_boundary",        3,    0,       0      },  // ring3 vfsd/iocd chains + keyboard delivery (x86_64 only)
     {"storage",             167,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
-    {"servers",             83,   83,      83     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 (measured)
+    {"servers",             88,   88,      88     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 + #573 F21 failure-budget x5 (measured)
     {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 131,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 81,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb

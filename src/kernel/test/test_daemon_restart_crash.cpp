@@ -271,6 +271,165 @@ JARVIS_TEST(daemon_terminate_wakes_and_zombie_lists, "PRE: vfsd, iocd | POST: no
     JARVIS_TEST_PASS();
 }
 
+namespace {
+
+uint64_t daemon_index_of(const char *name) {
+    for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+        const auto &entry = daemon::get_entry(i);
+        if (entry.name != nullptr &&
+            __builtin_strcmp(entry.name, name) == 0) {
+            return i;
+        }
+    }
+    return daemon::MAX_DAEMONS;
+}
+
+} // namespace
+
+// Runmode: kernel
+// Testidea: #573 F21 failure budget — an entry whose restart always fails
+// (missing image) latches terminally after MAX_RESTART_COUNT consecutive
+// failures: outcome LIMIT, restart_suppressed true, streak pinned at the
+// max, further attempts stay silent (no spawn, no growth).
+// Input: register qe_bud1 with a bogus image path; drive restart_index to
+// the latch and one past it.
+// Expect: terminal LIMIT; suppressed true; streak == MAX_RESTART_COUNT;
+// post-latch attempt still LIMIT with unchanged streak.
+// Depends: daemon::restart_index/suppressed/fail_streak, MAX_RESTART_COUNT
+JARVIS_TEST(daemon_restart_failure_budget_terminates,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_bud1", "/nonexistent-qe-bud1",
+                                          nullptr, nullptr));
+    const uint64_t idx = daemon_index_of("qe_bud1");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    daemon::RestartOutcome last = daemon::RestartOutcome::OK;
+    for (uint64_t n = 0;
+         n < daemon::MAX_RESTART_COUNT + 2; ++n) {
+        last = daemon::restart_index(idx);
+        if (last == daemon::RestartOutcome::LIMIT) {
+            break;
+        }
+    }
+    JARVIS_ASSERT(last == daemon::RestartOutcome::LIMIT);
+    JARVIS_ASSERT(daemon::restart_suppressed(idx));
+    JARVIS_ASSERT_EQ(daemon::MAX_RESTART_COUNT,
+                     daemon::restart_fail_streak(idx));
+    const uint64_t s0 = daemon::restart_fail_streak(idx);
+    JARVIS_ASSERT(daemon::restart_index(idx) ==
+                  daemon::RestartOutcome::LIMIT);
+    JARVIS_ASSERT_EQ(s0, daemon::restart_fail_streak(idx));
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #573 F21 streak hygiene — success-adjacent paths never consume
+// the consecutive-failure budget: a live entry answers NOT_STALE with the
+// streak pinned at zero.
+// Input: register qe_bud2 on the vfsd image; ensure_running (live);
+// restart_index on the live entry.
+// Expect: NOT_STALE; fail streak 0; not suppressed.
+// Depends: daemon::restart_index NOT_STALE leg (no streak take)
+JARVIS_TEST(daemon_restart_fail_streak_resets_on_success,
+            "PRE: vfsd image | POST: live probe entry") {
+    const char *vfsd_path = nullptr;
+    for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+        const auto &entry = daemon::get_entry(i);
+        if (entry.name != nullptr &&
+            __builtin_strcmp(entry.name, "vfsd") == 0) {
+            vfsd_path = entry.initrd_path;
+            break;
+        }
+    }
+    JARVIS_ASSERT(vfsd_path != nullptr);
+    JARVIS_ASSERT(daemon::register_daemon("qe_bud2", vfsd_path, nullptr,
+                                          nullptr));
+    daemon::ensure_running("qe_bud2");
+    const uint64_t idx = daemon_index_of("qe_bud2");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    JARVIS_ASSERT(daemon::restart_index(idx) ==
+                  daemon::RestartOutcome::NOT_STALE);
+    JARVIS_ASSERT_EQ(0ULL, daemon::restart_fail_streak(idx));
+    JARVIS_ASSERT(!daemon::restart_suppressed(idx));
+    daemon::terminate("qe_bud2");
+    Scheduler::drain_zombie_list();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #573 F21 budget isolation — the consecutive-failure streak is
+// per-entry: driving entry A to a failure leaves a sibling entry at zero.
+// Input: register qe_bud3a (bogus) + qe_bud3b (bogus); one failure on A.
+// Expect: streak(A) == 1; streak(B) == 0; neither suppressed.
+// Depends: per-entry streak slots (no cross-talk)
+JARVIS_TEST(daemon_restart_budget_snapshot_isolated,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_bud3a", "/nonexistent-qe-bud3a",
+                                          nullptr, nullptr));
+    JARVIS_ASSERT(daemon::register_daemon("qe_bud3b", "/nonexistent-qe-bud3b",
+                                          nullptr, nullptr));
+    const uint64_t ia = daemon_index_of("qe_bud3a");
+    const uint64_t ib = daemon_index_of("qe_bud3b");
+    JARVIS_ASSERT(ia != daemon::MAX_DAEMONS);
+    JARVIS_ASSERT(ib != daemon::MAX_DAEMONS);
+    JARVIS_ASSERT(ia != ib);
+    (void)daemon::restart_index(ia);
+    JARVIS_ASSERT_EQ(1ULL, daemon::restart_fail_streak(ia));
+    JARVIS_ASSERT_EQ(0ULL, daemon::restart_fail_streak(ib));
+    JARVIS_ASSERT(!daemon::restart_suppressed(ia));
+    JARVIS_ASSERT(!daemon::restart_suppressed(ib));
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #573 F21 frozen-budget leg — under a denied spawn the latch is
+// silent: once latched, restart_index answers LIMIT without spawning and
+// the pid cell stays empty (the pools1 frozen-PMM shape shares this leg;
+// the pools1 e2e pins the frozen mode itself).
+// Input: register qe_bud4 (bogus); drive to latch; one more attempt.
+// Expect: suppressed; pid cell 0; post-latch attempt LIMIT.
+// Depends: terminal latch (F21), daemon pid cell discipline
+JARVIS_TEST(daemon_restart_suppressed_under_frozen_pmm,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_bud4", "/nonexistent-qe-bud4",
+                                          nullptr, nullptr));
+    const uint64_t idx = daemon_index_of("qe_bud4");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    for (uint64_t n = 0;
+         n < daemon::MAX_RESTART_COUNT + 1; ++n) {
+        (void)daemon::restart_index(idx);
+    }
+    JARVIS_ASSERT(daemon::restart_suppressed(idx));
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(idx).pid);
+    JARVIS_ASSERT(daemon::restart_index(idx) ==
+                  daemon::RestartOutcome::LIMIT);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #573 F21 supervisor silence — a latched entry is skipped by the
+// stale pass without respawn: restart_stale_daemons leaves the pid empty
+// and the latch set (exactly one terminal row was emitted at latch time,
+// then silence).
+// Input: register qe_bud5 (bogus); drive to latch; run the stale pass.
+// Expect: suppressed still true; pid still 0 (no respawn).
+// Depends: restart_stale_daemons stale gating on the latch
+JARVIS_TEST(daemon_restart_supervisor_silent_when_latched,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_bud5", "/nonexistent-qe-bud5",
+                                          nullptr, nullptr));
+    const uint64_t idx = daemon_index_of("qe_bud5");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    for (uint64_t n = 0;
+         n < daemon::MAX_RESTART_COUNT + 1; ++n) {
+        (void)daemon::restart_index(idx);
+    }
+    JARVIS_ASSERT(daemon::restart_suppressed(idx));
+    daemon::restart_stale_daemons();
+    JARVIS_ASSERT(daemon::restart_suppressed(idx));
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(idx).pid);
+    JARVIS_TEST_PASS();
+}
+
 void register_daemon_restart_crash_tests() {
     Logger::info("Registering daemon restart crash tests");
 #if 0
@@ -279,4 +438,9 @@ void register_daemon_restart_crash_tests() {
     JARVIS_REGISTER_TEST(daemon_unknown_name_rejected);
     JARVIS_REGISTER_TEST(daemon_terminate_ensure_resurrects);
     JARVIS_REGISTER_TEST(daemon_terminate_wakes_and_zombie_lists);
+    JARVIS_REGISTER_TEST(daemon_restart_failure_budget_terminates);
+    JARVIS_REGISTER_TEST(daemon_restart_fail_streak_resets_on_success);
+    JARVIS_REGISTER_TEST(daemon_restart_budget_snapshot_isolated);
+    JARVIS_REGISTER_TEST(daemon_restart_suppressed_under_frozen_pmm);
+    JARVIS_REGISTER_TEST(daemon_restart_supervisor_silent_when_latched);
 }

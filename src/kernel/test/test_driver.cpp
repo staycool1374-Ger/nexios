@@ -509,6 +509,20 @@ uint64_t g_tx_shape_size1 = 0;
 uint64_t g_tx_compose_ok = 0;
 uint64_t g_tx_phys_ok = 0;
 uint64_t g_tx_slot_ok = 0;
+uint64_t g_invb_compose_ok = 0;
+uint64_t g_invb_refused = 0;
+uint64_t g_invb_cleared = 0;
+
+struct InvbTarget : public KernelObject {
+    void dispose() noexcept override {
+    }
+    bool is_shared() const noexcept override {
+        return true;
+    }
+    void revoke() noexcept override {
+        KernelObject::revoke();
+    }
+};
 
 } // namespace
 #endif
@@ -619,6 +633,120 @@ JARVIS_TEST(serial_tx_sdf_compose_shm, "PRE: none | POST: none") {
     JARVIS_ASSERT_FMT(g_tx_compose_ok == 1, "sdf_compose(SERIAL) failed");
     JARVIS_ASSERT_FMT(g_tx_phys_ok == 1, "shm_tx_phys record missing");
     JARVIS_ASSERT_FMT(g_tx_slot_ok == 1, "role_cap idx1 missing");
+#else
+    // Compose helpers compiled out with the PD TU — PASS by absence.
+#endif
+    JARVIS_TEST_PASS();
+}
+#endif
+
+// Runmode: kernel
+// Testidea: Issue #646 QE-B (INV-B regression, non-discriminating):
+// compose SERIAL successfully, force a reachable mint failure for the
+// same role by filling the fixture CSpace, then prove the refused
+// recompose publishes nothing (role_cap false on every idx, TX record
+// false). Green pre-fix by luck of the head clear; labelled a
+// regression guard, not the #646 proof (the proof is the QE-A
+// source-order guard).
+// Input: dispatched fixture task composes SERIAL, fills own CSpace via
+// install() to exhaustion, recomposes SERIAL.
+// Expect: first compose true; recompose false; every
+// sdf_role_cap(SERIAL, i) false; sdf_shm_tx_phys false.
+// Depends: boot_sdf compose/mint/rollback, CNode install exhaustion
+#if CONFIG_SERIAL_TX_SHM
+JARVIS_TEST(serial_tx_sdf_compose_mint_fail_clears, "PRE: none | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||           \
+    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+    g_invb_compose_ok = 0;
+    g_invb_refused = 0;
+    g_invb_cleared = 0;
+    auto *t = TaskControlBlock::create(
+        []() {
+            auto *cur = Scheduler::current_task();
+            if (cur == nullptr) {
+                return;
+            }
+            if (!kernel::sdf::sdf_compose(
+                    *cur, kernel::sdf::PdRole::SERIAL)) {
+                Scheduler::terminate(*cur, 0);
+                return;
+            }
+            g_invb_compose_ok = 1;
+            cur->ensure_cspace();
+            cap::CNode *cs = cur->get_cspace();
+            if (cs == nullptr) {
+                Scheduler::terminate(*cur, 0);
+                return;
+            }
+            InvbTarget filler{};
+            uint32_t held[512] = {};
+            uint64_t nheld = 0;
+            for (uint64_t n = 0; n < 512; ++n) {
+                if (cs->free_slot_count() == 0) {
+                    break;
+                }
+                const int idx = cs->install(&filler, cap::CapType::Task,
+                                            cap::CapRights::READ);
+                if (idx < 0) {
+                    break;
+                }
+                if (nheld < 512) {
+                    held[nheld++] = static_cast<uint32_t>(idx);
+                }
+            }
+            const bool recomposed = kernel::sdf::sdf_compose(
+                *cur, kernel::sdf::PdRole::SERIAL);
+            if (!recomposed) {
+                g_invb_refused = 1;
+            }
+            bool any_cap = false;
+            for (uint64_t i = 0;
+                 i < kernel::sdf::kMaxCapsPerRole; ++i) {
+                int slot = -1;
+                uint32_t gen = 0;
+                if (kernel::sdf::sdf_role_cap(
+                        kernel::sdf::PdRole::SERIAL, i, slot, gen)) {
+                    any_cap = true;
+                    break;
+                }
+            }
+            uint64_t phys = 0;
+            uint64_t pages = 0;
+            const bool tx = kernel::sdf::sdf_shm_tx_phys(
+                kernel::sdf::PdRole::SERIAL, phys, pages);
+            if (!any_cap && !tx) {
+                g_invb_cleared = 1;
+            }
+            // Restore the pre-test record shape: the sibling
+            // serial_tx_sdf_compose_shm test leaves a stale-but-present
+            // record (its fixture frames freed at teardown) and the
+            // drop-counter leg resolves through it. An empty record
+            // would wedge that leg, so release the fillers and publish
+            // the same stale-but-present shape before exiting.
+            for (uint64_t i = 0; i < nheld; ++i) {
+                cs->remove(held[i]);
+            }
+            if (!kernel::sdf::sdf_compose(
+                    *cur, kernel::sdf::PdRole::SERIAL)) {
+                g_invb_cleared = 0;
+            }
+            Scheduler::terminate(*cur, 0);
+        },
+        11, 10);
+    JARVIS_ASSERT(t != nullptr);
+    JARVIS_ASSERT(t->get_page_table() != 0);
+    Scheduler::add_task(*t);
+    Scheduler::reschedule();
+    kernel::test::wait_for_termination_safe(t);
+    Scheduler::drain_zombie_list();
+    JARVIS_ASSERT_FMT(g_invb_compose_ok == 1, "first SERIAL compose failed");
+    JARVIS_ASSERT_FMT(g_invb_refused == 1, "recompose unexpectedly succeeded");
+    JARVIS_ASSERT_FMT(g_invb_cleared == 1, "stale cells after refused recompose");
 #else
     // Compose helpers compiled out with the PD TU — PASS by absence.
 #endif
@@ -950,6 +1078,7 @@ void register_driver_tests() {
 #if CONFIG_SERIAL_TX_SHM
     JARVIS_REGISTER_TEST(serial_tx_sdf_row_shape);
     JARVIS_REGISTER_TEST(serial_tx_sdf_compose_shm);
+    JARVIS_REGISTER_TEST(serial_tx_sdf_compose_mint_fail_clears);
     JARVIS_REGISTER_TEST(serial_tx_producer_drop_counter);
 #endif
 #if CONFIG_DRIVER_PD_FB

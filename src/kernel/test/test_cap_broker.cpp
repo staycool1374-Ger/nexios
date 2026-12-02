@@ -119,7 +119,7 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     constexpr uint32_t kMask = 0xA5U;
-    uint32_t mask_out = 0;
+    uint64_t mask_out = 0;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
                                                             &mask_out));
@@ -127,7 +127,7 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
                                                                kMask));
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_get_policy(cur->id,
                                                                &mask_out));
-    JARVIS_ASSERT_EQ(kMask, mask_out);
+    JARVIS_ASSERT_EQ(kMask, mask_out & 0xFFFFFFFFULL);
     constexpr uint64_t kDeadId = 0xDEADDEADULL;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_set_policy(kDeadId, 1U));
@@ -161,7 +161,7 @@ JARVIS_TEST(broker_b4_lifecycle_revoke, "PRE: none | POST: none") {
     cap_broker::policy_invalidate_all();
     constexpr uint32_t kFakeOwner = 0xBEEF00U;
     constexpr uint32_t kFakeGen = 0x1234U;
-    cap_broker::cap_broker_note_dead_owner(kFakeOwner, kFakeGen);
+    cap_broker::note_dead_owner(kFakeOwner, kFakeGen);
     JARVIS_ASSERT(!cap_broker::policy_allows(cur->id, cur->generation,
                                              1U));
     const uint32_t e0 = cap_broker::cap_broker_epoch();
