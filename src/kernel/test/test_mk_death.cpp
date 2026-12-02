@@ -367,6 +367,10 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(kill_tick, clear_tick);
     JARVIS_ASSERT(Scheduler::current_task() == self0);
 #if defined(CONFIG_DEBUG)
+    // TEMP-DIAG (#650 rv64): size the in-window switch delta.
+    Logger::info("[MK-DEATH] sw sw0=%llu sw1=%llu",
+                 (unsigned long long)sw0,
+                 (unsigned long long)sched_debug::g_diag_switch_count);
     JARVIS_ASSERT(sched_debug::g_diag_switch_count == sw0);
 #endif
     JARVIS_ASSERT_EQ(d1_0 + 1,
