@@ -252,9 +252,11 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
 
 /// @brief Compose a PD's caps: mint every CapSpec of @p role and install
 /// into the task's CSpace (all-or-nothing; rollback on any failure).
-/// Refuses a row that declares no fail-safe contribution (§9.3
-/// R-FAILSAFE, issue #634; refusal clears the persisted slot cells
-/// and mints nothing).
+/// Refuses a row whose demand exceeds its configured bound (INV-MK-2), a
+/// device-cap row for a policy-only role, a row with no fail-safe
+/// contribution (§9.3 R-FAILSAFE, issue #634), or a non-allowlisted
+/// zero-cap row — every refusal clears the persisted (slot, gen) cells
+/// first and mints nothing (#191/#646 ordering).
 /// @return true when every cap minted+installed, false otherwise (nothing
 /// installed on failure — partial installs are unwound first).
 bool sdf_compose(TaskControlBlock &task, PdRole role);
@@ -285,8 +287,9 @@ bool sdf_rebind(TaskControlBlock &task, PdRole role);
 ///        Kernel→PD BIND conveys the PD's own handles back to it through
 ///        this table (the PD cannot scan its CSpace).
 /// @return True with @p slot/@p gen filled; false when the role never
-///         composed or @p idx is out of range (fail-closed, PD keeps its
-///         BIND-only behavior and the kernel keeps the raw path).
+///         composed, when its last compose attempt was refused, or when
+///         @p idx is out of range (fail-closed, PD keeps its BIND-only
+///         behavior and the kernel keeps the raw path).
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen);
 
 /// @brief Single device owner (issue #48 S1): exactly one of {kernel, PD}
