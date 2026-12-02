@@ -65,6 +65,52 @@ static uint64_t num_daemons_ = 0;
 static uint64_t g_restart_busy_mask = 0;
 static_assert(MAX_DAEMONS <= 64, "restart claim mask is one word");
 
+/// @brief Consecutive-failure budget (#573 F21 close-out): per-entry
+/// streak of failed restart attempts plus a terminal latch. A systematic
+/// denial (frozen PMM denies every elf::load) never consumes
+/// restart_count, so without this the tick tail logs DAEMON spam on every
+/// cadence forever and splits TEST SUMMARY. The streak counts consecutive
+/// failures only (any OK clears it); reaching MAX_RESTART_COUNT latches
+/// the entry: one terminal row, then silence. All accesses are relaxed
+/// __atomic_* (INV-573-2b: claim-serialised inside restart_index, atomic
+/// stores on the quiesced/test paths, atomic loads in the supervisor).
+/// No new lock, no allocation, no logging on the latched path.
+static uint64_t g_restart_fail_streak[MAX_DAEMONS] = {};
+static uint64_t g_restart_suppressed_mask = 0ULL;
+
+/// @brief Record one failed restart attempt for @p index with the
+/// outcome that refused it. Emits the single terminal row (Logger::error
+/// + DAEMON+7, already catalogued "give-up") exactly once, on the
+/// attempt that reaches the budget.
+static void note_restart_failure(uint64_t index, uint64_t outcome) noexcept {
+    const uint64_t streak = __atomic_add_fetch(
+        &g_restart_fail_streak[index], 1ULL, __ATOMIC_RELAXED);
+    if (streak < MAX_RESTART_COUNT) {
+        return;
+    }
+    const uint64_t bit = 1ULL << index;
+    if ((__atomic_fetch_or(&g_restart_suppressed_mask, bit,
+                           __ATOMIC_RELAXED) &
+         bit) != 0) {
+        return;
+    }
+    Logger::error("daemon_mgr: '%s' restart budget exhausted "
+                  "(%lu consecutive failures, last outcome=%lu)",
+                  entries_[index].name, streak, outcome);
+    log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                        log::kDmesgBase_DAEMON + 7, log::LogSeverity::ERROR,
+                        entries_[index].name, streak);
+}
+
+/// @brief Clear the failure budget for @p index (genuine recovery,
+/// explicit reset, or test-isolation rewind).
+static void clear_restart_failure(uint64_t index) noexcept {
+    __atomic_store_n(&g_restart_fail_streak[index], 0ULL,
+                     __ATOMIC_RELAXED);
+    __atomic_fetch_and(&g_restart_suppressed_mask, ~(1ULL << index),
+                       __ATOMIC_RELAXED);
+}
+
 /// @brief RAII release for one restart claim (covers every exit path).
 struct RestartClaim {
     uint64_t bit = 0;
@@ -129,6 +175,11 @@ void reset_clear_daemons() {
     for (uint64_t i = 0; i < num_daemons_; ++i) {
         entries_[i].restart_count = 0;
         entries_[i].pid = 0;
+        // #573 F21 close-out: the consecutive-failure budget is per-entry
+        // restart policy state like restart_count — reboot re-registers
+        // fresh entries at the same indices, so a stale latch would
+        // silently suppress them (the latched LIMIT path is log-free).
+        clear_restart_failure(i);
         if (entries_[i].set_pid_fn) {
             entries_[i].set_pid_fn(0);
         }
@@ -183,6 +234,13 @@ void capture_state(DaemonEntry *out_entries, uint64_t &num_out) {
         out_entries[i] = entries_[i];
     }
     num_out = num_daemons_;
+    // The failure budget is per-test-isolation policy state like
+    // entries_ (quiesced snapshot context): rewind it both directions.
+    for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
+        __atomic_store_n(&g_restart_fail_streak[i], 0ULL,
+                         __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
 }
 
 /// @brief Restore daemon entries from a captured snapshot (test isolation).
@@ -193,6 +251,11 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
         entries_[i] = entries_in[i];
     }
     num_daemons_ = num_in;
+    for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
+        __atomic_store_n(&g_restart_fail_streak[i], 0ULL,
+                         __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
 }
 
 /// @brief Restart the entry at @p index — the single restart mutator
@@ -213,6 +276,12 @@ RestartOutcome restart_index(uint64_t index) {
     }
     claim.armed = true;
     const uint64_t i = index;
+    // Terminal latch (#573 F21 close-out): a budget-exhausted entry
+    // answers LIMIT with no load, no allocation, no logging (INV-573-3).
+    if ((__atomic_load_n(&g_restart_suppressed_mask, __ATOMIC_RELAXED) &
+         (1ULL << i)) != 0) {
+        return RestartOutcome::LIMIT;
+    }
     {
         if (entries_[i].pid != 0) {
             // M1/F6 (#516): PID cell liveness self-heal.  A funnel death
@@ -234,14 +303,26 @@ RestartOutcome restart_index(uint64_t index) {
 
         // Check restart limit
         if (entries_[i].restart_count >= MAX_RESTART_COUNT) {
-            Logger::warn(
-                "daemon_mgr: '%s' restart limit reached (%d), giving up",
-                entries_[i].name, entries_[i].restart_count);
-            // Issue #234: give-up enters the ring (no further action).
-            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-                                log::kDmesgBase_DAEMON + 7,
-                                log::LogSeverity::ERROR, entries_[i].name,
-                                entries_[i].restart_count);
+            // Emit the give-up row exactly once: a latched entry never
+            // reaches this block again (early return above). Pin the
+            // streak at the budget so the state reads terminal.
+            if ((__atomic_load_n(&g_restart_suppressed_mask,
+                                 __ATOMIC_RELAXED) &
+                 (1ULL << i)) == 0) {
+                Logger::warn(
+                    "daemon_mgr: '%s' restart limit reached (%d), giving up",
+                    entries_[i].name, entries_[i].restart_count);
+                // Issue #234: give-up enters the ring (no further action).
+                log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                                    log::kDmesgBase_DAEMON + 7,
+                                    log::LogSeverity::ERROR,
+                                    entries_[i].name,
+                                    entries_[i].restart_count);
+                __atomic_fetch_or(&g_restart_suppressed_mask, (1ULL << i),
+                                   __ATOMIC_RELAXED);
+                __atomic_store_n(&g_restart_fail_streak[i],
+                                 MAX_RESTART_COUNT, __ATOMIC_RELAXED);
+            }
             return RestartOutcome::LIMIT;
         }
 
@@ -261,33 +342,56 @@ RestartOutcome restart_index(uint64_t index) {
             f = initrd::find(with_dot);
         }
         if (!f.data) {
-            Logger::warn(
-                "daemon_mgr: '%s' initrd file not found, cannot restart",
-                entries_[i].name);
-            // Issue #234: restart-attempt failures enter the ring.
-            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-                                log::kDmesgBase_DAEMON + 8,
-                                log::LogSeverity::ERROR, entries_[i].name, 0);
+            // First failure of a streak logs; the rest are silent until
+            // the terminal row (note_restart_failure). Keeps the failure
+            // visible without per-cadence spam under systematic denial.
+            if (__atomic_load_n(&g_restart_fail_streak[i],
+                                __ATOMIC_RELAXED) == 0) {
+                Logger::warn(
+                    "daemon_mgr: '%s' initrd file not found, cannot restart",
+                    entries_[i].name);
+                // Issue #234: restart-attempt failures enter the ring.
+                log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                                    log::kDmesgBase_DAEMON + 8,
+                                    log::LogSeverity::ERROR, entries_[i].name,
+                                    0);
+            }
+            note_restart_failure(i, static_cast<uint64_t>(
+                                        RestartOutcome::MISSING_IMAGE));
             return RestartOutcome::MISSING_IMAGE;
         }
 
         auto *hdr = reinterpret_cast<const kernel::elf::ELF64Header *>(f.data);
         if (!kernel::elf::validate_header(hdr)) {
-            Logger::warn("daemon_mgr: '%s' invalid ELF header, cannot restart",
-                         entries_[i].name);
-            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-                                log::kDmesgBase_DAEMON + 8,
-                                log::LogSeverity::ERROR, entries_[i].name, 0);
+            if (__atomic_load_n(&g_restart_fail_streak[i],
+                                __ATOMIC_RELAXED) == 0) {
+                Logger::warn(
+                    "daemon_mgr: '%s' invalid ELF header, cannot restart",
+                    entries_[i].name);
+                log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                                    log::kDmesgBase_DAEMON + 8,
+                                    log::LogSeverity::ERROR, entries_[i].name,
+                                    0);
+            }
+            note_restart_failure(i, static_cast<uint64_t>(
+                                        RestartOutcome::BAD_ELF));
             return RestartOutcome::BAD_ELF;
         }
 
         auto *task = kernel::elf::load(hdr, f.data, f.size);
         if (!task) {
-            Logger::warn("daemon_mgr: '%s' elf::load failed, cannot restart",
-                         entries_[i].name);
-            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-                                log::kDmesgBase_DAEMON + 8,
-                                log::LogSeverity::ERROR, entries_[i].name, 0);
+            if (__atomic_load_n(&g_restart_fail_streak[i],
+                                __ATOMIC_RELAXED) == 0) {
+                Logger::warn(
+                    "daemon_mgr: '%s' elf::load failed, cannot restart",
+                    entries_[i].name);
+                log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                                    log::kDmesgBase_DAEMON + 8,
+                                    log::LogSeverity::ERROR, entries_[i].name,
+                                    0);
+            }
+            note_restart_failure(i, static_cast<uint64_t>(
+                                        RestartOutcome::LOAD_FAILED));
             return RestartOutcome::LOAD_FAILED;
         }
 
@@ -331,10 +435,17 @@ RestartOutcome restart_index(uint64_t index) {
         // and destroy share the tail with flush_zombies/reap_orphans frees.
         const auto adm = kernel::Scheduler::add_task_err(*task);
         if (adm != kernel::errors::SchedulerError::SCHED_ERR_OK) {
-            Logger::warn("daemon_mgr: '%s' admission failed (err=%s)",
-                         entries_[i].name,
-                         kernel::errors::error_string(adm));
+            // Destroy stays unconditional (no leak on any leg); only the
+            // warn is first-failure-gated like the other failure legs.
+            if (__atomic_load_n(&g_restart_fail_streak[i],
+                                __ATOMIC_RELAXED) == 0) {
+                Logger::warn("daemon_mgr: '%s' admission failed (err=%s)",
+                             entries_[i].name,
+                             kernel::errors::error_string(adm));
+            }
             kernel::TaskControlBlock::destroy(task);
+            note_restart_failure(i, static_cast<uint64_t>(
+                                        RestartOutcome::ADMISSION_DENIED));
             return RestartOutcome::ADMISSION_DENIED;
         }
 
@@ -365,6 +476,8 @@ RestartOutcome restart_index(uint64_t index) {
         log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                             log::kDmesgBase_DAEMON + 2, log::LogSeverity::INFO,
                             entries_[i].name, task->id);
+        // Genuine recovery re-arms the full consecutive-failure budget.
+        clear_restart_failure(i);
         return RestartOutcome::OK;
     }
 }
@@ -558,6 +671,9 @@ void terminate(const char *name) {
 
         notify_death(entries_[i].pid); // clears PID + calls set_pid_fn(0)
         entries_[i].restart_count = 0; // allow subsequent ensure_running
+        // #573: keep the consecutive-failure budget symmetric with
+        // restart_count — a terminated entry restarts fresh.
+        clear_restart_failure(i);
 
         debug_write("[DAEMON] '");
         debug_write(entries_[i].name);
@@ -579,6 +695,9 @@ void reset_restart_count(const char *name) {
         if (entries_[i].name && strcmp(entries_[i].name, name) == 0) {
             entries_[i].restart_count = 0;
             entries_[i].pid = 0;
+            // Boot/test-path entry point (never the tick tail): clear
+            // the consecutive-failure budget alongside the count.
+            clear_restart_failure(i);
             if (entries_[i].set_pid_fn) {
                 entries_[i].set_pid_fn(0);
             }
@@ -598,6 +717,21 @@ const DaemonEntry &get_entry(uint64_t index) {
         return sentinel;
     }
     return entries_[index];
+}
+
+bool restart_suppressed(uint64_t index) {
+    if (index >= MAX_DAEMONS) {
+        return false;
+    }
+    return (__atomic_load_n(&g_restart_suppressed_mask, __ATOMIC_RELAXED) &
+            (1ULL << index)) != 0;
+}
+
+uint64_t restart_fail_streak(uint64_t index) {
+    if (index >= MAX_DAEMONS) {
+        return 0;
+    }
+    return __atomic_load_n(&g_restart_fail_streak[index], __ATOMIC_RELAXED);
 }
 
 bool is_managed(uint64_t pid) {
