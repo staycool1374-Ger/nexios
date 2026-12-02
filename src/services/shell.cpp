@@ -71,6 +71,7 @@
 #include <kernel/term/term_srv.hpp>
 #include <kernel/log/log_srv.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
+#include <kernel/proc/proc_mgr_proxy.hpp>
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/hal/percpu.hpp>
 #endif
@@ -85,6 +86,7 @@ static constexpr uint32_t COLOR_DIR      = 0x00AAFF;
 static constexpr uint32_t COLOR_GREEN    = 0x00FF00;
 static constexpr uint32_t COLOR_RED      = 0xFF0000;
 static constexpr uint32_t COLOR_YELLOW   = 0xFFFF00;
+static constexpr uint64_t PROC_PROBE_PAYLOAD = 0x50524F43ULL; // 'PROC'
 
 }
 
@@ -382,6 +384,14 @@ void Shell::init() {
 #endif
 #if CONFIG_BLOCK_SRV_FAULT_INJECT && CONFIG_BLOCK_SRV
     register_command("blockfault", "Terminate block-srv PD (fault drill)", cmd_blockfault);
+#endif
+#if CONFIG_PROC_MGR
+    register_command("procprobe", "Probe proc-mgr PD (BIND+LOOPBACK)",
+                     cmd_procprobe);
+#endif
+#if CONFIG_PROC_MGR_FAULT_INJECT && CONFIG_PROC_MGR
+    register_command("procfault", "Terminate proc-mgr PD (fault drill)",
+                     cmd_procfault);
 #endif
 #if CONFIG_TERM_SRV
     register_command("termprobe", "Probe term-srv PD (BIND, expect ok)", cmd_termprobe);
@@ -2676,6 +2686,47 @@ void Shell::cmd_logprobe(int, const char**) {
     } else {
         Terminal::write("S LOG op=bind rc=-ENOSYS\n");
     }
+}
+#endif
+
+#if CONFIG_PROC_MGR
+/// @brief Probe the proc-mgr PD (issue #564, parity harness).
+/// BINDs, then LOOPBACKs the named payload; prints the actual rc so the
+/// oracle distinguishes -ENOSYS from transport/timeout failures.
+void Shell::cmd_procprobe(int, const char**) {
+    char line[48] = {0};
+    const int64_t bind_rc =
+        kernel::proc::proc_mgr_proxy::proc_mgr_probe_bind();
+    fmt::mini_snprintf(line, sizeof(line), "S PM op=bind rc=%lld\n", bind_rc);
+    Terminal::write(line);
+    if (bind_rc != 0) {
+        return;
+    }
+    uint64_t echo = 0;
+    const int64_t loop_rc =
+        kernel::proc::proc_mgr_proxy::proc_mgr_probe_loopback(
+            PROC_PROBE_PAYLOAD, &echo);
+    if (loop_rc != 0 || echo != PROC_PROBE_PAYLOAD) {
+        fmt::mini_snprintf(line, sizeof(line), "S PM op=loopback rc=%lld\n",
+                           loop_rc);
+        Terminal::write(line);
+        return;
+    }
+    Terminal::write("S PM op=loopback rc=0\n");
+}
+#endif
+
+#if CONFIG_PROC_MGR_FAULT_INJECT && CONFIG_PROC_MGR
+/// @brief Diagnostic fault drill (issue #564, F11 gate discipline).
+void Shell::cmd_procfault(int, const char**) {
+    const uint64_t pid =
+        kernel::proc::proc_mgr_proxy::get_proc_mgr_pid();
+    if (pid == 0) {
+        Terminal::write("procfault: proc-mgr not running\n");
+        return;
+    }
+    kernel::daemon::terminate("proc-mgr");
+    Terminal::write("S PM fault kill issued\n");
 }
 #endif
 

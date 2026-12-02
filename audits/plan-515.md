@@ -1,59 +1,128 @@
-# Plan — #515 DEV remainder: make CONFIG_CAP_BROKER=1 TU compile+link
-# (planner v1, 2026-12-01)
+# PLAN: #515 — Cap-broker policy serving: PD policy store + kernel consult-on-miss/enforce + `cap_broker_live` contract
 
-## Defects (both convict-by-reading; ON-build only, OFF builds never compile the TU)
-1. Ambiguous policy_invalidate_all: fwd decl `void policy_invalidate_all();`
-   sits INSIDE `namespace {}` (cap_broker.cpp:28-43) while the definition
-   at :177 is at `kernel::cap_broker` scope. Calls (:99 epoch bump;
-   dead-owner hook) see both entities => hard ambiguity error under
-   -Werror with CONFIG_CAP_BROKER=1.
-2. Wrong guard qualification at :213: `sync::SpinLockGuard<...>` —
-   SpinLockGuard lives at GLOBAL scope (spinlock_guard.hpp has no
-   namespace); `kernel::sync` has no such member. Sole misuse tree-wide;
-   every other TU uses unqualified `SpinLockGuard<sync::SpinLock>`.
+Source: planner subagent (dev lane, branch `main` @ `1b92b6d34`), issue #515.
 
-## Fix (2 hunks, cap_broker.cpp only; DELETE chosen over move — the header
-# already declares it at cap_broker.hpp:97 under the same #if, always
-# included when the body compiles; a move would duplicate)
-1. Delete lines 41-43 verbatim (comment + anon decl). Post-edit anchors:
-   def :174, guard :210, anon2 :293-320, namespaces :407-408, EOF 410.
-   (No brace/namespace lines touched — whole-line deletion only.)
-2. `sync::SpinLockGuard<sync::SpinLock>` -> `SpinLockGuard<sync::SpinLock>`
-   (content-anchored; :213 -> :210 after hunk 1).
-Self-checks pre-build: policy_invalidate_all exactly 2 hits (call+def);
-SpinLockGuard exactly 1 hit; `sync::SpinLockGuard` 0 hits repo-wide; no
-bare-prototype lines; diff stat = 1 file, 4 deletions, 1 insertion.
+**Revision r1 (2026-12-02) — green against `audits/report-20261202-123727-515-plan.md` (DECISION: REJECTED, 2×S2 + 3×S3).** Cures applied in place: S2-1 → FALLBACK-2 deletion filed as **issue #656**, cited in the FALLBACK-2 contract (I-section), step 10 (§8.7 text), the close-out evidence list and the S1 fallback risk bullet; S2-2 → I1 reworded to `.text` per-function identity with the catalog data delta acknowledged, and the OFF recipe gained a data-side check (`nm --print-size` + `objdump -s -j .rodata`) beside the per-function diff; S3-1 → I8 + step 10 restated as "≤1 bounded consult × `kRpcGuardTicks` + the existing unbounded vfsd authorize (unchanged), no new unbounded path"; S3-2 → self-RPC gate is now `broker_pid != 0 && cur->id == broker_pid` with the pid in a local; S3-3 → the inherited `find_task` → `target->generation` TOCTOU is named in I7 and at its actual site in step 4 (the probes; step 6 has no probe read pair). Scope unchanged, no `src/` or test edits, reports untouched.
 
-## Invariants
-INV-1 entity unity (header decl, same #if, no overload set => ambiguity
-cannot recur); INV-2 no brace motion; INV-3 guard identity (global
-template on kernel::sync::SpinLock; plain not IRQ — supervisor task ctx,
-lock-only seam per audit S-2); INV-4 lock ordering unchanged (fill lock
-across tombstone recheck+select+publish; RPC stays outside, INV-S8);
-INV-5 OFF byte-identity (hunks inside the #1 TU guard; empty TU when 0);
-INV-6 no behavior change (declaration + qualification only; config gate,
-not debug gate).
+**Revision r2 (2026-12-02, dev lane, pre-code-audit) — API alignment with the in-tree `test_cap_broker.cpp` contract (no test edits):** `note_dead_owner()` replaces the longer `cap_broker_note_dead_owner()` kernel-wide (hpp + cpp + the one production caller `supervisor.cpp:64`); `cap_broker_probe_get_policy()` out-param widens `uint32_t*` → `uint64_t*` (wire mask stays 32-bit, zero-extended on success). Both changes keep the OFF build compiling (name/signature only, still `#if CONFIG_CAP_BROKER`-guarded) and let the ON-leg b3/b4 expectations compile unmodified. I7/step-4/O1 name references updated to match.
 
-## Validation
-check-style 0 (no new warnings). ON-build gate (twin builddirs, never
-default dirs, no meson.options change):
-meson setup build/meson-<arch>-capbroker --cross-file cross/<arch>-elf.txt
--Darch=<arch> "-Dconfig_defs=-DCONFIG_CAP_BROKER=1" (x86_64/aarch64/riscv64,
-default debugtype so SUPERVISOR ON-branch also links) + meson compile -C.
-Knob-effect proof per arch (configure|grep config_defs; nm -g object shows
-cap_broker::policy_invalidate_all; artifacts exist: x86 ISO, aa64 ELF,
-rv64 BIN). OFF regression: x86_64 ipc cap_broker 6/6 + structural nm/objdump
-empty-object proof on default dir; supervisor x86_64 as companion.
+**Retrieval artifacts (audit check 7 — per-change):**
+- `graphify query "cap-broker PD policy store SET_POLICY GET_POLICY kernel consult CNode"` → **used** (surfaced `CapBrokerRpc` cap_broker.hpp:50, `cap_broker_rpc()` cap_broker.cpp:260, `CNode` cap.hpp:59, `untyped.cpp:161`); ignored the IPC/scheduler tail (no behavioural change there).
+- `graphify query "vfsd_authorize_fd_op authorize path capability check"` → **used** (surfaced `vfsd_authorize_fd_op()` syscall_handlers_fs.cpp:90 and `resolve_then_authorize()`:182 — the consult insertion points); ignored `shm.md` (unrelated authority face).
+- `obsidian_search_vault(jarvis, "cap-broker policy delegation cache epoch invalidation")` → **0 matches**; `"privilege audit per-server gate flip fallback"` → **0 matches**. The vault has no broker coverage (not mirrored); fell back to in-tree `docs/specs/privilege-audit.md:105` and `docs/specs/microkernel-transition.md` §8.7/§13.3/§14. Doc gap is closed by step 9–12. **No vault precedent exists to reuse; nothing was ignored.**
+- Prior art read directly: `userspace/cap-broker.c` (store already drafted at #240 step-a), `src/kernel/cap/cap_broker.{hpp,cpp}`, `test_cap_broker.cpp` b1–b6, `taskdefs.cpp:464-472`, `boot_sdf.cpp` (PdRole::CAP_BROKER = 10), `supervisor.cpp:62-70`, `syscall_handlers_cap.cpp:52-65`, `nexios_config.h:1760-1776/1844-1852`, `audits/plan-565-sync-srv.md` (PD-row precedent).
 
-## Risks
-S1: wrong-entity binding (mit: INV-1 + grep counts + nm symbol).
-S2: stale line numbers (mit: content-anchored edits + post-edit anchors +
-stat shape). S2: residual ON errors in OTHER TUs (first-ever ON compile:
-taskdefs/boot_sdf/supervisor/test TUs) => STOP, capture, report on #515,
-do NOT widen diff, do NOT touch tests. S2: guard-type pick (mit: INV-3/4,
-in-tree convention, S-2 audit decision). S2: twin-dir config drift (mit:
-separate dirs, per-arch grep proof, OFF gate on unmodified default).
-S3: nexios_config.h:1827-1832 comment claims "Default: 1 on DEBUG" but code
-defaults 0 both builds (no -D anywhere) — SEPARATE docs follow-up, not
-this patch. S3: removed comment's false dead-owner-hook claim dies with
-it (accurate contract stays in cap_broker.hpp:96).
+**Baseline finding that shapes the plan:** the PD store and the kernel cache/refresh/probe half ALREADY exist as unchecked step-a drafts. The missing halves are freshness (SET/CLEAR never invalidate the cache → the kernel enforces a stale word), the consult-on-miss gate (only `sys_cap_grant` has an ad-hoc deny, no refresh, no defined fallback), PD hardening (epoch rewind, unknown mask bits, no gen-reuse purge), authority on the probes (any task may SET any target), and all evidence (class, docs, gates).
+
+## AFFECTED FILES
+
+- `userspace/cap_broker_policy.h` (new) — header-only, freestanding policy store (32 bounded entries, epoch/gen discipline); split out so the host-parity test can compile the real store logic.
+- `userspace/cap-broker.c` — dispatch SET/GET/CLEAR through the store; wire-shape assert; no new op codes.
+- `src/kernel/cap/cap_broker.hpp` — VFS policy bit, mask-known bound, `policy_gate()`/`policy_forget()`, `PolicyStats` + accessors, `cap_broker_probe_clear_policy()`, FALLBACK-1..4 contract text.
+- `src/kernel/cap/cap_broker.cpp` — gate (three-state consult, self-RPC refusal, counters, rate-limited dmesg), `policy_forget`, probe authority (self or supervisor), forget-after-SET/CLEAR, CLEAR probe, refresh counters.
+- `src/kernel/syscall/syscall_handlers_cap.cpp` — one ENFORCE-guarded helper; gates grant/copy/mint/retype at the syscall face (replaces the ad-hoc grant block).
+- `src/kernel/syscall/syscall_handlers_fs.cpp` — ENFORCE-guarded VFS consult in `vfsd_authorize()` and `vfsd_authorize_fd_op()`.
+- `src/kernel/nexios_config.h` — `#error` pair (`ENFORCE` requires `CAP_BROKER`) + ON-build recipe comment; **no default value change** (0/0 stays shipped).
+- `src/kernel/log/dmesg_catalog.hpp` — `DAEMON+23` (consult fallback, WARN), `DAEMON+24` (consult deny/timeout, WARN).
+- `docs/specs/driver-pds.md` — cap-broker policy-PD row.
+- `docs/specs/microkernel-transition.md` — §7.2 static budgets, §8.7 FALLBACK rule + composed bound, §13.3 `cap_broker_live` contract, §13.4 class list, §14 M5 note.
+- `docs/specs/privilege-audit.md` — line 105 status refresh.
+- **QE/testbed only (dev writes none):** `src/kernel/test/test_cap_broker_live.cpp` + `test_registry.cpp` class row, `test_cap_broker.cpp` b1–b6 ON-leg expectations (they currently assert "no PD in tree"), `tools/test-policy.tsv` rows, `tools/meson/tests/test_cap_broker_policy.py` + `tests/meson.build` host row.
+
+## INVARIANTS & CONCURRENCY BOUNDARIES
+
+- **I1 OFF identity (.text per-function identity; catalog data delta acknowledged):** every *code* edit sits inside `#if CONFIG_CAP_BROKER` and/or `#if CONFIG_CAP_BROKER_ENFORCE`; `cap.hpp` untouched (its `kCapBrokerAllow*` bits 0–3 and `CNode::policy_word_` stay as-is); no knob default changed. The two new `dmesg_catalog.hpp` rows (`DAEMON+23/+24`) are unconditional *data* additions, so the OFF binary's `.rodata` does change while `.text` does not — acknowledged, `static_assert`-guarded by `catalog_table_valid` (unique subsystem + error_nr) and **never emitted OFF** (every push site is inside the knob guards). Gate: per-function `.text` identity (`objdump -d --no-show-raw-insn`) **plus** a data-side check (catalog symbol sizes/contents) against baseline `1b92b6d34`. The PD ELF is an independent userspace artifact not loaded by the OFF boot table (no `cap-broker` `TaskDef` row) — same discipline as #565.
+- **I2 one authority:** the broker owns the policy word; the kernel only reads a cached, epoch/gen-stamped copy. No kernel path may derive authority the broker did not grant, except FALLBACK-2 (broker unreachable) — the one-milestone kernel fallback.
+- **I3 INV-S6 preserved:** `policy_allows()` stays lock-free, non-blocking, ISR/teardown-safe (unchanged body).
+- **I4 INV-S8 / no-lock-across-switch:** the consult (possible refresh → bounded `send_sync_bounded`) runs only at the syscall face, in task context, with **no** cap/scheduler/spinlock held; `g_policy_fill_lock` (Leaf) is never held across IPC. Never called from an ISR, from `note_dead_owner()` (teardown context), or from the supervisor death callback.
+- **I5 self-RPC refusal:** a consult whose caller is the cap-broker PD itself (`pid != 0 && cur->id == pid`, the pid loaded once into a local) returns fallback-allow without IPC (prevents a policy-consult deadlock on the broker's own syscalls). The `pid != 0` conjunct is load-bearing: with the broker unbound (pid 0) a caller with id 0 must take FALLBACK-2, not be misclassified as self-skip — same allow outcome, but the counter/telemetry must stay truthful.
+- **I6 freshness:** every accepted SET/CLEAR forgets the cached entry for the resolved `(target_id, target_gen)` before the probe returns; epoch bump (`cap_broker_bump_epoch`) and owner death (`note_dead_owner`) invalidate; a cached word stamped with a superseded epoch never authorizes.
+- **I7 generation safety (§12.2):** store and cache are keyed `(id, gen)`; the PD lazily drops an older gen on SET of the same id (owner-reuse purge), and the consult re-checks the live TCB gen, so a recycled id never inherits a mask. The probe-side `find_task` → `target->generation` read pair is a **TOCTOU inherited from step-a** (the liveness/state check and the generation read are not atomic against a concurrent reap/recycle); it is bounded by the existing state checks plus reply `epoch`/`owner_id`/`owner_gen`/`target_gen` validation, and fails closed (`-ENOENT`/`-ENOSYS`) on any mismatch. This issue does not widen it and adds no new unlocked generation consumer.
+- **I8 bounds (INV-MK-3):** one consult ≤ 1 refresh × `kRpcGuardTicks` (5000). The VFS path adds ≤1 bounded consult × `kRpcGuardTicks` on top of the pre-existing **unbounded** vfsd authorize (`IPC::send_sync`, syscall_handlers_fs.cpp:79/137, unchanged): **no new unbounded path is introduced** and the added leg is bounded — stated that way in §8.7. Store 32 slots (PD BSS), cache 16 slots (kernel BSS) — static, no dynamic allocation, **no new ResourceTracker counters**.
+- **I9 lock order:** no new lock ranks; the only new critical section is the existing fill lock around slot publish. Probe authority and TCB reads take no cap lock.
+- **I10 atomics (§11.6):** every shared counter/cache field is `__atomic` on all sides (no mixed plain/atomic access); counters are read atomically by the live class.
+- **I11 deterministic replacement:** with all 16 cache slots valid, slot 0 is replaced (documented S3 trade-off; `policy_forget` on SET bounds the drift).
+- **I12 deny is final (FALLBACK-4):** a valid cached word that denies is never overridden by the fallback; the fallback only substitutes for *unreachability*, never for an answer.
+
+**FALLBACK contract (verbatim, lands in §8.7 and the header):**
+- FALLBACK-1: `CONFIG_CAP_BROKER_ENFORCE=0` → the consult code does not exist; today's semantics (local CNode word) are the whole story.
+- FALLBACK-2: `ENFORCE=1` and the broker unreachable (pid 0, TCB missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch) **or** caller == broker (`pid != 0`) → kernel fallback = local CNode word (allow by default), `fallback++`, rate-limited `DAEMON+23`. **Deletion is tracked as issue #656** — "[F3] Delete FALLBACK-2 kernel fallback one milestone after the authorize flip": filed **before this plan's code audit** (requirement), deletion due one milestone after the authorize flip, and **#656 blocks closing the flip milestone**.
+- FALLBACK-3: `ENFORCE=1` with the broker live — **delegation bits** (GRANT/COPY/MINT/RETYPE): an absent entry denies (broker is authoritative, this is what makes SET_POLICY meaningful). **VFS bit**: an absent entry allows (advisory pre-flip: vfsd authorize stays the VFS authority this milestone; the broker may only restrict when it has an entry). Both legs count `miss`/`deny` and emit rate-limited `DAEMON+24`.
+- FALLBACK-4: see I12.
+
+## STEP-BY-STEP CHANGES
+
+1. **`userspace/cap_broker_policy.h` (new).** `#pragma once`, `#include <stdint.h>` only. Define `CBP_SLOTS 32`, `CBP_MASK_KNOWN 0x1Fu`, bit macros `CBP_BIT_GRANT`…`CBP_BIT_VFS` (`1u<<0`..`1u<<4`). `struct CbpEntry { uint64_t target_id; uint32_t target_gen; uint32_t mask; uint8_t valid; };` `struct CbpStore { struct CbpEntry entries[CBP_SLOTS]; uint32_t last_epoch; };` Static inline API, all bounded, all locals initialized, no allocation: `cbp_reset(CbpStore*)`; `cbp_note_epoch(CbpStore*, uint32_t epoch)` → purge all when `epoch < last_epoch`, and **never rewind** `last_epoch` (only assign when `epoch > last_epoch`); `cbp_set(store,id,gen,mask)` → `0` | `-22` (`mask & ~CBP_MASK_KNOWN`) | `-28` (full); on a same-id entry: overwrite in place when `gen` matches, **rewrite with the new gen when `gen` differs** (lazy owner-reuse purge); `cbp_get(store,id,gen,mask_out)` → `0` | `-2` (missing or gen mismatch); `cbp_clear(store,id)` → `0`, idempotent, clears every gen of that id. Header comment: "store, not authority — authority is kernel-side; the masked bits mirror `kCapBrokerAllow*` (cap.hpp 1<<0..1<<3) plus `kCapBrokerAllowVfs` (1<<4, cap_broker.hpp); keep in lockstep with the wire version".
+2. **`userspace/cap-broker.c`.** `#include "cap_broker_policy.h"`; delete the inline `POLICY_SLOTS`/`g_policy`/`g_last_epoch` block and its epoch pre-pass; add `static struct CbpStore g_store;`; compute `(void)cbp_note_epoch(&g_store, req.epoch);` once before the dispatch switch; `CAP_OP_SET_POLICY` → `rep.status = (uint16_t)(uint16_t)cbp_set(&g_store, req.target_id, req.target_gen, req.mask);`; `CAP_OP_GET_POLICY` → `cbp_get(...)` filling `rep.mask` only on `0`; `CAP_OP_CLEAR_POLICY` → `cbp_clear(...)`, `rep.status = 0`; default arm unchanged (`-38`); extend `cap_assert_shape()` with `char wire[sizeof(struct CapBrokerRpc) == 48 ? 1 : -1];` and `char bits[CBP_MASK_KNOWN == 0x1Fu ? 1 : -1];`. No new op code (rationale in the file header, see O1).
+3. **`src/kernel/cap/cap_broker.hpp`** (inside `#if CONFIG_CAP_BROKER`): add `constexpr uint32_t kCapBrokerAllowVfs = 1u << 4;`, `constexpr uint32_t kCapBrokerMaskKnown = 0x1Fu;`, `struct PolicyStats { uint64_t consult; uint64_t hit; uint64_t miss; uint64_t refresh_ok; uint64_t refresh_fail; uint64_t deny; uint64_t fallback; uint64_t self_rpc_skip; };`, `PolicyStats policy_stats() noexcept;`, `void policy_stats_reset() noexcept;` (test-isolation hook, precedent `supervisor::snapshot_reset`), `[[nodiscard]] bool policy_gate(uint64_t target_id, uint32_t target_gen, uint32_t bit) noexcept;`, `void policy_forget(uint64_t target_id, uint32_t target_gen) noexcept;`, `int64_t cap_broker_probe_clear_policy(uint64_t target_id);`. Document on `policy_gate`: "task context only; the caller SHALL hold no cap/scheduler/spinlock and SHALL NOT be an ISR (INV-S8); may block ≤ `kRpcGuardTicks`; ENFORCE=0 callers compile the call away". Carry FALLBACK-1..4 verbatim in the header comment.
+4. **`src/kernel/cap/cap_broker.cpp`** (all inside `#if CONFIG_CAP_BROKER`):
+    - Add `uint64_t g_consult_count, g_hit_count, g_miss_count, g_refresh_ok, g_refresh_fail, g_deny_count, g_fallback_count, g_self_skip_count;` to the anonymous namespace (all `__atomic` accessed), plus `bool rate_limit_hit(uint64_t *counter)` returning `(__atomic_fetch_add(counter,1,RELAXED) % 64) == 0`.
+    - `policy_forget(id, gen)`: loop the 16 slots; when `valid` (acquire) and id+gen match, `__atomic_store_n(&slot.valid, 0, RELEASE)`.
+    - `policy_gate(id, gen, bit)`: (1) `consult++`; (2) `if ((bit & ~kCapBrokerMaskKnown) != 0 || bit == 0) { deny++ ; return false; }`; (3) resolve `cur = Scheduler::current_task()`; nullptr → `deny++`, false; (4) load `const uint64_t broker_pid = get_cap_broker_pid();` once into a local and, **only when `broker_pid != 0 && cur->id == broker_pid`**, `self_skip++` and return true (an unbound broker — pid 0 — falls through to (6) so FALLBACK-2 is counted truthfully); (5) `policy_allows(id, gen, bit)` → `hit++`, true; (6) `!cap_broker_alive()` → `fallback++`, rate-limited `DAEMON+23`, true (FALLBACK-2); (7) `policy_refresh(id, gen)` once; (8) re-`policy_allows` → `hit++`, true; (9) otherwise `deny++` + rate-limited `DAEMON+24`, false. No loops beyond the fixed 16 slots; no lock taken.
+    - `policy_refresh()`: body unchanged; add `refresh_ok++` on the success return and `refresh_fail++` on every false return (including the tombstone re-check and the gen mismatch).
+    - `policy_stats()`: atomic loads into a `PolicyStats` value. `policy_stats_reset()`: atomic stores of 0 to all eight (documented "diagnostics only, not an invariant input").
+    - Probe authority: new file-local `bool policy_admin_allowed(const TaskControlBlock &cur, uint64_t target_id) noexcept` = `cur.id == target_id` || (`#if CONFIG_SUPERVISOR` `supervisor::task() == &cur` `#endif`). At the top of `cap_broker_probe_set_policy`, `cap_broker_probe_get_policy`, `cap_broker_probe_clear_policy`: `if (cur == nullptr) return -38; if (!policy_admin_allowed(*cur, target_id)) return -1; /* -EPERM */` **before** `find_task` and the RPC. The subsequent `find_task` → `target->generation` read pair is the step-a **TOCTOU inherited unchanged** (I7): it is not widened here, a mismatched reply fails closed (`-ENOENT`/`-ENOSYS`), and `policy_forget` runs only on a validated success.
+    - `cap_broker_probe_set_policy`: keep the live-target/-ENOENT gate and gen resolution; on `cap_broker_rpc` success **and** `reply.status == 0`, call `policy_forget(target_id, target->generation)` before returning.
+    - `cap_broker_probe_get_policy`: unchanged except the authority gate (it never fills the cache — `policy_refresh` is the only filler).
+    - `cap_broker_probe_clear_policy(target_id)`: authority gate → live-target gate (`-2`) → `CapBrokerRpc req{}` with `op = CLEAR_POLICY`, `target_id`, `target_gen = target->generation`, owner id/gen + `epoch = cap_broker_epoch()` → `cap_broker_rpc`; failure `-38`; else `policy_forget(target_id, target->generation)` and return `(int64_t)reply.status`.
+5. **`src/kernel/syscall/syscall_handlers_cap.cpp`.** Delete the ad-hoc block at 52–65. Add, under `#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE`, a file-local helper `static bool broker_allows_self(uint32_t policy_bit)` that resolves `Scheduler::current_task()` (nullptr → false) and returns `cap::cap_broker::policy_gate(cur->id, cur->generation, policy_bit)`; in the `#else` branch define it as `static bool broker_allows_self(uint32_t) { return true; }` so call sites stay single-form and the OFF/ENFORCE=0 tokens are identical to today's (helper inlines away at `-O2`/`-O3`; identity is verified by the objdump gate). Call it as the first statement after `current_cspace()` in `sys_cap_grant` (`kCapBrokerAllowGrant`), `sys_cap_copy` (`kCapBrokerAllowCopy`), `sys_cap_mint` (`kCapBrokerAllowMint`), `sys_cap_retype` (`kCapBrokerAllowRetype`); deny returns `errors::SYS_ERR_GENERIC_FAIL` (frozen face, mirrors `sys_cap_revoke`). Place the calls **before** `cap::lookup` / `cap::*` so no cap lock is held (I4).
+6. **`src/kernel/syscall/syscall_handlers_fs.cpp`.** Add the same guarded helper form `static bool broker_allows_vfs()` → `policy_gate(cur->id, cur->generation, cap::cap_broker::kCapBrokerAllowVfs)` (true in the `#else` branch). Insert `if (!broker_allows_vfs()) return false;` immediately after the kernel-task bypass in `vfsd_authorize()` (after line 46) and in `vfsd_authorize_fd_op()` (after line 111) — before `vfsd::get_vfsd_pid()`, so a deny costs no vfsd IPC. Missing include `<kernel/cap/cap_broker.hpp>` added at the top (it already includes `nexios_config.h` indirectly; add explicitly).
+7. **`src/kernel/nexios_config.h`.** After the `CONFIG_CAP_BROKER_ENFORCE` value check add `#if CONFIG_CAP_BROKER_ENFORCE && !CONFIG_CAP_BROKER` / `#error "CONFIG_CAP_BROKER_ENFORCE requires CONFIG_CAP_BROKER=1"` / `#endif`. Extend both knob comments with the ON recipe (`meson setup <builddir> --cross-file cross/<arch>-elf.txt -Darch=<arch> -Dconfig_defs=-DCONFIG_CAP_BROKER=1`) and state that the shipped default stays 0/0 (no default edit in this issue).
+8. **`src/kernel/log/dmesg_catalog.hpp`.** Append `{ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 23, LogSeverity::WARN, "cap-broker consult fallback"}` and `+ 24, WARN, "cap-broker consult deny/timeout"` after the `+22` row; keep codes unique for `catalog_table_valid`.
+9. **`docs/specs/driver-pds.md`.** New table row: `| cap-broker | cap-broker.c.elf | (none — policy-only, empty SDF row by structural rule) | delegation/authorize policy store (#515); kernel enforces a cached word; INV-MK-2 sums unchanged |` plus a short "Policy PDs" paragraph naming the reply-to-requester (#441) and wire-version rules.
+10. **`docs/specs/microkernel-transition.md`.** §7.2: two static-pool rows (PD store 32 × 24 B = 768 B PD BSS; kernel cache 16 × 24 B + 8 counters = static, boot-reserved, INV-MK-1 unaffected). §8.7 item 3: append FALLBACK-1..4 verbatim, the delegation-vs-VFS absence asymmetry, the bound statement ("≤1 bounded consult × `kRpcGuardTicks` + the existing unbounded vfsd `send_sync` authorize, unchanged — no new unbounded path introduced") and the FALLBACK-2 deletion note **citing issue #656**, which blocks closing the flip milestone. §13.3 line 1081: `cap_broker_live` → the 11-test contract of TEST STRATEGY below. §13.4: add `cap_broker_live`. §14 M5 row: record "policy serving landed; `ENFORCE` stays 0; the flip is the next milestone".
+11. **`docs/specs/privilege-audit.md`** line 105 → "#240 PD + SDF row landed; #515 policy store + consult/enforce landed behind `CONFIG_CAP_BROKER_ENFORCE=0`; authorize flip open".
+12. **Mirror + graph.** Write the same doc deltas into the `jarvis` Obsidian vault (frontmatter/[[wikilinks]] preserved), then `graphify update .`.
+
+**Build/verify recipes (must be used verbatim):**
+- OFF: `git worktree add <tmp> 1b92b6d34` → build both trees, then **two** checks: (a) `.text` — per-function `objdump -d --no-show-raw-insn` split on `^[0-9a-f]+ <.*>:` and diff (totals mislead); (b) **data side** — `nm --print-size` on the catalog symbols (`kDmesgCatalog_DAEMON`, plus any generated count/size symbol) compared against baseline, and `objdump -s -j .rodata` over the catalog address range diffed against baseline. Pass condition: `.text` identical **and** the `.rodata` delta limited to the two appended DAEMON rows (+23/+24) with no foreign data change; anything else is a gate failure.
+- ON: `meson setup build/meson-x86_64-cbon --cross-file cross/x86_64-elf.txt -Darch=x86_64 -Dconfig_defs=-DCONFIG_CAP_BROKER=1` → `meson compile -C build/meson-x86_64-cbon` → `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class <class> --builddir build/meson-x86_64-cbon`. Repeat for `aarch64`/`riscv64` (`cross/aarch64-elf.txt`, `cross/riscv64-elf.txt`).
+- ENFORCE leg: second builddir with `-Dconfig_defs="-DCONFIG_CAP_BROKER=1 -DCONFIG_CAP_BROKER_ENFORCE=1"`; run **only** `cap_broker_live` there.
+- Never reconfigure `build/meson-<arch>` (the OFF gate builddir) with `config_defs`.
+
+## TEST STRATEGY
+
+**Dev writes no tests.** Deliverable to QE = the class contract below + the ON/ENFORCE builddir recipes + the observable seams (`cap_broker::policy_stats()`, `policy_stats_reset()`, `cap_broker_epoch()`, `enforce_available()`, SDF row queries).
+
+**New class `cap_broker_live` (QE, `src/kernel/test/test_cap_broker_live.cpp`, 11 tests, `JARVIS_REGISTER_TEST`, all ON-leg-guarded with `#if CONFIG_CAP_BROKER` and `#if CONFIG_CAP_BROKER_ENFORCE` so the class passes by construction in OFF/ENFORCE=0 legs):**
+1. `cbl_set_get_roundtrip` — SET(mask = 0x1F) on self → 0 (not -38); GET → 0 and mask equal.
+2. `cbl_clear_roundtrip` — CLEAR → 0; GET → -2 (`-ENOENT`); SET again → 0 (idempotent, re-openable).
+3. `cbl_enforce_deny_then_allow` — ENFORCE=1: with mask 0, `SYS_CAP_GRANT` fails and `policy_stats().deny` increases; after SET(bit0) the same grant succeeds.
+4. `cbl_consult_on_miss` — `policy_stats_reset()`, `policy_invalidate_all()`, one gated op → `refresh_ok == 1` and `hit == 0` for that op; second op → `hit == 1`, `refresh_ok` unchanged (cache served).
+5. `cbl_stale_word_after_set` — SET(allow) → gated op allowed; SET(0) → the **next** gated op denies (proves forget-after-SET, I6).
+6. `cbl_epoch_bump_invalidates` — SET(allow) + warm cache; `cap_broker_bump_epoch()` → next consult denies/refreshes (stale epoch never authorizes) and `policy_allows` is false before the refresh.
+7. `cbl_owner_death_invalidates` — warm a cached word, `note_dead_owner(id, gen)` → `policy_allows` false; assert a recycled-id-with-new-gen consult denies (no inherited mask).
+8. `cbl_owner_gen_mismatch` — SET for `(id, gen)`; GET with `gen+1` → -2 (store never answers for a different generation).
+9. `cbl_authority_gate` — a non-supervisor task attempting SET/GET/CLEAR on a foreign id → -1 (`-EPERM`); on its own id → 0.
+10. `cbl_pd_restart_fallback` — kill the cap-broker PD (fault drill): probes return -38, `enforce_available()` false, a gated op takes FALLBACK-2 (`fallback` counter +1), no lock held, tracker delta 0; after supervisor restart: epoch bumped, cache empty, store empty, probes live again.
+11. `cbl_rpc_bound` — with the PD wedged/dead the consult returns within `kRpcGuardTicks` and denies-or-falls-back deterministically; `ResourceTracker` delta 0 across the class (`snapshot_restore` isolation).
+
+**Existing classes:** `cap_broker` (b1–b6) must be re-baselined by QE for ON builds — b1 asserts `!cap_broker_alive()` and b3/b6 assert -ENOSYS, which is false when the PD is live. Gate sequence: OFF `capability`, `cap_broker`, `servers`, `supervisor`, `vfs`, `selftest` green on x86_64 **before** anything else; ON debug `cap_broker_live` + `cap_broker` + `servers` + `supervisor` per arch; ENFORCE builddir `cap_broker_live` only (ENFORCE=1 changes delegation semantics globally by design — FALLBACK-3).
+
+**Host parity (QE):** `tools/meson/tests/test_cap_broker_policy.py` compiles a tiny native driver against `userspace/cap_broker_policy.h` (`cc -std=c11 -Wall -Wextra -Werror`) and asserts: set/get round-trip, -ENOSPC at 33rd distinct id, -EINVAL on `mask = 0x20`, epoch purge on lower epoch, no epoch rewind (two low-epoch calls), gen-mismatch -ENOENT, gen-bump rewrite purges the old mask, clear idempotent + all-gens. Registered in `tests/meson.build` `host_tests`.
+
+**Timeouts:** read `src/kernel/test/cap-testhistory.txt` (prefix `cap`) and use last-elapsed × 1.5 per class; no row → 60 s. `test_history.py "auto:<class>" ...` after every class run (mandatory).
+
+**Close-out evidence rows (dev posts on #515):** plan audit path + `DECISION`; **#656 issue URL/number as the FALLBACK-2 deletion artifact** (filed before code audit; blocks closing the flip milestone); OFF per-function `.text` objdump identity result **plus** the catalog data-side (`.rodata`/`nm --print-size`) result; OFF class runs with counts; ON build results for x86_64/aarch64/riscv64; code-audit report path + `DECISION: APPROVED|`; `make check-style` → `Errors: 0`; then the **Waiting-QE** comment carrying this TEST STRATEGY + the builddir recipes, and the issue state left `Waiting on QE` (no close until the QE live runs land and are posted back).
+
+## SIL 3 / SAFETY RISKS
+
+- [S1] Stale enforcement: SET/CLEAR not invalidating the kernel cache lets the kernel enforce a word the broker already replaced — **mitigation:** I6 + step 4 forget-after-SET/CLEAR + test 5.
+- [S1] Consult blocking under a held lock (INV-S8) or from an ISR/teardown path would deadlock or corrupt state — **mitigation:** I4, consult only at the syscall face before any cap lock, never from `note_dead_owner`, precondition documented on `policy_gate`; GDB check of `scheduler_lock_depth` at the refresh in the live run.
+- [S1] Self-RPC: the broker PD's own syscall triggering a consult → the PD blocks on its own queue forever — **mitigation:** I5 explicit caller-identity check + test 10/11 path coverage.
+- [S1] Fallback becomes a permanent ambient-allow bypass (privilege escalation by killing the broker) — **mitigation:** FALLBACK-2 is bounded, counted, WARN-logged, only reachable with `ENFORCE=1` (not the shipped default), and its deletion is tracked as **issue #656** (filed before the code audit, due one milestone after the flip, and blocking closure of the flip milestone).
+- [S1] Epoch rewind in the PD (current code assigns `last_epoch = req.epoch` unconditionally) → a stale request purges the whole store and a following purge storm — **mitigation:** step 1 monotonic `cbp_note_epoch` + host-parity test.
+- [S1] Generation alias: a recycled TCB inheriting a mask — **mitigation:** I7, `(id,gen)` keying everywhere, PD lazy gen rewrite, consult re-checks the live gen; tests 7/8.
+- [S2] Unknown mask bits accepted from userspace would forge authority the kernel does not define — **mitigation:** `CBP_MASK_KNOWN` refusal (-EINVAL) + `policy_gate` bit-bound refusal; INV-MK-3 `-EINVAL` row.
+- [S2] Probe authority absent today (any task SETs any policy) = privilege escalation through the store — **mitigation:** `policy_admin_allowed` (self or supervisor), typed `-EPERM`, test 9.
+- [S2] VFS absence semantics could brick every user file op at the flip — **mitigation:** FALLBACK-3 asymmetry (advisory for the VFS bit), documented; the flip deletes it.
+- [S2] ON build perturbs unrelated classes (extra PD row, daemon counts, SDF sums, supervisor watch slots) — **mitigation:** ON gates run `servers`/`supervisor`/`capability` per arch; `sdf_check_composition` already gates INV-MK-2 at boot; ceiling row saturation recorded (#565 precedent: 16 rows / `CONFIG_MAX_DAEMONS`).
+- [S2] Cache thrash past 16 slots (slot-0 replacement) could oscillate allow/deny for hot targets — **mitigation:** I11 documented + `policy_forget` on SET; S3 accepted, revisit at the flip (cache sized to `CONFIG_MAX_TASKS` then).
+- [S3] Rate-limited dmesg codes collide with existing `DAEMON` offsets — **mitigation:** `catalog_table_valid` static assert + ascending append at +23/+24 (check 22 stays last-used elsewhere).
+- [S3] OFF identity could be broken by an unguarded token (e.g. a helper outside the knob guards) or by an unseen data change (the catalog rows are unconditional data) — **mitigation:** I1 `.text` per-function objdump gate **plus** the catalog data-side check before any commit, and the `#else` single-form helper keeps call-site tokens identical.
+- [S3] Doc drift between the header contract, §8.7, and the PD header bit macros — **mitigation:** one verbatim FALLBACK block referenced from all three; `_MASK_KNOWN` and `kCapBrokerMaskKnown` cross-checked by the live test's 0x1F round-trip.
+
+## OPEN QUESTIONS
+
+- **O1 (does not block): PD-side owner-death cleanup mechanism.** This plan uses pull-based lazy purge (gen bump on SET) + epoch purge, because an `OWNER_DEAD` op needs either IPC from teardown context (forbidden: no IPC/locks in `note_dead_owner`) or a new supervisor-driven drain with a second consumer on the tombstone ring (new race + scope). Kernel-side invalidation is authoritative and generation monotonicity already denies reuse, so the PD entry is inert. If the auditor requires eager PD cleanup, the follow-up shape is: supervisor-context drain posting `CAP_OP_OWNER_DEAD = 5` (no wire-size change) — do **not** add it in this issue.
+- **O2 (blocks the flip only, not this issue): who seeds the boot policy.** With FALLBACK-3, `ENFORCE=1` denies all delegation for tasks with no entry. The flip will need a boot policy source (SDF-derived seeding by the supervisor vs per-PD self-SET at startup). Recommend SDF-derived seeding at M12; not in #515 scope. Note this when posting the Waiting-QE comment.

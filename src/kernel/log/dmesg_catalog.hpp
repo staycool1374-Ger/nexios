@@ -83,6 +83,10 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
      "Supervisor: dead, legacy poll resumed"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 22, LogSeverity::WARN,
      "Cap-broker: policy consult failed (fail-closed)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 23, LogSeverity::WARN,
+     "Cap-broker: policy consult fallback"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 24, LogSeverity::WARN,
+     "Cap-broker: policy consult deny/timeout"},
 };
 
 /// @brief ELF loader records (canonical base kDmesgBase_ELF).

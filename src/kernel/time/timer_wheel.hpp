@@ -90,6 +90,32 @@ class TimerWheel {
     /// @param cpu CPU index.
     /// @return Live count (0 on invalid cpu).
     static uint32_t live_count(uint32_t cpu) noexcept;
+#if CONFIG_PARK_DIAG
+    /// @brief Wheel scan observability (#647, DEBUG-only).
+    /// Read-only counters + a bounded armed-slot peek. Read by the park
+    /// exhaustion dump; read by no gate. The peek stores the raw callback
+    /// address (not a decoded flag) so this TU keeps no upward include
+    /// into posix_time.hpp — the dump site resolves sleep_fire itself.
+    struct WheelSlotPeek {
+        uint32_t slot_idx = 0;
+        uint64_t expiry_ns = 0;
+        uint32_t armed = 0;
+        uint64_t callback_addr = 0;
+    };
+    struct WheelDiagSnapshot {
+        uint64_t scan_skip_count = 0;
+        uint64_t expire_cap_count = 0;
+        uint64_t fire_total = 0;
+        uint64_t live_count = 0;
+        uint64_t lock_busy = 0;
+        WheelSlotPeek slots[8] = {};
+    };
+    /// @brief Snapshot counters + up to 8 lowest-index armed slots.
+    /// try_lock only (never spins): when the wheel lock is contended the
+    /// call reports lock_busy=1 with counters but no slot detail.
+    /// Fills live_count with wheel[0]'s live count.
+    static void debug_wheel_snapshot(WheelDiagSnapshot &out) noexcept;
+#endif
     /// @brief Is an arm receipt still live (introspection/test only)?
     /// Mirrors cancel()'s validation: true iff the slot is armed with the
     /// same generation.  A stale handle (cancelled slot, a slot reused with

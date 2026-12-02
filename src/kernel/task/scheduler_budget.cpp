@@ -29,9 +29,10 @@ namespace kernel {
 constinit uint64_t Scheduler::memory_budget_pages_ = 0;
 #endif
 #if CONFIG_MEMORY_BUDGET
-void Scheduler::init_memory_budget(uint64_t total_pages) noexcept {
-    // Boot-time single-threaded init; relaxed store (issue #375).
-    __atomic_store_n(&memory_budget_pages_, total_pages, __ATOMIC_RELAXED);
+void Scheduler::init_memory_budget(uint64_t window_pages) noexcept {
+    // Boot-time single-threaded init from PMM::window_capacity_pages()
+    // (issue #649); relaxed store (issue #375).
+    __atomic_store_n(&memory_budget_pages_, window_pages, __ATOMIC_RELAXED);
 }
 
 bool Scheduler::reserve_memory_pages(uint64_t count) noexcept {

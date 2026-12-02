@@ -7,7 +7,6 @@
 2026-09-17 12:38:16 sched_affinity PASSED: 7 FAILED: 0 TIME: 727ms
 2026-09-17 12:41:32 sched_edf PASSED: 7 FAILED: 0 TIME: 618ms
 2026-09-17 15:25:14 sched_affinity PASSED: 7 FAILED: 0 TIME: 172ms
-2026-10-17 20:23:25 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 469ms
 2026-10-17 21:02:51 sched_affinity PASSED: 7 FAILED: 0 TIME: 465ms
 2026-10-17 22:41:13 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 451ms
 2026-10-18 15:58:40 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 475ms
@@ -18,3 +17,5 @@
 2026-11-29 10:37:15 sched_admission PASSED: 12 FAILED: 0 TIME: 1822ms
 2026-11-29 10:39:32 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 1160ms
 2026-12-01 18:58:36 sched_admission PASSED: 12 FAILED: 0 TIME: 2085ms
+2026-12-02 15:17:40 sched_admission PASSED: 12 FAILED: 0 TIME: 1107ms
+2026-12-02 15:17:56 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 594ms

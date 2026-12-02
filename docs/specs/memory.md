@@ -158,6 +158,11 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   which may include non-HHDM RAM and off-x86 holes below the RAM base.
   `total − free` is therefore NOT used RAM: off-x86 it overstates "used"
   by the gap K (procfs `MemTotal` vs `MemFree` show the same split).
+- **Admission-budget consumer (#649):** `Scheduler::memory_budget_pages_`
+  is sized once at boot from `PMM::window_capacity_pages()` (=
+  `window_end_page_ − window_base_page_`), never from
+  `total_memory()`/the span. It is a capacity bound on drainable pages,
+  not a free count; `PMM::alloc_*` remains the hard gate.
 
 ## 6. Snapshot / Restore Isolation Contract
 
@@ -245,6 +250,12 @@ copied **by value** from the boot kernel PML4 via `VMM::clone_kernel_pml4()`:
 - **Kernel text/data/bss** map (higher-half kernel region): inherited by value.
 - **HHDM direct map** (phys↔virt, all of RAM): inherited by value; kernel code
   that touches arbitrary user frames keeps working in every task context.
+- **HHDM continuation (issue #651):** driver MMIO (PCI BARs) is mapped as
+  `HHDM_OFFSET + phys` in 4 KiB pages (`virtio_map_mmio`/`ahci`); a
+  MEMORY_64 BAR at/above 512 GiB therefore lands in the next HHDM PML4
+  slot (257 on x86_64), created post-`VMM::init` (which zeroes it,
+  `vmm.cpp:111-118`); presence is firmware-dependent and is not a boot
+  invariant; when present, the slot's tables are PMM-tracked pool pages.
 - **Shared kslot window** (`CONFIG_KSTACK_WINDOW_BASE`, PML4 index 498 >=
   `PML4_KERNEL_START`): the window's PDPT/PD/PT pages are wired once into the
   boot kernel PML4 at `init_kstack_window()`; every private clone inherits the
@@ -275,6 +286,7 @@ and how teardown treats each.  All values x86_64; other arches analogous.
 |---|---|---|---|---|---|
 | Kernel text/data/bss (kernel map base, ~`0xFFFF8000...`) | 256..497 | PD/PT pages | **shared-readonly (text), shared (data/bss)** | copied **by value** (pointer-shared PD/PT) | **No** — boot-owned, refcounted by `PMM::is_user_page` false → skipped |
 | HHDM direct map (`HHDM_OFFSET` + phys) | within kernel half | leaf/PD entries | **shared** (all tasks see all of RAM) | copied **by value** | **No** — boot-owned |
+| HHDM continuation (phys >= 512 GiB, PML4 idx 257 on x86_64) | 257 | PDPT/PD/PT | **shared** (exists only when firmware placed a 64-bit BAR there — not a boot invariant, #651) | inherited by value from the live kernel PML4 | **No** — boot-owned when present |
 | kslot window (`CONFIG_KSTACK_WINDOW_BASE`, PML4 idx 498) | 498 | PDPT/PD/PT | **shared by reference** (window tables wired once at `init_kstack_window()`) | PD/PT entries inherited **by value**; no per-task tables | **No** — window tables boot-shared; per-slot guard pages remain |
 | Deadline-monitor / misc kernel mappings | kernel half | — | shared | by value | No |
 | User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` (user pages only) |

@@ -61,7 +61,7 @@ TaskControlBlock *resolve_sup() {
 
 void note_dead_owner_cb(uint64_t dead_id, uint32_t dead_gen) {
 #if CONFIG_CAP_BROKER
-    cap_broker::cap_broker_note_dead_owner(
+    cap_broker::note_dead_owner(
         static_cast<uint32_t>(dead_id), dead_gen);
 #else
     (void)dead_id;
@@ -326,12 +326,22 @@ void service_pass(TaskControlBlock *self, uint64_t pulse) {
                 log::kDmesgBase_DAEMON + 18, log::LogSeverity::INFO,
                 entry.name, epoch());
         } else {
-            Logger::warn("supervisor: restart failed (outcome=%u)",
-                         static_cast<uint32_t>(outcome));
-            log::dmesg_push_sev(
-                log::ErrorSubsystem::DAEMON,
-                log::kDmesgBase_DAEMON + 16, log::LogSeverity::ERROR,
-                entry.name, static_cast<uint64_t>(outcome));
+            // Latched terminal (#573 F21 close-out): restart_index
+            // already emitted the single terminal row; re-logging it
+            // on every supervisor pass would return the summary-
+            // splitting spam through this caller. Skip silently, keep
+            // the denied accounting.
+            const bool latched =
+                outcome == daemon::RestartOutcome::LIMIT &&
+                daemon::restart_suppressed(i);
+            if (!latched) {
+                Logger::warn("supervisor: restart failed (outcome=%u)",
+                             static_cast<uint32_t>(outcome));
+                log::dmesg_push_sev(
+                    log::ErrorSubsystem::DAEMON,
+                    log::kDmesgBase_DAEMON + 16, log::LogSeverity::ERROR,
+                    entry.name, static_cast<uint64_t>(outcome));
+            }
             if (role < sdf::kPdRoleCount) {
                 g_slots[role].denied += 1;
             }

@@ -1185,8 +1185,9 @@
 /// Per-task memory budget enforcement.
 /// When non-zero, TaskControlBlock::create() deducts stack pages from a
 /// global system budget; alloc_page() checks the calling task's budget.
-/// Default: 1 (budget enforcement on — issue #20; sized at boot from PMM
-/// total pages via Scheduler::init_memory_budget; per-task 0 == unlimited).
+/// Default: 1 (budget enforcement on — issue #20; sized at boot from the
+/// drainable PMM window capacity (INV-PMM-1, issue #649) via
+/// Scheduler::init_memory_budget; per-task 0 == unlimited).
 #ifndef CONFIG_MEMORY_BUDGET
 #define CONFIG_MEMORY_BUDGET 1
 #endif
@@ -1319,6 +1320,21 @@
 /// 2-tick parks) before the line.
 #ifndef CONFIG_LOCK_PARK_REARM_BUDGET
 #define CONFIG_LOCK_PARK_REARM_BUDGET 64
+#endif
+
+/// Wake/dispatch tail hunt (#647, Q1): DEBUG-only opt-in park/sleep
+/// diagnostic stores (one [PARK-DIAG] line at exhaustion, TU-local
+/// counters only). Default OFF everywhere — enable explicitly with
+/// -DCONFIG_PARK_DIAG=1 (a separate builddir keeps the observer-effect
+/// control source-identical). Cost when on: ~8 word stores per park
+/// attempt, ~3 per sleep arm/fire; no hot-path logging, no control-flow
+/// change. Forced off outside CONFIG_DEBUG (fail-closed: diagnostics
+/// must never ship in release kernels).
+#ifndef CONFIG_PARK_DIAG
+#define CONFIG_PARK_DIAG 0
+#endif
+#if CONFIG_PARK_DIAG && !defined(CONFIG_DEBUG)
+#error "CONFIG_PARK_DIAG requires CONFIG_DEBUG (diagnostic-only instrument)"
 #endif
 
 /// M2 follow-up (#545 FIRE): bounded iterations for the denied/exhausted
@@ -1679,6 +1695,14 @@ extern "C" void panic(const char *msg);
 #define CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS 32
 #endif
 
+/// Proc-mgr fault-injection surface (issue #564, F11 gate discipline).
+/// 1 = compile the diagnostic `procfault` shell command (terminate the
+/// proc-mgr PD so the supervisor restart + hold-funnel release can be
+/// demonstrated). Diagnostic only; never shipped. Default: 0.
+#ifndef CONFIG_PROC_MGR_FAULT_INJECT
+#define CONFIG_PROC_MGR_FAULT_INJECT 0
+#endif
+
 /// Carve-composed fork master switch (issue #564, F11 Stage C).
 /// 0 = kernel-composed clone (release default; behaviour-identical).
 /// 1 = carve-composed fork (retype + VSpace map + foreign-frame map +
@@ -1742,11 +1766,14 @@ extern "C" void panic(const char *msg);
 #endif
 #endif
 
-/// Cap-broker enforcement hook (issue #515): when 1, sys_cap_grant
-/// consults the cached policy word and denies on miss (fail closed).
-/// Default 0: consult stays observation-only until sender-matched RPC
-/// exists (LEARNINGS #296). Both values compile (ENFORCE=0 emits no
-/// enforcement code).
+/// Cap-broker enforcement hook (issue #515): when 1, sys_cap_grant/copy/
+/// mint/retype consult the cached policy word and vfsd_authorize consults
+/// the VFS bit. Default 0: consult stays observation-only. Both values
+/// compile (ENFORCE=0 emits no enforcement code); the shipped default
+/// stays 0/0. ON recipe (dedicated builddir, never the shared gate one):
+/// meson setup build/meson-<arch>-cbon --cross-file cross/<arch>-elf.txt
+/// -Darch=<arch> -Dconfig_defs=-DCONFIG_CAP_BROKER=1 (and append
+/// -DCONFIG_CAP_BROKER_ENFORCE=1 for the enforce leg).
 #ifndef CONFIG_CAP_BROKER_ENFORCE
 #define CONFIG_CAP_BROKER_ENFORCE 0
 #endif
@@ -1760,6 +1787,9 @@ extern "C" void panic(const char *msg);
 #if CONFIG_CAP_BROKER_ENFORCE != 0 && CONFIG_CAP_BROKER_ENFORCE != 1
 #error "CONFIG_CAP_BROKER_ENFORCE must be 0 or 1 (default 0)"
 #endif
+#if CONFIG_CAP_BROKER_ENFORCE && !CONFIG_CAP_BROKER
+#error "CONFIG_CAP_BROKER_ENFORCE requires CONFIG_CAP_BROKER=1"
+#endif
 #if CONFIG_PROC_MGR != 0 && CONFIG_PROC_MGR != 1
 #error "CONFIG_PROC_MGR must be 0 or 1 (default 0)"
 #endif
@@ -1771,6 +1801,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_PROC_MGR_CARVE_FORK != 0 && CONFIG_PROC_MGR_CARVE_FORK != 1
 #error "CONFIG_PROC_MGR_CARVE_FORK must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_PROC_MGR_FAULT_INJECT != 0 && CONFIG_PROC_MGR_FAULT_INJECT != 1
+#error "CONFIG_PROC_MGR_FAULT_INJECT must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_CAP_MAX_VSPACE_MAPPINGS < 1
 #error "CONFIG_CAP_MAX_VSPACE_MAPPINGS must be >= 1 (default 256)"
@@ -1872,6 +1905,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_PROC_MGR_CARVE_FORK && !CONFIG_PROC_MGR
 #error "CONFIG_PROC_MGR_CARVE_FORK requires CONFIG_PROC_MGR=1"
+#endif
+#if CONFIG_PROC_MGR_FAULT_INJECT && !CONFIG_PROC_MGR
+#error "CONFIG_PROC_MGR_FAULT_INJECT requires CONFIG_PROC_MGR=1"
 #endif
 #if CONFIG_VFS_SRV_FAULT_INJECT != 0 && CONFIG_VFS_SRV_FAULT_INJECT != 1
 #error "CONFIG_VFS_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
@@ -2007,6 +2043,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_LOCK_PARK_MAX_ATTEMPTS < 1
 #error "CONFIG_LOCK_PARK_MAX_ATTEMPTS must be >= 1 (default 32)"
+#endif
+#if CONFIG_PARK_DIAG != 0 && CONFIG_PARK_DIAG != 1
+#error "CONFIG_PARK_DIAG must be 0 or 1 (default 1 under CONFIG_DEBUG, 0 otherwise)"
 #endif
 #if CONFIG_LOCK_PARK_REARM_BUDGET < 1
 #error "CONFIG_LOCK_PARK_REARM_BUDGET must be >= 1 (default 64)"

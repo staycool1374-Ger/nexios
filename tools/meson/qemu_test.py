@@ -646,7 +646,7 @@ def dump_counts(arch, build, builddir, paths, tag):
 
 
 _SUMMARY_LINE = re.compile(
-    r"^\s*(PLANNED|EXECUTED|TIME_ELAPSED_MS|PASSED|FAILED):\s*(\d+)\s*$")
+    r"^\s*(PLANNED|EXECUTED|TIME_ELAPSED_MS|PASSED|FAILED):[^\d\n]*(\d+)\s*$")
 
 
 def recover_summary_from_serial(serial_path):
@@ -658,36 +658,62 @@ def recover_summary_from_serial(serial_path):
     classify_verdict is already interleave-tolerant; this only repairs
     the printed verdict and the retry decision. Returns a RESULT string
     with a [serial-recovered] marker, or None when no usable summary
-    exists (missing/truncated block, EXECUTED == 0). Never fabricates:
-    all four count keys are required and PLANNED/EXECUTED are integers.
+    exists. Never fabricates:
+    - The anchor is the last "PLANNED:", not the " TEST SUMMARY" banner:
+      the banner is the fragment that splits (" TE[spam]ST SUMMARY")
+      while PLANNED: is the first field and survives. The region stays a
+      single-serial-log single-boot scan (rewound to the anchor line
+      start, scanned forward to EOF).
+    - The count must be the first digit run after the colon and the line
+      must end with it; only a digit-free interleave prefix (the
+      documented [DAEMON] shape) is tolerated. Any digit-bearing
+      fragment fails to match, so a split number can never be read.
+    - A key seen with two different values is a contradiction (no
+      last-wins) and the PASS gate additionally requires PLANNED ==
+      EXECUTED, PASSED + FAILED == EXECUTED and FAILED == 0.
+    Missing/truncated block, EXECUTED == 0, contradiction, or a broken
+    relation all return None.
     """
     try:
         text = Path(serial_path).read_text(encoding="utf-8",
                                             errors="replace")
     except OSError:
         return None
-    idx = text.rfind(" TEST SUMMARY")
+    idx = text.rfind("PLANNED:")
     if idx < 0:
         return None
+    line_start = text.rfind("\n", 0, idx) + 1
     found = {}
-    for line in text[idx:].splitlines():
-        if re.match(r"^=+\s*$", line):
-            break
+    for line in text[line_start:].splitlines():
         match = _SUMMARY_LINE.match(line)
         if match:
-            found[match.group(1)] = int(match.group(2))
-    for key in ("PLANNED", "EXECUTED", "PASSED", "FAILED"):
-        if key not in found:
+            found.setdefault(match.group(1), set()).add(
+                int(match.group(2)))
+    vals = {}
+    for key in ("PLANNED", "EXECUTED", "TIME_ELAPSED_MS", "PASSED",
+                "FAILED"):
+        seen = found.get(key)
+        if not seen or len(seen) != 1:
             return None
-    if found["EXECUTED"] <= 0:
+        vals[key] = next(iter(seen))
+    if vals["EXECUTED"] <= 0:
         return None
-    elapsed = found.get("TIME_ELAPSED_MS", 0)
-    if found["PLANNED"] == found["EXECUTED"] and found["FAILED"] == 0:
+    elapsed = vals["TIME_ELAPSED_MS"]
+    if (vals["PLANNED"] == vals["EXECUTED"] and
+            vals["PASSED"] + vals["FAILED"] == vals["EXECUTED"] and
+            vals["FAILED"] == 0):
         return ("RESULT: PASS (%d tests, test=%d ms, failed=0) "
-                "[serial-recovered]" % (found["PLANNED"], elapsed))
+                "[serial-recovered]" % (vals["PLANNED"], elapsed))
+    if vals["PASSED"] + vals["FAILED"] != vals["EXECUTED"]:
+        # Coherent triple required for a FAIL verdict too: split-number
+        # fragments parse as integers but misstate the counts, so an
+        # incoherent triple abstains (None) instead of fabricating
+        # history-row counts. A coherent planned/Executed mismatch still
+        # reports FAIL (existing contract).
+        return None
     return ("RESULT: FAIL (planned=%d executed=%d failed=%d) "
-            "[serial-recovered]" % (found["PLANNED"], found["EXECUTED"],
-                                    found["FAILED"]))
+            "[serial-recovered]" % (vals["PLANNED"], vals["EXECUTED"],
+                                    vals["FAILED"]))
 
 
 def classify_verdict(text, cls):

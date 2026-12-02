@@ -914,7 +914,9 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
                 __atomic_store_n(&early_cur->reply_wait_dest_id, dest_id,
                                  __ATOMIC_RELEASE);
                 __atomic_store_n(&early_cur->reply_wait_dest_gen,
-                                 early_dest->generation, __ATOMIC_RELEASE);
+                                 __atomic_load_n(&early_dest->generation,
+                                                 __ATOMIC_ACQUIRE),
+                                 __ATOMIC_RELEASE);
                 __atomic_store_n(&early_cur->reply_wait, true,
                                  __ATOMIC_RELEASE);
             } else {
@@ -1226,7 +1228,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                 __atomic_store_n(&early_cur->reply_wait_dest_id, dest_id,
                                  __ATOMIC_RELEASE);
                 __atomic_store_n(&early_cur->reply_wait_dest_gen,
-                                 early_dest->generation, __ATOMIC_RELEASE);
+                                 __atomic_load_n(&early_dest->generation,
+                                                 __ATOMIC_ACQUIRE),
+                                 __ATOMIC_RELEASE);
                 __atomic_store_n(&early_cur->reply_wait, true,
                                  __ATOMIC_RELEASE);
             } else {

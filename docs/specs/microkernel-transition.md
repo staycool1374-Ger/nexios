@@ -131,19 +131,19 @@ number retired · **RETIRE** number retired without replacement ·
 | 7 | CREATE_MAILBOX | no-op stub returning success | RETIRE |
 | 8 | DESTROY_MAILBOX | no-op stub | RETIRE |
 | 9–19 | OPEN, READ, CLOSE, FSTAT, WRITE, LSEEK, IOCTL, READDIR, STAT, DUP, CHDIR | live | MOVE → vfs-srv |
-| 20 | EXEC | live | MOVE → proc-mgr |
-| 21 | FORK | live | MOVE → proc-mgr |
-| 22 | WAITPID | live | MOVE → proc-mgr |
-| 23 | GETPID | live | MOVE → proc-mgr |
-| 24 | KILL | POSIX signal delivery | MOVE → proc-mgr; stop authority via N2 |
+| 20 | EXEC | live | MOVE → proc-mgr (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+| 21 | FORK | live | MOVE → proc-mgr (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+| 22 | WAITPID | live | MOVE → proc-mgr (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+| 23 | GETPID | live | MOVE → proc-mgr (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+| 24 | KILL | POSIX signal delivery | MOVE → proc-mgr; stop authority via N2 (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
 | 25 | PIPE | live | MOVE → vfs-srv (SHM-backed) |
 | 26 | DUP2 | live | MOVE → vfs-srv |
 | 27 | NOTIFY | live | KEEP |
 | 28 | NOTIFY_WAIT | live | KEEP |
 | 29 | EVENT_SET | live | MOVE → sync-srv |
 | 30 | EVENT_WAIT | live | MOVE → sync-srv |
-| 31 | SIGNAL | live | MOVE → proc-mgr (#164) |
-| 32 | SIGRETURN | live | MOVE → proc-mgr (#164) |
+| 31 | SIGNAL | live | MOVE → proc-mgr (#164) (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+| 32 | SIGRETURN | live | MOVE → proc-mgr (#164) (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
 | 33 | ALARM | live | KEEP (per-task tick-counter signal delivery stays kernel-internal; #194 decided STAYS, sleeper-wake leg dead under ON) |
 | 34 | GETTOD | live | MOVE → timer-srv |
 | 35 | UNAME | live | MOVE → supervisor RPC (static data) |
@@ -397,8 +397,11 @@ enforced-priority rule above applies to every SDF row.
   Q11; #525 owns the multi-hart record).
   Enforcement (M3 hardening, #556): the observable family
   `Scheduler::read_direct_switch_oracles()` (armed/waived/refused counters,
-  DEBUG-only) and the `bench` FAIL gate on `slope_x100 < 100` with armed +
-  waived engagement asserts; the in-harness waiver
+  DEBUG-only) and the `bench` FAIL gate on `slope_x100 < 100` with
+  `armed_delta > 0` and `unmarked_delta == 0` (arms by an unmarked task
+  under an open park window must be 0 — the seam-carried engagement proof;
+  the `waived` branch is defence-in-depth and structurally inert in the
+  depth-0 bench flow, `test-harness.md` §5.2); the in-harness waiver
   (`direct_switch_ctx_waivable()`, DEBUG-only, no release code) covers the
   depth conjunct only.
 
@@ -484,6 +487,15 @@ switch. All seven PMM entry-point pairs (`alloc_page`, `alloc_contiguous`,
 `alloc_page_table` and their `_err` twins — 14 entry points) deny
 post-freeze, including the reserved page-table pool fast path (F21, #573).
 REQUIRED (F21, before M4's gate): every post-init PMM entry point SHALL be covered.
+Static policy-store budgets (#515): the PD store is 32 entries × 24 B =
+768 B PD BSS (`userspace/cap_broker_policy.h`); the kernel cache is 16
+slots × 24 B plus 8 counters, all static BSS, boot-reserved, no dynamic
+allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
+Status (F21, #573): landed + audited — dead macros deleted with resurrection
+guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
+14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
+`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. The REQUIRED
+sentence above is retained as the invariant the gates enforce.
 
 ### 7.3 Bounds vs demand
 
@@ -801,6 +813,26 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    record carries id + generation + cause + tick — with stop authority
    (N2/100, N3/101) coming from a compose-minted TcbCap held by the
    supervisor, never from a watch slot (Q9).
+
+   Cap-broker policy serving (#515, kernel consult landed behind
+   `CONFIG_CAP_BROKER_ENFORCE=0`; authorize flip is the next milestone).
+   FALLBACK-1: `ENFORCE=0` → the consult code does not exist; today's
+   semantics (local CNode word) are the whole story. FALLBACK-2:
+   `ENFORCE=1` and the broker unreachable (pid 0, TCB
+   missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch)
+   or caller == broker → kernel fallback = local CNode word (allow by
+   default), `fallback++`, rate-limited `DAEMON+23`. Deleted one milestone
+   after the flip (tracked: issue #656, which blocks closing the flip
+   milestone). FALLBACK-3: `ENFORCE=1` with the broker live — delegation
+   bits (GRANT/COPY/MINT/RETYPE): an absent entry denies (broker is
+   authoritative, this is what makes SET_POLICY meaningful). VFS bit: an
+   absent entry allows (advisory pre-flip: vfsd authorize stays the VFS
+   authority this milestone; the broker may only restrict when it has an
+   entry). Both legs count miss/deny and emit rate-limited `DAEMON+24`.
+   FALLBACK-4: a valid cached word that denies is final; the fallback only
+   substitutes for unreachability, never for an answer. Composed bound:
+   ≤1 bounded consult × `kRpcGuardTicks` + the existing unbounded vfsd
+   `send_sync` authorize (unchanged); no new unbounded path is introduced.
 4. **Failure.** Supervisor death and mem-mgr death are critical (§9.3,
    Q12). Watch-table exhaustion fails the restart closed and is reported.
 5. **Verification.** M5 (landed): class `supervisor` (8 tests,
@@ -819,15 +851,16 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
 1. **State.** Stage B landed (issue #564): the proc-mgr PD exists
    (`userspace/proc-mgr.c`, sporadic server SS(1,10,0), `CONFIG_PROC_MGR`
-   — debug 1 / release 0 once the 2x3 matrix is green; until the QE
-   parity class is green the shipped default stays 0 and 20–24 + 31–32
-   dispatch through `ProcSvc` with the verdict leg compiled in but the
-   knob OFF). With the knob ON, 20–24 + 31–32 dispatch through `ProcSvc`
-   with a verdict-only proxy call in caller context; the mechanism
-   (clone, ELF load/swap, waitpid block/reap, terminate, trap-frame
-   restore) never leaves caller context.  Stage C landed: carve-composed
-   fork under `CONFIG_PROC_MGR_CARVE_FORK` (debug 1 only after the parity
-   class is green; release 0 until the 2x3 matrix re-runs).
+   — debug 1 / release 0 since the Stage D flip (the 2x3 matrix re-run is
+   the release-flip gate, still open). 20–24 + 31–32 dispatch through
+   `ProcSvc` with a verdict-only proxy call in caller context; the
+   mechanism (clone, ELF load/swap, waitpid block/reap, terminate,
+   trap-frame restore) never leaves caller context. Stage C landed:
+   carve-composed fork under `CONFIG_PROC_MGR_CARVE_FORK` (debug 1 /
+   release 0 until the 2x3 matrix re-runs). Stage D landed: debug knobs
+   1/1, release 0/0; the diagnostic surface is `CONFIG_PROC_MGR_FAULT_INJECT`
+   (`procfault`, compiled out by default) plus the `procprobe`
+   BIND/LOOPBACK seam.
 2. **Invariants.** Requires N1–N4 and the retype types of §4.1. `fork` is
    built from retype + VSpace map (Stage C): the child's VSpace root,
    every page-table page and every frame it maps are carved with
@@ -841,7 +874,12 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    the kernel still runs every existing gate, so a compromised PD can
    only reduce availability, never widen authority. The fork hold is
    installed pre-publication (INV-PROC-12): hold failure destroys the
-   child with no death record and no waiter wake.
+   child with no death record and no waiter wake. The diagnostic surface
+   is `CONFIG_PROC_MGR_FAULT_INJECT` (`procfault`, compiled out by
+   default, requires the master knob) plus the `procprobe` BIND/LOOPBACK
+   seam; neither carries authority (`procfault` enters the existing
+   terminate funnel; the probes are deny-only, no state mutation beyond
+   the PD's own echo).
 3. **Protocol.** proc-mgr holds TCB caps for every task it created
    (CREATOR holds, lifecycle tracking only — no stop power, INV-PROC-6);
    every hold releases from the M1 death funnel by (pid, generation)
@@ -856,7 +894,17 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    `proc_mgr_crash_restart`, `proc_mgr_stop_authority`,
    `proc_mgr_hold_full`, `proc_mgr_death_visible` (reusing
    `mk_death_visible_bounded`); `proc_elf` parity is the blast-radius
-   gate.  Stage C adds `carve_fork_parity`, `carve_fork_rollback`,
+   gate. Fault-drill leg (Stage E): `procfault` ⇒ death record,
+   supervisor restart (`pd_restart_proc_mgr`: `sdf_rebind` then pid cell +
+   epoch bump), holds released for dead children only, typed
+   `PROC_ERR_NO_SERVER` (proxy-mapped; `PEER_DIED` exists only as
+   `IPC_ERR_PEER_DIED` on the raw IPC face) to in-flight callers (never a
+   hang),
+   ResourceTracker delta 0. Loopback leg: `procprobe` rc 0 + matching
+   echo, oracle-checked (`tools/proc-mgr-parity.sh`). The C4 coverage
+   ledger maps each §8.8.5 name to a passing class or a filed coverage
+   issue (owner: QE); zero `proc_mgr_*` classes exist in-tree at this
+   revision.  Stage C adds `carve_fork_parity`, `carve_fork_rollback`,
    `carve_activation_guard`, `carve_foreign_frame_map`,
    `pid_reuse_safe_carved`, `carve_tcb_storage` (testbed lane). §8.10 ordering (literal): the SDF zero-cap row plus the
    taskdefs restart row land BEFORE the dispatch MOVE takes effect —
@@ -1073,11 +1121,12 @@ Only these are valid:
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
 | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
 | `pid_reuse_safe` | §8.8 |
-| `cap_broker_live` | #515 policy serving |
+| `cap_broker_live` | #515 policy serving: 11-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`) |
 
 ### 13.4 Existing classes per step
 
 `core_sched`, `core_sync`, `ipc`, `capability`, `servers`, `cap_broker`,
+`cap_broker_live` (QE-owned, #515 contract above),
 `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
 `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
 only, per `tools/test-policy.tsv`).
@@ -1096,7 +1145,7 @@ before every kernel deletion.
 | M2 | Preemption / lock contract: fix #545, add §6.2 assertions and tick watchdog (#546) | — | `core_sched`, `core_sync`, `ipc` |
 | M3 | Direct switch on Call / REPLY_RECV; reply token (F3, #398, Q2, Q3) | M2 | `ipc`, `bench` |
 | M4 | mem-mgr bootstrap: root task Untyped handover, frozen pools, BufferPool fallback removed, user-page budget (F10) | M3 | `core_memory`, `capability` |
-| M5 | Supervisor skeleton: watches all PDs, interim restart (dispose own slots + `sdf_rebind`, §8.7 item 3), epoch publish; cap-broker policy serving (#515); `daemon_mgr` interim. Full revoke-then-retype restart and N2/N3 follow at M12 | M1 | `servers`, `cap_broker` |
+| M5 | Supervisor skeleton: watches all PDs, interim restart (dispose own slots + `sdf_rebind`, §8.7 item 3), epoch publish; cap-broker policy serving (#515, landed behind `ENFORCE=0`; authorize flip is the next milestone); `daemon_mgr` interim. Full revoke-then-retype restart and N2/N3 follow at M12 | M1 | `servers`, `cap_broker` |
 | M6 | timer-srv flip (increment 1 landed: proxy real, PD serves, default 0; increment 2 deletes OFF leg after the QE `test_posix_time` port; close needs `srv_timer` 3/3 + 2×3 matrix) | M3, M5 | `deadline` |
 | M7 | log-srv flip | M3, M5 | `logging_debug` |
 | M8 | IRQ hardening (x86 limiter, level mask, `pending` saturation, single waiter), then irq-mux config role (F8, #192) | M2 | `capability`, `drivers` |
@@ -1119,7 +1168,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 |---|---|---|---|
 | F1 | #554 | Object model: CapType additions + per-invocation retype target | `cap/cap_types.hpp`, `cap/untyped.*` |
 | F2 | #555 | Split CAP_DELETE from CAP_REVOKE | `cap/cap.cpp` |
-| F3 | #556 | Reply token + REPLY_RECV + direct switch on Call (hardening leftovers landed: counters + waiver + bench slope gate) | `ipc/ipc.cpp`, ISR epilogue |
+| F3 | #556 | Reply token + REPLY_RECV + direct switch on Call (hardening leftovers landed: counters + waiver + bench slope gate) (#641 rv64 gate closed; S3 doc residuals closed in the close-out) | `ipc/ipc.cpp`, ISR epilogue |
 | F4 | #557 | TCB_CONFIGURE (99) / TCB_SUSPEND (100) / TCB_RESUME (101) — cap-gated Q9 stop authority (TcbCap), orthogonal admin latch, pause-and-shift supervision | `syscall/syscall_handlers_tcb.cpp`, `task/scheduler_suspend.cpp`, `task/tcb_control.*`, `cap/tcb_cap.*` |
 | F5 | #558 | VSPACE_MAP (syscall 102: VSpaceMap registry + link, carved-object teardown hooks, VMM arch seams, 1100-block face) | `cap/cap_types.hpp`, `cap/vspace_map.*`, `cap/vspace_errors.hpp`, `cap/carved_object.*`, `memory/vmm.*`, `syscall/syscall_handlers_vspace.cpp` |
 | F6 | #559 | Death record at terminate funnel, bounded visibility | extends #516 |
@@ -1127,7 +1176,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F8 | #561 | x86_64 IRQ parity: storm limiter, level mask, `pending` saturation, single waiter | `irq_delivery.cpp`, `syscall_handlers_irq.cpp` |
 | F9 | #562 | Static bound re-sizing (Untyped, per-task objects, CNode slots, IOPB, death watches) | `nexios_config.h` |
 | F10 | #563 | mem-mgr bootstrap handover | #193 part a |
-| F11 | #564 | proc-mgr PD | in-progress (Stage C landed: carve fork + N10/N11; release default 0 until the 2x3 matrix) |
+| F11 | #564 | proc-mgr PD | landed, Stages A–D + Stage E (fault-drill + loopback surface, docs truth); release default 0 until the 2x3 matrix; close pending QE C1/C2/C4 + #627 aarch64 leg |
 | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
 | F13 | #566 | entropy-srv PD | new |
 | F14 | #567 | SHM-manager PD + ring epoch | new |
@@ -1137,7 +1186,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
 | F19 | done (file deleted) | Retire `docs/specs/microkernel-transition-udpate.md` (superseded; owner approval required to delete) | doc |
 | F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` (audit: audits/f20-libc-syscall-audit-572.md; PAUSE retired, 34/80–83 parked on #194) |
-| F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
+| F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
 
 ## 16. Owner decisions (Q1–Q12 DECIDED per #512)
 
@@ -1172,6 +1221,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | `27842ffa2` | #51 console PD substrate (SDF FB row, fb-pd render, `fb_bounded_render`) |
 | Stage B (#564 F11) | proc-mgr PD + MOVE of 20–24/31–32 behind CONFIG_PROC_MGR (knob OFF until parity green; release stays 0); kernel-composed `clone` fork retained (fresh generation per child, INV-PROC-13); carve composition in Stage C below (F11a superseded) |
 | Stage C (#564 F11) | carve-composed fork: N10 as syscall 103 (VSPACE_FRAME_MAP — FrameCap into a non-caller VSpace), N11 as syscall 104 (VSPACE_ACTIVATE — carved root onto the unpublished composer child), retype + top-down VSPACE_MAP composition, no kernel deep copy (INV-CARVE-2), Stage B interim waiver LIFTED |
+| Stage D (#564 F11) | debug flip 1/1 (`70ee29440`), self-call guard INV-PROC-14 + terminate-self INV-PROC-15 (`e019cc467`), carve_fork include order (`6ff2207d7`), waitpid verdict bypass for kernel tasks (`3982bf537`); tagged live-CR3 retarget + tag-preserving flush (`afc3c693b`); parity oracle `tools/proc-mgr-parity.sh` |
 | uncommitted | #191/#515 M5 supervisor skeleton + cap-broker policy: SUPERVISOR SDF row + sdf_check_composition (INV-MK-2 close), in-kernel supervisor task (prio 30, aperiodic; watch all PDs, interim restart, epoch publish), cap-broker policy cache + consult + epoch/owner-death invalidation |
 | uncommitted | #565 F12 sync-srv PD: SYNC_SRV SDF row + restart class, policy-only, zero caps (INV-MK-2 sums unchanged); Notify::remove_waiter; in-kernel proxy (PID cell, epoch, tombstone ring, bounded RPC, tagged-notify park with reply_wait death cover + foreign-pulse hold-aside); taskdefs row + CONFIG_SYNC_SRV knob (debug 0 / release 0, OFF leg byte-identical); userspace/sync-srv.c (static group table, sticky + clear-on-exit, BIND/SET/WAIT_ARM/WAIT_CANCEL/OWNER_DEAD); docs/specs/sync-srv.md |
-| uncommitted | #556 F3 M3 hardening: DirectSwitchOracles family + DEBUG-only increments (INV-DS-4/5); TF_DIRECT_DEPTH0 + DirectSeamScope + direct_switch_ctx_waivable (INV-DS-2/3, no IF==1 / BLOCKED-caller deviations documented); seam_mark_on_create at 4 creation sites (release-identical); bench M3 REPLY_RECV relay + slope_x100<100 FAIL gate + engagement asserts; docs (ipc §2, transition §5.6/§6.2/§13.4/§15, ipc-baseline §4/§5, test-harness §5.2, irqguard-ledger exclusion) |
+| edbb38450 | #556 F3 M3 hardening: DirectSwitchOracles family + DEBUG-only increments (INV-DS-4/5); TF_DIRECT_DEPTH0 + DirectSeamScope + direct_switch_ctx_waivable (INV-DS-2/3, no IF==1 / BLOCKED-caller deviations documented); seam_mark_on_create at 4 creation sites (release-identical); bench M3 REPLY_RECV relay + slope_x100<100 FAIL gate + engagement asserts; docs (ipc §2, transition §5.6/§6.2/§13.4/§15, ipc-baseline §4/§5, test-harness §5.2, irqguard-ledger exclusion) — S3 doc residuals (F1/F2/F4) closed in the #556 close-out; F3 bench comment QE-owned |

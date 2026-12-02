@@ -7,6 +7,7 @@ Strangler step a (no flip): userspace driver PDs behind per-role
 
 | Role | PD ELF | Caps (exact) | Notes |
 |---|---|---|---|
+| cap-broker | cap-broker.c.elf | (none — policy-only, empty SDF row by structural rule) | delegation/authorize policy store (#515); kernel enforces a cached word; INV-MK-2 sums unchanged |
 | serial | serial-pd.c.elf | Mmio COM1 (io_port) | TX+RX owned (#51 step-c); kernel keeps panic raw_write fallback only |
 | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
 | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |

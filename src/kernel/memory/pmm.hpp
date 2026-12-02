@@ -278,6 +278,16 @@ class PMM {
         return window_end_page_;
     }
 
+    /// @brief Allocatable-window capacity in pages (INV-PMM-1).
+    /// Boot-init + diagnostic consumer; O(1), read-only; valid only
+    /// after init() froze the geometry; returns 0 for an empty window
+    /// (fail-closed, underflow-safe).
+    static uint64_t window_capacity_pages() noexcept {
+        return window_end_page_ > window_base_page_
+                   ? window_end_page_ - window_base_page_
+                   : 0;
+    }
+
     /// @brief OOM handler type — called when allocation fails.
     /// Should try to free memory.
     /// @return true if memory may have been freed (caller should retry).

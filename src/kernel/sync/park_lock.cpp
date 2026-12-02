@@ -39,6 +39,29 @@ uint64_t g_park_rearm_count = 0;
 uint64_t g_park_if_clobber_count = 0;
 // Issue #546-B/D: contended-spin probe fires (read-only holder diagnosis).
 uint64_t g_probe_count = 0;
+#if CONFIG_PARK_DIAG
+namespace {
+// Per-acquire attempt timing (#647, DEBUG-only). Single-writer (the
+// guard ctor's waiter context), read once by note_exhaustion after the
+// loop. Multi-CPU caveat (audit #647): concurrent exhaustions on
+// different CPUs share these arrays — bounded, never a memory-safety
+// issue, but a multi-CPU red mixes writers, so the cadence is read via
+// the D-tree (min/max/avg + per-arm A0/A1/A2 distributions), never as
+// one acquire's exact trace.
+// Fixed 32 slots cover CONFIG_LOCK_PARK_MAX_ATTEMPTS (enforced
+// below); arm C lowers the bound, never raises it.
+enum class ParkDiagKind : uint8_t { Contended = 0, Acquired = 1,
+                                    ArmFailed = 2 };
+inline constexpr uint64_t kParkDiagSlots = 32;
+static_assert(CONFIG_LOCK_PARK_MAX_ATTEMPTS <= 32,
+              "PARK_DIAG slots cover MAX_ATTEMPTS");
+uint64_t g_park_diag_start_tick = 0;
+uint64_t g_park_diag_start_ns = 0;
+uint64_t g_park_diag_attempt_ticks[kParkDiagSlots] = {};
+uint8_t g_park_diag_attempt_kind[kParkDiagSlots] = {};
+uint64_t g_park_diag_attempts = 0;
+} // namespace
+#endif
 
 void note_denied(ParkDenyReason reason) noexcept {
     __atomic_fetch_add(&g_spin_fallback_count, 1, __ATOMIC_RELAXED);
@@ -336,10 +359,16 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
     uint64_t h_reply_dest = 0;
     uint64_t h_mq_lock = 0;
     uint64_t h_qcount = 0;
+#if CONFIG_PARK_DIAG
+    uint32_t holder_gen = 0;
+#endif
     if (holder_known && holder_task != 0) {
         auto *h = Scheduler::find_task(holder_task);
         if (h != nullptr && TaskControlBlock::is_valid(h)) {
             h_valid = 1;
+#if CONFIG_PARK_DIAG
+            holder_gen = h->generation;
+#endif
             h_state = static_cast<uint64_t>(h->state);
             h_in_rq = h->in_ready_queue_ ? 1 : 0;
             h_rq_prio = h->rq_priority_;
@@ -436,6 +465,120 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
             "[PARK] word lock=%lx locked=%d holder=%lx",
             lock_addr, lock.is_locked_for_debug(),
             reinterpret_cast<uint64_t>(lock.holder_for_debug()));
+#if CONFIG_PARK_DIAG
+        // #647: one wake-latency instrument line (same one-shot latch as
+        // the dump above; diagnostic-only, read by no gate). Tick stamps
+        // use Timer::ticks, ns stamps ns_monotonic — never mixed in one
+        // delta (the mixing is the defect under test).
+        {
+            const uint64_t elapsed_ticks =
+                arch::Timer::ticks() - g_park_diag_start_tick;
+            const uint64_t elapsed_ns =
+                arch::Timer::ns_monotonic() - g_park_diag_start_ns;
+            uint64_t min_t = 0;
+            uint64_t max_t = 0;
+            uint64_t sum_t = 0;
+            for (uint64_t i = 0; i < g_park_diag_attempts; ++i) {
+                const uint64_t dt = g_park_diag_attempt_ticks[i];
+                if (i == 0 || dt < min_t) {
+                    min_t = dt;
+                }
+                if (i == 0 || dt > max_t) {
+                    max_t = dt;
+                }
+                sum_t += dt;
+            }
+            const uint64_t avg_t_x10 =
+                g_park_diag_attempts != 0
+                    ? (sum_t * 10) / g_park_diag_attempts
+                    : 0;
+            uint64_t ns_per_tick_x1000 = 0;
+            if (elapsed_ticks != 0) {
+                ns_per_tick_x1000 =
+                    (elapsed_ns *
+                     static_cast<uint64_t>(CONFIG_TICK_HZ) * 1000) /
+                    (elapsed_ticks * 1000000000ULL);
+            }
+            time::PosixTime::SleepDiagSnapshot sleep_snap{};
+            if (holder_known && holder_task != 0) {
+                time::PosixTime::posix_time_diag_sleep_get(
+                    holder_task, holder_gen, sleep_snap);
+            }
+            const uint64_t sleep_lat =
+                (sleep_snap.fired != 0 &&
+                 sleep_snap.fire_tick >= sleep_snap.arm_tick)
+                    ? sleep_snap.fire_tick - sleep_snap.arm_tick
+                    : 0;
+            const uint64_t budget_ticks =
+                (sleep_snap.budget_ns *
+                 static_cast<uint64_t>(CONFIG_TICK_HZ)) /
+                1000000000ULL;
+            time::TimerWheel::WheelDiagSnapshot wheel_snap{};
+            time::TimerWheel::debug_wheel_snapshot(wheel_snap);
+            // D3 inputs (audit #647): condense the raw callback_addr peek
+            // here, where both headers are already included — the wheel TU
+            // stays free of the upward include. w_past counts armed slots
+            // whose expiry already passed (scan never ran vs recycled).
+            const uint64_t sleep_fire_addr = reinterpret_cast<uint64_t>(
+                &time::PosixTime::sleep_fire);
+            const uint64_t snap_ns = arch::Timer::ns_monotonic();
+            uint64_t w_armed = 0;
+            uint64_t w_sleep = 0;
+            uint64_t w_past = 0;
+            for (uint64_t i = 0; i < 8; ++i) {
+                if (wheel_snap.slots[i].armed == 0) {
+                    continue;
+                }
+                w_armed += 1;
+                if (wheel_snap.slots[i].callback_addr ==
+                    sleep_fire_addr) {
+                    w_sleep += 1;
+                }
+                if (wheel_snap.slots[i].expiry_ns <= snap_ns) {
+                    w_past += 1;
+                }
+            }
+            // Audit #647: SwSlots are published/consumed via __atomic
+            // builtins at every other site (CODING_STYLE §11.6
+            // all-or-nothing); read them atomically here as well.
+            const uint64_t disp_need =
+                __atomic_load_n(&Scheduler::SwSlots::need_resched(),
+                                __ATOMIC_RELAXED) != 0
+                    ? 1
+                    : 0;
+            const uint64_t disp_next = __atomic_load_n(
+                &Scheduler::SwSlots::next_task_id(), __ATOMIC_RELAXED);
+            const uint64_t disp_gen = __atomic_load_n(
+                &Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
+            const uint64_t disp_lock =
+                Scheduler::scheduler_lock_held() ? 1 : 0;
+            const uint64_t disp_depth = scheduler_lock_depth_own();
+            kernel::Logger::error(
+                "[PARK-DIAG] site=%s elapsed_ticks=%lu elapsed_ns=%lu "
+                "attempts=%lu min_t=%lu max_t=%lu avg_t_x10=%lu "
+                "ns_per_tick_x1000=%lu "
+                "sleep{id=%lu gen=%lu armed=%lu fired=%lu "
+                "arm_tick=%lu fire_tick=%lu lat=%lu budget_ticks=%lu} "
+                "wheel{live=%lu skip=%lu cap=%lu fire=%lu busy=%lu "
+                "armed=%lu sleep=%lu past=%lu} "
+                "disp{need_resched=%lu next_task=%lu gen=%lu "
+                "sched_lock=%lu depth=%lu park_deny=%lx park_n=%lu "
+                "park_w=%lu}",
+                site, elapsed_ticks, elapsed_ns, g_park_diag_attempts,
+                min_t, max_t, avg_t_x10, ns_per_tick_x1000,
+                sleep_snap.task_id, sleep_snap.generation, h_sleep,
+                sleep_snap.fired, sleep_snap.arm_tick,
+                sleep_snap.fire_tick, sleep_lat, budget_ticks,
+                wheel_snap.live_count, wheel_snap.scan_skip_count,
+                wheel_snap.expire_cap_count, wheel_snap.fire_total,
+                wheel_snap.lock_busy, w_armed, w_sleep, w_past, disp_need,
+                disp_next, disp_gen,
+                disp_lock, disp_depth,
+                Scheduler::resched_park_denied_why(),
+                Scheduler::resched_park_entries_count(),
+                Scheduler::resched_park_wakeups_count());
+        }
+#endif
     }
 #else
     (void)lock;
@@ -550,10 +693,33 @@ ParkLockGuard::ParkLockGuard(SpinLock &lock, const char *site) noexcept
     park_ns *= 1000000000ULL;
     park_ns /= static_cast<uint64_t>(CONFIG_TICK_HZ);
     bool arm_ok = true;
+#if CONFIG_PARK_DIAG
+    // #647: attempt-cadence baseline (single ns/tick sample pair for the
+    // whole acquire; per-attempt deltas recorded below).
+    g_park_diag_start_tick = arch::Timer::ticks();
+    g_park_diag_start_ns = arch::Timer::ns_monotonic();
+    g_park_diag_attempts = 0;
+#endif
     for (uint64_t attempt = 0;
          attempt < CONFIG_LOCK_PARK_MAX_ATTEMPTS && arm_ok; ++attempt) {
         const ParkWindowResult result =
             park_window(lock_, site, *task, park_ns, entry_if_);
+#if CONFIG_PARK_DIAG
+        // One store per attempt (INV-D3); kinds: 0 contended / 1 acquired
+        // / 2 arm-failed (ParkDiagKind). Slots are fixed; the loop bound
+        // guarantees attempt < kParkDiagSlots via the static_assert above.
+        if (attempt < kParkDiagSlots) {
+            g_park_diag_attempt_ticks[attempt] =
+                arch::Timer::ticks() - g_park_diag_start_tick;
+            g_park_diag_attempt_kind[attempt] = static_cast<uint8_t>(
+                result == ParkWindowResult::Acquired
+                    ? ParkDiagKind::Acquired
+                : result == ParkWindowResult::ArmFailed
+                    ? ParkDiagKind::ArmFailed
+                    : ParkDiagKind::Contended);
+            g_park_diag_attempts = attempt + 1;
+        }
+#endif
         if (result == ParkWindowResult::Acquired) {
             owned_ = true;
             return;

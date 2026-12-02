@@ -102,6 +102,8 @@ Logger/Version/Test-framework: ring 0, mostly already syscall-exposed
 
 1. ✅ IPC baseline + SHM ring transport (#51 step-c-prime, on main).
 2. Unprivileged shell (exists as `userspace/sh.c`; auto-start open).
-3. Capability-based HW access (cap-broker; issue #240).
+3. Capability-based HW access (cap-broker; issue #240 PD + SDF row landed;
+   policy store + kernel consult/enforce landed behind ENFORCE=0, issue
+   #515; authorize flip is the next milestone).
 4. User-space VFS server (issue #47; step-a strangler landed, flip open).
 5. User-space driver servers (issues #47/#48; IRQ + I/O-port + IOMMU delegation).

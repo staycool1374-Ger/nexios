@@ -944,6 +944,29 @@ namespace sdf {
 
 bool sdf_compose(TaskControlBlock &task, PdRole role) {
     CapSpec specs[kMaxCapsPerRole] = {};
+    // Issue #191 (S1) + #646 (S2, INV-B): clear the persisted slot cells
+    // at (re)compose start — the FIRST side effect, ahead of every refusal
+    // below (count guard, sdf_check_bounds, policy-only, fail-safe,
+    // zero-cap). They are written only on success at the end of this
+    // function, so a refused rebind would otherwise leave the dead PD's
+    // (slot, gen) pairs published and sdf_role_cap() would keep conveying
+    // them to kernel→PD BIND; after any refused compose the role publishes
+    // nothing and BIND keeps its raw fallback.
+    // DO NOT move this below a refusal — that is the #191/#646 defect
+    // shape. Scope: slot/generation/count cells only; the TX-ring
+    // (g_shm_tx_*) and DMA-window (g_role_frame_*) clears stay lower in
+    // this function (moving them would change the zero-cap path —
+    // follow-up issue).
+    {
+        const uint64_t clear_idx = static_cast<uint64_t>(role);
+        if (clear_idx < kPdRoleCount) {
+            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+                g_role_slots[clear_idx][i] = -1;
+                g_role_gens[clear_idx][i] = 0;
+            }
+            g_role_slot_count[clear_idx] = 0;
+        }
+    }
     const uint64_t count = sdf_row(role, specs);
     if (count > kMaxCapsPerRole) {
         return false;
@@ -974,27 +997,12 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
             }
         }
     }
-    // Issue #191 (S1 defect): clear the persisted slot cells at (re)compose
-    // start — they are written only on success below, so a failed rebind
-    // would otherwise leave the dead PD's (slot, gen) pairs published and
-    // sdf_role_cap() would keep conveying them. After any failed compose
-    // the role publishes nothing and BIND keeps its raw fallback. Runs
-    // before the count == 0 return so zero-cap roles clear too.
-    {
-        const uint64_t clear_idx = static_cast<uint64_t>(role);
-        if (clear_idx < kPdRoleCount) {
-            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
-                g_role_slots[clear_idx][i] = -1;
-                g_role_gens[clear_idx][i] = 0;
-            }
-            g_role_slot_count[clear_idx] = 0;
-        }
-    }
     // R-FAILSAFE per-row refusal (issue #634, spec §9.3): a row that
     // declares no fail-safe contribution never composes. Mirrors the
-    // sdf_check_bounds refusal shape above. Runs after the slot clear
-    // so a refused rebind still drops the dead PD's (slot, gen) pairs
-    // (INV-B: TX-ring/frame cells clear later for rows that proceed).
+    // sdf_check_bounds refusal shape above. The slot clear runs at
+    // function start (INV-B, #191/#646), so a refused rebind still drops
+    // the dead PD's (slot, gen) pairs; TX-ring/frame cells clear later
+    // for rows that proceed.
     // Payload columns attach at M12; the probe stays a pure switch.
     uint32_t failsafe_bit = 0;
     if (!sdf_role_failsafe(role, failsafe_bit)) {

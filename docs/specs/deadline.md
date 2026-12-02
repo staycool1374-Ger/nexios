@@ -209,3 +209,16 @@ detection only**; there is no deadline-aware *pre-emptive* scheduling
   accuracy enforcement anywhere. `timing_core` off-x86 is blocked
   by the #356 task-spawn fault (ELR/sepc=0 at first test-task
   spawn, daemons degraded).
+- **HRT cycle-cap platform relativity (issue #652):** `k_pathological_cap`
+  (20M, `test_scheduler_hrt.cpp:58` / `test_stress_hrt.cpp:63`) is
+  cycle-domain, calibrated at ~362 MHz TCG ("10 ms tick = 3.6M cycles",
+  `test_stress_hrt.cpp:54-60`) — so 20M is ~55 ms there but ~6.7 ms on a
+  ~3 GHz host TSC, and a 194M stress max (~65 ms) sits below the intended
+  wall threshold while tripping the cycle bound. A p100 over 500 samples
+  is not wall-bounded under virtualization; the leg is a wedge detector
+  (class timeout + `deadline_recovery` remain), so it is exempted on
+  hardware-virtualized (KVM) guests with the max still printed, while the
+  relative (avg/p95/nz/fail) legs stay strict on every platform. See
+  #319 (warn-skip precedent), #384 (virtualized wall gates nothing), and
+  the measured tail-budget follow-up (telemetry `g_stress_over_cap`,
+  threshold from N>=6 station runs).

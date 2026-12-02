@@ -1218,9 +1218,17 @@ bool Scheduler::try_direct_switch(TaskControlBlock &cur) noexcept {
     switch_to_task(&cur, *next, nullptr);
 #if defined(CONFIG_DEBUG)
     __atomic_fetch_add(&ds_armed_, 1, __ATOMIC_RELAXED);
-    // #578 OQ3 tripwire mirror (scheduler_tick.cpp:1551-1554): an armed
-    // window with an unmarked caller falsifies the per-TCB narrowing
-    // claim. Counted after the arm so it can never precede a decision.
+    // Issue #556 (F4, audit S3): this tripwire is PARK-window-scoped by
+    // design (#578 OQ3 mirror) — it counts only while a park window is open
+    // on this CPU, so it is inert in a direct-seam-only flow (the bench arms
+    // DirectSeamScope without ParkSeamScope). The direct-seam equivalent
+    // needs no counter: direct_switch_ctx_waivable() requires
+    // tcb.park_test_member (park_seam.hpp), so an unmarked caller can never
+    // take the waiver — "waived by an unmarked task" is structurally
+    // impossible, not merely unobserved. The bench bar
+    // unmarked_total_delta == 0 therefore reads: no arm was taken while a
+    // park window was open by an unmarked task, and (by the predicate) no
+    // waiver was carried by one.
     if (!cur.park_test_member && kernel::test::park_ctx_window_open())
         __atomic_fetch_add(&ds_unexpected_unmarked_, 1, __ATOMIC_RELAXED);
 #endif

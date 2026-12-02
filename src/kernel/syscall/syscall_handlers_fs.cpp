@@ -25,6 +25,7 @@
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/cap/cap_broker.hpp>
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/vfs/vfsd.hpp>
 #include <kernel/vfs/pipe.hpp>
@@ -37,6 +38,26 @@
 
 namespace kernel {
 
+#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE
+/// @brief Issue #515 VFS consult: advisory pre-flip (absent entry
+/// allows, FALLBACK-3); an explicit broker deny refuses. Runs after the
+/// kernel-task bypass and before any vfsd IPC so a deny costs no RPC.
+/// always_inline: the OFF/ENFORCE=0 leg must emit zero code (I1).
+[[gnu::always_inline]] static inline bool broker_allows_vfs() {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return false;
+    }
+    return cap_broker::policy_gate(static_cast<uint64_t>(cur->id),
+                                   cur->generation,
+                                   cap_broker::kCapBrokerAllowVfs);
+}
+#else
+[[gnu::always_inline]] static inline bool broker_allows_vfs() {
+    return true;
+}
+#endif
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 static bool vfsd_authorize(uint64_t op_type, uint64_t pid, const char *path,
                            uint64_t ino = 0) {
@@ -44,6 +65,8 @@ static bool vfsd_authorize(uint64_t op_type, uint64_t pid, const char *path,
     auto *cur = kernel::Scheduler::current_task();
     if (cur && !cur->is_user_)
         return true;
+    if (!broker_allows_vfs())
+        return false;
 
     uint64_t vfsd_pid = vfsd::get_vfsd_pid();
     if (vfsd_pid == 0)
@@ -109,6 +132,8 @@ static bool vfsd_authorize_fd_op(uint64_t op_type, uint64_t pid, int fd) {
     auto *cur = kernel::Scheduler::current_task();
     if (cur && !cur->is_user_)
         return true;
+    if (!broker_allows_vfs())
+        return false;
 
     uint64_t vfsd_pid = vfsd::get_vfsd_pid();
     if (vfsd_pid == 0)

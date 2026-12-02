@@ -55,7 +55,10 @@ struct DaemonEntry {
 enum class RestartOutcome : uint8_t {
     OK = 0,          ///< Restarted (or entry already live: NOT_STALE).
     NOT_STALE = 1,   ///< Entry live — no action taken.
-    LIMIT = 2,       ///< restart_count hit MAX_RESTART_COUNT.
+    LIMIT = 2,       ///< Budget exhausted: restart_count hit
+                     ///  MAX_RESTART_COUNT, or the consecutive-failure
+                     ///  streak did (#573 F21 close-out terminal latch).
+                     ///  Terminal: exactly one give-up row, then silence.
     MISSING_IMAGE = 3, ///< No initrd image registered for the entry.
     BAD_ELF = 4,     ///< ELF load failed (invalid image).
     LOAD_FAILED = 5, ///< Spawn/admission failed after load.
@@ -101,8 +104,23 @@ void restart_stale_daemons();
 /// mutator — both the tick poll and the supervisor call this; there is
 /// no second copy of the body. Re-entrancy is benign: a live entry
 /// answers NOT_STALE.
+/// Consecutive-failure budget (#573 F21 close-out): failure legs that
+/// never consume restart_count (MISSING_IMAGE/BAD_ELF/LOAD_FAILED/
+/// ADMISSION_DENIED) count a per-entry streak instead; reaching
+/// MAX_RESTART_COUNT latches the entry (one terminal DAEMON+7 row, then
+/// silent LIMIT). Any OK clears the streak; reset_restart_count and
+/// snapshot capture/restore clear it too.
 /// @return Named outcome for every exit (no silent path).
 RestartOutcome restart_index(uint64_t index);
+/// @brief True when @p index is latched terminally (consecutive-failure
+/// budget exhausted or restart_count limit hit). Read-only, false when
+/// out of range. Queried by the supervisor to skip re-logging latched
+/// entries; QE may pin the latch on it.
+bool restart_suppressed(uint64_t index);
+/// @brief Current consecutive-failure streak for @p index (0 when out
+/// of range, or after any OK / reset / snapshot rewind). Read-only.
+/// QE may pin the budget progression on it.
+uint64_t restart_fail_streak(uint64_t index);
 /// @brief Number of registered daemon entries.
 uint64_t entry_count();
 /// @brief True when @p pid names a live managed daemon task.
@@ -110,6 +128,8 @@ bool daemon_alive(uint64_t pid);
 
 /// @brief Ensure a daemon is running.  If its PID is 0 or the task is no
 ///        longer valid, reload it from the initrd ELF immediately.
+///        Bypasses the restart_index() consecutive-failure budget by design
+///        (#573 OQ-4: every call is explicit; zero production callers).
 void ensure_running(const char *name);
 
 /// @brief Terminate a daemon by name.  Marks the task as TERMINATED and

@@ -1040,8 +1040,10 @@ class Scheduler {
         return preempt_enabled_;
     }
 #if CONFIG_MEMORY_BUDGET
-    /// @brief Initialises the global memory budget from available PMM pages.
-    static void init_memory_budget(uint64_t total_pages) noexcept;
+    /// @brief Initialises the global memory budget from the drainable
+    /// PMM window capacity (INV-PMM-1, issues #20/#649). Call once after
+    /// PMM::init; a capacity of 0 denies every admission (fail-closed).
+    static void init_memory_budget(uint64_t window_pages) noexcept;
     /// @brief Reserves pages from the global budget. Returns false if
     ///        insufficient capacity.
     static bool reserve_memory_pages(uint64_t count) noexcept;
@@ -1050,9 +1052,11 @@ class Scheduler {
     /// @brief Returns the remaining budget in pages.
     static uint64_t remaining_memory_budget() noexcept;
     /// @brief Subtracts handed-over pages from the global budget (M4,
-    ///        #563). The budget was initialised from total PMM pages;
-    ///        without this the handed-over count over-reports headroom.
-    ///        Underflow-clamped; no-op when CONFIG_MEMORY_BUDGET == 0.
+    ///        #563). The budget was initialised from the window capacity
+    ///        (#649), not the bitmap span; handed-over frames are already
+    ///        out of the allocatable set, so this stays the only explicit
+    ///        handover adjustment. Underflow-clamped; no-op when
+    ///        CONFIG_MEMORY_BUDGET == 0.
     static void apply_boot_handover(uint64_t pages) noexcept;
 #endif
     /// @brief Enables or disables preemption.

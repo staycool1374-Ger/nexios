@@ -172,10 +172,12 @@ for c in $RUN; do
     end=$(date +%s%N)
     wall_ms=$(( (end - start) / 1000000 ))
 
-    # Harness summary (authoritative when present)
-    npass=$(grep -E '^\s*PASSED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]')
-    nfail=$(grep -E '^\s*FAILED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]')
-    nms=$(grep -E '^\s*TIME_ELAPSED_MS:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]')
+    # Harness summary (authoritative when present). Each probe carries
+    # || true: under set -euo pipefail a bare grep-no-match aborts the
+    # caller (LEARNINGS); empty output is a valid "absent" signal here.
+    npass=$(grep -E '^\s*PASSED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
+    nfail=$(grep -E '^\s*FAILED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
+    nms=$(grep -E '^\s*TIME_ELAPSED_MS:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
 
     ts="$(date '+%Y-%m-%d %H:%M:%S')"
     status=""
@@ -194,6 +196,37 @@ for c in $RUN; do
     if [ "$(policy "$c" expected_empty)" = "1" ] && [ "$c" = "task_fpu" ] && grep -q "No tests registered" "$log" \
         && ! grep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log"; then
         expected_empty_pass=1
+    fi
+    # Field validation + harness-verdict fallback (#573 F21 close-out).
+    # Runs AFTER the status probes above so the expected_panic →
+    # expected_empty → STALL-UNRECOVERED → panic → stall precedence below
+    # is literally unchanged. A polluted field can never write a bogus
+    # history row or a false PASS: non-numeric fields clear to empty, and
+    # the fallback only re-reads a RESULT: line the harness already
+    # printed in the same log — and only when the log carries none of the
+    # panic/stall/expected-panic/empty signatures. Precedence guard
+    # (explicit): with any such signature present the fallback is
+    # unreachable, so a panic+RESULT log can never take the OK arm.
+    case "${npass:-}" in ''|*[!0-9]*) npass="" ;; esac
+    case "${nfail:-}" in ''|*[!0-9]*) nfail="" ;; esac
+    case "${nms:-}" in ''|*[!0-9]*) nms="" ;; esac
+    if { [ -z "${npass:-}" ] || [ -z "${nfail:-}" ]; } \
+        && [ "$expected_panic_pass" -eq 0 ] && [ "$expected_empty_pass" -eq 0 ] \
+        && ! grep -q 'STALL-UNRECOVERED' "$log" \
+        && ! grep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log" \
+        && ! grep -qiE 'RESULT: TIMEOUT|Terminated: 15|\[STALL\]|watchdog' "$log"; then
+        if grep -qE 'RESULT: PASS \(([0-9]+) tests' "$log"; then
+            npass=$(grep -E 'RESULT: PASS \([0-9]+ tests' "$log" | tail -1 | sed -E 's/.*RESULT: PASS \(([0-9]+) tests.*/\1/' || true)
+            nfail=0
+            case "${npass:-}" in ''|*[!0-9]*) npass=""; nfail="" ;; esac
+        elif grep -qE 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log"; then
+            nfail=$(grep -E 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log" | tail -1 | sed -E 's/.*failed=([0-9]+)\).*/\1/' || true)
+            npass_n=$(grep -E 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log" | tail -1 | sed -E 's/.*executed=([0-9]+) failed=.*/\1/' || true)
+            case "${nfail:-}" in ''|*[!0-9]*) nfail=""; npass="" ;;
+            *) case "${npass_n:-}" in ''|*[!0-9]*) nfail=""; npass="" ;;
+               *) npass=$((npass_n - nfail)) ;; esac ;;
+            esac
+        fi
     fi
     if [ -z "${npass:-}" ] || [ -z "${nfail:-}" ]; then
         # No PASS/FAIL summary → abnormal termination
