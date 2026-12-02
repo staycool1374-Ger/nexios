@@ -95,7 +95,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_syscall",          15,    0,       0      },  // cap syscall dispatch + handle roundtrip + F2 #555 x3 (row was stale at 9 since #171 P3/P4)
     {"cap_vspace",           16,    0,       0      },  // F5 N4 link/validate/teardown + F11 103/104 guards + carve registry contract
     {"cap_tcb",               6,    0,       0      },  // F4 #557 cap-side TCB authority/config/surface (stubs)
-    {"cap_sdf",               1,    0,       0      },  // F10 #563 sdf_check_bounds negatives + 13-row sweep (stubs)
+    {"cap_sdf",               3,    0,       0      },  // F10 #563 sdf_check_bounds negatives + 13-row sweep; #634 failsafe undeclared-row + compose-refusal
     {"cap_ipc",               6,    0,       0      },  // cap-gated IPC + frame mapping
     {"cap_untyped",          18,    0,       0      },  // Untyped allocator, sub-range carve, child split
     {"cap_mmio",              20,   11,      11     },  // MMIO caps, I/O delegation, revocation closure (4 ioport happy x86-only, #528)
@@ -174,7 +174,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
 
     // memory
-    {"memory_pmm",            11,   0,       0      },  // PMM alloc/free, window geometry, err wrappers + #639 counter-oracle/out-of-window
+    {"memory_pmm",            31,   0,       0      },  // 11 pmm (counter-oracle/out-of-window #639) + 20 mem_handover (window-derived kDrainCap + watermark)
     {"mem_handover",          20,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip + #635 RECV-face + #640 seam-isolate/sink
     {"memory_mempool",        9,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin + #638 reserve proofs
     {"memory_slab",           5,    0,       0      },  // slab reclaim
@@ -265,7 +265,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"random_vfs_write",      2,    0,       0      },  // /dev/random VFS write
 
     // logging / debug
-    {"logging_dmesg",        21,    0,       0      },  // DmesgBuffer, error strings, suppression, severity, taxonomy
+    {"logging_dmesg",        22,    0,       0      },  // DmesgBuffer, error strings, suppression, severity, taxonomy + #634 TASK+24 catalog row
     {"logging_klog",          9,    0,       0      },  // kernel log read/wrap/concurrent + silence gate
     {"debug_core",            2,    0,       0      },  // write formats + switch logs
     {"debug_gcov",            4,    0,       0      },  // GCOV metadata

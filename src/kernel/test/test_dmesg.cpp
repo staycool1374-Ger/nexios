@@ -664,6 +664,27 @@ JARVIS_TEST(dmesg_catalog_lookup, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: TASK+24 catalogs the #634 per-row refusal (R-FAILSAFE chain
+//        close): the compose-time refusal marker for a row that declares
+//        no fail-safe contribution.
+// Input: catalog_lookup(TASK, kDmesgBase_TASK + 24).
+// Expect: non-null, ERROR severity, text names the fail-safe gap.
+// Depends: kDmesgCatalog_TASK (issue #634).
+JARVIS_TEST(dmesg_task_failsafe_row_cataloged,
+            "PRE: none | POST: none") {
+    const log::catalog::DmesgRecord *rec = log::catalog::catalog_lookup(
+        log::ErrorSubsystem::TASK, log::kDmesgBase_TASK + 24);
+    JARVIS_ASSERT(rec != nullptr);
+    JARVIS_ASSERT_EQ(log::LogSeverity::ERROR, rec->severity);
+    JARVIS_ASSERT_FMT(__builtin_strcmp(
+                          "Task SDF row declares no fail-safe contribution",
+                          rec->text)
+                          == 0,
+                      "TASK+24 text, got %s", rec->text);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: Explicit-severity pushes survive the ring round trip.
 // Input: push ELF/FATAL + DAEMON/INFO, pop both
 // Expect: severity, subsystem, code, message preserved in order
@@ -908,6 +929,7 @@ void register_dmesg_tests() {
     JARVIS_REGISTER_TEST(dmesg_severity_names);
     JARVIS_REGISTER_TEST(dmesg_canonical_bases);
     JARVIS_REGISTER_TEST(dmesg_catalog_lookup);
+    JARVIS_REGISTER_TEST(dmesg_task_failsafe_row_cataloged);
     JARVIS_REGISTER_TEST(dmesg_push_severity_roundtrip);
     JARVIS_REGISTER_TEST(dmesg_render_format);
     JARVIS_REGISTER_TEST(dmesg_full_taxonomy);

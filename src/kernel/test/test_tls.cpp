@@ -346,6 +346,12 @@ JARVIS_TEST(tls_not_fast, "PRE: none | POST: none") {
 //           Part A: a synthetic-user task observes its live base after
 //           genuine dispatch. Part B: a kernel task carrying a nonzero
 //           field must publish 0 — observed at Kk's own dispatch entry.
+//           The Kk-entry expectation is arch-shaped (issue #633):
+//           x86_64/aarch64 expect X (zero arms a skip, stale FS_BASE /
+//           TPIDR_EL0 survives: isr_stubs.asm:451, vectors.S:371);
+//           riscv64 expects 0 (tp restored from the fresh Kk frame:
+//           syscall_entry.S:474-475,514). The no-leak invariant
+//           (live != k_base_b) holds on every arch.
 //           The set->observe window runs under IrqGuard (#633): the
 //           harness sits below daemon priority, so an untimely tick
 //           lets a prio-20 daemon publish over X between tls_call and
@@ -354,7 +360,9 @@ JARVIS_TEST(tls_not_fast, "PRE: none | POST: none") {
 //           The leak signature is live==k_base_b at Kk entry.
 // Input: Ku (synthetic-user, base B) records live FS on dispatch; then
 //        harness sets live X and dispatches kernel Kk (field B).
-// Expect: Ku observed B; Kk entry still X; x86_64 GS_BASE unchanged.
+// Expect: Ku observed B; Kk entry reads k_partb_expected (X except
+//         riscv64, where 0); live != k_base_b on every arch;
+//         x86_64 GS_BASE unchanged.
 // Depends: switch_to_task publish via tick path (issue #74)
 JARVIS_TEST(tls_publish_applies, "PRE: none | POST: none") {
     static uint64_t g_user_live = 0;
@@ -372,6 +380,20 @@ JARVIS_TEST(tls_publish_applies, "PRE: none | POST: none") {
 #else
     constexpr uint64_t k_base_b = 0x00007A7400000000ULL;
     constexpr uint64_t k_base_x = 0x00007A7500000000ULL;
+#endif
+    // Part-B expectation is arch-shaped (issue #633): zero-publish is
+    // universal, but only the restore differs. x86_64/aarch64 arm a skip
+    // on zero, so stale FS_BASE/TPIDR_EL0 (=X) survives the kernel-task
+    // entry (isr_stubs.asm:451 jz .tls_done, vectors.S:371 cbz x3, 8f);
+    // riscv64 tp is a GPR restored from the fresh Kk trap frame
+    // (syscall_entry.S:474-475 beqz + :514 ld), which carries TP = 0.
+    // Forcing X on rv64 would preserve a user tp across a kernel
+    // dispatch (leak direction), so 0 is correct there. The universal
+    // no-leak invariant (live != k_base_b) holds on every arch.
+#if defined(CONFIG_ARCH_RISCV64)
+    constexpr uint64_t k_partb_expected = 0;
+#else
+    constexpr uint64_t k_partb_expected = k_base_x;
 #endif
 #if defined(CONFIG_ARCH_X86_64)
     uint64_t gs_before = arch::rdmsr(arch::MSR_GS_BASE);
@@ -440,19 +462,19 @@ JARVIS_TEST(tls_publish_applies, "PRE: none | POST: none") {
         g_live_after =
             __atomic_load_n(&g_live_at_kk, __ATOMIC_ACQUIRE);
         release_tls_task(kk);
-        if (g_live_after == k_base_x || g_live_after == k_base_b)
+        if (g_live_after == k_partb_expected || g_live_after == k_base_b)
             break;
         if (partb_first_noise == 0)
             partb_first_noise = g_live_after;
         ++partb_noise_iters;
     }
-    if (partb_noise_iters > 0 && g_live_after == k_base_x)
+    if (partb_noise_iters > 0 && g_live_after == k_partb_expected)
         Logger::raw_write("[TLS-RETRY] absorbed daemon noise\n");
-    if (g_live_after != k_base_x) {
+    if (g_live_after != k_partb_expected) {
         Logger::raw_write("[TLS-PARTB] live=");
         Logger::print_hex(g_live_after);
-        Logger::raw_write(" want=");
-        Logger::print_hex(k_base_x);
+        Logger::raw_write(" expected=");
+        Logger::print_hex(k_partb_expected);
         Logger::raw_write(" leak=");
         Logger::print_hex(k_base_b);
         Logger::raw_write(" first_noise=");
@@ -465,15 +487,16 @@ JARVIS_TEST(tls_publish_applies, "PRE: none | POST: none") {
         Logger::print_hex(read_live_tls());
         Logger::raw_write("\n");
     }
-    JARVIS_ASSERT_EQ(k_base_x, g_live_after);
 #if defined(CONFIG_ARCH_X86_64)
     uint64_t gs_after = arch::rdmsr(arch::MSR_GS_BASE);
     g_gs_same = (gs_before == gs_after) ? 1ULL : 0ULL;
 #else
     g_gs_same = 1ULL;
 #endif
-    JARVIS_ASSERT_EQ(1ULL, g_gs_same);
     Scheduler::drain_zombie_list();
+    JARVIS_ASSERT_EQ(k_partb_expected, g_live_after);
+    JARVIS_ASSERT(g_live_after != k_base_b);
+    JARVIS_ASSERT_EQ(1ULL, g_gs_same);
     JARVIS_TEST_PASS();
 }
 
