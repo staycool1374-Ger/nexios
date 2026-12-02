@@ -339,13 +339,19 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
                               log::kDmesgBase_DAEMON + 1);
     auto *self0 = Scheduler::current_task();
 #if defined(CONFIG_DEBUG)
-    const uint64_t sw0 = sched_debug::g_diag_switch_count;
+    uint64_t sw0 = 0;
 #endif
     const uint64_t c0 = arch::Timer::raw_counter();
     uint64_t kill_tick = 0;
     uint64_t clear_tick = 0;
     {
         arch::IrqGuard window{};
+#if defined(CONFIG_DEBUG)
+        // Read inside the mask: a tick between the read and the guard
+        // would otherwise trip the pin spuriously (rv64 TCG race,
+        // 2026-12-02: sw0==sw1==573 with the read inside).
+        sw0 = sched_debug::g_diag_switch_count;
+#endif
         kill_tick = arch::Timer::ticks();
         JARVIS_ASSERT(Scheduler::terminate_err(
                           *daemon_task, 0, ipc::DeathCause::Fault) ==
@@ -367,10 +373,6 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(kill_tick, clear_tick);
     JARVIS_ASSERT(Scheduler::current_task() == self0);
 #if defined(CONFIG_DEBUG)
-    // TEMP-DIAG (#650 rv64): size the in-window switch delta.
-    Logger::info("[MK-DEATH] sw sw0=%llu sw1=%llu",
-                 (unsigned long long)sw0,
-                 (unsigned long long)sched_debug::g_diag_switch_count);
     JARVIS_ASSERT(sched_debug::g_diag_switch_count == sw0);
 #endif
     JARVIS_ASSERT_EQ(d1_0 + 1,
