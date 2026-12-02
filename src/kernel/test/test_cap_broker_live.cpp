@@ -134,16 +134,15 @@ JARVIS_TEST(cbl_enforce_deny_then_allow, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: #515 consult-on-miss telemetry. ENFORCE=1: a gated op with an
+// Testidea: #515 consult-on-miss telemetry: policy_gate is not
+// ENFORCE-gated (only the syscall hook sites are) — a gated op with an
 // empty cache attempts exactly one bounded refresh (refresh_ok +
-// refresh_fail == 1); pre-echo the refresh fails (PD omits the target
-// echo, b7 family) — when the PD learns the echo this test goes red and
-// must pin refresh_ok == 1 then hit == 1 on the second op. ENFORCE=0:
-// FALLBACK-1, the consult code does not exist — the gate answers from
-// the local word with no refresh attempt (both counters stay 0).
+// refresh_fail == 1) on every ON leg. Pre-echo the refresh fails (PD
+// omits the target echo, b7 family); when the PD learns the echo this
+// test goes red and must pin refresh_ok == 1 then hit == 1 on the
+// second op.
 // Input: ON leg: stats reset + invalidate_all + one gated op.
-// Expect: ENFORCE: exactly one refresh attempt latched; ENFORCE=0:
-// gate false, zero refresh attempts.
+// Expect: exactly one refresh attempt latched.
 // Depends: policy_gate, policy_stats refresh telemetry (diagnostics only).
 JARVIS_TEST(cbl_consult_on_miss, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
@@ -152,15 +151,9 @@ JARVIS_TEST(cbl_consult_on_miss, "PRE: none | POST: none") {
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
     cap_broker::policy_stats_reset();
     cap_broker::policy_invalidate_all();
-#if CONFIG_CAP_BROKER_ENFORCE
     (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
     const auto st = cap_broker::policy_stats();
     JARVIS_ASSERT_EQ(1ULL, st.refresh_ok + st.refresh_fail);
-#else
-    (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
-    const auto st = cap_broker::policy_stats();
-    JARVIS_ASSERT_EQ(0ULL, st.refresh_ok + st.refresh_fail);
-#endif
 #endif
     JARVIS_TEST_PASS();
 }
