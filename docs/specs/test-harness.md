@@ -260,6 +260,14 @@ the guard keeps it that way.
 - rv64 task context reads `isr_nesting_depth == 0` after the #641
   committed-switch rebase, so the direct-switch ISR conjunct needs no
   seam waiver; §5.2 constraints unchanged.
+- Tripwire scope (issue #556 F4): the `ds_unexpected_unmarked_` counter is
+  PARK-window-scoped by design — it counts only while a park window is open
+  on the CPU (`park_ctx_window_open()`), so it is inert in a
+  direct-seam-only flow. The structural guarantee is the
+  `tcb.park_test_member` conjunct in `direct_switch_ctx_waivable()`
+  (`park_seam.hpp`): an unmarked caller can never take the waiver, so the
+  bench bar `unmarked_total_delta == 0` reads as no arm by an unmarked task
+  under an open park window, with no waiver carried by one.
 
 ## 6. Watchdog & QEMU Verdict
 

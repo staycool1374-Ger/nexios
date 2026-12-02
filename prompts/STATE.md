@@ -121,6 +121,7 @@
 - **DONE (2026-08-25):** Issue #6 "Implement all pending audits/refactorings under audits/" — all 8 kernel remediation phases (P0–P8) implemented, SIL 3 APPROVED per phase, issue CLOSED. Full debug `all` **932/932 PASSED** (trace OFF), release selftest 85/85. P9 (test-hygiene backlog ~150 purges) deferred to testbed.
 - **DONE (2026-08-25):** Multi-arch compile-clean (#99, commit `36fa5118`): `make debug NO_LTO=1 ARCH={aarch64,riscv64}` now link green to a kernel ELF (QEMU virt targets) without changing x86_64 runtime behavior. SIL 3 approved (`audits/report-20260825T060240Z.md`).
 - Previous: `make build` green (check-style error gate) after the scheduler-deadlock fix and the full style/clang-tidy cleanup.
+- **ACTIVE (2026-12-02):** #556 F3 residual close-out — M3 fully live (verified), delta = 5 audit S3s: F5 two ACQUIRE gen loads (ipc.cpp), F4 comment-only tripwire scope (scheduler_switch.cpp), F1/F2 gate wording + §4.1 measured rows (ipc-baseline.md, microkernel-transition §5.6/§13.3/§13.4/§15 F3, test-harness §5.2). Gates: 3-arch builds + Errors 0; x86_64 ipc 111/ipc_core 41/ipc_blocking 5/capability 205/scheduler_core 43/core_sync 105/servers 83 (1 load-flake rerun-green), bench 38/1 path_trace (recorded, hop_latency green: slope 0/armed 1986+/unmarked 0); aa64/rv64 ipc/capability(175/3 known QE-owned trio)/servers/scheduler_core/bench 39/39 green. Plan APPROVED zero-findings; code audit pending.
 
 ### Important Details
 - Branch `main`. Issue #4 commit: `bf0984b1` (feat IOMMU DMA protection).

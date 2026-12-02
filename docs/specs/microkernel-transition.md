@@ -397,8 +397,11 @@ enforced-priority rule above applies to every SDF row.
   Q11; #525 owns the multi-hart record).
   Enforcement (M3 hardening, #556): the observable family
   `Scheduler::read_direct_switch_oracles()` (armed/waived/refused counters,
-  DEBUG-only) and the `bench` FAIL gate on `slope_x100 < 100` with armed +
-  waived engagement asserts; the in-harness waiver
+  DEBUG-only) and the `bench` FAIL gate on `slope_x100 < 100` with
+  `armed_delta > 0` and `unmarked_delta == 0` (arms by an unmarked task
+  under an open park window must be 0 — the seam-carried engagement proof;
+  the `waived` branch is defence-in-depth and structurally inert in the
+  depth-0 bench flow, `test-harness.md` §5.2); the in-harness waiver
   (`direct_switch_ctx_waivable()`, DEBUG-only, no release code) covers the
   depth conjunct only.
 
@@ -1149,7 +1152,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 |---|---|---|---|
 | F1 | #554 | Object model: CapType additions + per-invocation retype target | `cap/cap_types.hpp`, `cap/untyped.*` |
 | F2 | #555 | Split CAP_DELETE from CAP_REVOKE | `cap/cap.cpp` |
-| F3 | #556 | Reply token + REPLY_RECV + direct switch on Call (hardening leftovers landed: counters + waiver + bench slope gate) | `ipc/ipc.cpp`, ISR epilogue |
+| F3 | #556 | Reply token + REPLY_RECV + direct switch on Call (hardening leftovers landed: counters + waiver + bench slope gate) (#641 rv64 gate closed; S3 doc residuals closed in the close-out) | `ipc/ipc.cpp`, ISR epilogue |
 | F4 | #557 | TCB_CONFIGURE (99) / TCB_SUSPEND (100) / TCB_RESUME (101) — cap-gated Q9 stop authority (TcbCap), orthogonal admin latch, pause-and-shift supervision | `syscall/syscall_handlers_tcb.cpp`, `task/scheduler_suspend.cpp`, `task/tcb_control.*`, `cap/tcb_cap.*` |
 | F5 | #558 | VSPACE_MAP (syscall 102: VSpaceMap registry + link, carved-object teardown hooks, VMM arch seams, 1100-block face) | `cap/cap_types.hpp`, `cap/vspace_map.*`, `cap/vspace_errors.hpp`, `cap/carved_object.*`, `memory/vmm.*`, `syscall/syscall_handlers_vspace.cpp` |
 | F6 | #559 | Death record at terminate funnel, bounded visibility | extends #516 |
@@ -1204,4 +1207,4 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | Stage C (#564 F11) | carve-composed fork: N10 as syscall 103 (VSPACE_FRAME_MAP — FrameCap into a non-caller VSpace), N11 as syscall 104 (VSPACE_ACTIVATE — carved root onto the unpublished composer child), retype + top-down VSPACE_MAP composition, no kernel deep copy (INV-CARVE-2), Stage B interim waiver LIFTED |
 | uncommitted | #191/#515 M5 supervisor skeleton + cap-broker policy: SUPERVISOR SDF row + sdf_check_composition (INV-MK-2 close), in-kernel supervisor task (prio 30, aperiodic; watch all PDs, interim restart, epoch publish), cap-broker policy cache + consult + epoch/owner-death invalidation |
 | uncommitted | #565 F12 sync-srv PD: SYNC_SRV SDF row + restart class, policy-only, zero caps (INV-MK-2 sums unchanged); Notify::remove_waiter; in-kernel proxy (PID cell, epoch, tombstone ring, bounded RPC, tagged-notify park with reply_wait death cover + foreign-pulse hold-aside); taskdefs row + CONFIG_SYNC_SRV knob (debug 0 / release 0, OFF leg byte-identical); userspace/sync-srv.c (static group table, sticky + clear-on-exit, BIND/SET/WAIT_ARM/WAIT_CANCEL/OWNER_DEAD); docs/specs/sync-srv.md |
-| uncommitted | #556 F3 M3 hardening: DirectSwitchOracles family + DEBUG-only increments (INV-DS-4/5); TF_DIRECT_DEPTH0 + DirectSeamScope + direct_switch_ctx_waivable (INV-DS-2/3, no IF==1 / BLOCKED-caller deviations documented); seam_mark_on_create at 4 creation sites (release-identical); bench M3 REPLY_RECV relay + slope_x100<100 FAIL gate + engagement asserts; docs (ipc §2, transition §5.6/§6.2/§13.4/§15, ipc-baseline §4/§5, test-harness §5.2, irqguard-ledger exclusion) |
+| edbb38450 | #556 F3 M3 hardening: DirectSwitchOracles family + DEBUG-only increments (INV-DS-4/5); TF_DIRECT_DEPTH0 + DirectSeamScope + direct_switch_ctx_waivable (INV-DS-2/3, no IF==1 / BLOCKED-caller deviations documented); seam_mark_on_create at 4 creation sites (release-identical); bench M3 REPLY_RECV relay + slope_x100<100 FAIL gate + engagement asserts; docs (ipc §2, transition §5.6/§6.2/§13.4/§15, ipc-baseline §4/§5, test-harness §5.2, irqguard-ledger exclusion) — S3 doc residuals (F1/F2/F4) closed in the #556 close-out; F3 bench comment QE-owned |

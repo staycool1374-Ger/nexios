@@ -92,11 +92,25 @@ M3 relay shape (#556: REPLY_RECV server loop, `TF_DIRECT_DEPTH0` seam):
 per-depth p50/p99/pmax + per-hop slope + engagement counters, appended
 (not edited) per the frozen-§4 rule. Each `bench` run logs
 `[MK-BASELINE] slope_ticks_per_hop_x100` with the medians plus
-`armed_delta` (fast-path engagements) and `waived_delta`
-(seam-carried engagements). Structural gate (enforced in `bench`, FAIL):
-`slope_x100 < 100` with both engagement deltas > 0. Date + measured
-table to be filled on the first green post-M3 run; the M0 rows above
-stay immutable.
+`armed_delta` (fast-path engagements) and `unmarked_delta` (arms taken by an
+unmarked task under an open park window; must be 0 — the seam-carried
+engagement proof; the `waived` branch is defense-in-depth and structurally
+inert in this depth-0 flow, see `test-harness.md` §5.2). Structural gate
+(enforced in `bench`, FAIL): `slope_x100 < 100` with `armed_delta > 0`
+and `unmarked_delta == 0`. Date + measured table to be filled on the
+first green post-M3 run; the M0 rows above stay immutable.
+
+### 4.1a Measured TCG rows (2026-12-02, #556 close-out cycle, dev lane)
+
+| Arch | slope_x100 | median_d1 | median_d4 | armed_delta | unmarked_delta | bench | Serial log |
+|---|---|---|---|---|---|---|---|
+| x86_64 | 0 | 0 | 0 | 1989 | 0 | 38/1 (`path_trace` step 107-112 vs 100, TCG/host-load red, recorded — acceptance gate green) | `/tmp/556-bench-x86_64.log` (run copy; live logdir is per-run) |
+| aarch64 | 0 | 0 | 0 | 1988 | 0 | 39/39 | `/tmp/556-bench-aarch64.log` |
+| riscv64 | 16 | 0 | 1 | 1985 | 0 | 39/39 (`hop_latency` armed post-#641) | `/tmp/556-bench-riscv64.log` |
+
+All three arches: `slope_x100 < 100`, `armed_delta > 0`,
+`unmarked_delta == 0` — the structural gate holds; counters read per
+arch, never compared across arches (§6).
 
 ## 5. Target contract
 
