@@ -62,7 +62,13 @@ semantics.
   produces exactly one record; repeated `drain_zombie_list()` cannot
   duplicate it.  The daemon PID cell is cleared at the same funnel
   (`daemon::notify_death`, idempotent), so the supervisor never rots on a
-  stale PID (#516).
+  stale PID (#516). The clear is a causality contract — it happens inside
+  the kill call, on the same slice, with IRQs masked by the funnel's
+  guard — not a tick-delta contract: no test may gate this funnel on a
+  `Timer::ticks()` delta. TCG wall accuracy gates nothing (#384/#319);
+  the serial death-notice cost inside the window differs by arch (rv64 =
+  one SBI ecall per char), so a wall bound is structurally unhittable
+  off-x86 (see #650).
 - **Asynchronous, non-blocking:** `on_task_death` never blocks the dying task's
   cleanup; `SYS_DEATH_RECV` never blocks the supervisor.  A crashed or stalled
   supervisor can never wedge the kernel.
@@ -184,6 +190,10 @@ test-only cleanup paths.
 4. No poke dereferences a recycled supervisor TCB (id + generation revalidated
    at poke time).
 5. ResourceTracker `death_watches` is zero-delta across every test.
+6. The PID-cell clear is observable on return from the kill funnel (no
+   scheduler yield, no park); it is not tick-bounded. Wall-clock bounds
+   on this funnel are non-contractual (see §Registry Semantics note,
+   #650).
 
 ## Test Plan (landed — class `cap_death`, 9 TF_KERNEL)
 
