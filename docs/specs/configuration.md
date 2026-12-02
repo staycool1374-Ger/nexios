@@ -203,7 +203,11 @@ fails loudly instead of passing vacuously.  Gate set: the M4 classes
 and the handover-caps-cover-free-pool asserts on the bootstrap1 leg
 (see the QE sketch on #563). Post-freeze the pools1 leg refuses
 page-table draws too (F21, #573), so it cannot create tasks after
-freeze — it already refused earlier at `alloc_contiguous`.
+freeze — it already refused earlier at `alloc_contiguous`. Post-freeze
+daemon restarts terminate in a single `DAEMON+7` give-up row per entry
+(F21 close-out, #573): systematic `elf::load` denial counts a
+consecutive-failure budget and then goes silent instead of logging
+per-cadence warn/`+8` spam, so the pools1 verdict block stays contiguous.
 
 ## 3. `tools/check-config.py` — Configuration Validation
 

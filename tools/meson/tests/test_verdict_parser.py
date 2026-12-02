@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Verdict-contract tests for the Meson harness (issue #170, A1).
+"""Verdict-contract tests for the Meson harness (issue #170, A1;
+fragment-proof recovery issue #573 F21 close-out, Phase 2).
 
 Usage:
     python3 tools/meson/tests/test_verdict_parser.py <builddir> <arch>
@@ -11,6 +12,9 @@ duplicated logic) over synthetic transcripts:
   (TIMEOUT/QEMU_EXIT), never PASS
 - an expected-panic marker plus its log line is PASS
 - STALL-RECOVERED attaches only to a final PASS
+- recovery anchors on the last PLANNED: (split banners tolerated);
+  a key seen twice with different values, or an incoherent triple
+  (PASSED+FAILED != EXECUTED), abstains with None (never a guess)
 """
 
 import sys
@@ -110,6 +114,50 @@ def main():
          "daemon: FAILED: 0\n",
          "RESULT: FAIL (planned=22 executed=22 failed=1) "
          "[serial-recovered]"),
+        ("recover split banner with all fields intact",
+         SUMMARY_PASS.replace(" TEST SUMMARY",
+                              " TE[DAEMON]ST SUMMARY").replace(
+             "   TIME_ELAPSED_MS: 3665",
+             "daemon_mgr: 'vfsd' elf::load failed, cannot restart\n"
+             "   TIME_ELAPSED_MS: 3665"),
+         "RESULT: PASS (22 tests, test=3665 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover digit-free interleave prefix parses",
+         SUMMARY_PASS.replace("   FAILED:          0",
+                              "   FAILED:          [DAEMON] 0"),
+         "RESULT: PASS (22 tests, test=3665 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover digit-bearing prefix abstains",
+         SUMMARY_PASS.replace("   FAILED:          0",
+                              "   FAILED:   [DAEMON] pid=9 0"),
+         None),
+        ("recover trailing digit payload abstains",
+         SUMMARY_PASS.replace("   FAILED:          0",
+                              "   FAILED:          0 7"),
+         None),
+        ("recover duplicated planned abstains",
+         SUMMARY_PASS + "\n   PLANNED:         27\n",
+         None),
+        ("recover incoherent triple abstains",
+         SUMMARY_PASS.replace("   EXECUTED:        22",
+                              "   EXECUTED:        23"),
+         None),
+        ("recover interleaved real failure stays fail",
+         SUMMARY_FAIL.replace(
+             "   EXECUTED:        22",
+             "daemon_mgr: 'vfsd' elf::load failed, cannot restart\n"
+             "   EXECUTED:        22\n"
+             "elf::load failed for 'vfsd'",
+         ),
+         "RESULT: FAIL (planned=22 executed=22 failed=1) "
+         "[serial-recovered]"),
+        ("recover missing failed abstains",
+         SUMMARY_PASS.split("   FAILED:")[0],
+         None),
+        ("recover zero executed abstains",
+         SUMMARY_PASS.replace("   EXECUTED:        22",
+                              "   EXECUTED:        0"),
+         None),
     ]
     for name, text, want in recover_cases:
         if text is None:
