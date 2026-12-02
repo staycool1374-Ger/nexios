@@ -1757,11 +1757,14 @@ extern "C" void panic(const char *msg);
 #endif
 #endif
 
-/// Cap-broker enforcement hook (issue #515): when 1, sys_cap_grant
-/// consults the cached policy word and denies on miss (fail closed).
-/// Default 0: consult stays observation-only until sender-matched RPC
-/// exists (LEARNINGS #296). Both values compile (ENFORCE=0 emits no
-/// enforcement code).
+/// Cap-broker enforcement hook (issue #515): when 1, sys_cap_grant/copy/
+/// mint/retype consult the cached policy word and vfsd_authorize consults
+/// the VFS bit. Default 0: consult stays observation-only. Both values
+/// compile (ENFORCE=0 emits no enforcement code); the shipped default
+/// stays 0/0. ON recipe (dedicated builddir, never the shared gate one):
+/// meson setup build/meson-<arch>-cbon --cross-file cross/<arch>-elf.txt
+/// -Darch=<arch> -Dconfig_defs=-DCONFIG_CAP_BROKER=1 (and append
+/// -DCONFIG_CAP_BROKER_ENFORCE=1 for the enforce leg).
 #ifndef CONFIG_CAP_BROKER_ENFORCE
 #define CONFIG_CAP_BROKER_ENFORCE 0
 #endif
@@ -1774,6 +1777,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_CAP_BROKER_ENFORCE != 0 && CONFIG_CAP_BROKER_ENFORCE != 1
 #error "CONFIG_CAP_BROKER_ENFORCE must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_CAP_BROKER_ENFORCE && !CONFIG_CAP_BROKER
+#error "CONFIG_CAP_BROKER_ENFORCE requires CONFIG_CAP_BROKER=1"
 #endif
 #if CONFIG_PROC_MGR != 0 && CONFIG_PROC_MGR != 1
 #error "CONFIG_PROC_MGR must be 0 or 1 (default 0)"

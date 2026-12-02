@@ -44,25 +44,36 @@ cap::CNode *current_cspace() {
     return t->get_cspace();
 }
 
+#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE
+/// @brief Issue #515 enforced consult at the syscall face: deny when the
+/// broker's cached word refuses. Runs before any cap lookup so no cap
+/// lock is held (INV-S8); task context only. Correct namespace is
+/// kernel::cap_broker (the step-a block used kernel::cap::cap_broker,
+/// which only compiled because the block was compiled out).
+/// always_inline: OFF/ENFORCE=0 legs must emit zero code (I1 identity).
+[[gnu::always_inline]] static inline bool broker_allows_self(
+    uint32_t policy_bit) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return false;
+    }
+    return cap_broker::policy_gate(static_cast<uint64_t>(cur->id),
+                                   cur->generation, policy_bit);
+}
+#else
+[[gnu::always_inline]] static inline bool broker_allows_self(uint32_t) {
+    return true;
+}
+#endif
+
 uint64_t Syscall::sys_cap_grant(uint64_t src_handle, uint64_t dst_handle,
                                 uint64_t, uint64_t, uint64_t *) {
     cap::CNode *src = current_cspace();
     if (!src)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE
-    // Issue #515: enforced consult — deny on cache miss (fail closed).
-    // The cache is supervisor-filled and read-only here (INV-S6); at
-    // ENFORCE=0 this block does not compile (no dead code, OFF build
-    // unchanged). Right bit 0x1 = GRANT.
-    {
-        auto *cur = Scheduler::current_task();
-        if (cur == nullptr ||
-            !cap::cap_broker::policy_allows(
-                static_cast<uint64_t>(cur->id), cur->generation, 0x1U)) {
-            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-        }
+    if (!broker_allows_self(cap::kCapBrokerAllowGrant)) {
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-#endif
     // Destination CNode is addressed by a CapCNode handle in the caller's
     // own CSpace.  The dest CNode must itself be a capability we hold.
     KernelObject *dst_obj =
@@ -83,6 +94,9 @@ uint64_t Syscall::sys_cap_copy(uint64_t src_handle, uint64_t dst_handle,
     cap::CNode *src = current_cspace();
     if (!src)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (!broker_allows_self(cap::kCapBrokerAllowCopy)) {
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
     KernelObject *dst_obj =
         cap::lookup(src, dst_handle, cap::CapType::CNode, cap::CapRights::COPY);
     if (!dst_obj)
@@ -139,6 +153,9 @@ uint64_t Syscall::sys_cap_mint(uint64_t src_handle, uint64_t dst_handle,
     cap::CNode *src = current_cspace();
     if (!src)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (!broker_allows_self(cap::kCapBrokerAllowMint)) {
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
     KernelObject *dst_obj =
         cap::lookup(src, dst_handle, cap::CapType::CNode, cap::CapRights::COPY);
     if (!dst_obj)
@@ -161,6 +178,9 @@ uint64_t Syscall::sys_cap_retype(uint64_t untyped_handle, uint64_t target_type,
     cap::CNode *src = current_cspace();
     if (!src)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (!broker_allows_self(cap::kCapBrokerAllowRetype)) {
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
     // Installs the retyped target (and, on a sub-range carve, the child
     // Untyped) into the caller's own root CNode.  cap::retype validates the
     // type/size (garbage target_type, unsupported kind, oversize/unaligned

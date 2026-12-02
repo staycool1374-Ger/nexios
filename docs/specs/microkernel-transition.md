@@ -484,6 +484,10 @@ switch. All seven PMM entry-point pairs (`alloc_page`, `alloc_contiguous`,
 `alloc_page_table` and their `_err` twins — 14 entry points) deny
 post-freeze, including the reserved page-table pool fast path (F21, #573).
 REQUIRED (F21, before M4's gate): every post-init PMM entry point SHALL be covered.
+Static policy-store budgets (#515): the PD store is 32 entries × 24 B =
+768 B PD BSS (`userspace/cap_broker_policy.h`); the kernel cache is 16
+slots × 24 B plus 8 counters, all static BSS, boot-reserved, no dynamic
+allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
 Status (F21, #573): landed + audited — dead macros deleted with resurrection
 guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
 14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
@@ -806,6 +810,26 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    record carries id + generation + cause + tick — with stop authority
    (N2/100, N3/101) coming from a compose-minted TcbCap held by the
    supervisor, never from a watch slot (Q9).
+
+   Cap-broker policy serving (#515, kernel consult landed behind
+   `CONFIG_CAP_BROKER_ENFORCE=0`; authorize flip is the next milestone).
+   FALLBACK-1: `ENFORCE=0` → the consult code does not exist; today's
+   semantics (local CNode word) are the whole story. FALLBACK-2:
+   `ENFORCE=1` and the broker unreachable (pid 0, TCB
+   missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch)
+   or caller == broker → kernel fallback = local CNode word (allow by
+   default), `fallback++`, rate-limited `DAEMON+23`. Deleted one milestone
+   after the flip (tracked: issue #656, which blocks closing the flip
+   milestone). FALLBACK-3: `ENFORCE=1` with the broker live — delegation
+   bits (GRANT/COPY/MINT/RETYPE): an absent entry denies (broker is
+   authoritative, this is what makes SET_POLICY meaningful). VFS bit: an
+   absent entry allows (advisory pre-flip: vfsd authorize stays the VFS
+   authority this milestone; the broker may only restrict when it has an
+   entry). Both legs count miss/deny and emit rate-limited `DAEMON+24`.
+   FALLBACK-4: a valid cached word that denies is final; the fallback only
+   substitutes for unreachability, never for an answer. Composed bound:
+   ≤1 bounded consult × `kRpcGuardTicks` + the existing unbounded vfsd
+   `send_sync` authorize (unchanged); no new unbounded path is introduced.
 4. **Failure.** Supervisor death and mem-mgr death are critical (§9.3,
    Q12). Watch-table exhaustion fails the restart closed and is reported.
 5. **Verification.** M5 (landed): class `supervisor` (8 tests,
@@ -1078,11 +1102,12 @@ Only these are valid:
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
 | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
 | `pid_reuse_safe` | §8.8 |
-| `cap_broker_live` | #515 policy serving |
+| `cap_broker_live` | #515 policy serving: 11-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`) |
 
 ### 13.4 Existing classes per step
 
 `core_sched`, `core_sync`, `ipc`, `capability`, `servers`, `cap_broker`,
+`cap_broker_live` (QE-owned, #515 contract above),
 `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
 `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
 only, per `tools/test-policy.tsv`).
@@ -1101,7 +1126,7 @@ before every kernel deletion.
 | M2 | Preemption / lock contract: fix #545, add §6.2 assertions and tick watchdog (#546) | — | `core_sched`, `core_sync`, `ipc` |
 | M3 | Direct switch on Call / REPLY_RECV; reply token (F3, #398, Q2, Q3) | M2 | `ipc`, `bench` |
 | M4 | mem-mgr bootstrap: root task Untyped handover, frozen pools, BufferPool fallback removed, user-page budget (F10) | M3 | `core_memory`, `capability` |
-| M5 | Supervisor skeleton: watches all PDs, interim restart (dispose own slots + `sdf_rebind`, §8.7 item 3), epoch publish; cap-broker policy serving (#515); `daemon_mgr` interim. Full revoke-then-retype restart and N2/N3 follow at M12 | M1 | `servers`, `cap_broker` |
+| M5 | Supervisor skeleton: watches all PDs, interim restart (dispose own slots + `sdf_rebind`, §8.7 item 3), epoch publish; cap-broker policy serving (#515, landed behind `ENFORCE=0`; authorize flip is the next milestone); `daemon_mgr` interim. Full revoke-then-retype restart and N2/N3 follow at M12 | M1 | `servers`, `cap_broker` |
 | M6 | timer-srv flip (increment 1 landed: proxy real, PD serves, default 0; increment 2 deletes OFF leg after the QE `test_posix_time` port; close needs `srv_timer` 3/3 + 2×3 matrix) | M3, M5 | `deadline` |
 | M7 | log-srv flip | M3, M5 | `logging_debug` |
 | M8 | IRQ hardening (x86 limiter, level mask, `pending` saturation, single waiter), then irq-mux config role (F8, #192) | M2 | `capability`, `drivers` |

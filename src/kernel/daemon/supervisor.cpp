@@ -61,7 +61,7 @@ TaskControlBlock *resolve_sup() {
 
 void note_dead_owner_cb(uint64_t dead_id, uint32_t dead_gen) {
 #if CONFIG_CAP_BROKER
-    cap_broker::cap_broker_note_dead_owner(
+    cap_broker::note_dead_owner(
         static_cast<uint32_t>(dead_id), dead_gen);
 #else
     (void)dead_id;

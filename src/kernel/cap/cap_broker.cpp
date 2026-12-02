@@ -62,6 +62,22 @@ PolicyWord g_policy_cache[kPolicyCacheSlots] = {};
 sync::SpinLock g_policy_fill_lock{sync::LockRank::Leaf};
 uint64_t g_policy_miss_count = 0;
 
+// ---- Consult telemetry (issue #515, diagnostics only) ----
+uint64_t g_consult_count = 0;
+uint64_t g_hit_count = 0;
+uint64_t g_miss_count = 0;
+uint64_t g_refresh_ok_count = 0;
+uint64_t g_refresh_fail_count = 0;
+uint64_t g_deny_count = 0;
+uint64_t g_fallback_count = 0;
+uint64_t g_self_skip_count = 0;
+
+/// @brief One-in-64 rate limiter for consult WARN rows (shared counter).
+bool rate_limit_hit(uint64_t &counter) noexcept {
+    return (__atomic_fetch_add(&counter, 1ULL, __ATOMIC_RELAXED) % 64) == 0;
+}
+uint64_t g_consult_warn_count = 0;
+
 } // namespace
 
 void set_cap_broker_pid(uint64_t pid) {
@@ -100,7 +116,7 @@ void cap_broker_on_restart(uint64_t pid) {
     cap_broker_bump_epoch();
 }
 
-void cap_broker_note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
+void note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
     // Lock-free ring write (teardown context: no locks, no IPC).
     uint64_t count =
         __atomic_load_n(&g_tombstone_count, __ATOMIC_RELAXED);
@@ -176,12 +192,109 @@ void policy_invalidate_all() {
     }
 }
 
+void policy_forget(uint64_t target_id, uint32_t target_gen) noexcept {
+    for (uint64_t i = 0; i < kPolicyCacheSlots; ++i) {
+        if (__atomic_load_n(&g_policy_cache[i].valid,
+                            __ATOMIC_ACQUIRE) == 0) {
+            continue;
+        }
+        if (__atomic_load_n(&g_policy_cache[i].target_id,
+                            __ATOMIC_RELAXED) == target_id &&
+            __atomic_load_n(&g_policy_cache[i].target_gen,
+                            __ATOMIC_RELAXED) == target_gen) {
+            __atomic_store_n(&g_policy_cache[i].valid, 0,
+                             __ATOMIC_RELEASE);
+        }
+    }
+}
+
+bool policy_gate(uint64_t target_id, uint32_t target_gen,
+                 uint32_t bit) noexcept {
+    __atomic_fetch_add(&g_consult_count, 1ULL, __ATOMIC_RELAXED);
+    if (bit == 0 || (bit & ~kCapBrokerMaskKnown) != 0) {
+        __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint64_t broker_pid = get_cap_broker_pid();
+    if (broker_pid != 0 && cur->id == broker_pid) {
+        __atomic_fetch_add(&g_self_skip_count, 1ULL, __ATOMIC_RELAXED);
+        return true;
+    }
+    if (policy_allows(target_id, target_gen, bit)) {
+        __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
+        return true;
+    }
+    if (!cap_broker_alive()) {
+        __atomic_fetch_add(&g_fallback_count, 1ULL, __ATOMIC_RELAXED);
+        if (rate_limit_hit(g_consult_warn_count)) {
+            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                                log::kDmesgBase_DAEMON + 23,
+                                log::LogSeverity::WARN,
+                                "cap-broker consult fallback", target_id);
+        }
+        return true;
+    }
+    if (policy_refresh(target_id, target_gen)) {
+        if (policy_allows(target_id, target_gen, bit)) {
+            __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    __atomic_fetch_add(&g_miss_count, 1ULL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
+    if (rate_limit_hit(g_consult_warn_count)) {
+        log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                            log::kDmesgBase_DAEMON + 24,
+                            log::LogSeverity::WARN,
+                            "cap-broker consult deny/timeout", target_id);
+    }
+    if (bit == kCapBrokerAllowVfs) {
+        return true;
+    }
+    return false;
+}
+
+PolicyStats policy_stats() noexcept {
+    PolicyStats out{};
+    out.consult =
+        __atomic_load_n(&g_consult_count, __ATOMIC_RELAXED);
+    out.hit = __atomic_load_n(&g_hit_count, __ATOMIC_RELAXED);
+    out.miss = __atomic_load_n(&g_miss_count, __ATOMIC_RELAXED);
+    out.refresh_ok =
+        __atomic_load_n(&g_refresh_ok_count, __ATOMIC_RELAXED);
+    out.refresh_fail =
+        __atomic_load_n(&g_refresh_fail_count, __ATOMIC_RELAXED);
+    out.deny = __atomic_load_n(&g_deny_count, __ATOMIC_RELAXED);
+    out.fallback =
+        __atomic_load_n(&g_fallback_count, __ATOMIC_RELAXED);
+    out.self_rpc_skip =
+        __atomic_load_n(&g_self_skip_count, __ATOMIC_RELAXED);
+    return out;
+}
+
+void policy_stats_reset() noexcept {
+    __atomic_store_n(&g_consult_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_hit_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_miss_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_refresh_ok_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_refresh_fail_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_deny_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fallback_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_self_skip_count, 0ULL, __ATOMIC_RELAXED);
+}
+
 bool policy_refresh(uint64_t target_id, uint32_t target_gen) {
     // Supervisor context only (documented): resolve + RPC first WITHOUT
     // the fill lock (INV-S8: never hold a spinlock across IPC — the RPC
     // below is bounded by kRpcGuardTicks and may reschedule, F-S1-2).
     auto *cur = Scheduler::current_task();
     if (cur == nullptr) {
+        __atomic_fetch_add(&g_refresh_fail_count, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
     CapBrokerRpc req{};
@@ -197,9 +310,11 @@ bool policy_refresh(uint64_t target_id, uint32_t target_gen) {
                             log::kDmesgBase_DAEMON + 22,
                             log::LogSeverity::WARN,
                             "cap-broker policy refresh", target_id);
+        __atomic_fetch_add(&g_refresh_fail_count, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
     if (reply.target_gen != target_gen) {
+        __atomic_fetch_add(&g_refresh_fail_count, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
     // Publish under the fill lock: slot select + data + valid=1
@@ -215,6 +330,8 @@ bool policy_refresh(uint64_t target_id, uint32_t target_gen) {
                                 __ATOMIC_RELAXED) == target_id &&
                 __atomic_load_n(&g_tombstones[j].owner_gen,
                                 __ATOMIC_RELAXED) == target_gen) {
+                __atomic_fetch_add(&g_refresh_fail_count, 1ULL,
+                                   __ATOMIC_RELAXED);
                 return false;
             }
         }
@@ -246,6 +363,7 @@ bool policy_refresh(uint64_t target_id, uint32_t target_gen) {
                      __ATOMIC_RELAXED);
 #endif
     __atomic_store_n(&g_policy_cache[slot].valid, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_refresh_ok_count, 1ULL, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -318,6 +436,23 @@ bool cap_broker_bind_op(CapBrokerOp op, uint64_t arg0, uint64_t *echo_out,
 
 } // namespace
 
+/// @brief Probe authority (issue #515): self or the supervisor may SET/
+/// GET/CLEAR any target; anyone else gets -EPERM. Teardown paths never
+/// call this (no locks, no IPC there — this gate RPCs).
+static bool policy_admin_allowed(const TaskControlBlock &cur,
+                                 uint64_t target_id) noexcept {
+    if (cur.id == target_id) {
+        return true;
+    }
+#if CONFIG_SUPERVISOR
+    auto *sup = supervisor::task();
+    if (sup != nullptr && sup == &cur) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 int64_t cap_broker_probe_bind() {
     int64_t status = -38;
     if (!cap_broker_bind_op(CapBrokerOp::BIND, 0, nullptr, &status)) {
@@ -343,6 +478,11 @@ int64_t cap_broker_probe_loopback(uint64_t payload, uint64_t *echo) {
 }
 
 int64_t cap_broker_probe_set_policy(uint64_t target_id, uint32_t mask) {
+    // Authority first (issue #515): self or supervisor only.
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr || !policy_admin_allowed(*cur, target_id)) {
+        return -1; // -EPERM
+    }
     // Resolve the live generation kernel-side: the userspace store binds
     // (id, gen) but cannot observe TCB generations itself.
     auto *target = Scheduler::find_task(target_id);
@@ -357,10 +497,6 @@ int64_t cap_broker_probe_set_policy(uint64_t target_id, uint32_t mask) {
     req.target_id = target_id;
     req.target_gen = target->generation;
     req.mask = mask;
-    auto *cur = Scheduler::current_task();
-    if (cur == nullptr) {
-        return -38; // -ENOSYS: no caller context
-    }
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
     req.epoch = cap_broker_epoch();
@@ -368,10 +504,18 @@ int64_t cap_broker_probe_set_policy(uint64_t target_id, uint32_t mask) {
     if (!cap_broker_rpc(req, reply)) {
         return -38; // -ENOSYS: server unavailable pre-flip
     }
+    if (reply.status == 0) {
+        // Freshness (I6): the kernel must never enforce a replaced word.
+        policy_forget(target_id, target->generation);
+    }
     return static_cast<int64_t>(reply.status);
 }
 
-int64_t cap_broker_probe_get_policy(uint64_t target_id, uint32_t *mask) {
+int64_t cap_broker_probe_get_policy(uint64_t target_id, uint64_t *mask) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr || !policy_admin_allowed(*cur, target_id)) {
+        return -1; // -EPERM
+    }
     auto *target = Scheduler::find_task(target_id);
     if (target == nullptr ||
         target->magic != TaskControlBlock::TCB_MAGIC ||
@@ -383,10 +527,6 @@ int64_t cap_broker_probe_get_policy(uint64_t target_id, uint32_t *mask) {
     req.op = static_cast<uint8_t>(CapBrokerOp::GET_POLICY);
     req.target_id = target_id;
     req.target_gen = target->generation;
-    auto *cur = Scheduler::current_task();
-    if (cur == nullptr) {
-        return -38;
-    }
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
     req.epoch = cap_broker_epoch();
@@ -401,6 +541,35 @@ int64_t cap_broker_probe_get_policy(uint64_t target_id, uint32_t *mask) {
         *mask = reply.mask;
     }
     return 0;
+}
+
+int64_t cap_broker_probe_clear_policy(uint64_t target_id) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr || !policy_admin_allowed(*cur, target_id)) {
+        return -1; // -EPERM
+    }
+    auto *target = Scheduler::find_task(target_id);
+    if (target == nullptr ||
+        target->magic != TaskControlBlock::TCB_MAGIC ||
+        target->state == TaskState::TERMINATED ||
+        target->state == TaskState::REAPED) {
+        return -2; // -ENOENT: no live target
+    }
+    CapBrokerRpc req{};
+    req.op = static_cast<uint8_t>(CapBrokerOp::CLEAR_POLICY);
+    req.target_id = target_id;
+    req.target_gen = target->generation;
+    req.owner_id = static_cast<uint32_t>(cur->id);
+    req.owner_gen = cur->generation;
+    req.epoch = cap_broker_epoch();
+    CapBrokerRpc reply{};
+    if (!cap_broker_rpc(req, reply)) {
+        return -38; // -ENOSYS: server unavailable pre-flip
+    }
+    if (reply.status == 0) {
+        policy_forget(target_id, target->generation);
+    }
+    return static_cast<int64_t>(reply.status);
 }
 
 } // namespace cap_broker
