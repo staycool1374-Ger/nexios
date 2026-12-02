@@ -266,7 +266,10 @@ JARVIS_TEST(broker_b7_policy_refresh_needs_target_echo,
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
-    constexpr uint32_t kMask = 0x5AU;
+    // Mask must stay inside kCapBrokerMaskKnown (0x1F): the #515 PD
+    // rejects unknown bits with -EINVAL (was 0x5A under the step-a PD
+    // which stored unchecked).
+    constexpr uint32_t kMask = 0x15U;
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                kMask));
     JARVIS_ASSERT(!cap_broker::policy_refresh(cur->id, cur->generation));
