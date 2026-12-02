@@ -368,6 +368,11 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
                  (unsigned long long)(c1 >= c0 ? c1 - c0 : 0),
                  (unsigned long long)kill_tick,
                  (unsigned long long)clear_tick);
+#if defined(CONFIG_DEBUG)
+    const uint64_t sw1 = sched_debug::g_diag_switch_count;
+    Logger::info("[MK-DEATH] window switches=%llu",
+                 (unsigned long long)(sw1 >= sw0 ? sw1 - sw0 : 0));
+#endif
     JARVIS_ASSERT_EQ(0ULL, mk_death::g_cell_pid);
     JARVIS_ASSERT_EQ(0ULL, mk_death::scratch_pid_of("qe_mk1"));
     JARVIS_ASSERT_EQ(kill_tick, clear_tick);
