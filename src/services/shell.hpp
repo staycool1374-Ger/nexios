@@ -143,6 +143,14 @@ private:
     /// @brief Diagnostic: terminate log-srv PD (issue #51 fault drill).
     static void cmd_logfault(int argc, const char** argv);
 #endif
+#if CONFIG_PROC_MGR
+    /// @brief Probe proc-mgr PD liveness (issue #564 parity harness).
+    static void cmd_procprobe(int argc, const char** argv);
+#endif
+#if CONFIG_PROC_MGR_FAULT_INJECT && CONFIG_PROC_MGR
+    /// @brief Diagnostic: terminate proc-mgr PD (issue #564 fault drill).
+    static void cmd_procfault(int argc, const char** argv);
+#endif
 #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                          \
     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                       \
      CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                          \

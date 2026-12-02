@@ -1694,6 +1694,14 @@ extern "C" void panic(const char *msg);
 #define CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS 32
 #endif
 
+/// Proc-mgr fault-injection surface (issue #564, F11 gate discipline).
+/// 1 = compile the diagnostic `procfault` shell command (terminate the
+/// proc-mgr PD so the supervisor restart + hold-funnel release can be
+/// demonstrated). Diagnostic only; never shipped. Default: 0.
+#ifndef CONFIG_PROC_MGR_FAULT_INJECT
+#define CONFIG_PROC_MGR_FAULT_INJECT 0
+#endif
+
 /// Carve-composed fork master switch (issue #564, F11 Stage C).
 /// 0 = kernel-composed clone (release default; behaviour-identical).
 /// 1 = carve-composed fork (retype + VSpace map + foreign-frame map +
@@ -1792,6 +1800,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_PROC_MGR_CARVE_FORK != 0 && CONFIG_PROC_MGR_CARVE_FORK != 1
 #error "CONFIG_PROC_MGR_CARVE_FORK must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_PROC_MGR_FAULT_INJECT != 0 && CONFIG_PROC_MGR_FAULT_INJECT != 1
+#error "CONFIG_PROC_MGR_FAULT_INJECT must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_CAP_MAX_VSPACE_MAPPINGS < 1
 #error "CONFIG_CAP_MAX_VSPACE_MAPPINGS must be >= 1 (default 256)"
@@ -1893,6 +1904,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_PROC_MGR_CARVE_FORK && !CONFIG_PROC_MGR
 #error "CONFIG_PROC_MGR_CARVE_FORK requires CONFIG_PROC_MGR=1"
+#endif
+#if CONFIG_PROC_MGR_FAULT_INJECT && !CONFIG_PROC_MGR
+#error "CONFIG_PROC_MGR_FAULT_INJECT requires CONFIG_PROC_MGR=1"
 #endif
 #if CONFIG_VFS_SRV_FAULT_INJECT != 0 && CONFIG_VFS_SRV_FAULT_INJECT != 1
 #error "CONFIG_VFS_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
