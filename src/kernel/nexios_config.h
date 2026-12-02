@@ -1321,18 +1321,19 @@
 #define CONFIG_LOCK_PARK_REARM_BUDGET 64
 #endif
 
-/// Wake/dispatch tail hunt (#647): DEBUG-only park/sleep diagnostic
-/// stores (one [PARK-DIAG] line at exhaustion, TU-local counters only).
-/// Cost when on: ~8 word stores per park attempt, ~3 per sleep arm/fire;
-/// no hot-path logging, no control-flow change. Observer-effect control:
-/// the knob is #ifndef-guarded so a separate builddir can force
-/// -DCONFIG_PARK_DIAG=0 on the identical source tree (control arm).
+/// Wake/dispatch tail hunt (#647, Q1): DEBUG-only opt-in park/sleep
+/// diagnostic stores (one [PARK-DIAG] line at exhaustion, TU-local
+/// counters only). Default OFF everywhere — enable explicitly with
+/// -DCONFIG_PARK_DIAG=1 (a separate builddir keeps the observer-effect
+/// control source-identical). Cost when on: ~8 word stores per park
+/// attempt, ~3 per sleep arm/fire; no hot-path logging, no control-flow
+/// change. Forced off outside CONFIG_DEBUG (fail-closed: diagnostics
+/// must never ship in release kernels).
 #ifndef CONFIG_PARK_DIAG
-#if defined(CONFIG_DEBUG)
-#define CONFIG_PARK_DIAG 1
-#else
 #define CONFIG_PARK_DIAG 0
 #endif
+#if CONFIG_PARK_DIAG && !defined(CONFIG_DEBUG)
+#error "CONFIG_PARK_DIAG requires CONFIG_DEBUG (diagnostic-only instrument)"
 #endif
 
 /// M2 follow-up (#545 FIRE): bounded iterations for the denied/exhausted
