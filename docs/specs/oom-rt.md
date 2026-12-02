@@ -17,8 +17,9 @@ scheduler/allocator in a corrupt state.
 ## 2. Admission Control (`CONFIG_MEMORY_BUDGET`) [IMPLEMENTED, default ON]
 
 ```
- init_memory_budget(total_pages)  (global budget after PMM init, issue #20 —
-        kernel.cpp sizes it from PMM capacity right after PMM::init)
+ init_memory_budget(PMM::window_capacity_pages())  (drainable window
+        capacity after PMM::init — INV-PMM-1, issue #649, kernel.cpp sizes
+        it from the window, never the span)
         │
  TaskControlBlock::create()
         │ deduct CONFIG_DEFAULT_STACK_PAGES from global budget
@@ -29,7 +30,11 @@ scheduler/allocator in a corrupt state.
         ▼
  TaskControlBlock::cleanup() returns pages to the budget
 ```
-- `CONFIG_MEMORY_BUDGET` default 1 (enabled, issue #20) — sized at boot;
+- `CONFIG_MEMORY_BUDGET` default 1 (enabled, issue #20) — sized at boot
+  from the drainable window capacity, never the span; the gate cannot
+  exceed what PMM can drain, and the residual in-window overcount
+  (kernel image/bitmaps) is bounded and backstopped by the PMM hard
+  gate + create() rollback.
   per-task `memory_budget_pages_ == 0` keeps unlimited semantics.
 - `memory_budget_pages_`/`memory_used_pages_` on the TCB (set 0 at create).
 - **`clone_kernel_pml4` rollback [IMPLEMENTED]:** a real

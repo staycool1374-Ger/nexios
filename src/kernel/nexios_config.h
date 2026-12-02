@@ -1185,8 +1185,9 @@
 /// Per-task memory budget enforcement.
 /// When non-zero, TaskControlBlock::create() deducts stack pages from a
 /// global system budget; alloc_page() checks the calling task's budget.
-/// Default: 1 (budget enforcement on — issue #20; sized at boot from PMM
-/// total pages via Scheduler::init_memory_budget; per-task 0 == unlimited).
+/// Default: 1 (budget enforcement on — issue #20; sized at boot from the
+/// drainable PMM window capacity (INV-PMM-1, issue #649) via
+/// Scheduler::init_memory_budget; per-task 0 == unlimited).
 #ifndef CONFIG_MEMORY_BUDGET
 #define CONFIG_MEMORY_BUDGET 1
 #endif

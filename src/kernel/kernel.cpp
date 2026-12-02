@@ -1377,12 +1377,17 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     // as the Multiboot2 info reservation below).
     kernel::PMM::reserve_range(0x82000000ULL, 0x82100000ULL);
 #endif
-    // Issue #20: size the global memory budget from PMM capacity so the
-    // create()-time admission gate (CONFIG_MEMORY_BUDGET, default ON) is
-    // live from boot.  Slight overcount (kernel image, VMM tables) is
-    // harmless: PMM alloc remains the hard gate with budget rollback.
+    // Issue #20/#649: size the global memory budget from the drainable
+    // PMM window capacity, not the mem_size span. The span exceeds the
+    // 128 MiB HHDM window under the harness (~2x on x86_64); off-x86 it
+    // also counts the hole below the RAM base plus the non-HHDM tail
+    // (~10-18x). Valid only after PMM::init froze the window geometry
+    // above (capacity 0 before init denies every admission: fail-closed).
+    // Residual in-window overcount (kernel image, bitmaps, page tables)
+    // is harmless: PMM alloc stays the hard gate with budget rollback.
 #if CONFIG_MEMORY_BUDGET
-    kernel::Scheduler::init_memory_budget(mem_size / arch::PAGE_SIZE);
+    kernel::Scheduler::init_memory_budget(
+        kernel::PMM::window_capacity_pages());
 #endif
     kernel::VMM::init();
 
