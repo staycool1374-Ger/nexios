@@ -169,6 +169,35 @@ class PosixTime {
 
     /// @brief Wheel callback: nanosleep expiry (flag-store only).
     static void sleep_fire(void *context) noexcept;
+#if CONFIG_PARK_DIAG
+    /// @brief Wake-latency diagnostic snapshot (#647, DEBUG-only).
+    /// POD aggregate: lifetime counters + one generation-validated arm
+    /// record. Read by the park exhaustion dump; read by no gate.
+    struct SleepDiagSnapshot {
+        uint64_t arm_total = 0;
+        uint64_t fire_total = 0;
+        uint64_t drop_invalid = 0;
+        uint64_t drop_generation = 0;
+        uint64_t drop_unarmed = 0;
+        uint64_t fire_total_wheel = 0;
+        uint64_t latency_hist[16] = {};
+        uint64_t arm_tick = 0;
+        uint64_t arm_ns = 0;
+        uint64_t fire_tick = 0;
+        uint64_t fire_ns = 0;
+        uint64_t budget_ns = 0;
+        uint64_t task_id = 0;
+        uint64_t generation = 0;
+        uint32_t fired = 0;
+    };
+    /// @brief Snapshot the arm record for (task_id, generation).
+    /// Generation mismatch (recycled TCB) reads fired=0, not stale data.
+    static void posix_time_diag_sleep_get(uint64_t task_id,
+                                          uint32_t generation,
+                                          SleepDiagSnapshot &out) noexcept;
+    /// @brief Snapshot aggregate counters + latency histogram.
+    static void posix_time_diag_snapshot(SleepDiagSnapshot &out) noexcept;
+#endif
     /// @brief Wheel callback: posix timer expiry (+ periodic re-arm).
     static void timer_fire(void *context) noexcept;
     /// @brief Wheel callback: timerfd expiry (count + waiter flag).

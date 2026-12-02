@@ -30,6 +30,17 @@ sync::SpinLock TimerWheel::lock_;
 TimerWheel::CpuWheel TimerWheel::wheels_[CONFIG_MAX_CPUS];
 bool TimerWheel::initialized_ = false;
 
+#if CONFIG_PARK_DIAG
+namespace {
+// Scan observability counters (#647, DEBUG-only). Updated under the
+// wheel lock (on_tick) or by plain stores on the single firing path;
+// 64-bit word stores, reader-tolerant.
+uint64_t g_wheel_scan_skip_count = 0;
+uint64_t g_wheel_expire_cap_count = 0;
+uint64_t g_wheel_fire_total = 0;
+} // namespace
+#endif
+
 void TimerWheel::ensure_init_locked() noexcept {
     if (initialized_) {
         return;
@@ -129,6 +140,10 @@ uint32_t TimerWheel::on_tick(uint64_t now_ns, uint32_t cpu) noexcept {
         // unlock cannot leak the lock.
         arch::IrqGuard irq_guard{};
         if (!lock_.try_lock()) {
+#if CONFIG_PARK_DIAG
+            __atomic_fetch_add(&g_wheel_scan_skip_count, 1,
+                               __ATOMIC_RELAXED);
+#endif
             return 0;
         }
         ensure_init_locked();
@@ -167,6 +182,12 @@ uint32_t TimerWheel::on_tick(uint64_t now_ns, uint32_t cpu) noexcept {
             fire_idx[fire_count] = due_idx[best_pos];
             ++fire_count;
         }
+#if CONFIG_PARK_DIAG
+        if (due_count > fire_count) {
+            __atomic_fetch_add(&g_wheel_expire_cap_count, 1,
+                               __ATOMIC_RELAXED);
+        }
+#endif
         for (uint32_t fire_pos = 0; fire_pos < fire_count; ++fire_pos) {
             Slot& slot = wheel.slots[fire_idx[fire_pos]];
             callbacks[fire_pos] = slot.callback;
@@ -183,6 +204,9 @@ uint32_t TimerWheel::on_tick(uint64_t now_ns, uint32_t cpu) noexcept {
     for (uint32_t fire_pos = 0; fire_pos < fire_count; ++fire_pos) {
         callbacks[fire_pos](contexts[fire_pos]);
     }
+#if CONFIG_PARK_DIAG
+    __atomic_fetch_add(&g_wheel_fire_total, fire_count, __ATOMIC_RELAXED);
+#endif
     return fire_count;
 }
 
@@ -204,6 +228,41 @@ bool TimerWheel::is_live(const Handle& handle) noexcept {
     const Slot& slot = wheels_[handle.cpu].slots[handle.slot];
     return slot.armed && slot.generation == handle.generation;
 }
+
+#if CONFIG_PARK_DIAG
+void TimerWheel::debug_wheel_snapshot(WheelDiagSnapshot &out) noexcept {
+    out = WheelDiagSnapshot{};
+    out.scan_skip_count =
+        __atomic_load_n(&g_wheel_scan_skip_count, __ATOMIC_RELAXED);
+    out.expire_cap_count =
+        __atomic_load_n(&g_wheel_expire_cap_count, __ATOMIC_RELAXED);
+    out.fire_total =
+        __atomic_load_n(&g_wheel_fire_total, __ATOMIC_RELAXED);
+    arch::IrqGuard irq_guard{};
+    if (!lock_.try_lock()) {
+        out.lock_busy = 1;
+        return;
+    }
+    ensure_init_locked();
+    const CpuWheel &wheel = wheels_[0];
+    out.live_count = wheel.live_count;
+    uint64_t filled = 0;
+    for (uint32_t slot_idx = 0;
+         slot_idx < kMaxTimersPerCpu && filled < 8; ++slot_idx) {
+        const Slot &slot = wheel.slots[slot_idx];
+        if (!slot.armed) {
+            continue;
+        }
+        out.slots[filled].slot_idx = slot_idx;
+        out.slots[filled].expiry_ns = slot.expiry_ns;
+        out.slots[filled].armed = 1;
+        out.slots[filled].callback_addr =
+            reinterpret_cast<uint64_t>(slot.callback);
+        ++filled;
+    }
+    lock_.unlock();
+}
+#endif
 
 void TimerWheel::snapshot_reset() noexcept {
     sync::IrqSpinLockGuard guard(lock_);

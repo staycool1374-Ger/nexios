@@ -69,7 +69,10 @@ non-idle, RUNNING. Both park gates consume this single predicate; a
 divergence between them is a defect (#583). The
 park wake is the existing level-triggered sleep-expiry scan (no waiter
 registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
-dequeue (INV-L2).
+dequeue (INV-L2). The wake-latency instrument is `[PARK-DIAG]`
+(`CONFIG_PARK_DIAG`, debug-only, one-shot at exhaustion): arm/fire/wake
+ticks are reported in the tick domain and ns spans in the `ns_monotonic`
+domain, and the line is diagnostic-only, read by no gate (#647).
 
 INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
 trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail

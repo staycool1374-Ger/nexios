@@ -44,6 +44,33 @@ bool PosixTime::anchor_latched_ = false;
 uint64_t PosixTime::anchor_ns_ = 0;
 uint64_t PosixTime::mono_at_anchor_ns_ = 0;
 
+#if CONFIG_PARK_DIAG
+namespace {
+// Wake-latency diagnostics (#647, DEBUG-only): TU-local, bounded,
+// allocation-free. Indexed task_id % kSleepDiagSlots; every read is
+// generation-validated so a recycled TCB never yields stale data.
+struct SleepDiagRecord {
+    uint64_t task_id = 0;
+    uint32_t generation = 0;
+    uint64_t arm_tick = 0;
+    uint64_t arm_ns = 0;
+    uint64_t fire_tick = 0;
+    uint64_t fire_ns = 0;
+    uint64_t budget_ns = 0;
+    uint32_t fired = 0;
+};
+inline constexpr uint64_t kSleepDiagSlots = 8;
+SleepDiagRecord g_sleep_diag[kSleepDiagSlots] = {};
+uint64_t g_sleep_arm_total = 0;
+uint64_t g_sleep_fire_total = 0;
+uint64_t g_sleep_drop_invalid = 0;
+uint64_t g_sleep_drop_generation = 0;
+uint64_t g_sleep_drop_unarmed = 0;
+uint64_t g_sleep_fire_total_wheel = 0;
+uint64_t g_sleep_lat_hist[16] = {};
+} // namespace
+#endif
+
 uint64_t PosixTime::sat_add(uint64_t left, uint64_t right) noexcept {
     if (kUint64Max - left < right) {
         return kUint64Max;
@@ -488,6 +515,25 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
         return false;
     }
     __atomic_store_n(&task.sleep_armed, true, __ATOMIC_RELEASE);
+#if CONFIG_PARK_DIAG
+    {
+        // #647: record the arm (reuse the now_ns sample above — no new
+        // clock read). Clear first so a reused slot never shows a stale
+        // fire stamp; task context here, no lock needed (single writer
+        // per task: the task's own arm path; readers generation-check).
+        SleepDiagRecord &rec =
+            g_sleep_diag[task.id % kSleepDiagSlots];
+        rec.task_id = task.id;
+        rec.generation = task.generation;
+        rec.arm_tick = arch::Timer::ticks();
+        rec.arm_ns = now_ns;
+        rec.fire_tick = 0;
+        rec.fire_ns = 0;
+        rec.budget_ns = budget_ns;
+        rec.fired = 0;
+        __atomic_fetch_add(&g_sleep_arm_total, 1, __ATOMIC_RELAXED);
+    }
+#endif
     return true;
 }
 
@@ -584,15 +630,55 @@ void PosixTime::reapply_wakes(uint32_t sched_cpu) noexcept {
 
 void PosixTime::sleep_fire(void *context) noexcept {
     auto *task = static_cast<TaskControlBlock *>(context);
+#if CONFIG_PARK_DIAG
+    // #647: stamp on entry BEFORE the early-return gates below, so a
+    // dropped fire is still observable (drop_invalid/drop_generation/
+    // drop_unarmed name the exact gate). Callback context: no logging.
+    const uint64_t fire_tick = arch::Timer::ticks();
+    const uint64_t fire_ns = arch::Timer::ns_monotonic();
+#endif
     if (!TaskControlBlock::is_valid(task)) {
+#if CONFIG_PARK_DIAG
+        __atomic_fetch_add(&g_sleep_drop_invalid, 1, __ATOMIC_RELAXED);
+#endif
         return;
     }
     if (task->generation != task->sleep_gen) {
+#if CONFIG_PARK_DIAG
+        __atomic_fetch_add(&g_sleep_drop_generation, 1, __ATOMIC_RELAXED);
+#endif
         return;
     }
     if (!__atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE)) {
+#if CONFIG_PARK_DIAG
+        __atomic_fetch_add(&g_sleep_drop_unarmed, 1, __ATOMIC_RELAXED);
+#endif
         return;
     }
+#if CONFIG_PARK_DIAG
+    {
+        SleepDiagRecord &rec =
+            g_sleep_diag[task->id % kSleepDiagSlots];
+        if (rec.task_id == task->id &&
+            rec.generation == task->generation) {
+            rec.fire_tick = fire_tick;
+            rec.fire_ns = fire_ns;
+            rec.fired = 1;
+            uint64_t lat = 0;
+            if (fire_tick >= rec.arm_tick) {
+                lat = fire_tick - rec.arm_tick;
+            }
+            uint64_t bucket = lat;
+            if (bucket > 15) {
+                bucket = 15;
+            }
+            __atomic_fetch_add(&g_sleep_lat_hist[bucket], 1,
+                               __ATOMIC_RELAXED);
+        }
+        __atomic_fetch_add(&g_sleep_fire_total, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_sleep_fire_total_wheel, 1, __ATOMIC_RELAXED);
+    }
+#endif
     __atomic_store_n(&task->sleep_expired, true, __ATOMIC_RELEASE);
 }
 
@@ -687,6 +773,44 @@ void PosixTime::snapshot_reset() noexcept {
     test::ResourceTracker::instance().track_posix_timer_reset();
     test::ResourceTracker::instance().track_posix_timerfd_reset();
 }
+
+#if CONFIG_PARK_DIAG
+void PosixTime::posix_time_diag_sleep_get(uint64_t task_id,
+                                          uint32_t generation,
+                                          SleepDiagSnapshot &out) noexcept {
+    out = SleepDiagSnapshot{};
+    const SleepDiagRecord &rec = g_sleep_diag[task_id % kSleepDiagSlots];
+    if (rec.task_id != task_id || rec.generation != generation) {
+        return;
+    }
+    out.arm_tick = rec.arm_tick;
+    out.arm_ns = rec.arm_ns;
+    out.fire_tick = rec.fire_tick;
+    out.fire_ns = rec.fire_ns;
+    out.budget_ns = rec.budget_ns;
+    out.task_id = rec.task_id;
+    out.generation = rec.generation;
+    out.fired = rec.fired;
+}
+
+void PosixTime::posix_time_diag_snapshot(SleepDiagSnapshot &out) noexcept {
+    out = SleepDiagSnapshot{};
+    out.arm_total = __atomic_load_n(&g_sleep_arm_total, __ATOMIC_RELAXED);
+    out.fire_total = __atomic_load_n(&g_sleep_fire_total, __ATOMIC_RELAXED);
+    out.drop_invalid =
+        __atomic_load_n(&g_sleep_drop_invalid, __ATOMIC_RELAXED);
+    out.drop_generation =
+        __atomic_load_n(&g_sleep_drop_generation, __ATOMIC_RELAXED);
+    out.drop_unarmed =
+        __atomic_load_n(&g_sleep_drop_unarmed, __ATOMIC_RELAXED);
+    out.fire_total_wheel =
+        __atomic_load_n(&g_sleep_fire_total_wheel, __ATOMIC_RELAXED);
+    for (uint64_t i = 0; i < 16; ++i) {
+        out.latency_hist[i] =
+            __atomic_load_n(&g_sleep_lat_hist[i], __ATOMIC_RELAXED);
+    }
+}
+#endif
 
 } // namespace time
 } // namespace kernel

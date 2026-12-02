@@ -1321,6 +1321,20 @@
 #define CONFIG_LOCK_PARK_REARM_BUDGET 64
 #endif
 
+/// Wake/dispatch tail hunt (#647): DEBUG-only park/sleep diagnostic
+/// stores (one [PARK-DIAG] line at exhaustion, TU-local counters only).
+/// Cost when on: ~8 word stores per park attempt, ~3 per sleep arm/fire;
+/// no hot-path logging, no control-flow change. Observer-effect control:
+/// the knob is #ifndef-guarded so a separate builddir can force
+/// -DCONFIG_PARK_DIAG=0 on the identical source tree (control arm).
+#ifndef CONFIG_PARK_DIAG
+#if defined(CONFIG_DEBUG)
+#define CONFIG_PARK_DIAG 1
+#else
+#define CONFIG_PARK_DIAG 0
+#endif
+#endif
+
 /// M2 follow-up (#545 FIRE): bounded iterations for the denied/exhausted
 /// pure-spin fallback.  The spin stays loud (tick_watchdog checkpoint every
 /// 256) and diagnosed (one ERROR on first escape); it never spins silently
@@ -2007,6 +2021,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_LOCK_PARK_MAX_ATTEMPTS < 1
 #error "CONFIG_LOCK_PARK_MAX_ATTEMPTS must be >= 1 (default 32)"
+#endif
+#if CONFIG_PARK_DIAG != 0 && CONFIG_PARK_DIAG != 1
+#error "CONFIG_PARK_DIAG must be 0 or 1 (default 1 under CONFIG_DEBUG, 0 otherwise)"
 #endif
 #if CONFIG_LOCK_PARK_REARM_BUDGET < 1
 #error "CONFIG_LOCK_PARK_REARM_BUDGET must be >= 1 (default 64)"
