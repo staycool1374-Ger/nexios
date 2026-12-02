@@ -378,7 +378,13 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(kill_tick, clear_tick);
     JARVIS_ASSERT(Scheduler::current_task() == self0);
 #if defined(CONFIG_DEBUG)
-    JARVIS_ASSERT(sched_debug::g_diag_switch_count == sw0);
+    // Same-tick + same-task prove the window is synchronous; the switch
+    // count allows one bounded M3 direct-switch round-trip: the funnel's
+    // death-notify send_sync may ride try_direct_switch to a supervisor
+    // blocked in REPLY_RECV and back (2 switches, no tick advance —
+    // rv64 TCG: supervisor usually blocked, x86: usually running, hence
+    // arch-correlated 0-or-2). More than one round-trip stays red.
+    JARVIS_ASSERT(sched_debug::g_diag_switch_count - sw0 <= 2);
 #endif
     JARVIS_ASSERT_EQ(d1_0 + 1,
                      mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
