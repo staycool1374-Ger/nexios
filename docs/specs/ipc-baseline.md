@@ -51,7 +51,10 @@ per-hop slope = (median(d=4) − median(d=1)) / 6 (fixed-overhead-free).
   serial capture (Logger routes to debugcon in test mode).
 - TCG is non-normative: numbers below are the record, not a gate; no
   test asserts a numeric bound tighter than the wedge ceiling
-  (`p50 <= hops*8 + 8`) and exact hop accounting.
+  (`p50 <= hops*8 + 8`) and exact hop accounting. Scoped carve-out
+  (#653): the MK-BASELINE rows keep that contract; `bench`'s own
+  throughput/latency numeric legs are **sensors** — magnitudes recorded
+  and printed but non-gating on a virtualized x86 guest; see §6.
 
 ### 3.4 HW recipe (normative rows pending)
 
@@ -131,6 +134,31 @@ R-HW record on one agreed machine stays owner-gated per §3.4.
   across arches.
 - Single-CPU gate: the split-core leg reports `unavailable` by design
   (Q11/#525); SMP numbers need an `-smp N` harness leg (not in M0 scope).
+- Counter-rate asymmetry (#653): `raw_counter` is `rdtsc` on x86
+  (TCG-calibrated ~362 MHz, `test_stress_hrt.cpp:54-60`; KVM `-cpu host`
+  ~3 GHz), `cntpct_el0` 62.5 MHz on aarch64 (`deadline.md` §7, briefing
+  gotcha #19), `rdtime` 10 MHz on riscv64 — so an absolute cycle cap is
+  an order of magnitude tighter in wall terms on x86 and is **not
+  arch-portable**; the caps were written against an x86 host-TSC
+  calibration, and aarch64/riscv64 pass because their counters run slow,
+  not because the code is faster.
+- Sensor-vs-gate taxonomy (#653, frozen lists): the six numeric magnitude
+  legs (`test_ipc_throughput.cpp:106-108,:149-151,:189-191,:297`,
+  `test_cs_bench.cpp:164-165`, `bench_path_tracer.cpp:79-80`) are
+  sensors; the structural/logic legs (exact accounting/completion,
+  monotone percentiles, `p50 <= hops*8+8`, `slope_x100 < 100`,
+  engagement counters) are gates on **every** platform. A sensor may
+  never be promoted to a gate on a virtualized platform; a gate may
+  never be demoted to a sensor.
+- #653 vs the two precedents (do not conflate): #652 exempts **KVM only**
+  because there the host-TSC rate made the cap *tighter* on KVM while
+  TCG kept teeth; #653 is the **inverse** — the reds are on the TCG
+  guest, so a KVM-only discriminant would not fix them, and the
+  mechanism (counter-rate + TCG dilation) is accelerator-agnostic. The
+  M3 precedent (§5) parked the **numeric R-HW target** (owner-gated, one
+  agreed machine, §3.4) while keeping the **structural** slope gate, and
+  made that gate flake-resistant by comparing **medians within one run**
+  instead of an absolute magnitude — the technique, not the constant.
 - Daemon interference is excluded by construction (client/relays above
   daemon prio 20); a loaded host can still stretch TCG wall time —
   tick counts, not wall, are the stable comparator.
