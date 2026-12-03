@@ -50,6 +50,7 @@ namespace {
 constexpr int64_t kEnosys = 38;
 constexpr int64_t kEnoent = 2;
 constexpr int64_t kEinval = 22;
+constexpr int64_t kEperm = 1;
 
 } // namespace
 
@@ -136,9 +137,11 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
                                                                &mask_out));
     JARVIS_ASSERT_EQ(kMask, mask_out & 0xFFFFFFFFULL);
     constexpr uint64_t kDeadId = 0xDEADDEADULL;
-    JARVIS_ASSERT_EQ(-kEnoent,
+    // Authority precedes liveness (self-or-supervisor gate): a foreign
+    // id, dead or not, is refused with -EPERM before any RPC.
+    JARVIS_ASSERT_EQ(-kEperm,
                      cap_broker::cap_broker_probe_set_policy(kDeadId, 1U));
-    JARVIS_ASSERT_EQ(-kEnoent,
+    JARVIS_ASSERT_EQ(-kEperm,
                      cap_broker::cap_broker_probe_get_policy(kDeadId,
                                                             &mask_out));
 #else
