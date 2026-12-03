@@ -181,13 +181,24 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
-    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+    int64_t bind_rc = -999;
+    int64_t loop_rc = -999;
+    uint64_t loop_echo = 0;
+    const bool probe_ok = kernel::test::wait_until_yielding(
         [&] {
-            return proxy::proc_mgr_probe_bind() == 0 &&
-                   proxy::proc_mgr_probe_loopback(kPayload, &echo) == 0 &&
-                   echo == kPayload;
+            bind_rc = proxy::proc_mgr_probe_bind();
+            loop_rc = proxy::proc_mgr_probe_loopback(kPayload, &echo);
+            loop_echo = echo;
+            return bind_rc == 0 && loop_rc == 0 && echo == kPayload;
         },
-        2000));
+        2000);
+    const uint32_t sup_tick =
+        supervisor::record(sdf::PdRole::PROC_MGR).last_observed_tick;
+    Logger::warn("TEMP-DIAG probe: bind=%ld loop=%ld echo=%lu sup_tick=%lu "
+                 "ticks=%lu",
+                 bind_rc, loop_rc, loop_echo,
+                 static_cast<uint64_t>(sup_tick), arch::Timer::ticks());
+    JARVIS_ASSERT(probe_ok);
 #else
     /* Pseudocode: PD absent (CONFIG_PROC_MGR=0) => terminate/ensure are
      * no-ops on "proc-mgr", probes unavailable, PASS by absence. */
