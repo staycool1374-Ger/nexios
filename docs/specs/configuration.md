@@ -208,6 +208,9 @@ daemon restarts terminate in a single `DAEMON+7` give-up row per entry
 (F21 close-out, #573): systematic `elf::load` denial counts a
 consecutive-failure budget and then goes silent instead of logging
 per-cadence warn/`+8` spam, so the pools1 verdict block stays contiguous.
+Post-freeze denial spam can no longer corrupt the verdict either: the
+harness recovers a digit-free-suffixed summary block (F21 residuals,
+#573), with the atomic single-write summary as the QE-owned root fix.
 
 ## 3. `tools/check-config.py` — Configuration Validation
 

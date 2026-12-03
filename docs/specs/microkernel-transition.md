@@ -494,7 +494,10 @@ allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
 Status (F21, #573): landed + audited — dead macros deleted with resurrection
 guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
 14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
-`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. The REQUIRED
+`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. Harness
+verdict path hardened this cycle (fragment-tolerant serial recovery,
+`tools/meson/qemu_test.py`); root fix = QE atomic single-write summary
+(test scope), tracked on #573. The REQUIRED
 sentence above is retained as the invariant the gates enforce.
 
 ### 7.3 Bounds vs demand
@@ -1200,7 +1203,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
 | F19 | done (file deleted) | Retire `docs/specs/microkernel-transition-udpate.md` (superseded; owner approval required to delete) | doc |
 | F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` (audit: audits/f20-libc-syscall-audit-572.md; PAUSE retired, 34/80–83 parked on #194) |
-| F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
+| F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out); harness verdict recovery hardened, atomic-summary root fix QE-owned (this cycle) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
 
 ## 16. Owner decisions (Q1–Q12 DECIDED per #512)
 

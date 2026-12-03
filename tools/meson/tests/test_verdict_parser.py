@@ -127,6 +127,24 @@ def main():
                               "   FAILED:          [DAEMON] 0"),
          "RESULT: PASS (22 tests, test=3665 ms, failed=0) "
          "[serial-recovered]"),
+        ("recover digit-free suffix after count parses",
+         SUMMARY_PASS.replace(
+             "   FAILED:          0",
+             "   FAILED:          0  daemon_mgr: 'vfsd' restart "
+             "denied"),
+         "RESULT: PASS (22 tests, test=3665 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover digit-free suffix on failing block stays fail",
+         SUMMARY_FAIL.replace(
+             "   FAILED:          1",
+             "   FAILED:          1  daemon_mgr: 'vfsd' restart "
+             "denied"),
+         "RESULT: FAIL (planned=22 executed=22 failed=1) "
+         "[serial-recovered]"),
+        ("recover split label abstains",
+         SUMMARY_PASS.replace("   PASSED:          22",
+                              "   PA[DAEMON]SSED:          22"),
+         None),
         ("recover digit-bearing prefix abstains",
          SUMMARY_PASS.replace("   FAILED:          0",
                               "   FAILED:   [DAEMON] pid=9 0"),
