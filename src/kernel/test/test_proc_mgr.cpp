@@ -291,8 +291,16 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     // the reborn PD holds no reference to either.
     Scheduler::drain_zombie_list();
     JARVIS_ASSERT_EQ(epoch0 + 1, proxy::proc_mgr_epoch());
-    JARVIS_ASSERT_EQ(sepoch0 + 1, supervisor::server_epoch(
-                                      sdf::PdRole::PROC_MGR));
+    // The supervisor publishes its epoch after the restart it just
+    // performed (same pass, after the proxy cell the alive-wait keys
+    // on) — await it instead of asserting a torn read. A missing bump
+    // still fails closed on budget expiry.
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [&] {
+            return supervisor::server_epoch(sdf::PdRole::PROC_MGR) ==
+                   sepoch0 + 1;
+        },
+        2000));
     JARVIS_ASSERT_EQ(1ULL, daemon::get_entry(entry_idx).restart_count);
     // Same reload-announcement gate as fault_drill (see
     // await_proc_mgr_ready).
