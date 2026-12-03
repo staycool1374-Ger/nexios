@@ -222,6 +222,46 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
             }
         }
         ++poll_iters;
+        if (poll_iters == 1) {
+            // TEMP-DIAG v4: the first failure arrives with an empty
+            // inbox, so name the stranger: sender + size + body of
+            // whatever the next raw call consumes.
+            using namespace kernel::ipc;
+            Message vraw{};
+            vraw.type = 0;
+            vraw.priority = diag_self->priority;
+            kernel::proc::ProcMgrRpc vreq{};
+            vreq.op = 0;
+            vreq.epoch = proxy::proc_mgr_epoch();
+            vreq.owner_id = static_cast<uint32_t>(diag_self->id);
+            vreq.owner_gen = diag_self->generation;
+            __builtin_memcpy(vraw.data, &vreq, sizeof(vreq));
+            vraw.data_size = sizeof(vreq);
+            Message vrep{};
+            const auto vcall =
+                IPC::send_sync_bounded_err(pid1, vraw, vrep,
+                                           CONFIG_PROC_MGR_RPC_TIMEOUT_TICKS);
+            uint32_t vo_epoch = 0xFFFFFFFFUL;
+            uint16_t vo_sop = 0xFFFFU;
+            uint8_t vo_op = 0xFFU;
+            if (vrep.data_size == sizeof(vreq)) {
+                kernel::proc::ProcMgrRpc vu{};
+                __builtin_memcpy(&vu, vrep.data, sizeof(vu));
+                vo_epoch = vu.epoch;
+                vo_sop = vu.status_op;
+                vo_op = vu.op;
+            }
+            Logger::warn("TEMP-DIAG v4: berc=%d lerc=%d vcall=%s "
+                         "vsender=%lu vpid=%lu vdsize=%lu vepoch=%lu "
+                         "vsop=%u vop=%u inbox_now=%lu",
+                         static_cast<int>(berc), static_cast<int>(lerc),
+                         kernel::errors::error_string(vcall), vrep.sender_id,
+                         pid1, vrep.data_size,
+                         static_cast<uint64_t>(vo_epoch),
+                         static_cast<unsigned>(vo_sop),
+                         static_cast<unsigned>(vo_op),
+                         diag_self->msg_queue.count);
+        }
         if (berc == errors::PROC_ERR_OK && lerc == errors::PROC_ERR_OK &&
             lrep.arg0 == kPayload) {
             bind_rc = 0;
