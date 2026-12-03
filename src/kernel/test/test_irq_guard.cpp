@@ -108,11 +108,11 @@ JARVIS_TEST(park_trap_scope_identity_cross_task, "PRE: none | POST: none") {
         __atomic_store_n(&arch::syscall_trap_owner_gen[cpu],
                          foreign->generation, __ATOMIC_RELAXED);
         level_foreign = arch::in_syscall_trap_level();
+        arch::syscall_trap_exit(tag);
+        flag_clear = (arch::in_syscall_trap[cpu] == 0);
         arch::syscall_trap_owner[cpu] = saved_owner;
         __atomic_store_n(&arch::syscall_trap_owner_gen[cpu], saved_gen,
                          __ATOMIC_RELAXED);
-        arch::syscall_trap_exit(tag);
-        flag_clear = (arch::in_syscall_trap[cpu] == 0);
         arch::syscall_trap_nesting[cpu] = saved_nesting;
     }
     foreign->cleanup();
