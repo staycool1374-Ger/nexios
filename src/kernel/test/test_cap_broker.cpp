@@ -49,6 +49,7 @@ namespace {
 // so the contract pins them here (naming rule §10.5: no raw -38/-2).
 constexpr int64_t kEnosys = 38;
 constexpr int64_t kEnoent = 2;
+constexpr int64_t kEinval = 22;
 
 } // namespace
 
@@ -118,11 +119,17 @@ JARVIS_TEST(broker_b3_broker_ops_gating, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
-    constexpr uint32_t kMask = 0xA5U;
+    // Masks are scoped to CBP_MASK_KNOWN (0x1F): unknown bits fail
+    // with -EINVAL before any store write.
+    constexpr uint32_t kMask = 0x15U;
+    constexpr uint32_t kBadMask = 0xA5U;
     uint64_t mask_out = 0;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
                                                             &mask_out));
+    JARVIS_ASSERT_EQ(-kEinval,
+                     cap_broker::cap_broker_probe_set_policy(cur->id,
+                                                            kBadMask));
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                kMask));
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_get_policy(cur->id,
