@@ -166,6 +166,10 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   which may include non-HHDM RAM and off-x86 holes below the RAM base.
   `total − free` is therefore NOT used RAM: off-x86 it overstates "used"
   by the gap K (procfs `MemTotal` vs `MemFree` show the same split).
+  The counter is published read-only through `free_pages_snapshot()`
+  (relaxed atomic load, #654); `free_memory()` is its only byte
+  projection. `free_pages_ref()` is the quiesced snapshot/restore seam
+  and must never be used as a live reader (INV-654-1).
 - **Admission-budget consumer (#649):** `Scheduler::memory_budget_pages_`
   is sized once at boot from `PMM::window_capacity_pages()` (=
   `window_end_page_ − window_base_page_`), never from

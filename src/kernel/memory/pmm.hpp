@@ -227,11 +227,24 @@ class PMM {
     [[nodiscard]] static errors::PmmError is_user_page_err(uint64_t phys_addr,
                                              bool &out_is_user);
 
+    /// @brief Relaxed snapshot of the free-page counter (issue #654).
+    /// The only sanctioned lock-free read of the counter; safe from any
+    /// context incl. ISR/panic. No lock, no allocation, no arch code.
+    /// The value is one the counter actually held (8-byte aligned load),
+    /// so worst case is one tick of waterline latency or earliness —
+    /// never a torn value.
+    static uint64_t free_pages_snapshot() noexcept {
+        return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED);
+    }
+
     /// @brief Return the amount of free physical memory in bytes.
     /// Drainable window bytes only (INV-PMM-1, issue #639): the R-MEM
     /// waterline input. Not a ratio partner of total_memory() — see §5.1.
+    /// Reads the counter through `free_pages_snapshot()` (issue #654) —
+    /// this function is the single byte projection of the page counter;
+    /// do not multiply the snapshot at a second site.
     static uint64_t free_memory() noexcept {
-        return free_pages_ * arch::PAGE_SIZE;
+        return free_pages_snapshot() * arch::PAGE_SIZE;
     }
     /// @brief Return the total physical memory size in bytes.
     /// Bitmap span bytes — may include non-HHDM RAM and off-x86 holes
@@ -321,7 +334,10 @@ class PMM {
         return bitmap_size_;
     }
     /// @brief Return mutable reference to the free-page counter (for
-    /// snapshot/restore).
+    /// snapshot/restore). Test-isolation seam only (`snapshot_create` /
+    /// `snapshot_restore`). Callers must be quiesced at a snapshot
+    /// boundary; never call it from a concurrent or ISR context — that
+    /// would reopen §11.6 on this index.
     static uint64_t &free_pages_ref() {
         return free_pages_;
     }
@@ -406,6 +422,11 @@ class PMM {
     /// |{p in [window_base_page_, window_end_page_) : bitmap clear}|.
     /// Derived once by census in init()/init_err(); maintained solely by
     /// paired bitmap_set => -- / bitmap_clear => ++ on the same index.
+    /// Access discipline (INV-654-1, issue #654): plain RMW only under
+    /// `IrqSpinLockGuard(pmm_lock_)`; all off-lock reads via
+    /// `free_pages_snapshot()`; §11.6 disposition is atomic readers +
+    /// lock-serialized writer domain. Full atomic-object conversion is
+    /// the SMP-enablement prerequisite, tracked as a follow-up.
     static constinit uint64_t free_pages_;
     static constinit uint64_t bitmap_;
     static constinit uint64_t bitmap_size_;
