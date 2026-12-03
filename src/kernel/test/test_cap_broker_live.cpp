@@ -104,26 +104,38 @@ bool ensure_broker_serving() {
     if (self == nullptr) {
         return false;
     }
+    int drained = 0;
     for (int i = 0; i < 16; ++i) {
         kernel::Message stale{};
         if (self->msg_queue.probe_pop(stale) !=
             kernel::MessageQueue::QueueProbe::Consumed) {
             break;
         }
+        ++drained;
         if (stale.type != static_cast<uint64_t>(
                               kernel::ipc::MSG_DAEMON_READY) ||
             stale.data_size != 0) {
+            Logger::warn("TEMP-DIAG ensure: non-READY drained type=%lu",
+                         stale.type);
             return false; // finding: non-announcement in our inbox
         }
     }
+    const uint64_t pre_cell = cap_broker::get_cap_broker_pid();
+    const bool pre_alive = cap_broker::cap_broker_alive();
     if (broker_serving()) {
         return true;
     }
     daemon::ensure_running("cap-broker");
-    if (!await_broker_ready(cap_broker::get_cap_broker_pid())) {
-        return false;
-    }
-    return kernel::test::wait_until_yielding(broker_serving, 2000);
+    const uint64_t post_cell = cap_broker::get_cap_broker_pid();
+    const bool gate_ok =
+        await_broker_ready(cap_broker::get_cap_broker_pid());
+    const bool serving_ok =
+        kernel::test::wait_until_yielding(broker_serving, 2000);
+    Logger::warn("TEMP-DIAG ensure: drained=%d pre_cell=%lu pre_alive=%d "
+                 "post_cell=%lu gate=%d serving=%d",
+                 drained, pre_cell, static_cast<int>(pre_alive), post_cell,
+                 static_cast<int>(gate_ok), static_cast<int>(serving_ok));
+    return gate_ok && serving_ok;
 }
 
 // Count DAEMON base+delta rows naming the broker (dmesg is
