@@ -320,6 +320,19 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(restarted0 + 1, daemon_row_count(
                                          "proc-mgr",
                                          log::kDmesgBase_DAEMON + 2));
+    // TEMP-DIAG: census to name the +1 leaked task. Revert before close.
+    {
+        for (uint64_t i = 0; i < Scheduler::task_count(); ++i) {
+            auto *t = Scheduler::task_at(i);
+            if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
+                continue;
+            }
+            Logger::warn("TEMP-DIAG task: id=%lu st=%lu prio=%lu nm=%s",
+                         t->id, static_cast<uint64_t>(t->state),
+                         static_cast<uint64_t>(t->priority),
+                         t->name);
+        }
+    }
 #else
     /* Pseudocode: knob OFF (default builddir) => crash path does not
      * restart (fail-closed deny-only); the leg is vacuous here and
