@@ -26,10 +26,49 @@
 #include <kernel/nexios_config.h>
 #if CONFIG_PROC_MGR
 #include <kernel/proc/proc_mgr_proxy.hpp>
+#include <kernel/daemon/daemon_mgr.hpp>
+#include <kernel/daemon/supervisor.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
+#include <kernel/task/boot_sdf.hpp>
+#include <kernel/ipc/death_notify.hpp>
+#include <kernel/log/dmesg.hpp>
+#include <string.hpp>
 #endif
 #include <kernel/test/test_sched_helpers.hpp>
 
 using namespace kernel;
+
+#if CONFIG_PROC_MGR
+namespace {
+
+// Count DAEMON base+delta rows naming role_name (dmesg is
+// class-global: callers take before/after deltas around the window).
+uint64_t daemon_row_count(const char *role_name, uint64_t code) {
+    uint64_t count = 0;
+    log::DmesgService::instance().for_each(
+        [&](const log::LogEntry &entry) {
+            if (entry.subsystem == log::ErrorSubsystem::DAEMON &&
+                entry.error_code == code &&
+                strcmp(entry.message, role_name) == 0) {
+                ++count;
+            }
+        });
+    return count;
+}
+
+uint64_t daemon_entry_index(const char *role_name) {
+    for (uint64_t i = 0; i < daemon::entry_count(); ++i) {
+        const auto &entry = daemon::get_entry(i);
+        if (entry.name != nullptr && strcmp(entry.name, role_name) == 0) {
+            return i;
+        }
+    }
+    return daemon::entry_count();
+}
+
+} // namespace
+#endif
 
 // Runmode: kernel
 // Testidea: #564 Stage E C2: proc-mgr PD loopback (S6 cmd_procprobe twin) —
@@ -52,7 +91,164 @@ JARVIS_TEST(proc_mgr_loopback, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #564 Stage E C1 fault drill (Admin stop never restarts)
+//        — daemon::terminate("proc-mgr") pins the dead cell (pid 0,
+//        bind -38, no epoch motion, exactly one died row, zero
+//        restarted rows over two bounded windows), then
+//        ensure_running restores a live PD at row priority 4 with
+//        epoch +1 and working probes. Leaving proc-mgr dead is not
+//        an option: later fork/exec denies via PROC_ERR_NO_SERVER.
+// Input: terminate + 2x2000-tick windows + ensure_running.
+// Expect: dead asserts; tripwire (no pid change, died +1,
+//        restarted +0); restore: alive, new pid, prio == base == 4,
+//        epoch +1, probes rc 0 + echo. Tracker delta 0.
+// Depends: daemon terminate/ensure_running/get_entry, proc-mgr
+//        Proxy pid/epoch/probes, supervisor::server_epoch,
+//        wait_until_yielding (harness band).
+JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
+#if CONFIG_PROC_MGR
+    using Proxy = kernel::proc::proc_mgr_proxy;
+    const uint64_t entry_idx = daemon_entry_index("proc-mgr");
+    JARVIS_ASSERT(entry_idx < daemon::entry_count());
+    const uint64_t pid0 = Proxy::get_proc_mgr_pid();
+    JARVIS_ASSERT(pid0 != 0);
+    JARVIS_ASSERT(Proxy::proc_mgr_alive());
+    const uint32_t epoch0 = Proxy::proc_mgr_epoch();
+    const uint32_t sepoch0 =
+        supervisor::server_epoch(sdf::PdRole::PROC_MGR);
+    const uint64_t died0 = daemon_row_count(
+        "proc-mgr", log::kDmesgBase_DAEMON + 1);
+    const uint64_t restarted0 = daemon_row_count(
+        "proc-mgr", log::kDmesgBase_DAEMON + 2);
+    daemon::terminate("proc-mgr");
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return !Proxy::proc_mgr_alive(); }, 2000));
+    JARVIS_ASSERT_EQ(0ULL, Proxy::get_proc_mgr_pid());
+    JARVIS_ASSERT_EQ(-38, Proxy::proc_mgr_probe_bind());
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(entry_idx).pid);
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(entry_idx).restart_count);
+    JARVIS_ASSERT_EQ(epoch0, Proxy::proc_mgr_epoch());
+    JARVIS_ASSERT_EQ(sepoch0,
+                     supervisor::server_epoch(sdf::PdRole::PROC_MGR));
+    (void)kernel::test::wait_until_yielding(
+        [] { return Proxy::proc_mgr_alive(); }, 2000);
+    JARVIS_ASSERT(!Proxy::proc_mgr_alive());
+    JARVIS_ASSERT_EQ(0ULL, Proxy::get_proc_mgr_pid());
+    JARVIS_ASSERT_EQ(died0 + 1, daemon_row_count(
+                                    "proc-mgr",
+                                    log::kDmesgBase_DAEMON + 1));
+    JARVIS_ASSERT_EQ(restarted0, daemon_row_count(
+                                     "proc-mgr",
+                                     log::kDmesgBase_DAEMON + 2));
+    daemon::ensure_running("proc-mgr");
+    JARVIS_ASSERT(Proxy::proc_mgr_alive());
+    const uint64_t pid1 = Proxy::get_proc_mgr_pid();
+    JARVIS_ASSERT(pid1 != 0);
+    JARVIS_ASSERT(pid1 != pid0);
+    auto *restored = Scheduler::find_task(pid1);
+    JARVIS_ASSERT(restored != nullptr);
+    JARVIS_ASSERT_EQ(4ULL, restored->priority);
+    JARVIS_ASSERT_EQ(4ULL, restored->base_priority);
+    JARVIS_ASSERT_EQ(epoch0 + 1, Proxy::proc_mgr_epoch());
+    JARVIS_ASSERT_EQ(sepoch0, supervisor::server_epoch(
+                                  sdf::PdRole::PROC_MGR));
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(entry_idx).restart_count);
+    const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
+    uint64_t echo = 0;
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [&] {
+            return Proxy::proc_mgr_probe_bind() == 0 &&
+                   Proxy::proc_mgr_probe_loopback(kPayload, &echo) == 0 &&
+                   echo == kPayload;
+        },
+        2000));
+#else
+    /* Pseudocode: PD absent (CONFIG_PROC_MGR=0) => terminate/ensure are
+     * no-ops on "proc-mgr", probes unavailable, PASS by absence. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #564 Stage E C2 crash restart (knob leg only) — a
+//        Fault-cause kill through the crash funnel (never the Admin
+//        helper) restarts the PD exactly once: new pid at priority 4,
+//        Proxy epoch +1 AND supervisor server_epoch +1,
+//        restart_count 0 -> 1, probes live, then stable (tripwire:
+//        no second pid/epoch change, died +1 / restarted +1 total).
+// Input: terminate_err(Fault) + 2x2000-tick windows (knob twin).
+// Expect: restart asserts + tripwire; tracker delta 0 (corpse
+//        reaped in-window; a surviving residual is a filed finding,
+//        never a weakened assert). Default builddir: vacuous pass.
+// Depends: terminate_err crash funnel, supervisor restart,
+//        on_restart epoch hook, wait_until_yielding.
+JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
+#if CONFIG_PROC_MGR && CONFIG_DAEMON_CRASH_RESTART
+    using Proxy = kernel::proc::proc_mgr_proxy;
+    const uint64_t entry_idx = daemon_entry_index("proc-mgr");
+    JARVIS_ASSERT(entry_idx < daemon::entry_count());
+    const uint64_t pid0 = Proxy::get_proc_mgr_pid();
+    JARVIS_ASSERT(pid0 != 0);
+    auto *doomed = Scheduler::find_task(pid0);
+    JARVIS_ASSERT(doomed != nullptr);
+    const uint32_t epoch0 = Proxy::proc_mgr_epoch();
+    const uint32_t sepoch0 =
+        supervisor::server_epoch(sdf::PdRole::PROC_MGR);
+    const uint64_t died0 = daemon_row_count(
+        "proc-mgr", log::kDmesgBase_DAEMON + 1);
+    const uint64_t restarted0 = daemon_row_count(
+        "proc-mgr", log::kDmesgBase_DAEMON + 2);
+    JARVIS_ASSERT(Scheduler::terminate_err(*doomed, 0,
+                                           ipc::DeathCause::Fault) ==
+                  errors::SCHED_ERR_OK);
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return Proxy::proc_mgr_alive(); }, 2000));
+    const uint64_t pid1 = Proxy::get_proc_mgr_pid();
+    JARVIS_ASSERT(pid1 != 0);
+    JARVIS_ASSERT(pid1 != pid0);
+    auto *reborn = Scheduler::find_task(pid1);
+    JARVIS_ASSERT(reborn != nullptr);
+    JARVIS_ASSERT_EQ(4ULL, reborn->priority);
+    JARVIS_ASSERT_EQ(4ULL, reborn->base_priority);
+    JARVIS_ASSERT_EQ(epoch0 + 1, Proxy::proc_mgr_epoch());
+    JARVIS_ASSERT_EQ(sepoch0 + 1, supervisor::server_epoch(
+                                      sdf::PdRole::PROC_MGR));
+    JARVIS_ASSERT_EQ(1ULL, daemon::get_entry(entry_idx).restart_count);
+    const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
+    uint64_t echo = 0;
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [&] {
+            return Proxy::proc_mgr_probe_bind() == 0 &&
+                   Proxy::proc_mgr_probe_loopback(kPayload, &echo) == 0 &&
+                   echo == kPayload;
+        },
+        2000));
+    (void)kernel::test::wait_until_yielding(
+        [&] {
+            return Proxy::get_proc_mgr_pid() != pid1 ||
+                   Proxy::proc_mgr_epoch() != epoch0 + 1;
+        },
+        2000);
+    JARVIS_ASSERT_EQ(pid1, Proxy::get_proc_mgr_pid());
+    JARVIS_ASSERT_EQ(epoch0 + 1, Proxy::proc_mgr_epoch());
+    JARVIS_ASSERT_EQ(died0 + 1, daemon_row_count(
+                                    "proc-mgr",
+                                    log::kDmesgBase_DAEMON + 1));
+    JARVIS_ASSERT_EQ(restarted0 + 1, daemon_row_count(
+                                         "proc-mgr",
+                                         log::kDmesgBase_DAEMON + 2));
+#else
+    /* Pseudocode: knob OFF (default builddir) => crash path does not
+     * restart (fail-closed deny-only); the leg is vacuous here and
+     * runs for real on the CONFIG_DAEMON_CRASH_RESTART=1 twin. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_proc_mgr_tests() {
     Logger::info("Registering proc_mgr tests");
     JARVIS_REGISTER_TEST(proc_mgr_loopback);
+    JARVIS_REGISTER_TEST(proc_mgr_fault_drill);
+    JARVIS_REGISTER_TEST(proc_mgr_crash_restart);
 }

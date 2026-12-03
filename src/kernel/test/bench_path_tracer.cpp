@@ -29,6 +29,7 @@
 #include <logger.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/core/path_tracer.hpp>
+#include "bench_gates.hpp"
 
 using namespace kernel;
 
@@ -42,7 +43,9 @@ constexpr size_t kBenchSteps = 100000;
 // Testidea: Per-step fold overhead of the tracer.
 // Input: kBenchSteps path_step() calls on the own-CPU chain.
 // Expect: mean cycles/step under a loose TCG-tolerant bound; validate
-//         cost reported alongside. TF_BENCH (never a correctness gate).
+//         cost reported alongside. Numeric bounds are sensors on
+//         virtualized x86 (#653), strict elsewhere. TF_BENCH (never a
+//         correctness gate).
 // Depends: kernel::path_step, arch::Timer::raw_counter (cross-arch;
 //         x86 rdtsc / aarch64 cntpct / riscv rdtime — issue #367)
 JARVIS_TEST(bench_path_trace_step_overhead, "PRE: none | POST: none") {
@@ -75,9 +78,12 @@ JARVIS_TEST(bench_path_trace_step_overhead, "PRE: none | POST: none") {
     Logger::raw_write(" cyc/call\n");
 
     // Loose bound: the step is one multiply+add + an array index. Even under TCG
-    // dilation this must stay far below a context switch.
-    JARVIS_ASSERT(step_per < 100);
-    JARVIS_ASSERT(val_per < 100);
+    // dilation this must stay far below a context switch. Sensor on
+    // virtualized x86 (#653), strict elsewhere.
+    bench_numeric_gate(step_per < 100, "bench_path_trace_step_overhead",
+                       step_per, 100, "653", __FILE__, __LINE__);
+    bench_numeric_gate(val_per < 100, "bench_path_trace_step_overhead",
+                       val_per, 100, "653", __FILE__, __LINE__);
     path_reset();
     JARVIS_TEST_PASS();
 }

@@ -40,6 +40,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include "test_sched_helpers.hpp"
+#include "bench_gates.hpp"
 
 using namespace kernel;
 
@@ -60,16 +61,11 @@ uint64_t PingPong::done = 0;
 void ping_receiver_entry() {
     for (size_t i = 0; i < PingPong::k_trips; ++i) {
         Message msg;
-        bool ok = false;
-        // Tick-yielded poll (see test_ipc_throughput.cpp PeerCrossing:
-        // a tight spin deadlocks multi-trip ping-pongs).
-        for (uint64_t w = 0; w < 500 && !ok; ++w) {
-            ok = IPC::recv(msg);
-            if (!ok) {
-                Scheduler::reschedule();
-                arch::hlt();
-            }
-        }
+        // Tick-bounded rendezvous wait (issue #653 H2): same shape as
+        // the PeerCrossing conversion — the 500-iteration poll expires
+        // under host load; the tick budget is load-true.
+        bool ok = kernel::test::wait_until_yielding(
+            [&] { return IPC::recv(msg); }, 2000);
         JARVIS_ASSERT(ok);
         Message reply{};
         reply.sender_id = Scheduler::current_task()->id;
@@ -102,7 +98,8 @@ void ping_sender_entry() {
 // trips (2 scheduler-mediated dispatches each).
 // Input: Driven sender/receiver pair; per-trip rdtsc samples.
 // Expect: All trips complete in order; publish min/max/avg/p99 +
-// round-trips/s; avg sanity bound (fail-closed, not a perf gate).
+// round-trips/s; avg sanity bound is a sensor on virtualized x86
+// (#653), strict on bare metal (fail-closed, not a perf gate).
 // Depends: IPC::send_sync, driven task-pair pattern (cookbook Rule 2)
 JARVIS_TEST(cs_bench_task_pingpong_p99, "PRE: none | POST: none") {
     PingPong::done = 0;
@@ -161,8 +158,8 @@ JARVIS_TEST(cs_bench_task_pingpong_p99, "PRE: none | POST: none") {
         Logger::info("CS task<->task: %lu trips/s (%lu ctx-switches/s)",
                      trips_s, trips_s * 2);
     }
-    JARVIS_ASSERT_FMT(avg < 200000000ULL,
-                      "ping-pong avg %lu cycles above sanity bound", avg);
+    bench_numeric_gate(avg < 200000000ULL, "cs_bench_task_pingpong_p99",
+                       avg, 200000000ULL, "653", __FILE__, __LINE__);
     JARVIS_ASSERT_FMT(p99 >= mn && mx >= p99, "p99 outside [min,max]");
 
     kernel::test::terminate_and_drain2(sender, receiver);

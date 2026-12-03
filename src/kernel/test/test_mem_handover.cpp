@@ -1689,6 +1689,33 @@ JARVIS_TEST(mem_pressure_inv_s11_sink_contract,
 #endif
 }
 
+// Runmode: kernel
+// Testidea: #654 snapshot-accessor read path + byte-domain identity —
+//        free_pages_snapshot() agrees with free_pages_ref() at a
+//        quiesced point, free_memory() is the byte projection of the
+//        snapshot (INV-654-2), and one alloc/free moves both domains by
+//        exactly one page (the :91-92 byte-vs-page drift class).
+// Input: quiesced PMM reads; one alloc_page() + free_page().
+// Expect: snapshot == ref; memory == snapshot * PAGE_SIZE; after
+//        alloc: snapshot == before - 1 and memory == bytes -
+//        PAGE_SIZE; after free: both restored; tracker delta 0.
+// Depends: PMM::free_pages_snapshot/free_pages_ref/free_memory/
+//        alloc_page/free_page (INV-654-1/INV-654-2).
+JARVIS_TEST(mem_pressure_snapshot_byte_domain, "PRE: none | POST: none") {
+    const uint64_t snap_before = PMM::free_pages_snapshot();
+    JARVIS_ASSERT_EQ(PMM::free_pages_ref(), snap_before);
+    const uint64_t mem_before = PMM::free_memory();
+    JARVIS_ASSERT_EQ(snap_before * arch::PAGE_SIZE, mem_before);
+    const uint64_t page = PMM::alloc_page();
+    JARVIS_ASSERT(page != 0);
+    JARVIS_ASSERT_EQ(snap_before - 1, PMM::free_pages_snapshot());
+    JARVIS_ASSERT_EQ(mem_before - arch::PAGE_SIZE, PMM::free_memory());
+    PMM::free_page(page);
+    JARVIS_ASSERT_EQ(snap_before, PMM::free_pages_snapshot());
+    JARVIS_ASSERT_EQ(mem_before, PMM::free_memory());
+    JARVIS_TEST_PASS();
+}
+
 void register_mem_handover_tests() {
     Logger::info("Registering mem_handover tests");
     // g_done ordering: the bounds test must execute while the
@@ -1715,4 +1742,5 @@ void register_mem_handover_tests() {
     JARVIS_REGISTER_TEST(mem_mgr_pool_dry_consumption);
     JARVIS_REGISTER_TEST(mem_pressure_seam_isolate_drops_claim);
     JARVIS_REGISTER_TEST(mem_pressure_inv_s11_sink_contract);
+    JARVIS_REGISTER_TEST(mem_pressure_snapshot_byte_domain);
 }

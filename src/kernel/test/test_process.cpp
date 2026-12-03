@@ -993,6 +993,53 @@ JARVIS_TEST(proc_hold_generation_guards_reuse, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: #627 unpublished-hold gate — hold() on a create()'d but
+//        never-published fixture refuses STALE_PID (the id-table probe
+//        cannot resolve it: id_table_insert runs at add_task); the
+//        caller-owned hold_unpublished() twin resolves the same target
+//        by pointer; release() drops the admission-denial leg
+//        path-agnostically; teardown leaves delta 0.
+// Input: holder + target fixtures via TaskControlBlock::create (never
+//        add_task, never dispatched).
+// Expect: hold -> -1/STALE_PID, live unchanged; hold_unpublished ->
+//        slot >= 0/OK, live +1; release -> OK, live baseline; teardown
+//        both, tracker delta 0.
+// Depends: proc_tcb_caps hold/hold_unpublished/release/
+//        live_hold_count (INV-627-3/INV-627-6).
+JARVIS_TEST(proc_hold_unpublished_gate, "PRE: none | POST: none") {
+    auto *holder = TaskControlBlock::create(test::forever_entry, 5, 10);
+    JARVIS_ASSERT(holder != nullptr);
+    auto *target = TaskControlBlock::create(test::forever_entry, 5, 10);
+    JARVIS_ASSERT(target != nullptr);
+    const uint64_t live_base = kernel::proc::proc_tcb_caps::live_hold_count();
+    errors::ProcError refuse_err = errors::PROC_ERR_OK;
+    const int refuse_slot = kernel::proc::proc_tcb_caps::hold(
+        *holder, target->id, target->generation, &refuse_err);
+    JARVIS_ASSERT(refuse_slot < 0);
+    JARVIS_ASSERT(refuse_err == errors::PROC_ERR_STALE_PID);
+    JARVIS_ASSERT_EQ(live_base,
+                     kernel::proc::proc_tcb_caps::live_hold_count());
+    errors::ProcError adopt_err = errors::PROC_ERR_OK;
+    const int adopt_slot = kernel::proc::proc_tcb_caps::hold_unpublished(
+        *holder, *target, &adopt_err);
+    JARVIS_ASSERT(adopt_slot >= 0);
+    JARVIS_ASSERT(adopt_err == errors::PROC_ERR_OK);
+    JARVIS_ASSERT_EQ(live_base + 1,
+                     kernel::proc::proc_tcb_caps::live_hold_count());
+    const errors::ProcError drop_err =
+        kernel::proc::proc_tcb_caps::release(*holder, target->id,
+                                             target->generation);
+    JARVIS_ASSERT(drop_err == errors::PROC_ERR_OK);
+    JARVIS_ASSERT_EQ(live_base,
+                     kernel::proc::proc_tcb_caps::live_hold_count());
+    target->cleanup();
+    delete target;
+    holder->cleanup();
+    delete holder;
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: F11 pid-reuse safety end-to-end (spec 8.8.5
 //        pid_reuse_safe_carved) — kill + reap a CARVED child, force a
 //        pid recycle, and prove the stale (pid, gen) hold refuses
@@ -1059,6 +1106,7 @@ void register_process_tests() {
     JARVIS_REGISTER_TEST(process_clone_pipe_fd_refcount);
     JARVIS_REGISTER_TEST(carve_fork_parity);
     JARVIS_REGISTER_TEST(proc_hold_generation_guards_reuse);
+    JARVIS_REGISTER_TEST(proc_hold_unpublished_gate);
     JARVIS_REGISTER_TEST(pid_reuse_safe_carved);
     JARVIS_REGISTER_TEST(carve_fork_rollback);
 }

@@ -35,6 +35,9 @@
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/daemon/daemon_mgr.hpp>
+#include <kernel/log/dmesg.hpp>
+#include <string.hpp>
 #endif
 #include <kernel/test/test_sched_helpers.hpp>
 
@@ -51,6 +54,21 @@ bool broker_serving() {
     return cap_broker::cap_broker_alive() &&
            cap_broker::cap_broker_probe_bind() == 0;
 }
+
+// Count DAEMON base+delta rows naming the broker (dmesg is
+// class-global: callers take before/after deltas around the window).
+uint64_t broker_row_count(uint64_t code) {
+    uint64_t count = 0;
+    log::DmesgService::instance().for_each(
+        [&](const log::LogEntry &entry) {
+            if (entry.subsystem == log::ErrorSubsystem::DAEMON &&
+                entry.error_code == code &&
+                strcmp(entry.message, "cap-broker") == 0) {
+                ++count;
+            }
+        });
+    return count;
+}
 #endif
 
 } // namespace
@@ -65,6 +83,8 @@ JARVIS_TEST(cbl_set_get_roundtrip, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     uint64_t mask_out = 0;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
@@ -91,6 +111,8 @@ JARVIS_TEST(cbl_clear_roundtrip, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                0x1U));
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_clear_policy(cur->id));
@@ -137,13 +159,14 @@ JARVIS_TEST(cbl_enforce_deny_then_allow, "PRE: none | POST: none") {
 // Testidea: #515 consult-on-miss telemetry: policy_gate is not
 // ENFORCE-gated (only the syscall hook sites are) — a gated op with an
 // empty cache attempts exactly one bounded refresh (refresh_ok +
-// refresh_fail == 1) on every ON leg. Pre-echo the refresh fails (PD
-// omits the target echo, b7 family); when the PD learns the echo this
-// test goes red and must pin refresh_ok == 1 then hit == 1 on the
-// second op.
-// Input: ON leg: stats reset + invalidate_all + one gated op.
-// Expect: exactly one refresh attempt latched.
-// Depends: policy_gate, policy_stats refresh telemetry (diagnostics only).
+// refresh_fail == 1) on every ON leg. Sibling (post-R2 echo): with a
+// live entry one consult fills (refresh_ok == 1) and the second
+// consult hits the cache (hit +1, no new refresh).
+// Input: ON leg: stats reset + invalidate_all + one gated op; then
+// SET + consult + consult.
+// Expect: exactly one refresh attempt latched; then refresh_ok == 1
+// and a cache hit on the second op.
+// Depends: policy_gate, policy_stats refresh/hit telemetry.
 JARVIS_TEST(cbl_consult_on_miss, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
@@ -154,6 +177,19 @@ JARVIS_TEST(cbl_consult_on_miss, "PRE: none | POST: none") {
     (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
     const auto st = cap_broker::policy_stats();
     JARVIS_ASSERT_EQ(1ULL, st.refresh_ok + st.refresh_fail);
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
+                                                                0x1U));
+    cap_broker::policy_stats_reset();
+    (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
+    const auto fill = cap_broker::policy_stats();
+    JARVIS_ASSERT_EQ(1ULL, fill.refresh_ok);
+    JARVIS_ASSERT_EQ(0ULL, fill.refresh_fail);
+    JARVIS_ASSERT_EQ(1ULL, fill.hit);
+    (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
+    const auto cached = cap_broker::policy_stats();
+    JARVIS_ASSERT_EQ(2ULL, cached.hit);
+    JARVIS_ASSERT_EQ(1ULL, cached.refresh_ok + cached.refresh_fail);
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_clear_policy(cur->id));
 #endif
     JARVIS_TEST_PASS();
 }
@@ -171,6 +207,8 @@ JARVIS_TEST(cbl_stale_word_after_set, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(
                             cur->id, cap_broker::kCapBrokerMaskKnown));
     JARVIS_ASSERT(!cap_broker::policy_allows(cur->id, cur->generation,
@@ -195,6 +233,8 @@ JARVIS_TEST(cbl_epoch_bump_invalidates, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                0x1U));
     const uint32_t e0 = cap_broker::cap_broker_epoch();
@@ -219,6 +259,8 @@ JARVIS_TEST(cbl_owner_death_invalidates, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                0x1U));
     cap_broker::note_dead_owner(
@@ -244,6 +286,8 @@ JARVIS_TEST(cbl_owner_gen_mismatch, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                0x1U));
     (void)cur->generation;
@@ -273,6 +317,8 @@ JARVIS_TEST(cbl_authority_gate, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     auto *probe =
         TaskControlBlock::create([]() {}, 11, 10);
     JARVIS_ASSERT(probe != nullptr);
@@ -308,6 +354,7 @@ JARVIS_TEST(cbl_rpc_bound, "PRE: none | POST: none") {
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
     cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
     JARVIS_ASSERT_EQ(1ULL, cap_broker::policy_stats().consult);
 #endif
@@ -315,26 +362,141 @@ JARVIS_TEST(cbl_rpc_bound, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: #515 crash_restart (knob twin only) — killing the broker
+// PD through the crash funnel (never the Admin helper) restarts it
+// exactly once: new pid + epoch bump, empty store, live probes,
+// then stable (tripwire: a second 2000-tick window shows no further
+// pid change and no second epoch bump; died +1 / restarted +1 total).
+// Input: ON+knob leg: pid0/epoch0, terminate_err(Fault), bounded
+// rebirth window, probe + store checks, stability window.
+// Expect: new TCB, epoch +1, GET -2 + CLEAR 0, probes live; then
+// stable. Default builddir: vacuous (knob 0 never restarts).
+// Depends: terminate_err crash funnel, supervisor latch, epoch hook.
+JARVIS_TEST(cbl_crash_restart, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER && CONFIG_DAEMON_CRASH_RESTART
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    const uint64_t pid0 = cap_broker::get_cap_broker_pid();
+    JARVIS_ASSERT(pid0 != 0);
+    auto *pd = Scheduler::find_task(pid0);
+    JARVIS_ASSERT(pd != nullptr);
+    const uint32_t epoch0 = cap_broker::cap_broker_epoch();
+    const uint64_t died0 =
+        broker_row_count(log::kDmesgBase_DAEMON + 1);
+    const uint64_t restarted0 =
+        broker_row_count(log::kDmesgBase_DAEMON + 2);
+    JARVIS_ASSERT(Scheduler::terminate_err(
+                      *pd, 0, ipc::DeathCause::Fault) ==
+                  errors::SCHED_ERR_OK);
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return cap_broker::cap_broker_alive(); }, 2000));
+    const uint64_t pid1 = cap_broker::get_cap_broker_pid();
+    JARVIS_ASSERT(pid1 != 0);
+    JARVIS_ASSERT(pid1 != pid0);
+    JARVIS_ASSERT_EQ(epoch0 + 1, cap_broker::cap_broker_epoch());
+    uint64_t mask_out = 0;
+    JARVIS_ASSERT_EQ(-kEnoent,
+                     cap_broker::cap_broker_probe_get_policy(cur->id,
+                                                            &mask_out));
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_clear_policy(cur->id));
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_bind());
+    uint64_t echo = 0;
+    constexpr uint64_t kPayload = 0xC0FFEEULL;
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(
+                            cur->id, 0x1U));
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_loopback(kPayload,
+                                                              &echo));
+    JARVIS_ASSERT_EQ(kPayload, echo);
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_clear_policy(cur->id));
+    (void)kernel::test::wait_until_yielding(
+        [&] {
+            return cap_broker::get_cap_broker_pid() != pid1 ||
+                   cap_broker::cap_broker_epoch() != epoch0 + 1;
+        },
+        2000);
+    JARVIS_ASSERT_EQ(pid1, cap_broker::get_cap_broker_pid());
+    JARVIS_ASSERT_EQ(epoch0 + 1, cap_broker::cap_broker_epoch());
+    JARVIS_ASSERT_EQ(died0 + 1, broker_row_count(
+                                    log::kDmesgBase_DAEMON + 1));
+    JARVIS_ASSERT_EQ(restarted0 + 1, broker_row_count(
+                                         log::kDmesgBase_DAEMON + 2));
+#else
+    /* Pseudocode: knob OFF (default builddir) => crash path does not
+     * restart (fail-closed); the leg is vacuous here and runs for
+     * real on the CONFIG_DAEMON_CRASH_RESTART=1 twin. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #515 fault_drill (Admin stop never restarts) —
+// daemon::terminate("cap-broker") pins the dead cell (bind -38,
+// enforce unavailable, exactly one died row, zero restarted rows
+// over a bounded window, one FALLBACK-2 consult), then
+// ensure_running restores a live PD for the rest of the class.
+// Input: ON leg: terminate + 2000-tick window + FALLBACK-2 gated
+// op + ensure_running restore.
+// Expect: still dead after the window; bind -38; enforce false;
+// fallback delta +1 with no hang; restore: bind 0. Tracker delta 0.
+// Depends: daemon terminate/ensure_running, death funnel,
+// policy_stats fallback counter.
+JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    const uint64_t died0 =
+        broker_row_count(log::kDmesgBase_DAEMON + 1);
+    const uint64_t restarted0 =
+        broker_row_count(log::kDmesgBase_DAEMON + 2);
+    daemon::terminate("cap-broker");
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return !cap_broker::cap_broker_alive(); }, 500));
+    JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
+    JARVIS_ASSERT(!cap_broker::enforce_available());
+    const uint64_t fallback0 = cap_broker::policy_stats().fallback;
+    (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
+    JARVIS_ASSERT_EQ(fallback0 + 1, cap_broker::policy_stats().fallback);
+    (void)kernel::test::wait_until_yielding(
+        [] { return cap_broker::cap_broker_alive(); }, 2000);
+    JARVIS_ASSERT(!cap_broker::cap_broker_alive());
+    JARVIS_ASSERT_EQ(died0 + 1, broker_row_count(
+                                    log::kDmesgBase_DAEMON + 1));
+    JARVIS_ASSERT_EQ(restarted0, broker_row_count(
+                                     log::kDmesgBase_DAEMON + 2));
+    daemon::ensure_running("cap-broker");
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
+#else
+    /* Pseudocode: PD absent (CONFIG_CAP_BROKER=0) => terminate/ensure
+     * are no-ops on "cap-broker", probes unavailable, PASS by
+     * absence. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: #515 PD-restart fallback (FALLBACK-2/3): fault-killing the
 // broker PD makes probes fail closed (-ENOSYS) and enforcement unavailable
-// with no hang. Observed 2026-12-02 (station KVM, 2000-tick window): the
-// supervisor does NOT auto-restart past an explicit terminate_err —
-// same shape as the #564 timerfault precedent (explicit terminate resets
-// the entry; restart demonstration belongs to the crash path). Pinned
-// here; the crash-path restart is a dev follow-up (tripwire: if restart
-// lands, the still-dead assert below goes red — update it to pin the
-// epoch bump + empty store then).
+// with no hang. Shipped default (knob 0): the supervisor does NOT
+// auto-restart past an explicit terminate_err — same shape as the #564
+// timerfault precedent (explicit terminate resets the entry). Knob-ON
+// twin (CONFIG_DAEMON_CRASH_RESTART=1): the crash funnel restarts once
+// (light rebound pin here; the full tripwire is cbl_crash_restart).
 // Runs last: it takes the PD down.
-// Input: ON leg: broker pid, terminate_err(Fault), bounded still-dead
-// window, probe + enforce checks.
-// Expect: while dead: bind -ENOSYS, enforce_available false, still dead
-// after the window (no respawn, no hang).
+// Input: ON leg: broker pid, terminate_err(Fault), bounded window,
+// probe + enforce checks.
+// Expect: while dead: bind -ENOSYS, enforce_available false; default:
+// still dead after the window (no respawn, no hang); knob-ON:
+// rebound alive with epoch bump, empty store, live probes.
 // Depends: death funnel, supervisor restart discipline, DeathNotify.
 JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     const uint64_t pid = cap_broker::get_cap_broker_pid();
     JARVIS_ASSERT(pid != 0);
     auto *pd = Scheduler::find_task(pid);
@@ -346,12 +508,23 @@ JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
         [] { return !cap_broker::cap_broker_alive(); }, 500));
     JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
     JARVIS_ASSERT(!cap_broker::enforce_available());
+#if !CONFIG_DAEMON_CRASH_RESTART
     // No auto-restart past explicit terminate (2000-tick evidence,
     // 2026-12-02 station KVM): still dead, probes still -ENOSYS.
+    // Knob-ON twin: the crash funnel restarts instead (pinned by
+    // cbl_crash_restart); this leg asserts the shipped default.
     (void)kernel::test::wait_until_yielding(
         [] { return cap_broker::cap_broker_alive(); }, 2000);
     JARVIS_ASSERT(!cap_broker::cap_broker_alive());
     JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
+#else
+    // Knob-ON: terminate_err(Fault) arms exactly one restart — the
+    // full tripwire lives in cbl_crash_restart; here pin the rebound
+    // (alive, epoch bumped, store empty, probes live).
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return cap_broker::cap_broker_alive(); }, 2000));
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_bind());
+#endif
 #else
     /* Pseudocode: kill PD => probes -38, fallback counted; restart =>
      * epoch bumped, cache/store empty, probes live.
@@ -374,5 +547,7 @@ void register_cap_broker_live_tests() {
     JARVIS_REGISTER_TEST(cbl_owner_gen_mismatch);
     JARVIS_REGISTER_TEST(cbl_authority_gate);
     JARVIS_REGISTER_TEST(cbl_rpc_bound);
+    JARVIS_REGISTER_TEST(cbl_crash_restart);
+    JARVIS_REGISTER_TEST(cbl_fault_drill);
     JARVIS_REGISTER_TEST(cbl_pd_restart_fallback);
 }

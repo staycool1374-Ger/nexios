@@ -44,7 +44,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"synchronization_locking", 19, 0,       0      },  // locking + stress
     {"synchronization_lock_order",  16, 0,    0      },  // nested spinlock acquisition order + M2 park x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
     {"synchronization_lock_validator",  6, 0, 0      },  // lock validator
-    {"synchronization_irq_guard",  4, 0,      0      },  // irq guard + audit
+    {"synchronization_irq_guard",  7, 0,      0      },  // irq guard + audit + #644 trap-scope x3
     {"synchronization_pip",  10,    0,       0      },  // pip + queue_pip
     {"synchronization_pcp",   8,    0,       0      },  // pcp + mutex_pcp
     {"synchronization_pi_donation",  5, 0,   0      },  // PI donation mutex + semaphore
@@ -78,7 +78,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"debug_syscall",         29,   29,      29     },  // debugger syscalls: attach/codec/park/mem/grants/launch/traps
 
     // process
-    {"process_lifecycle",    20,   20,      20     },  // process lifecycle, child table, clone with real user parents + F11 carve parity/hold (2 real + 2 stubs)
+    {"process_lifecycle",    21,   21,      21     },  // process lifecycle, child table, clone with real user parents + F11 carve parity/hold (3 real + 2 stubs)
     {"process_elf",           9,    0,       0      },  // ELF validation, segments
     {"elf_loader",            29,   29,      29     },  // chunked background loader + #455 initarray (measured x86+aa64; rv64 UNMEASURED: boot-bound, needs CI)
     {"elf_shared",            9,    0,       0      },  // DT_NEEDED shared-object support
@@ -95,7 +95,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_syscall",          15,    0,       0      },  // cap syscall dispatch + handle roundtrip + F2 #555 x3 (row was stale at 9 since #171 P3/P4)
     {"cap_vspace",           16,    0,       0      },  // F5 N4 link/validate/teardown + F11 103/104 guards + carve registry contract
     {"cap_tcb",               6,    0,       0      },  // F4 #557 cap-side TCB authority/config/surface (stubs)
-    {"cap_sdf",               3,    0,       0      },  // F10 #563 sdf_check_bounds negatives + 13-row sweep; #634 failsafe undeclared-row + compose-refusal
+    {"cap_sdf",               5,    0,       0      },  // F10 #563 sdf_check_bounds negatives + 13-row sweep; #634 failsafe undeclared-row + compose-refusal; #655 knob-OFF metadata + compose-fails-closed (TF_RELEASE)
     {"cap_ipc",               6,    0,       0      },  // cap-gated IPC + frame mapping
     {"cap_untyped",          18,    0,       0      },  // Untyped allocator, sub-range carve, child split
     {"cap_mmio",              20,   11,      11     },  // MMIO caps, I/O delegation, revocation closure (4 ioport happy x86-only, #528)
@@ -109,7 +109,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_death",             9,    0,       0      },  // async task-death notifications
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
     {"cap_broker",             7,   7,       7      },  // broker pins: ENFORCE-off parity, consult-deny, SET/GET round-trip, invalidate+epoch, SDF row + live BIND/LOOPBACK, refresh echo-gap tripwire (b5 isolation stays stub)
-    {"cap_broker_live",       11,  11,      11     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, PD-restart fallback
+    {"cap_broker_live",       13,  13,      13     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, PD-restart fallback
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
     {"vfs_procfs",             9,   0,       0      },  // procfs nodes
@@ -173,11 +173,11 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_daemon_restart", 16,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
-    {"proc_mgr",              1,   1,       1      },  // #564 Stage E C2 loopback (QE): proc-mgr PD BIND/LOOPBACK seam
+    {"proc_mgr",              3,   3,       3      },  // #564 Stage E (QE): loopback + fault-drill + crash-restart
 
     // memory
-    {"memory_pmm",            31,   0,       0      },  // 11 pmm (counter-oracle/out-of-window #639) + 20 mem_handover (window-derived kDrainCap + watermark)
-    {"mem_handover",          20,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip + #635 RECV-face + #640 seam-isolate/sink
+    {"memory_pmm",            32,   0,       0      },  // 11 pmm (counter-oracle/out-of-window #639) + 21 mem_handover (window-derived kDrainCap + watermark + #654 snapshot/byte-domain)
+    {"mem_handover",          21,   0,       0      },  // F10 #563 handover coverage/rollback/immune/latch/deny/composite + R-MEM #575 trip/row/watermark/supervisor/recv x8 + #639 waterline trip + #635 RECV-face + #640 seam-isolate/sink + #654 snapshot/byte-domain
     {"memory_mempool",        9,    0,       0      },  // MemPool allocator + helpers + F21 top-class pin + #638 reserve proofs
     {"memory_slab",           5,    0,       0      },  // slab reclaim
     {"memory_safety",        11,    0,       0      },  // MemPool/PMM invariants, red zones, canaries
@@ -308,15 +308,15 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     // core_* — split of the former `core` aggregate. Values filled from
     // measured `dump-counts` output; 0 disables validation.
     {"core_basic",          98,   0,       0      },  // basic + data_structures + stack_cookie + pointer_isolation
-    {"core_sync",           105,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
+    {"core_sync",           108,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3
     {"core_sched",          139,  0,       0      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 + #556 F4 direct_seam_waiver_requires_marked + #649 x3
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
-    {"core_memory",         158,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face (measured)
+    {"core_memory",         159,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain (measured)
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
     {"ipc",                111,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
-    {"capability",          203,  0,       0      },  // cap_* excl. iommu_live (155 measured + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3)
-    {"proc_elf",            147,  85,      85     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (2 real + 2 stubs) + aggregate lag fixed to dump-counts
+    {"capability",          205,  0,       0      },  // cap_* excl. iommu_live (155 measured + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2)
+    {"proc_elf",            148,  86,      86     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (3 real + 2 stubs) + aggregate lag fixed to dump-counts
     {"libc_verify",          8,    0,       0      },  // hosted Ring-3 verify (x86_64 only)
     {"libc_stdio",            5,   0,       0      },  // fmt/snprintf/sscanf/fprintf-to-fd/full-run (x86_64 only)
     {"libc_malloc",           5,    0,       0      },  // malloc/align/calloc/realloc/cycle (x86_64 only)

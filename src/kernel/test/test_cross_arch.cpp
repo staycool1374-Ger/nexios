@@ -905,7 +905,10 @@ inline bool cross_is_huge(uint64_t entry) {
 // Runmode: kernel
 // Testidea: Validates the boot table shape: PML4 strays absent-or-tracked,
 // PDPT[0] chains intact on both halves, PD[64..511] zero, PD[0..63] huge,
-// dynamic windows PMM-tracked.
+// dynamic windows PMM-tracked. The slot-257 boot device window is
+// firmware-conditional (issue #651): absent when no 64-bit BAR needs
+// the aperture (noted, not failed); present windows must be fully
+// PMM-tracked at every populated level.
 // Input: Live kernel PML4 walk (x86_64); ArchPageTable constants elsewhere
 // Expect: Documented shape; PDPT[0] points at phys 0x5000 (higher)
 // Depends: kernel::VMM, arch::ArchPageTable, boot layout (boot.asm)
@@ -936,31 +939,49 @@ JARVIS_TEST(cross_teardown_boot_hhdm_clean, "PRE: none | POST: none") {
     }
     JARVIS_ASSERT(pml4[0] & PRESENT);
     JARVIS_ASSERT(pml4[arch::PML4_KERNEL_START] & PRESENT);
-    // Deep-check of the boot device window (slot 257, see above): the
-    // PDPT[256]->PD[0]->PT chain must be intact and PMM-tracked.
+    // Deep-check of the boot device window (slot 257, see above):
+    // presence is firmware-dependent, not a boot invariant (issue
+    // #651: OVMF populates the 64-bit aperture only when a device
+    // BAR needs it; the station device list has none, so the slot
+    // stays empty by construction). Absent: note + skip. Present:
+    // every populated level must be PMM-tracked.
     constexpr size_t BOOT_DEVICE_SLOT = 257;
-    JARVIS_ASSERT_FMT(pml4[BOOT_DEVICE_SLOT] & PRESENT,
-                      "boot device window slot must be populated");
-    // The window's table pages must be PMM-tracked (no leaked untracked
-    // tables): PDPT + PD + PT consecutive pool pages.
-    uint64_t const pdpt_phys = pml4[BOOT_DEVICE_SLOT] & cross_frame_mask();
-    JARVIS_ASSERT_FMT(PMM::is_allocated(pdpt_phys),
-                      "priv PDPT page must be PMM-tracked");
-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    auto *pdpt_w = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
-                                                pdpt_phys);
-    JARVIS_ASSERT(pdpt_w[256] & PRESENT);
-    uint64_t const pd_phys = pdpt_w[256] & cross_frame_mask();
-    JARVIS_ASSERT_FMT(PMM::is_allocated(pd_phys),
-                      "priv PD page must be PMM-tracked");
-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    auto *pd_w = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + pd_phys);
-    JARVIS_ASSERT(pd_w[0] & PRESENT);
-    JARVIS_ASSERT_FMT(!(pd_w[0] & (1ULL << 7)),
-                      "priv PD[0] must be a PT, not a huge page");
-    uint64_t const pt_phys = pd_w[0] & cross_frame_mask();
-    JARVIS_ASSERT_FMT(PMM::is_allocated(pt_phys),
-                      "priv PT page must be PMM-tracked");
+    if (!(pml4[BOOT_DEVICE_SLOT] & PRESENT)) {
+        Logger::info("boot device window absent (no firmware 64-bit "
+                     "BAR >= 512GiB)");
+    } else {
+        // The window's table pages must be PMM-tracked (no leaked
+        // untracked tables).
+        uint64_t const pdpt_phys = pml4[BOOT_DEVICE_SLOT] & cross_frame_mask();
+        JARVIS_ASSERT_FMT(PMM::is_allocated(pdpt_phys),
+                          "priv PDPT page must be PMM-tracked");
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto *pdpt_w = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                                    pdpt_phys);
+        for (size_t j = 0; j < 512; ++j) {
+            if (!(pdpt_w[j] & PRESENT)) {
+                continue;
+            }
+            uint64_t const child_phys = pdpt_w[j] & cross_frame_mask();
+            JARVIS_ASSERT_FMT(PMM::is_allocated(child_phys),
+                              "priv PDPT child must be PMM-tracked");
+            if (pdpt_w[j] & (1ULL << 7)) {
+                continue; // 1 GiB huge leaf: tracked above, no descent.
+            }
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto *pd_w = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                                       child_phys);
+            for (size_t k = 0; k < 512; ++k) {
+                if (!(pd_w[k] & PRESENT)) {
+                    continue;
+                }
+                uint64_t const leaf_phys = pd_w[k] & cross_frame_mask();
+                JARVIS_ASSERT_FMT(
+                    PMM::is_allocated(leaf_phys),
+                    "priv PD child must be PMM-tracked (PT or huge leaf)");
+            }
+        }
+    }
     for (size_t half = 0; half < 2; ++half) {
         size_t pml4_idx =
             (half == 0) ? 0 : static_cast<size_t>(arch::PML4_KERNEL_START);

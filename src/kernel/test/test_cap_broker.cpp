@@ -250,17 +250,20 @@ JARVIS_TEST(broker_b6_sdf_bind_compat, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Refresh echo gap (issue #515 follow-up) — policy_refresh
-//        fills the kernel cache from the PD's GET reply only when the
-//        reply echoes the target generation; the step-a PD omits the
-//        target echo, so the fill is unreachable and allows() keeps
-//        denying even after a live SET.
-// Input: ON leg: live SET a mask, then refresh + allows on self.
-// Expect: SET => 0 (PD stored); refresh => false (no target echo);
-//         allows => false (nothing fillable). Tripwire: when the PD
-//         learns the echo, refresh must become true and this test
-//         goes red — update it to pin the fill then.
-// Depends: policy_refresh target_gen gate, PD reply shape.
+// Testidea: Refresh echo fill (issue #515 follow-up, R2 echo now
+//        live) — policy_refresh fills the kernel cache from the PD's
+//        GET reply: with a live entry one policy_gate yields
+//        refresh_ok == 1 and policy_allows true; the second consult
+//        hits the cache (hit +1, refresh_ok unchanged). Tripwire
+//        history: the step-a PD omitted the target echo, so the
+//        fill was unreachable and allows() kept denying; the R2
+//        preamble echo fired this tripwire and the test now pins
+//        the fill.
+// Input: ON leg: live SET a mask, then gate + allows + gate on self.
+// Expect: SET => 0; first gate: refresh_ok 1 + allows true; second
+//         gate: hit +1, no new refresh; CLEAR restores absence.
+// Depends: policy_refresh target_gen gate, PD reply echo, hit
+//         telemetry.
 JARVIS_TEST(broker_b7_policy_refresh_needs_target_echo,
             "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
@@ -270,11 +273,22 @@ JARVIS_TEST(broker_b7_policy_refresh_needs_target_echo,
     // rejects unknown bits with -EINVAL (was 0x5A under the step-a PD
     // which stored unchecked).
     constexpr uint32_t kMask = 0x15U;
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(cur->id,
                                                                kMask));
-    JARVIS_ASSERT(!cap_broker::policy_refresh(cur->id, cur->generation));
-    JARVIS_ASSERT(!cap_broker::policy_allows(cur->id, cur->generation,
-                                             kMask));
+    (void)cap_broker::policy_gate(cur->id, cur->generation, kMask);
+    const auto filled = cap_broker::policy_stats();
+    JARVIS_ASSERT_EQ(1ULL, filled.refresh_ok);
+    JARVIS_ASSERT_EQ(0ULL, filled.refresh_fail);
+    JARVIS_ASSERT(cap_broker::policy_allows(cur->id, cur->generation,
+                                            kMask));
+    (void)cap_broker::policy_gate(cur->id, cur->generation, kMask);
+    const auto cached = cap_broker::policy_stats();
+    JARVIS_ASSERT_EQ(filled.hit + 1, cached.hit);
+    JARVIS_ASSERT_EQ(filled.refresh_ok, cached.refresh_ok);
+    JARVIS_ASSERT_EQ(filled.refresh_fail, cached.refresh_fail);
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_clear_policy(cur->id));
 #else
     // OFF: consult symbols absent — deny-by-absence; the #240
     // authorize-flip oracles stay authoritative.

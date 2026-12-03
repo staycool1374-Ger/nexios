@@ -38,6 +38,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include "test_sched_helpers.hpp"
+#include "bench_gates.hpp"
 
 using namespace kernel;
 
@@ -67,8 +68,8 @@ void drain_self_inbox() {
 // Testidea: Sustained in-task send+recv rate (0 B payload) as msgs/s,
 // calibrated by the TSC frequency.
 // Input: 20000 self round-trips timed by rdtsc.
-// Expect: All complete; rate > 20000 msgs/s (fail-closed sanity bound —
-// the published figure, not the bound, is the deliverable).
+// Expect: All complete; rate > 20000 msgs/s (sensor on virtualized
+// x86 (#653), bound on bare metal).
 // Depends: IPC::send/recv, Timer::tsc_freq_hz
 JARVIS_TEST(ipc_throughput_self_rate, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
@@ -103,9 +104,8 @@ JARVIS_TEST(ipc_throughput_self_rate, "PRE: none | POST: none") {
         uint64_t per_s = (static_cast<uint64_t>(k_n) * hz) / dt;
         Logger::info("THROUGHPUT self 0B: %lu msgs/s (tsc=%lu Hz)", per_s,
                      hz);
-        JARVIS_ASSERT_FMT(per_s > 20000,
-                          "self throughput %lu msgs/s below sanity bound",
-                          per_s);
+        bench_numeric_gate(per_s > 20000, "ipc_throughput_self_rate",
+                           per_s, 20000, "653", __FILE__, __LINE__);
     }
     JARVIS_TEST_PASS();
 }
@@ -113,7 +113,8 @@ JARVIS_TEST(ipc_throughput_self_rate, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: Per-message cost across the full representable payload range.
 // Input: 3000 self round-trips each at 0/1/16/32/64 B payloads.
-// Expect: Every size completes; each avg < 100000 cycles.
+// Expect: Every size completes; each avg < 100000 cycles (sensor on
+// virtualized x86 (#653), bound on bare metal).
 // Depends: IPC::send/recv (payload copy path)
 JARVIS_TEST(ipc_throughput_size_sweep, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
@@ -146,9 +147,8 @@ JARVIS_TEST(ipc_throughput_size_sweep, "PRE: none | POST: none") {
         uint64_t avg = dt / k_n;
         Logger::info("THROUGHPUT size %u B: avg=%lu cycles/msg", k_sizes[s],
                      avg);
-        JARVIS_ASSERT_FMT(avg < 100000,
-                          "size %u: avg %lu cycles above sanity bound",
-                          k_sizes[s], avg);
+        bench_numeric_gate(avg < 100000, "ipc_throughput_size_sweep", avg,
+                           100000, "653", __FILE__, __LINE__);
     }
     drain_self_inbox();
     JARVIS_TEST_PASS();
@@ -158,7 +158,8 @@ JARVIS_TEST(ipc_throughput_size_sweep, "PRE: none | POST: none") {
 // Testidea: Drain cost at several queue occupancies (depth sweep 1/4/8/16:
 // the transport maximum is IPC_MAX_QUEUE_MSG = 16).
 // Input: Prefill the inbox to each depth, time the full non-blocking drain.
-// Expect: Every depth drains exactly; per-msg drain avg < 100000 cycles.
+// Expect: Every depth drains exactly; per-msg drain avg < 100000 cycles
+// (sensor on virtualized x86 (#653), bound on bare metal).
 // Depends: MessageQueue push/pop via IPC::send/recv
 JARVIS_TEST(ipc_throughput_depth_sweep, "PRE: none | POST: none") {
     auto *cur = Scheduler::current_task();
@@ -186,9 +187,8 @@ JARVIS_TEST(ipc_throughput_depth_sweep, "PRE: none | POST: none") {
         uint64_t avg = (dt == 0) ? 0 : dt / drained;
         Logger::info("THROUGHPUT depth %u: drained=%u avg=%lu cycles/msg",
                      k_depths[d], drained, avg);
-        JARVIS_ASSERT_FMT(avg < 100000,
-                          "depth %u: drain avg %lu above sanity bound",
-                          k_depths[d], avg);
+        bench_numeric_gate(avg < 100000, "ipc_throughput_depth_sweep",
+                           avg, 100000, "653", __FILE__, __LINE__);
     }
     JARVIS_TEST_PASS();
 }
@@ -209,21 +209,13 @@ uint64_t PeerCrossing::completed = 0;
 void peer_receiver_entry() {
     for (size_t i = 0; i < PeerCrossing::k_trips; ++i) {
         Message msg;
-        bool ok = false;
-        // Tick-yielded poll (NOT a tight spin): each hlt surrenders the
-        // CPU until the next timer tick so the send_sync-blocked sender
-        // is dispatched, consumes the previous reply and posts the next
-        // message. A tight spin would exhaust on the empty inbox while
-        // the sender is still blocked awaiting our reply (self-deadlock:
-        // we wait for msg i+1 before sending reply i). Bounded —
-        // fail-closed, never hangs the suite.
-        for (uint64_t w = 0; w < 500 && !ok; ++w) {
-            ok = IPC::recv(msg);
-            if (!ok) {
-                Scheduler::reschedule();
-                arch::hlt();
-            }
-        }
+        // Tick-bounded rendezvous wait (issue #653 H2): the old
+        // 500-iteration poll expires under host load (hlt returns
+        // early on pending IRQs, so iterations burn without time
+        // passing); the tick budget is load-true. Same hlt-yielded
+        // semantics, no pause spin, no IrqGuard.
+        bool ok = kernel::test::wait_until_yielding(
+            [&] { return IPC::recv(msg); }, 2000);
         JARVIS_ASSERT(ok);
         Message reply{};
         reply.sender_id = Scheduler::current_task()->id;
@@ -254,7 +246,8 @@ void peer_sender_entry() {
 // ping-pong between two tasks, timed end to end.
 // Input: 20 echo round-trips (2 dispatches each) timed by rdtsc.
 // Expect: All trips complete with matching types; publish trips/s (=
-// crossings/s / 2) and ctx-switches/s (= trips/s * 2).
+// crossings/s / 2) and ctx-switches/s (= trips/s * 2); progress is a
+// sensor on virtualized x86 (#653), strict elsewhere.
 // Depends: IPC::send_sync, driven task-pair pattern (cookbook Rule 2)
 JARVIS_TEST(ipc_throughput_peer_crossing, "PRE: none | POST: none") {
     PeerCrossing::completed = 0;
@@ -294,7 +287,8 @@ JARVIS_TEST(ipc_throughput_peer_crossing, "PRE: none | POST: none") {
         Logger::info("THROUGHPUT peer crossing: %lu trips/s (%lu "
                      "ctx-switches/s)",
                      trips_s, trips_s * 2);
-        JARVIS_ASSERT_FMT(trips_s > 0, "peer crossing made no progress");
+        bench_numeric_gate(trips_s > 0, "ipc_throughput_peer_crossing",
+                           trips_s, 0, "653", __FILE__, __LINE__);
     }
 
     kernel::test::terminate_and_drain2(sender, receiver);

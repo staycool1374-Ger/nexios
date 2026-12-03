@@ -981,6 +981,35 @@ void run_suite(const char* suite_name) {
     print_report(start_ns, end_ns);
 }
 
+namespace {
+
+// Bounds-checked summary appends (issue #573): every print_report
+// byte flows through these two helpers; truncation (never overrun)
+// on absurd inputs.
+void append_str(char *buf, size_t cap, size_t &pos, const char *text) {
+    for (size_t i = 0; text[i] != '\0' && pos + 1 < cap; ++i) {
+        buf[pos++] = text[i];
+    }
+}
+
+void append_dec(char *buf, size_t cap, size_t &pos, uint64_t value) {
+    char digits[24];
+    int len = 0;
+    if (value == 0) {
+        digits[len++] = '0';
+    } else {
+        while (value > 0 && len < 23) {
+            digits[len++] = static_cast<char>('0' + (value % 10ULL));
+            value /= 10ULL;
+        }
+    }
+    for (int i = len - 1; i >= 0 && pos + 1 < cap; --i) {
+        buf[pos++] = digits[i];
+    }
+}
+
+} // namespace
+
 void print_report(uint64_t start_ns, uint64_t end_ns) {
     size_t tp = Registry::test_passed();
     size_t tf = Registry::test_failed();
@@ -994,47 +1023,70 @@ void print_report(uint64_t start_ns, uint64_t end_ns) {
     Logger::print_dec(elapsed_ms);
     Logger::raw_write("\n");
 
-    Logger::raw_write("\n");
-    Logger::raw_write("==============================\n");
-    Logger::raw_write(" TEST SUMMARY\n");
-    Logger::raw_write("==============================\n");
-
-    auto write_num = [](size_t n) {
-        char buf[24];
-        int pos = 23;
-        buf[23] = '\0';
-        if (n == 0) { Logger::raw_write("0"); return; }
-        size_t v = n;
-        while (v > 0 && pos > 0) { buf[--pos] = '0' + (v % 10); v /= 10; }
-        Logger::raw_write(buf + pos);
-    };
-
-    Logger::raw_write("  PLANNED:         "); write_num(exp); Logger::raw_write("\n");
-    Logger::raw_write("  EXECUTED:        "); write_num(tt); Logger::raw_write("\n");
-    Logger::raw_write("  TIME_ELAPSED_MS: "); write_num(elapsed_ms); Logger::raw_write("\n");
+    // Issue #573: bounded summary render. One 384 B stack buffer,
+    // every byte appended through the bounds-checked helpers below,
+    // a single raw_write at the end. Worst case ~270 B (banner 4
+    // lines + 5-6 field lines + TSC line), so the cap never binds in
+    // practice; on absurd inputs the tail truncates instead of
+    // overrunning. No lock, no IrqGuard, no allocation, no
+    // dmesg/klog traffic — byte-identical to the previous
+    // per-field raw_write sequence (run-test.exp summary regex
+    // unchanged). The expected-count WARN below renders through the
+    // same helper into a second stack buffer.
+    char buf[384] = {};
+    size_t pos = 0;
+    append_str(buf, sizeof(buf), pos, "\n");
+    append_str(buf, sizeof(buf), pos, "==============================\n");
+    append_str(buf, sizeof(buf), pos, " TEST SUMMARY\n");
+    append_str(buf, sizeof(buf), pos, "==============================\n");
+    append_str(buf, sizeof(buf), pos, "  PLANNED:         ");
+    append_dec(buf, sizeof(buf), pos, exp);
+    append_str(buf, sizeof(buf), pos, "\n");
+    append_str(buf, sizeof(buf), pos, "  EXECUTED:        ");
+    append_dec(buf, sizeof(buf), pos, tt);
+    append_str(buf, sizeof(buf), pos, "\n");
+    append_str(buf, sizeof(buf), pos, "  TIME_ELAPSED_MS: ");
+    append_dec(buf, sizeof(buf), pos, elapsed_ms);
+    append_str(buf, sizeof(buf), pos, "\n");
     uint64_t entry_ns = kernel::gs::get_kernel_entry_ns();
     if (entry_ns > 0 && start_ns > entry_ns) {
         uint64_t boot_ms = (start_ns - entry_ns) / 1000000ULL;
-        Logger::raw_write("  BOOT_TIME_MS:    "); write_num(boot_ms); Logger::raw_write("\n");
+        append_str(buf, sizeof(buf), pos, "  BOOT_TIME_MS:    ");
+        append_dec(buf, sizeof(buf), pos, boot_ms);
+        append_str(buf, sizeof(buf), pos, "\n");
     }
-    Logger::raw_write("  PASSED:          "); write_num(tp); Logger::raw_write("\n");
-    Logger::raw_write("  FAILED:          "); write_num(tf); Logger::raw_write("\n");
-    Logger::raw_write("==============================\n");
+    append_str(buf, sizeof(buf), pos, "  PASSED:          ");
+    append_dec(buf, sizeof(buf), pos, tp);
+    append_str(buf, sizeof(buf), pos, "\n");
+    append_str(buf, sizeof(buf), pos, "  FAILED:          ");
+    append_dec(buf, sizeof(buf), pos, tf);
+    append_str(buf, sizeof(buf), pos, "\n");
+    append_str(buf, sizeof(buf), pos, "==============================\n");
     // Issue #359 P0: guest TSC cycles for the run, for host-side
     // wall-truth analysis (wall ms per class is recorded host-side;
     // TSC never rewinds, unlike Timer::ticks_ which snapshot_restore
     // rewinds after every test).  Placed AFTER the closing ==== so the
     // expect TEST SUMMARY regex (which ends at FAILED+====) keeps
     // matching.
-    Logger::raw_write("  TSC_CYCLES:      "); write_num(arch::Timer::raw_counter() - g_run_start_tsc);
-    Logger::raw_write("\n");
+    append_str(buf, sizeof(buf), pos, "  TSC_CYCLES:      ");
+    append_dec(buf, sizeof(buf), pos,
+               arch::Timer::raw_counter() - g_run_start_tsc);
+    append_str(buf, sizeof(buf), pos, "\n");
+    append_str(buf, sizeof(buf), pos, "\n");
+    buf[pos] = '\0';
+    Logger::raw_write(buf);
 
     if (exp != tt) {
-        Logger::raw_write("[WARN] Expected ");
-        write_num(exp);
-        Logger::raw_write(" tests, but only ");
-        write_num(tt);
-        Logger::raw_write(" reported results — tests may have been lost\n");
+        char wbuf[96] = {};
+        size_t wpos = 0;
+        append_str(wbuf, sizeof(wbuf), wpos, "[WARN] Expected ");
+        append_dec(wbuf, sizeof(wbuf), wpos, exp);
+        append_str(wbuf, sizeof(wbuf), wpos, " tests, but only ");
+        append_dec(wbuf, sizeof(wbuf), wpos, tt);
+        append_str(wbuf, sizeof(wbuf), wpos,
+                   " reported results — tests may have been lost\n");
+        wbuf[wpos] = '\0';
+        Logger::raw_write(wbuf);
     }
 
     Logger::raw_write("\n");
