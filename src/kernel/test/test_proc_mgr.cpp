@@ -182,7 +182,6 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
                      static_cast<uint64_t>(restored->state));
     }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
-    uint64_t echo = 0;
     int64_t bind_rc = -999;
     int64_t loop_rc = -999;
     uint64_t loop_echo = 0;
@@ -227,7 +226,6 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
             lrep.arg0 == kPayload) {
             bind_rc = 0;
             loop_rc = 0;
-            echo = lrep.arg0;
             loop_echo = lrep.arg0;
             probe_ok = true;
             break;
