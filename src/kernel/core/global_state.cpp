@@ -116,6 +116,12 @@ uint64_t irq_guard_trace_site[CONFIG_MAX_CPUS][32] = {};
 // only while that CPU executes inside Syscall::handle.
 uint64_t in_syscall_trap[CONFIG_MAX_CPUS] = {};
 uint64_t syscall_trap_nesting[CONFIG_MAX_CPUS] = {};
+// Issue #644 (INV-NEST-3): owner tag for the trap slot — the trapping
+// task's TCB address plus generation. Single definition point (see the
+// extern "C" decls in arch/hal/irq_guard.hpp); writers are the
+// namespace-arch helpers below, same-CPU only.
+uint64_t syscall_trap_owner[CONFIG_MAX_CPUS] = {};
+uint64_t syscall_trap_owner_gen[CONFIG_MAX_CPUS] = {};
 // Issue #25 (Phase A): on x86_64, isr_nesting_depth / irq_entry_tsc live
 // in per_cpu[0] and are accessed by isr_stubs.asm via gs:0x20 / gs:0x28.
 // Other architectures keep plain definitions here until their per-CPU
@@ -145,6 +151,75 @@ kernel::TaskControlBlock *fpu_owner = nullptr;
 // timer ISR inside the owner-swap).
 uint64_t fpu_nm_depth_max = 0;
 } // extern "C"
+
+namespace arch {
+
+// Issue #644 (INV-NEST-3): owner-keyed trap slot. Enter captures the
+// current task (pointer + generation, magic-checked) with plain stores,
+// then publishes the flag with RELEASE; exit clears only its own entry
+// (flag RELEASE first, then tag/generation). Same-CPU-only writers; the
+// pointer is never dereferenced here (identity compare only), so no
+// lifetime is taken.
+#if defined(CONFIG_DEBUG)
+// Evidence only: counts flag+nesting-matched but tag-mismatched reads
+// (stale per-CPU sets). No gate may read it; zero behavior divergence.
+namespace {
+uint64_t s_syscall_trap_stale_tag = 0;
+}
+#endif
+
+uint64_t syscall_trap_enter() noexcept {
+    const uint64_t cpu = cpu_index() % CONFIG_MAX_CPUS;
+    uint64_t tag = 0;
+    const kernel::TaskControlBlock *cur =
+        kernel::Scheduler::current_task();
+    if (cur != nullptr &&
+        cur->magic == kernel::TaskControlBlock::TCB_MAGIC) {
+        tag = reinterpret_cast<uint64_t>(cur);
+        syscall_trap_owner[cpu] = tag;
+        __atomic_store_n(&syscall_trap_owner_gen[cpu], cur->generation,
+                         __ATOMIC_RELAXED);
+    } else {
+        syscall_trap_owner[cpu] = 0;
+        __atomic_store_n(&syscall_trap_owner_gen[cpu], 0, __ATOMIC_RELAXED);
+    }
+    syscall_trap_nesting[cpu] = kernel::isr_nesting_own();
+    __atomic_store_n(&in_syscall_trap[cpu], 1, __ATOMIC_RELEASE);
+    return tag;
+}
+
+void syscall_trap_exit(uint64_t entry_tag) noexcept {
+    const uint64_t cpu = cpu_index() % CONFIG_MAX_CPUS;
+    if (entry_tag == 0 || syscall_trap_owner[cpu] != entry_tag) {
+        return;
+    }
+    __atomic_store_n(&in_syscall_trap[cpu], 0, __ATOMIC_RELEASE);
+    syscall_trap_owner[cpu] = 0;
+    __atomic_store_n(&syscall_trap_owner_gen[cpu], 0, __ATOMIC_RELAXED);
+}
+
+bool syscall_trap_owner_is_current(uint64_t cpu) noexcept {
+    const kernel::TaskControlBlock *cur =
+        kernel::Scheduler::current_task();
+    if (cur == nullptr ||
+        cur->magic != kernel::TaskControlBlock::TCB_MAGIC) {
+        return false;
+    }
+    if (reinterpret_cast<uint64_t>(cur) != syscall_trap_owner[cpu]) {
+#if defined(CONFIG_DEBUG)
+        if (__atomic_load_n(&in_syscall_trap[cpu], __ATOMIC_RELAXED) !=
+                0 &&
+            kernel::isr_nesting_own() == syscall_trap_nesting[cpu]) {
+            ++s_syscall_trap_stale_tag;
+        }
+#endif
+        return false;
+    }
+    return cur->generation ==
+           __atomic_load_n(&syscall_trap_owner_gen[cpu], __ATOMIC_ACQUIRE);
+}
+
+} // namespace arch
 
 namespace kernel {
 

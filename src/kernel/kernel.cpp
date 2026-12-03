@@ -2901,7 +2901,6 @@ extern "C" uint64_t syscall_handler(uint64_t number, uint64_t arg0,
     // M2 follow-up (#545 FIRE): mark the syscall-trap window so the
     // lock-park predicate can exempt genuine trap context (task present,
     // parkable) from the IsrContext deny (all three arches funnel here).
-    arch::SyscallTrapScope trap_scope{};
     // Issue #513 3.1: frame-consistency choke point. Every IPC handler's
     // syscall_task() keys off the published current — dispatching on a
     // misattributed current silently misbooks waits, queues and sender
@@ -2924,6 +2923,10 @@ extern "C" uint64_t syscall_handler(uint64_t number, uint64_t arg0,
             return static_cast<uint64_t>(kernel::errors::SYS_ERR_GENERIC_FAIL);
         }
     }
+    // Instantiated after frame validation + repair (issue #644): tagging
+    // pre-repair would disable the trap level for the whole trap when
+    // trap_owner_trip re-attributes current mid-handler.
+    arch::SyscallTrapScope trap_scope{};
     uint64_t ret =
         kernel::Syscall::handle(number, arg0, arg1, arg2, arg3, regs);
 #if defined(CONFIG_ARCH_AARCH64)

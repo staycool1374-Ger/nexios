@@ -165,6 +165,7 @@ is corrected to state the truth: `remove` is lock-free; the enclosing
 - **#590 waitpid scan-to-publish seam** — no row: seam guard is `CONFIG_DEBUG`-only, release-compiled-out, UP-only, no ISR accessor; omission deliberate (`audits/plan-590-seam-guard.md:103`).
 - **#556 direct-switch test seam** — no row: waiver is `CONFIG_DEBUG`-only, release-compiled-out, evaluated only at `try_direct_switch`'s depth conjunct, and adds no IrqGuard instantiation; omission deliberate (class-A, same as #590, `audits/plan-590-seam-guard.md:103`).
 - **#641 rv64 trap-tail rebase** — no row: 3-instruction accounting write (`la/li/sd`) inside the trap tail with SIE==0; no new guard, no lock, single-hart (class-A).
+- **#644 owner-keyed trap slot** — no row: two extra per-CPU stores (owner pointer + generation) beside the trap flag, plain stores + RELEASE publish; no guard, no lock, same-CPU-only writer, owner-checked clear (class-A).
 - **#611 AP boot CR4.SMAP/SMEP** — not IrqGuard change: no instantiation added on any arch (x86_64 sites only `hal/smp.cpp:215`, `hal/shootdown_ipi.cpp:57`).
 - **#582 / #601 / #602 / #607 attribution** — sites, not exclusions: `#582`→`ready_queue_manager.cpp:39`, `#600 Part4`→`:200`, `#601`→`scheduler_queue.cpp:792`, `#602`→`:134/:141/:151`, `#607`→`proc_svc.cpp:328`.
 - **Test-only sites: 310** (298 `src/kernel/test/**`, 12 `arch/{aarch64,riscv64}/test_*.cpp`) — out of scope; `test_irqguard_audit.cpp` remains behavioural guard.
