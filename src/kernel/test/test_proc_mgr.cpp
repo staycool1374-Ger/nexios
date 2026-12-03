@@ -32,6 +32,8 @@
 #include <kernel/task/task.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/ipc/death_notify.hpp>
+#include <kernel/ipc/ipc.hpp>
+#include <kernel/ipc/ipc_errors.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <string.hpp>
 #endif
@@ -208,6 +210,52 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     Logger::warn("TEMP-DIAG call: err=%s rep_status=%u",
                  kernel::errors::error_string(direct_err),
                  static_cast<unsigned>(direct_rep.status));
+    // TEMP-DIAG field split: which identity conjunct refuses?
+    {
+        using namespace kernel::ipc;
+        Message raw_msg{};
+        raw_msg.type = static_cast<uint64_t>(direct_req.op);
+        auto *diag_cur2 = Scheduler::current_task();
+        raw_msg.priority =
+            (diag_cur2 != nullptr) ? diag_cur2->priority : 0ULL;
+        __builtin_memcpy(raw_msg.data, &direct_req, sizeof(direct_req));
+        raw_msg.data_size = sizeof(direct_req);
+        Message raw_rep{};
+        const auto call_err = IPC::send_sync_bounded_err(
+            pid1, raw_msg, raw_rep, CONFIG_PROC_MGR_RPC_TIMEOUT_TICKS);
+        uint32_t rep_epoch = 0xFFFFFFFFUL;
+        uint32_t rep_owner = 0xFFFFFFFFUL;
+        uint32_t rep_gen = 0xFFFFFFFFUL;
+        uint16_t rep_sop = 0xFFFFU;
+        uint16_t rep_st = 0xFFFFU;
+        uint8_t rep_op = 0xFFU;
+        if (raw_rep.data_size == sizeof(direct_rep)) {
+            kernel::proc::ProcMgrRpc unpacked{};
+            __builtin_memcpy(&unpacked, raw_rep.data, sizeof(unpacked));
+            rep_epoch = unpacked.epoch;
+            rep_owner = unpacked.owner_id;
+            rep_gen = unpacked.owner_gen;
+            rep_sop = unpacked.status_op;
+            rep_st = unpacked.status;
+            rep_op = unpacked.op;
+        }
+        Logger::warn("TEMP-DIAG raw: call=%s sender=%lu pid=%lu "
+                     "dsize=%lu exp_epoch=%lu got_epoch=%lu "
+                     "exp_owner=%lu got_owner=%lu exp_gen=%lu got_gen=%lu "
+                     "exp_sop=%u got_sop=%u got_op=%u got_st=%u",
+                     kernel::errors::error_string(call_err),
+                     raw_rep.sender_id, pid1, raw_rep.data_size,
+                     static_cast<uint64_t>(proxy::proc_mgr_epoch()),
+                     static_cast<uint64_t>(rep_epoch),
+                     static_cast<uint64_t>(direct_req.owner_id),
+                     static_cast<uint64_t>(rep_owner),
+                     static_cast<uint64_t>(direct_req.owner_gen),
+                     static_cast<uint64_t>(rep_gen),
+                     static_cast<unsigned>(direct_req.op),
+                     static_cast<unsigned>(rep_sop),
+                     static_cast<unsigned>(rep_op),
+                     static_cast<unsigned>(rep_st));
+    }
     const uint32_t sup_tick =
         supervisor::record(sdf::PdRole::PROC_MGR).last_observed_tick;
     Logger::warn("TEMP-DIAG probe: bind=%ld loop=%ld echo=%lu sup_tick=%lu "
