@@ -73,6 +73,38 @@ uint64_t daemon_entry_index(const char *role_name) {
     return daemon::entry_count();
 }
 
+// Await exactly one MSG_DAEMON_READY announcement from the (re)started
+// proc-mgr PD before probing (same sender-only-match trap as the
+// cap-broker legs: an unconsumed pulse is eaten as the first probe's
+// reply and poisons every later call off-by-one with BAD_REQUEST).
+// Returns false when no announcement arrives.
+bool await_proc_mgr_ready(uint64_t proc_mgr_pid) {
+    auto *self = Scheduler::current_task();
+    if (self == nullptr) {
+        return false;
+    }
+    kernel::Message announce{};
+    const bool got_ready = kernel::test::wait_until_yielding(
+        [&] {
+            return self->msg_queue.probe_pop_from_sender(announce,
+                                                         proc_mgr_pid) ==
+                   kernel::MessageQueue::QueueProbe::Consumed;
+        },
+        2000);
+    if (!got_ready) {
+        return false;
+    }
+    if (announce.type !=
+        static_cast<uint64_t>(kernel::ipc::MSG_DAEMON_READY)) {
+        return false;
+    }
+    if (announce.data_size != 0) {
+        return false;
+    }
+    return self->msg_queue.probe_pop_from_sender(announce, proc_mgr_pid) ==
+           kernel::MessageQueue::QueueProbe::Empty;
+}
+
 } // namespace
 #endif
 
@@ -118,6 +150,14 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     namespace proxy = kernel::proc::proc_mgr_proxy;
     const uint64_t entry_idx = daemon_entry_index("proc-mgr");
     JARVIS_ASSERT(entry_idx < daemon::entry_count());
+    // Entry precondition is self-established (see crash_restart): a
+    // previous test's restart does not survive the snapshot boundary.
+    // Baselines below are taken after, so the died/epoch math still
+    // observes exactly this test's terminate + restore.
+    if (!proxy::proc_mgr_alive()) {
+        daemon::ensure_running("proc-mgr");
+        JARVIS_ASSERT(await_proc_mgr_ready(proxy::get_proc_mgr_pid()));
+    }
     const uint64_t pid0 = proxy::get_proc_mgr_pid();
     JARVIS_ASSERT(pid0 != 0);
     JARVIS_ASSERT(proxy::proc_mgr_alive());
@@ -162,34 +202,10 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(sepoch0, supervisor::server_epoch(
                                   sdf::PdRole::PROC_MGR));
     JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(entry_idx).restart_count);
-    // The reloaded PD announces itself with MSG_DAEMON_READY to PID 1
-    // (this task) before entering its receive loop. That pulse is not
-    // an RPC reply: left queued, the first proxy call stamps and
-    // consumes it as the reply (sender-only match in stamp_from_try +
-    // pop_reply_from) and refuses it (BAD_REQUEST), and the orphaned
-    // fresh reply then poisons every later call off-by-one. Await
-    // exactly one READY announcement before probing; anything else in
-    // the inbox at this point is a finding, never drained silently.
-    {
-        auto *self = Scheduler::current_task();
-        JARVIS_ASSERT(self != nullptr);
-        kernel::Message announce{};
-        const bool got_ready = kernel::test::wait_until_yielding(
-            [&] {
-                return self->msg_queue.probe_pop_from_sender(announce,
-                                                             pid1) ==
-                       kernel::MessageQueue::QueueProbe::Consumed;
-            },
-            2000);
-        JARVIS_ASSERT(got_ready);
-        JARVIS_ASSERT(announce.type ==
-                      static_cast<uint64_t>(
-                          kernel::ipc::MSG_DAEMON_READY));
-        JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(announce.data_size));
-        JARVIS_ASSERT(self->msg_queue.probe_pop_from_sender(announce,
-                                                            pid1) ==
-                      kernel::MessageQueue::QueueProbe::Empty);
-    }
+    // Reload-announcement gate (see await_proc_mgr_ready): the reloaded
+    // PD's READY pulse would otherwise be eaten as the first probe's
+    // reply.
+    JARVIS_ASSERT(await_proc_mgr_ready(pid1));
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
@@ -225,6 +241,14 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     namespace proxy = kernel::proc::proc_mgr_proxy;
     const uint64_t entry_idx = daemon_entry_index("proc-mgr");
     JARVIS_ASSERT(entry_idx < daemon::entry_count());
+    // Entry precondition is self-established (see fault_drill): a
+    // previous test's restart does not survive the snapshot boundary.
+    // Baselines below are taken after, so the epoch/pid math still
+    // observes exactly one restart from this test's kill.
+    if (!proxy::proc_mgr_alive()) {
+        daemon::ensure_running("proc-mgr");
+        JARVIS_ASSERT(await_proc_mgr_ready(proxy::get_proc_mgr_pid()));
+    }
     const uint64_t pid0 = proxy::get_proc_mgr_pid();
     JARVIS_ASSERT(pid0 != 0);
     auto *doomed = Scheduler::find_task(pid0);
@@ -252,30 +276,9 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(sepoch0 + 1, supervisor::server_epoch(
                                       sdf::PdRole::PROC_MGR));
     JARVIS_ASSERT_EQ(1ULL, daemon::get_entry(entry_idx).restart_count);
-    // Same reload-announcement gate as fault_drill: the reborn PD
-    // sends MSG_DAEMON_READY to PID 1 (this task) before receiving;
-    // an unconsumed pulse is eaten as the first probe's reply and
-    // poisons the poll off-by-one (BAD_REQUEST cascade).
-    {
-        auto *self = Scheduler::current_task();
-        JARVIS_ASSERT(self != nullptr);
-        kernel::Message announce{};
-        const bool got_ready = kernel::test::wait_until_yielding(
-            [&] {
-                return self->msg_queue.probe_pop_from_sender(announce,
-                                                             pid1) ==
-                       kernel::MessageQueue::QueueProbe::Consumed;
-            },
-            2000);
-        JARVIS_ASSERT(got_ready);
-        JARVIS_ASSERT(announce.type ==
-                      static_cast<uint64_t>(
-                          kernel::ipc::MSG_DAEMON_READY));
-        JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(announce.data_size));
-        JARVIS_ASSERT(self->msg_queue.probe_pop_from_sender(announce,
-                                                            pid1) ==
-                      kernel::MessageQueue::QueueProbe::Empty);
-    }
+    // Same reload-announcement gate as fault_drill (see
+    // await_proc_mgr_ready).
+    JARVIS_ASSERT(await_proc_mgr_ready(pid1));
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
     JARVIS_ASSERT(kernel::test::wait_until_yielding(

@@ -96,8 +96,26 @@ bool await_broker_ready(uint64_t broker_pid) {
 // teardown left the daemon entry stale (snapshot restore reverts the
 // daemon table but neither the proxy pid cell nor post-snapshot tasks
 // survive the boundary — the tick would heal it, but tests cannot
-// rely on that timing). Returns false when no broker serves.
+// rely on that timing). Drain-first: a blind probe would eat a queued
+// READY as its reply (sender-only match) and poison every later call
+// off-by-one. Returns false when no broker serves.
 bool ensure_broker_serving() {
+    auto *self = Scheduler::current_task();
+    if (self == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < 16; ++i) {
+        kernel::Message stale{};
+        if (self->msg_queue.probe_pop(stale) !=
+            kernel::MessageQueue::QueueProbe::Consumed) {
+            break;
+        }
+        if (stale.type != static_cast<uint64_t>(
+                              kernel::ipc::MSG_DAEMON_READY) ||
+            stale.data_size != 0) {
+            return false; // finding: non-announcement in our inbox
+        }
+    }
     if (broker_serving()) {
         return true;
     }
