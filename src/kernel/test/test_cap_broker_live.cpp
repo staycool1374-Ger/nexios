@@ -634,10 +634,13 @@ JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
     // full tripwire lives in cbl_crash_restart; here pin the rebound
     // (alive, epoch bumped, store empty, probes live). Drain the kill
     // corpse so the class ends with a zero delta (crash_restart
-    // precedent).
+    // precedent), then consume the rebirth READY before probing (same
+    // trap as the entry gate: an unconsumed pulse is eaten as the
+    // first probe's reply).
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
         [] { return cap_broker::cap_broker_alive(); }, 2000));
     Scheduler::drain_zombie_list();
+    JARVIS_ASSERT(await_broker_ready(cap_broker::get_cap_broker_pid()));
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_bind());
 #endif
 #else
