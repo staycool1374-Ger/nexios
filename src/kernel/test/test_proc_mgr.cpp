@@ -178,12 +178,12 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     {
         auto *self = Scheduler::current_task();
         JARVIS_ASSERT(self != nullptr);
-        kernel::ipc::Message announce{};
+        kernel::Message announce{};
         const bool got_ready = kernel::test::wait_until_yielding(
             [&] {
                 return self->msg_queue.probe_pop_from_sender(announce,
                                                              pid1) ==
-                       kernel::ipc::MessageQueue::QueueProbe::Consumed;
+                       kernel::MessageQueue::QueueProbe::Consumed;
             },
             2000);
         JARVIS_ASSERT(got_ready);
@@ -193,7 +193,7 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
         JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(announce.data_size));
         JARVIS_ASSERT(self->msg_queue.probe_pop_from_sender(announce,
                                                             pid1) ==
-                      kernel::ipc::MessageQueue::QueueProbe::Empty);
+                      kernel::MessageQueue::QueueProbe::Empty);
     }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
@@ -264,12 +264,12 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     {
         auto *self = Scheduler::current_task();
         JARVIS_ASSERT(self != nullptr);
-        kernel::ipc::Message announce{};
+        kernel::Message announce{};
         const bool got_ready = kernel::test::wait_until_yielding(
             [&] {
                 return self->msg_queue.probe_pop_from_sender(announce,
                                                              pid1) ==
-                       kernel::ipc::MessageQueue::QueueProbe::Consumed;
+                       kernel::MessageQueue::QueueProbe::Consumed;
             },
             2000);
         JARVIS_ASSERT(got_ready);
@@ -279,7 +279,7 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
         JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(announce.data_size));
         JARVIS_ASSERT(self->msg_queue.probe_pop_from_sender(announce,
                                                             pid1) ==
-                      kernel::ipc::MessageQueue::QueueProbe::Empty);
+                      kernel::MessageQueue::QueueProbe::Empty);
     }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
