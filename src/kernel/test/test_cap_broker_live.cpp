@@ -490,6 +490,9 @@ JARVIS_TEST(cbl_crash_restart, "PRE: none | POST: none") {
     JARVIS_ASSERT(pid1 != 0);
     JARVIS_ASSERT(pid1 != pid0);
     JARVIS_ASSERT_EQ(epoch0 + 1, cap_broker::cap_broker_epoch());
+    // The kill left the doomed corpse behind: drain it now or the class
+    // ends with a +1 task delta (proc_mgr crash_restart precedent).
+    Scheduler::drain_zombie_list();
     // Reload-announcement gate (see await_broker_ready): the reborn
     // broker's READY pulse would otherwise be eaten as the first
     // probe's reply.

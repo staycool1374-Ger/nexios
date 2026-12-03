@@ -286,6 +286,10 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT(reborn != nullptr);
     JARVIS_ASSERT_EQ(4ULL, reborn->priority);
     JARVIS_ASSERT_EQ(4ULL, reborn->base_priority);
+    // The kill left two corpses (entry wedge + doomed): drain them now or
+    // the class ends with a +2 task delta (fault_drill precedent). Safe:
+    // the reborn PD holds no reference to either.
+    Scheduler::drain_zombie_list();
     JARVIS_ASSERT_EQ(epoch0 + 1, proxy::proc_mgr_epoch());
     JARVIS_ASSERT_EQ(sepoch0 + 1, supervisor::server_epoch(
                                       sdf::PdRole::PROC_MGR));
