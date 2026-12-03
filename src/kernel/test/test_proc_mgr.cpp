@@ -156,14 +156,14 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     // observes exactly this test's terminate + restore.
     if (!proxy::proc_mgr_alive()) {
         daemon::ensure_running("proc-mgr");
-        if (!proxy::proc_mgr_alive()) {
-            // ensure_running misreads a REAPED corpse as healthy (no
-            // REAPED exclusion, cf. daemon_task_live — filed production
-            // finding on #515/#564); the sanctioned stale-restart path
-            // heals it instead.
-            daemon::restart_stale_daemons();
+        if (!proxy::proc_mgr_alive() ||
+            !await_proc_mgr_ready(proxy::get_proc_mgr_pid())) {
+            // Wedged entry (revived corpse — see ensure_broker_serving):
+            // funnel it out, then spawn fresh.
+            daemon::terminate("proc-mgr");
+            daemon::ensure_running("proc-mgr");
+            JARVIS_ASSERT(await_proc_mgr_ready(proxy::get_proc_mgr_pid()));
         }
-        JARVIS_ASSERT(await_proc_mgr_ready(proxy::get_proc_mgr_pid()));
     }
     const uint64_t pid0 = proxy::get_proc_mgr_pid();
     JARVIS_ASSERT(pid0 != 0);
@@ -254,11 +254,14 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     // observes exactly one restart from this test's kill.
     if (!proxy::proc_mgr_alive()) {
         daemon::ensure_running("proc-mgr");
-        if (!proxy::proc_mgr_alive()) {
-            // REAPED-corpse heal (see fault_drill entry).
-            daemon::restart_stale_daemons();
+        if (!proxy::proc_mgr_alive() ||
+            !await_proc_mgr_ready(proxy::get_proc_mgr_pid())) {
+            // Wedged entry (see fault_drill entry): funnel it out, then
+            // spawn fresh.
+            daemon::terminate("proc-mgr");
+            daemon::ensure_running("proc-mgr");
+            JARVIS_ASSERT(await_proc_mgr_ready(proxy::get_proc_mgr_pid()));
         }
-        JARVIS_ASSERT(await_proc_mgr_ready(proxy::get_proc_mgr_pid()));
     }
     const uint64_t pid0 = proxy::get_proc_mgr_pid();
     JARVIS_ASSERT(pid0 != 0);

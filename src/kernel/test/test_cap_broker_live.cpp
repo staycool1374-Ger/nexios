@@ -113,7 +113,7 @@ bool ensure_broker_serving() {
         if (stale.type != static_cast<uint64_t>(
                               kernel::ipc::MSG_DAEMON_READY) ||
             stale.data_size != 0) {
-            Logger::warn("TEMP-DIAG ensure: non-READY drained type=%lu",
+            Logger::warn("ensure_broker_serving: non-READY drained type=%lu",
                          stale.type);
             return false; // finding: non-announcement in our inbox
         }
@@ -123,14 +123,22 @@ bool ensure_broker_serving() {
     }
     daemon::ensure_running("cap-broker");
     uint64_t pid = cap_broker::get_cap_broker_pid();
-    if (!cap_broker::cap_broker_alive()) {
-        // ensure_running's healthy check omits the REAPED exclusion, so
-        // a reaped corpse suppresses the respawn (filed production
-        // finding on #515). The sanctioned stale-restart path applies
-        // the REAPED-correct daemon_task_live predicate instead.
-        daemon::restart_stale_daemons();
-        pid = cap_broker::get_cap_broker_pid();
+    if (cap_broker::cap_broker_alive() && await_broker_ready(pid) &&
+        broker_serving()) {
+        return true;
     }
+    // The entry is wedged on a non-serving corpse: snapshot restore
+    // revives the drained entry pid with pre-test (BLOCKED) fields while
+    // the post-snapshot replacement task is dropped, so both the entry
+    // check in ensure_running and the pid check in restart_stale_daemons
+    // read "healthy" and no fresh READY ever arrives. Funnel the wedge
+    // out through terminate (clears entry + cell synchronously) and
+    // spawn fresh. Filed as a test-isolate finding on #515; baselines
+    // are taken after, so died/restarted deltas still observe only this
+    // test's kill.
+    daemon::terminate("cap-broker");
+    daemon::ensure_running("cap-broker");
+    pid = cap_broker::get_cap_broker_pid();
     if (!await_broker_ready(pid)) {
         return false;
     }
