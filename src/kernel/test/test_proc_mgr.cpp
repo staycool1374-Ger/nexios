@@ -173,11 +173,11 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
         const uint64_t init_qcount =
             (init_task != nullptr) ? init_task->msg_queue.count : 9999ULL;
         const uint64_t parked_on_q =
-            (reborn->blocked_on_queue != nullptr) ? 1ULL : 0ULL;
+            (restored->blocked_on_queue != nullptr) ? 1ULL : 0ULL;
         Logger::warn("TEMP-DIAG proc-mgr restore: pid=%lu init_q=%lu "
                      "parked_on_q=%lu state=%lu",
                      pid1, init_qcount, parked_on_q,
-                     static_cast<uint64_t>(reborn->state));
+                     static_cast<uint64_t>(restored->state));
     }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
