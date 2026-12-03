@@ -192,6 +192,22 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
             return bind_rc == 0 && loop_rc == 0 && echo == kPayload;
         },
         2000);
+    // TEMP-DIAG: direct call exposes the typed refusal the probe
+    // helper folds to -38 (NO_SERVER vs RPC_BOUND vs BAD_REQUEST).
+    kernel::proc::ProcMgrRpc direct_req{};
+    direct_req.op = static_cast<uint8_t>(kernel::proc::ProcMgrOp::BIND);
+    direct_req.epoch = proxy::proc_mgr_epoch();
+    auto *diag_cur = Scheduler::current_task();
+    if (diag_cur != nullptr) {
+        direct_req.owner_id = static_cast<uint32_t>(diag_cur->id);
+        direct_req.owner_gen = diag_cur->generation;
+    }
+    kernel::proc::ProcMgrRpc direct_rep{};
+    const auto direct_err =
+        proxy::proc_mgr_call(direct_req, direct_rep);
+    Logger::warn("TEMP-DIAG call: err=%s rep_status=%u",
+                 kernel::errors::error_string(direct_err),
+                 static_cast<unsigned>(direct_rep.status));
     const uint32_t sup_tick =
         supervisor::record(sdf::PdRole::PROC_MGR).last_observed_tick;
     Logger::warn("TEMP-DIAG probe: bind=%ld loop=%ld echo=%lu sup_tick=%lu "
