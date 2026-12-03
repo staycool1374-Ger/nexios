@@ -546,6 +546,29 @@ JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
+    // TEMP-DIAG (cbl_pd_restart_fallback entry): broker pid cell vs
+    // daemon entry vs liveness vs test inbox. Revert before close.
+    {
+        const uint64_t cell = cap_broker::get_cap_broker_pid();
+        uint64_t entry_pid = 0;
+        for (uint64_t i = 0; i < daemon::entry_count(); ++i) {
+            const auto &entry = daemon::get_entry(i);
+            if (entry.name != nullptr &&
+                strcmp(entry.name, "cap-broker") == 0) {
+                entry_pid = entry.pid;
+            }
+        }
+        auto *bt = (cell != 0) ? Scheduler::find_task(cell) : nullptr;
+        Logger::warn("TEMP-DIAG fallback entry: cell=%lu entry=%lu "
+                     "alive=%d task=%p state=%lu inbox=%lu",
+                     cell, entry_pid,
+                     static_cast<int>(cap_broker::cap_broker_alive()),
+                     static_cast<const void *>(bt),
+                     (bt != nullptr)
+                         ? static_cast<uint64_t>(bt->state)
+                         : 9999ULL,
+                     cur->msg_queue.count);
+    }
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 500));
     cap_broker::policy_stats_reset();
     cap_broker::policy_invalidate_all();
