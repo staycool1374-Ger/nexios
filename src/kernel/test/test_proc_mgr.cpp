@@ -137,6 +137,10 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(epoch0, proxy::proc_mgr_epoch());
     JARVIS_ASSERT_EQ(sepoch0,
                      supervisor::server_epoch(sdf::PdRole::PROC_MGR));
+    // The corpse is zombie-listed, never auto-reaped: drain it now or
+    // the class ends with a +1 task delta (see the resurrect test's
+    // teardown precedent). Safe: the entry holds no TCB reference.
+    Scheduler::drain_zombie_list();
     (void)kernel::test::wait_until_yielding(
         [] { return proxy::proc_mgr_alive(); }, 2000);
     JARVIS_ASSERT(!proxy::proc_mgr_alive());
@@ -160,6 +164,21 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(sepoch0, supervisor::server_epoch(
                                   sdf::PdRole::PROC_MGR));
     JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(entry_idx).restart_count);
+    // TEMP-DIAG (#564 fault_drill triage): where is the reloaded PD
+    // parked? parked_on_q != 0 => stuck SENDING (startup READY send
+    // into a full init inbox); 0 => parked in recv (probe path
+    // suspect instead). Revert before close.
+    {
+        auto *init_task = Scheduler::find_task(1);
+        const uint64_t init_qcount =
+            (init_task != nullptr) ? init_task->msg_queue.count : 9999ULL;
+        const uint64_t parked_on_q =
+            (reborn->blocked_on_queue != nullptr) ? 1ULL : 0ULL;
+        Logger::warn("TEMP-DIAG proc-mgr restore: pid=%lu init_q=%lu "
+                     "parked_on_q=%lu state=%lu",
+                     pid1, init_qcount, parked_on_q,
+                     static_cast<uint64_t>(reborn->state));
+    }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
