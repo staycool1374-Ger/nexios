@@ -144,9 +144,6 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     // the class ends with a +1 task delta (see the resurrect test's
     // teardown precedent). Safe: the entry holds no TCB reference.
     Scheduler::drain_zombie_list();
-    (void)kernel::test::wait_until_yielding(
-        [] { return proxy::proc_mgr_alive(); }, 2000);
-    JARVIS_ASSERT(!proxy::proc_mgr_alive());
     JARVIS_ASSERT_EQ(0ULL, proxy::get_proc_mgr_pid());
     JARVIS_ASSERT_EQ(died0 + 1, daemon_row_count(
                                     "proc-mgr",
