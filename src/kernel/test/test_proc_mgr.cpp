@@ -186,14 +186,65 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     int64_t bind_rc = -999;
     int64_t loop_rc = -999;
     uint64_t loop_echo = 0;
-    const bool probe_ok = kernel::test::wait_until_yielding(
-        [&] {
-            bind_rc = proxy::proc_mgr_probe_bind();
-            loop_rc = proxy::proc_mgr_probe_loopback(kPayload, &echo);
-            loop_echo = echo;
-            return bind_rc == 0 && loop_rc == 0 && echo == kPayload;
-        },
-        2000);
+    // TEMP-DIAG v3: manual poll with per-iteration codes — which call
+    // fails first and how (TIMEOUT vs BAD_REQUEST), + iteration count.
+    // Revert before close.
+    int64_t first_bind_rc = -999;
+    int64_t first_loop_rc = -999;
+    uint64_t first_bind_tick = 0;
+    uint64_t first_loop_tick = 0;
+    uint64_t poll_iters = 0;
+    const uint64_t poll_t0 = arch::Timer::ticks();
+    auto *diag_self = Scheduler::current_task();
+    const uint64_t inbox_at_entry =
+        (diag_self != nullptr) ? diag_self->msg_queue.count : 9999ULL;
+    bool probe_ok = false;
+    while (true) {
+        kernel::proc::ProcMgrRpc breq{};
+        breq.op = static_cast<uint8_t>(kernel::proc::ProcMgrOp::BIND);
+        breq.epoch = proxy::proc_mgr_epoch();
+        breq.owner_id = static_cast<uint32_t>(diag_self->id);
+        breq.owner_gen = diag_self->generation;
+        kernel::proc::ProcMgrRpc brep{};
+        const auto berc = proxy::proc_mgr_call(breq, brep);
+        kernel::proc::ProcMgrRpc lreq = breq;
+        lreq.op = static_cast<uint8_t>(kernel::proc::ProcMgrOp::LOOPBACK);
+        lreq.arg0 = kPayload;
+        kernel::proc::ProcMgrRpc lrep{};
+        const auto lerc = proxy::proc_mgr_call(lreq, lrep);
+        if (poll_iters < 4) {
+            if (poll_iters == 0) {
+                first_bind_rc = static_cast<int64_t>(berc);
+                first_loop_rc = static_cast<int64_t>(lerc);
+                first_bind_tick = arch::Timer::ticks() - poll_t0;
+            }
+            if (poll_iters == 1) {
+                first_loop_tick = arch::Timer::ticks() - poll_t0;
+            }
+        }
+        ++poll_iters;
+        if (berc == errors::PROC_ERR_OK && lerc == errors::PROC_ERR_OK &&
+            lrep.arg0 == kPayload) {
+            bind_rc = 0;
+            loop_rc = 0;
+            echo = lrep.arg0;
+            loop_echo = lrep.arg0;
+            probe_ok = true;
+            break;
+        }
+        bind_rc = static_cast<int64_t>(berc);
+        loop_rc = static_cast<int64_t>(lerc);
+        if (arch::Timer::ticks() - poll_t0 >= 2000) {
+            break;
+        }
+        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+    }
+    Logger::warn("TEMP-DIAG poll: iters=%lu inbox_entry=%lu "
+                 "first_bind=%ld first_loop=%ld bind_tick=%lu loop1_tick=%lu",
+                 poll_iters, inbox_at_entry, first_bind_rc, first_loop_rc,
+                 first_bind_tick, first_loop_tick);
     // TEMP-DIAG: direct call exposes the typed refusal the probe
     // helper folds to -38 (NO_SERVER vs RPC_BOUND vs BAD_REQUEST).
     kernel::proc::ProcMgrRpc direct_req{};
