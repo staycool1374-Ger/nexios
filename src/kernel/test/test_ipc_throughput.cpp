@@ -209,13 +209,25 @@ uint64_t PeerCrossing::completed = 0;
 void peer_receiver_entry() {
     for (size_t i = 0; i < PeerCrossing::k_trips; ++i) {
         Message msg;
-        // Tick-bounded rendezvous wait (issue #653 H2): the old
-        // 500-iteration poll expires under host load (hlt returns
-        // early on pending IRQs, so iterations burn without time
-        // passing); the tick budget is load-true. Same hlt-yielded
-        // semantics, no pause spin, no IrqGuard.
-        bool ok = kernel::test::wait_until_yielding(
-            [&] { return IPC::recv(msg); }, 2000);
+        bool ok = false;
+        // Tick-yielded poll (NOT a tight spin): each hlt surrenders the
+        // CPU until the next timer tick so the send_sync-blocked sender
+        // is dispatched, consumes the previous reply and posts the next
+        // message. A tight spin would exhaust on the empty inbox while
+        // the sender is still blocked awaiting our reply (self-deadlock:
+        // we wait for msg i+1 before sending reply i). Bounded —
+        // fail-closed, never hangs the suite. NOTE (#653 H2 revert):
+        // the wait_until_yielding form starves this rendezvous (the
+        // explicit reschedule() below is load-bearing for dispatching
+        // the lower-priority sender); the tick budget alone does not
+        // substitute for it.
+        for (uint64_t w = 0; w < 500 && !ok; ++w) {
+            ok = IPC::recv(msg);
+            if (!ok) {
+                Scheduler::reschedule();
+                arch::hlt();
+            }
+        }
         JARVIS_ASSERT(ok);
         Message reply{};
         reply.sender_id = Scheduler::current_task()->id;

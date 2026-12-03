@@ -61,11 +61,19 @@ uint64_t PingPong::done = 0;
 void ping_receiver_entry() {
     for (size_t i = 0; i < PingPong::k_trips; ++i) {
         Message msg;
-        // Tick-bounded rendezvous wait (issue #653 H2): same shape as
-        // the PeerCrossing conversion — the 500-iteration poll expires
-        // under host load; the tick budget is load-true.
-        bool ok = kernel::test::wait_until_yielding(
-            [&] { return IPC::recv(msg); }, 2000);
+        bool ok = false;
+        // Tick-yielded poll (see test_ipc_throughput.cpp PeerCrossing:
+        // a tight spin deadlocks multi-trip ping-pongs). NOTE (#653 H2
+        // revert): the wait_until_yielding form starves this rendezvous
+        // — the explicit reschedule() below is load-bearing for
+        // dispatching the lower-priority sender.
+        for (uint64_t w = 0; w < 500 && !ok; ++w) {
+            ok = IPC::recv(msg);
+            if (!ok) {
+                Scheduler::reschedule();
+                arch::hlt();
+            }
+        }
         JARVIS_ASSERT(ok);
         Message reply{};
         reply.sender_id = Scheduler::current_task()->id;
