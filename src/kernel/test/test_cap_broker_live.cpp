@@ -519,6 +519,27 @@ JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
     JARVIS_ASSERT(
         await_broker_ready(cap_broker::get_cap_broker_pid()));
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
+    // TEMP-DIAG (fault_drill end state): compare with fallback entry.
+    // Revert before close.
+    {
+        const uint64_t cell = cap_broker::get_cap_broker_pid();
+        uint64_t entry_pid = 0;
+        for (uint64_t i = 0; i < daemon::entry_count(); ++i) {
+            const auto &entry = daemon::get_entry(i);
+            if (entry.name != nullptr &&
+                strcmp(entry.name, "cap-broker") == 0) {
+                entry_pid = entry.pid;
+            }
+        }
+        auto *bt = (cell != 0) ? Scheduler::find_task(cell) : nullptr;
+        Logger::warn("TEMP-DIAG fault_drill end: cell=%lu entry=%lu "
+                     "alive=%d st=%lu",
+                     cell, entry_pid,
+                     static_cast<int>(cap_broker::cap_broker_alive()),
+                     (bt != nullptr)
+                         ? static_cast<uint64_t>(bt->state)
+                         : 9999ULL);
+    }
 #else
     /* Pseudocode: PD absent (CONFIG_CAP_BROKER=0) => terminate/ensure
      * are no-ops on "cap-broker", probes unavailable, PASS by
@@ -560,10 +581,10 @@ JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
         }
         auto *bt = (cell != 0) ? Scheduler::find_task(cell) : nullptr;
         Logger::warn("TEMP-DIAG fallback entry: cell=%lu entry=%lu "
-                     "alive=%d task=%p state=%lu inbox=%lu",
+                     "alive=%d exists=%d st=%lu inbox=%lu",
                      cell, entry_pid,
                      static_cast<int>(cap_broker::cap_broker_alive()),
-                     static_cast<const void *>(bt),
+                     (bt != nullptr) ? 1 : 0,
                      (bt != nullptr)
                          ? static_cast<uint64_t>(bt->state)
                          : 9999ULL,
