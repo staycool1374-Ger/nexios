@@ -56,22 +56,6 @@ bool broker_serving() {
            cap_broker::cap_broker_probe_bind() == 0;
 }
 
-// Establish a serving broker, restarting it when a previous test's
-// teardown left the daemon entry stale (snapshot restore reverts the
-// daemon table but neither the proxy pid cell nor post-snapshot tasks
-// survive the boundary — the tick would heal it, but tests cannot
-// rely on that timing). Returns false when no broker serves.
-bool ensure_broker_serving() {
-    if (broker_serving()) {
-        return true;
-    }
-    daemon::ensure_running("cap-broker");
-    if (!await_broker_ready(cap_broker::get_cap_broker_pid())) {
-        return false;
-    }
-    return kernel::test::wait_until_yielding(broker_serving, 2000);
-}
-
 // Await exactly one MSG_DAEMON_READY announcement from the (re)started
 // broker before probing. The pulse lands in this task's (PID 1) inbox
 // and is not an RPC reply: left queued, the first proxy call stamps
@@ -106,6 +90,22 @@ bool await_broker_ready(uint64_t broker_pid) {
     }
     return self->msg_queue.probe_pop_from_sender(announce, broker_pid) ==
            kernel::MessageQueue::QueueProbe::Empty;
+}
+
+// Establish a serving broker, restarting it when a previous test's
+// teardown left the daemon entry stale (snapshot restore reverts the
+// daemon table but neither the proxy pid cell nor post-snapshot tasks
+// survive the boundary — the tick would heal it, but tests cannot
+// rely on that timing). Returns false when no broker serves.
+bool ensure_broker_serving() {
+    if (broker_serving()) {
+        return true;
+    }
+    daemon::ensure_running("cap-broker");
+    if (!await_broker_ready(cap_broker::get_cap_broker_pid())) {
+        return false;
+    }
+    return kernel::test::wait_until_yielding(broker_serving, 2000);
 }
 
 // Count DAEMON base+delta rows naming the broker (dmesg is
