@@ -176,16 +176,6 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     const uint64_t restarted0 = daemon_row_count(
         "proc-mgr", log::kDmesgBase_DAEMON + 2);
     daemon::terminate("proc-mgr");
-    JARVIS_ASSERT(pid0 != 0);
-    JARVIS_ASSERT(proxy::proc_mgr_alive());
-    const uint32_t epoch0 = proxy::proc_mgr_epoch();
-    const uint32_t sepoch0 =
-        supervisor::server_epoch(sdf::PdRole::PROC_MGR);
-    const uint64_t died0 = daemon_row_count(
-        "proc-mgr", log::kDmesgBase_DAEMON + 1);
-    const uint64_t restarted0 = daemon_row_count(
-        "proc-mgr", log::kDmesgBase_DAEMON + 2);
-    daemon::terminate("proc-mgr");
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
         [] { return !proxy::proc_mgr_alive(); }, 2000));
     JARVIS_ASSERT_EQ(0ULL, proxy::get_proc_mgr_pid());
