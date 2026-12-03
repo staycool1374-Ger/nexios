@@ -1,15 +1,56 @@
 #include <kernel/task/boot_sdf.hpp>
 
-#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
-    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
-    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
-    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
-    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
-    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||            \
-    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
+// Single source of truth for both the region guard below and the mint-tail
+// arm in `sdf_compose` (issue #655): 0 means no PD/server exists in this
+// build (release evaluates it out; debug keeps it via CONFIG_PROC_MGR).
+#define NEXIOS_SDF_COMPOSE_ENABLED (CONFIG_DRIVER_PD_SERIAL ||                \
+    CONFIG_DRIVER_PD_KBD || CONFIG_DRIVER_PD_RTC ||                           \
+    CONFIG_DRIVER_PD_FB || CONFIG_DRIVER_PD_BLOCK ||                          \
+    CONFIG_DRIVER_PD_NET || CONFIG_VFS_SRV || CONFIG_BLOCK_SRV ||             \
+    CONFIG_TERM_SRV || CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                 \
+    CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
+    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV)
+
+// Row-metadata includes (unconditional: sdf_row and friends compile in
+// every build, issue #655).
+#include <constants.hpp>
+#include <kernel/task/task_fwd.hpp>
+#include <kernel/log/dmesg.hpp>
+#include <kernel/arch/hal/device_regions.hpp>
+#include <kernel/arch/hal/irq_vectors.hpp>
+#include <services/terminal/framebuffer.hpp>
+
+namespace kernel {
+namespace sdf {
+namespace {
+
+// Row-metadata topology cells (unconditional, issue #655): read by the
+// always-compiled row query surface (`sdf_row` and friends). Written only
+// by the gated `capture_block_topology()` at boot compose. `[[maybe_unused]]`:
+// in a knob-off build the only readers sit inside knob-gates that evaluate
+// out (x86_64 release), while off-x86 arch legs still read them.
+[[maybe_unused]] CapSpec g_block_mmio[kMaxCapsPerRole] = {};
+[[maybe_unused]] uint64_t g_block_mmio_count = 0;
+[[maybe_unused]] uint64_t g_block_irq_vector = 0;
+[[maybe_unused]] uint64_t g_block_irq_phys = 0;
+[[maybe_unused]] uint32_t g_block_ahci_bdf = 0;
+[[maybe_unused]] bool g_block_ahci_valid = false;
+
+} // namespace
+
+// Composed cap slots per role (unconditional, issue #655): external
+// linkage preserved. Written at boot compose + restart rebind, read by
+// the serial TX client and the compose refusal prologue.
+int g_role_slots[kPdRoleCount][kMaxCapsPerRole] = {};
+uint32_t g_role_gens[kPdRoleCount][kMaxCapsPerRole] = {};
+uint64_t g_role_slot_count[kPdRoleCount] = {};
+
+} // namespace sdf
+} // namespace kernel
+
+#if NEXIOS_SDF_COMPOSE_ENABLED
 
 #include <kernel/task/task.hpp>
-#include <kernel/arch/hal/device_regions.hpp>
 #include <kernel/cap/cap.hpp>
 #include <kernel/cap/mmio.hpp>
 #include <kernel/cap/irq.hpp>
@@ -18,13 +59,11 @@
 #include <kernel/cap/frame.hpp>
 #include <kernel/arch/pci.hpp>
 #include <kernel/arch/virtio.hpp>
-#include <kernel/arch/hal/irq_vectors.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/ipc/shm_ring.hpp>
-#include <services/terminal/framebuffer.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
 
 namespace kernel {
@@ -33,18 +72,15 @@ namespace {
 
 // Captured block topology (issue #47 S2): set once by
 // capture_block_topology() before reboot_from_table()'s IrqGuard.
-CapSpec g_block_mmio[kMaxCapsPerRole] = {};
-uint64_t g_block_mmio_count = 0;
+// (Row cells hoisted above the guard, issue #655.)
 bool g_block_dma = false;
 // Captured block IRQ (issue #47 step-b2): the transport IRQ for the
 // first captured window — GIC INTID / PLIC source off-x86 (doubles as
 // the delivery vector), x86 ATA uses fixed IRQ 14/15 instead.
-uint64_t g_block_irq_vector = 0;
-uint64_t g_block_irq_phys = 0;
+// (Vector/phys cells hoisted above the guard, issue #655.)
 // Captured AHCI BDF (issue #47 step-b2): valid when an AHCI HBA was
 // found; the MSIX row variant conveys (bdf, entry 0).
-uint32_t g_block_ahci_bdf = 0;
-bool g_block_ahci_valid = false;
+// (BDF/valid cells hoisted above the guard, issue #655.)
 
 // TX-ring backing store (issue #51 step-c-prime): per-role ring phys +
 // page count for the SDF-composed SHM channel. Written by the SHM mint
@@ -311,6 +347,98 @@ bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
     pages_out = g_role_frame_pages[role_idx][idx];
     return phys_out != 0;
 }
+
+
+
+
+bool capture_block_topology() {
+    g_block_mmio_count = 0;
+    g_block_dma = false;
+    g_block_irq_vector = 0;
+    g_block_irq_phys = 0;
+    g_block_ahci_bdf = 0;
+    g_block_ahci_valid = false;
+    for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+        g_block_mmio[i] = CapSpec{CapKind::MMIO, 0, 0, 0, 0};
+    }
+    uint64_t n = 0;
+    auto push_mmio = [&](uint64_t phys, uint64_t size) {
+        if (n >= kMaxCapsPerRole || phys == 0 || size == 0) {
+            return;
+        }
+        // Store the EXACT window (issue #47 step-b1): alignment to
+        // whole pages happens at mint time; the row keeps the true
+        // base so the PD can apply the intra-page offset.
+        g_block_mmio[n++] =
+            CapSpec{CapKind::MMIO, phys, size, 0, 0};
+    };
+#if defined(CONFIG_ARCH_X86_64)
+    // AHCI HBA: class 0x01/subclass 0x06, BAR5 = ABAR.
+    if (const arch::PciDeviceInfo *ahci =
+            arch::pci_find_device(0x01, 0x06);
+        ahci != nullptr) {
+        arch::PciDeviceInfo info = *ahci;
+        arch::pci_parse_bars(info);
+        if (info.bar_count > 5) {
+            push_mmio(info.bars[5].address, info.bars[5].size);
+        }
+        // Record the BDF for the MSIX row variant (issue #47 step-b2).
+        g_block_ahci_bdf =
+            (static_cast<uint32_t>(info.bdf.bus) << 16) |
+            (static_cast<uint32_t>(info.bdf.device) << 8) |
+            static_cast<uint32_t>(info.bdf.function);
+        g_block_ahci_valid = true;
+    }
+#endif
+    // Virtio-blk transport window (any arch with a finder).
+    {
+        arch::VirtioTransport transport{};
+        if (arch::virtio_find_device(arch::VIRTIO_DEVICE_BLOCK,
+                                     transport) ||
+            arch::virtio_find_device(arch::VIRTIO_DEVICE_BLOCK_LEGACY,
+                                     transport)) {
+            push_mmio(transport.common_cfg.phys_addr,
+                      transport.common_cfg.length);
+            // Record the transport IRQ for the IRQ row cap (issue #47
+            // step-b2): GIC INTID / PLIC source, the delivery vector.
+            if (transport.mmio_irq != 0) {
+                g_block_irq_vector = transport.mmio_irq;
+                g_block_irq_phys = transport.common_cfg.phys_addr;
+            }
+        }
+    }
+    g_block_mmio_count = n;
+    g_block_dma = kernel::iommu::IoMmuManager::probe_hardware();
+    return true;
+}
+
+// Composed cap slots per role (issue #51 step-c): sdf_compose persists the
+// minted (slot, generation) pairs so kernel→PD BIND can convey the PD's own
+// cap handles back to it (the PD cannot scan its CSpace; slots are otherwise
+// undiscoverable). Written at boot compose + restart rebind, read by the
+// serial TX client. Boot-time only content; test snapshot/restore rewinds
+// MemPool but never recomposes PDs, so no stale-slot path exists.
+// (Slot tables hoisted above the guard, issue #655; external linkage
+// preserved by the hoist.)
+
+
+// The server-PD gate above covers compose machinery with server-type
+// dependencies. The two pure bound helpers below intentionally compile
+// unconditionally (F10 QE seam, testbed cap_sdf): values-only over header
+// constants, no locks, no state, no server types — so unit tests can link
+// them in builds with every server PD disabled.
+// Issue #564 F11 Stage B: the gated block above leaves `kernel::sdf`
+// open, so these helpers must close it first — otherwise a knob-ON build
+// nests a second `kernel::sdf` here and the helpers define
+// `kernel::sdf::kernel::sdf::*` (ambiguous against the header).
+} // namespace sdf
+} // namespace kernel
+#endif // NEXIOS_SDF_COMPOSE_ENABLED (mint machinery + capture; row metadata lives above, unconditional)
+
+// Namespace reopened: the kernel::sdf opening above sits inside the gated
+// region, so the unconditional helpers below need their own scope.
+namespace kernel {
+namespace sdf {
 
 uint64_t sdf_row(PdRole role, CapSpec *out) {
     if (out == nullptr) {
@@ -620,77 +748,6 @@ bool sdf_policy_only(PdRole role) {
            role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV;
 }
 
-bool capture_block_topology() {
-    g_block_mmio_count = 0;
-    g_block_dma = false;
-    g_block_irq_vector = 0;
-    g_block_irq_phys = 0;
-    g_block_ahci_bdf = 0;
-    g_block_ahci_valid = false;
-    for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
-        g_block_mmio[i] = CapSpec{CapKind::MMIO, 0, 0, 0, 0};
-    }
-    uint64_t n = 0;
-    auto push_mmio = [&](uint64_t phys, uint64_t size) {
-        if (n >= kMaxCapsPerRole || phys == 0 || size == 0) {
-            return;
-        }
-        // Store the EXACT window (issue #47 step-b1): alignment to
-        // whole pages happens at mint time; the row keeps the true
-        // base so the PD can apply the intra-page offset.
-        g_block_mmio[n++] =
-            CapSpec{CapKind::MMIO, phys, size, 0, 0};
-    };
-#if defined(CONFIG_ARCH_X86_64)
-    // AHCI HBA: class 0x01/subclass 0x06, BAR5 = ABAR.
-    if (const arch::PciDeviceInfo *ahci =
-            arch::pci_find_device(0x01, 0x06);
-        ahci != nullptr) {
-        arch::PciDeviceInfo info = *ahci;
-        arch::pci_parse_bars(info);
-        if (info.bar_count > 5) {
-            push_mmio(info.bars[5].address, info.bars[5].size);
-        }
-        // Record the BDF for the MSIX row variant (issue #47 step-b2).
-        g_block_ahci_bdf =
-            (static_cast<uint32_t>(info.bdf.bus) << 16) |
-            (static_cast<uint32_t>(info.bdf.device) << 8) |
-            static_cast<uint32_t>(info.bdf.function);
-        g_block_ahci_valid = true;
-    }
-#endif
-    // Virtio-blk transport window (any arch with a finder).
-    {
-        arch::VirtioTransport transport{};
-        if (arch::virtio_find_device(arch::VIRTIO_DEVICE_BLOCK,
-                                     transport) ||
-            arch::virtio_find_device(arch::VIRTIO_DEVICE_BLOCK_LEGACY,
-                                     transport)) {
-            push_mmio(transport.common_cfg.phys_addr,
-                      transport.common_cfg.length);
-            // Record the transport IRQ for the IRQ row cap (issue #47
-            // step-b2): GIC INTID / PLIC source, the delivery vector.
-            if (transport.mmio_irq != 0) {
-                g_block_irq_vector = transport.mmio_irq;
-                g_block_irq_phys = transport.common_cfg.phys_addr;
-            }
-        }
-    }
-    g_block_mmio_count = n;
-    g_block_dma = kernel::iommu::IoMmuManager::probe_hardware();
-    return true;
-}
-
-// Composed cap slots per role (issue #51 step-c): sdf_compose persists the
-// minted (slot, generation) pairs so kernel→PD BIND can convey the PD's own
-// cap handles back to it (the PD cannot scan its CSpace; slots are otherwise
-// undiscoverable). Written at boot compose + restart rebind, read by the
-// serial TX client. Boot-time only content; test snapshot/restore rewinds
-// MemPool but never recomposes PDs, so no stale-slot path exists.
-int g_role_slots[kPdRoleCount][kMaxCapsPerRole] = {};
-uint32_t g_role_gens[kPdRoleCount][kMaxCapsPerRole] = {};
-uint64_t g_role_slot_count[kPdRoleCount] = {};
-
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
     const uint64_t role_idx = static_cast<uint64_t>(role);
     if (role_idx >= kPdRoleCount || idx >= kMaxCapsPerRole) {
@@ -707,23 +764,200 @@ bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
     return true;
 }
 
-// The server-PD gate above covers compose machinery with server-type
-// dependencies. The two pure bound helpers below intentionally compile
-// unconditionally (F10 QE seam, testbed cap_sdf): values-only over header
-// constants, no locks, no state, no server types — so unit tests can link
-// them in builds with every server PD disabled.
-// Issue #564 F11 Stage B: the gated block above leaves `kernel::sdf`
-// open, so these helpers must close it first — otherwise a knob-ON build
-// nests a second `kernel::sdf` here and the helpers define
-// `kernel::sdf::kernel::sdf::*` (ambiguous against the header).
-} // namespace sdf
-} // namespace kernel
-#endif // server-PD compose block (reopened below for sdf_compose)
+bool sdf_compose(TaskControlBlock &task, PdRole role) {
+    CapSpec specs[kMaxCapsPerRole] = {};
+    // Issue #191 (S1) + #646 (S2, INV-B): clear the persisted slot cells
+    // at (re)compose start — the FIRST side effect, ahead of every refusal
+    // below (count guard, sdf_check_bounds, policy-only, fail-safe,
+    // zero-cap). They are written only on success at the end of this
+    // function, so a refused rebind would otherwise leave the dead PD's
+    // (slot, gen) pairs published and sdf_role_cap() would keep conveying
+    // them to kernel→PD BIND; after any refused compose the role publishes
+    // nothing and BIND keeps its raw fallback.
+    // DO NOT move this below a refusal — that is the #191/#646 defect
+    // shape. Scope: slot/generation/count cells only; the TX-ring
+    // (g_shm_tx_*) and DMA-window (g_role_frame_*) clears stay lower in
+    // this function (moving them would change the zero-cap path —
+    // follow-up issue).
+    {
+        const uint64_t clear_idx = static_cast<uint64_t>(role);
+        if (clear_idx < kPdRoleCount) {
+            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+                g_role_slots[clear_idx][i] = -1;
+                g_role_gens[clear_idx][i] = 0;
+            }
+            g_role_slot_count[clear_idx] = 0;
+        }
+    }
+    const uint64_t count = sdf_row(role, specs);
+    if (count > kMaxCapsPerRole) {
+        return false;
+    }
+    // Compose-time demand check (INV-MK-2, F10): refuse the row before a
+    // single cap mints when its declared demand exceeds any configured
+    // bound. Fail closed, nothing installed. The count > kMaxCapsPerRole
+    // guard above stays as the stack-array bound.
+    errors::SdfError bound_err = errors::SDF_ERR_OK;
+    if (!sdf_check_bounds(role, specs, count, bound_err)) {
+        (void)bound_err;
+        log::dmesg_push_sev(
+            log::ErrorSubsystem::TASK, log::kDmesgBase_TASK + 10,
+            log::LogSeverity::ERROR, "sdf: row demand exceeds bound", count);
+        return false;
+    }
+    if (sdf_policy_only(role) && count != 0) {
+        // Structural no-double-ownership (issues #47/#51): a policy-only
+        // row must never carry DEVICE caps (IRQ/MSIX/MMIO/DMA). Memory
+        // caps (FRAME/SHM/DMA_REGION — fresh user frames, no device
+        // authority) are allowed: VFS_SRV carries its data window this
+        // way (issue #47 step-b3). Fail closed, never compose.
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto kind = specs[i].kind;
+            if (kind == CapKind::IRQ || kind == CapKind::MSIX ||
+                kind == CapKind::MMIO || kind == CapKind::DMA) {
+                return false;
+            }
+        }
+    }
+    // R-FAILSAFE per-row refusal (issue #634, spec §9.3): a row that
+    // declares no fail-safe contribution never composes. Mirrors the
+    // sdf_check_bounds refusal shape above. The slot clear runs at
+    // function start (INV-B, #191/#646), so a refused rebind still drops
+    // the dead PD's (slot, gen) pairs; TX-ring/frame cells clear later
+    // for rows that proceed.
+    // Payload columns attach at M12; the probe stays a pure switch.
+    uint32_t failsafe_bit = 0;
+    if (!sdf_role_failsafe(role, failsafe_bit)) {
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                             log::kDmesgBase_TASK + 24,
+                             log::LogSeverity::ERROR,
+                             "sdf: no fail-safe contribution",
+                             static_cast<uint64_t>(role));
+        return false;
+    }
+    (void)failsafe_bit; // M12: safe-output/quiesce payload columns attach here.
+    if (count == 0) {
+        // Zero-cap rows compose empty only on the explicit allowlist
+        // (planner S2); anything else is a fail-closed compose failure.
+        return sdf_zero_caps_allowed(role);
+    }
+#if NEXIOS_SDF_COMPOSE_ENABLED
+    int slots[kMaxCapsPerRole] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    uint32_t gens[kMaxCapsPerRole] = {};
+    // Fail-closed TX-ring record (issue #51 step-c-prime): a fresh compose
+    // clears the role cells first; they are rewritten only after the whole
+    // row composes. A failed (re)compose therefore leaves no stale ring
+    // for the producer to push into.
+    const uint64_t role_idx0 = static_cast<uint64_t>(role);
+    if (role_idx0 < 6) {
+        g_shm_tx_phys[role_idx0] = 0;
+        g_shm_tx_pages[role_idx0] = 0;
+    }
+    if (role_idx0 < kPdRoleCount) {
+        for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+            g_role_frame_phys[role_idx0][i] = 0;
+            g_role_frame_pages[role_idx0][i] = 0;
+        }
+    }
+    g_last_shm_phys = 0;
+    g_last_shm_pages = 0;
+    g_last_dma_phys = 0;
+    g_last_dma_pages = 0;
+    uint64_t dma_phys[kMaxCapsPerRole] = {};
+    uint64_t dma_pages[kMaxCapsPerRole] = {};
+    for (uint64_t i = 0; i < count; ++i) {
+        const int slot = mint_one(task, specs[i], &gens[i]);
+        if (slot < 0) {
+            rollback(task, slots, i);
+            return false;
+        }
+        slots[i] = slot;
+        if (specs[i].kind == CapKind::DMA_REGION) {
+            dma_phys[i] = g_last_dma_phys;
+            dma_pages[i] = g_last_dma_pages;
+        }
+    }
+    // Row budget installs on the composed task only after the
+    // rollback-committed end of the mint loop (all-or-nothing: a failed
+    // row never carries a raised budget).
+    task.set_object_budget(sdf_role_bounds(role).object_budget);
+    // Persist the composed (slot, gen) pairs for kernel→PD BIND handle
+    // conveyance (issue #51 step-c, extended to all roles by #47
+    // step-b1: BLOCK_SRV at index 7 needs persistence for its CAP_GET
+    // rounds). Serial TX only needs roles 0..5, but persistence is
+    // uniform now — no per-role exception.
+    const uint64_t role_idx = static_cast<uint64_t>(role);
+    if (role_idx < kPdRoleCount) {
+        for (uint64_t i = 0; i < count; ++i) {
+            g_role_slots[role_idx][i] = slots[i];
+            g_role_gens[role_idx][i] = gens[i];
+            g_role_frame_phys[role_idx][i] = dma_phys[i];
+            g_role_frame_pages[role_idx][i] = dma_pages[i];
+        }
+        g_role_slot_count[role_idx] = count;
+        // Publish the TX-ring backing store (issue #51 step-c-prime):
+        // exactly one SHM spec per row, recorded only on full success.
+        // SIL3 audit #47 step-b1: g_shm_tx_* hold 6 entries (roles ≥ 6
+        // never carry SHM) while slot/frame tables span kPdRoleCount —
+        // keep the publish inside the 6-entry bound.
+        if (role_idx < 6) {
+            for (uint64_t i = 0; i < count; ++i) {
+                if (specs[i].kind == CapKind::SHM) {
+                    g_shm_tx_phys[role_idx] = g_last_shm_phys;
+                    g_shm_tx_pages[role_idx] = g_last_shm_pages;
+                    break;
+                }
+            }
+        }
+    }
+    return true;
+#else
+    // No PD/server knob set in this build: nothing can consume a minted
+    // row and the mint machinery is not compiled - a cap-bearing row fails
+    // closed, nothing installed, no partial state.
+    (void)task;
+    return false;
+#endif
+}
 
-// Namespace reopened: the kernel::sdf opening above sits inside the gated
-// region, so the unconditional helpers below need their own scope.
-namespace kernel {
-namespace sdf {
+bool sdf_rebind(TaskControlBlock &task, PdRole role) {
+    // Restart path: disposal (revoke + drain) is owned by the caller;
+    // re-derive only — never inherit a domain, vector, or mapping.
+    return sdf_compose(task, role);
+}
+
+bool pd_owns_device(PdRole role) {
+    switch (role) {
+    case PdRole::SERIAL:
+        return CONFIG_DRIVER_PD_SERIAL != 0;
+    case PdRole::KBD:
+        return CONFIG_DRIVER_PD_KBD != 0;
+    case PdRole::RTC:
+        return CONFIG_DRIVER_PD_RTC != 0;
+    case PdRole::FB:
+        return CONFIG_DRIVER_PD_FB != 0;
+    case PdRole::BLOCK:
+        return CONFIG_DRIVER_PD_BLOCK != 0;
+    case PdRole::NET:
+        return CONFIG_DRIVER_PD_NET != 0;
+    case PdRole::VFS_SRV:
+        return CONFIG_VFS_SRV != 0;
+    case PdRole::BLOCK_SRV:
+        return CONFIG_BLOCK_SRV != 0;
+    case PdRole::TERM_SRV:
+    case PdRole::LOG_SRV:
+    case PdRole::CAP_BROKER:
+    case PdRole::WDOG_MON:
+    case PdRole::PROCFS_SRV:
+    case PdRole::PROC_MGR:
+    case PdRole::TIMER_SRV:
+    case PdRole::SUPERVISOR:
+    case PdRole::SYNC_SRV:
+        // Policy-only PDs never own devices (structural rule).
+        return false;
+    }
+    return false;
+}
 
 RowBounds sdf_role_bounds(PdRole role) {
     // Values-only over the existing rows (F10 mechanism). Unknown roles
@@ -929,207 +1163,3 @@ bool sdf_check_composition(errors::SdfError &err_out) {
 } // namespace sdf
 } // namespace kernel
 
-#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
-    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
-    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
-    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
-    CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
-    CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_SERIAL_TX_SHM ||            \
-    CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
-// (server-PD compose block reopened; see above for the unconditional
-// pure-bound helpers. Issue #564 F11 Stage B: the unconditional section
-// closed `kernel::sdf`, so reopen it here for the gated compose path.)
-namespace kernel {
-namespace sdf {
-
-bool sdf_compose(TaskControlBlock &task, PdRole role) {
-    CapSpec specs[kMaxCapsPerRole] = {};
-    // Issue #191 (S1) + #646 (S2, INV-B): clear the persisted slot cells
-    // at (re)compose start — the FIRST side effect, ahead of every refusal
-    // below (count guard, sdf_check_bounds, policy-only, fail-safe,
-    // zero-cap). They are written only on success at the end of this
-    // function, so a refused rebind would otherwise leave the dead PD's
-    // (slot, gen) pairs published and sdf_role_cap() would keep conveying
-    // them to kernel→PD BIND; after any refused compose the role publishes
-    // nothing and BIND keeps its raw fallback.
-    // DO NOT move this below a refusal — that is the #191/#646 defect
-    // shape. Scope: slot/generation/count cells only; the TX-ring
-    // (g_shm_tx_*) and DMA-window (g_role_frame_*) clears stay lower in
-    // this function (moving them would change the zero-cap path —
-    // follow-up issue).
-    {
-        const uint64_t clear_idx = static_cast<uint64_t>(role);
-        if (clear_idx < kPdRoleCount) {
-            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
-                g_role_slots[clear_idx][i] = -1;
-                g_role_gens[clear_idx][i] = 0;
-            }
-            g_role_slot_count[clear_idx] = 0;
-        }
-    }
-    const uint64_t count = sdf_row(role, specs);
-    if (count > kMaxCapsPerRole) {
-        return false;
-    }
-    // Compose-time demand check (INV-MK-2, F10): refuse the row before a
-    // single cap mints when its declared demand exceeds any configured
-    // bound. Fail closed, nothing installed. The count > kMaxCapsPerRole
-    // guard above stays as the stack-array bound.
-    errors::SdfError bound_err = errors::SDF_ERR_OK;
-    if (!sdf_check_bounds(role, specs, count, bound_err)) {
-        (void)bound_err;
-        log::dmesg_push_sev(
-            log::ErrorSubsystem::TASK, log::kDmesgBase_TASK + 10,
-            log::LogSeverity::ERROR, "sdf: row demand exceeds bound", count);
-        return false;
-    }
-    if (sdf_policy_only(role) && count != 0) {
-        // Structural no-double-ownership (issues #47/#51): a policy-only
-        // row must never carry DEVICE caps (IRQ/MSIX/MMIO/DMA). Memory
-        // caps (FRAME/SHM/DMA_REGION — fresh user frames, no device
-        // authority) are allowed: VFS_SRV carries its data window this
-        // way (issue #47 step-b3). Fail closed, never compose.
-        for (uint64_t i = 0; i < count; ++i) {
-            const auto kind = specs[i].kind;
-            if (kind == CapKind::IRQ || kind == CapKind::MSIX ||
-                kind == CapKind::MMIO || kind == CapKind::DMA) {
-                return false;
-            }
-        }
-    }
-    // R-FAILSAFE per-row refusal (issue #634, spec §9.3): a row that
-    // declares no fail-safe contribution never composes. Mirrors the
-    // sdf_check_bounds refusal shape above. The slot clear runs at
-    // function start (INV-B, #191/#646), so a refused rebind still drops
-    // the dead PD's (slot, gen) pairs; TX-ring/frame cells clear later
-    // for rows that proceed.
-    // Payload columns attach at M12; the probe stays a pure switch.
-    uint32_t failsafe_bit = 0;
-    if (!sdf_role_failsafe(role, failsafe_bit)) {
-        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
-                             log::kDmesgBase_TASK + 24,
-                             log::LogSeverity::ERROR,
-                             "sdf: no fail-safe contribution",
-                             static_cast<uint64_t>(role));
-        return false;
-    }
-    (void)failsafe_bit; // M12: safe-output/quiesce payload columns attach here.
-    if (count == 0) {
-        // Zero-cap rows compose empty only on the explicit allowlist
-        // (planner S2); anything else is a fail-closed compose failure.
-        return sdf_zero_caps_allowed(role);
-    }
-    int slots[kMaxCapsPerRole] = {-1, -1, -1, -1, -1, -1, -1, -1};
-    uint32_t gens[kMaxCapsPerRole] = {};
-    // Fail-closed TX-ring record (issue #51 step-c-prime): a fresh compose
-    // clears the role cells first; they are rewritten only after the whole
-    // row composes. A failed (re)compose therefore leaves no stale ring
-    // for the producer to push into.
-    const uint64_t role_idx0 = static_cast<uint64_t>(role);
-    if (role_idx0 < 6) {
-        g_shm_tx_phys[role_idx0] = 0;
-        g_shm_tx_pages[role_idx0] = 0;
-    }
-    if (role_idx0 < kPdRoleCount) {
-        for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
-            g_role_frame_phys[role_idx0][i] = 0;
-            g_role_frame_pages[role_idx0][i] = 0;
-        }
-    }
-    g_last_shm_phys = 0;
-    g_last_shm_pages = 0;
-    g_last_dma_phys = 0;
-    g_last_dma_pages = 0;
-    uint64_t dma_phys[kMaxCapsPerRole] = {};
-    uint64_t dma_pages[kMaxCapsPerRole] = {};
-    for (uint64_t i = 0; i < count; ++i) {
-        const int slot = mint_one(task, specs[i], &gens[i]);
-        if (slot < 0) {
-            rollback(task, slots, i);
-            return false;
-        }
-        slots[i] = slot;
-        if (specs[i].kind == CapKind::DMA_REGION) {
-            dma_phys[i] = g_last_dma_phys;
-            dma_pages[i] = g_last_dma_pages;
-        }
-    }
-    // Row budget installs on the composed task only after the
-    // rollback-committed end of the mint loop (all-or-nothing: a failed
-    // row never carries a raised budget).
-    task.set_object_budget(sdf_role_bounds(role).object_budget);
-    // Persist the composed (slot, gen) pairs for kernel→PD BIND handle
-    // conveyance (issue #51 step-c, extended to all roles by #47
-    // step-b1: BLOCK_SRV at index 7 needs persistence for its CAP_GET
-    // rounds). Serial TX only needs roles 0..5, but persistence is
-    // uniform now — no per-role exception.
-    const uint64_t role_idx = static_cast<uint64_t>(role);
-    if (role_idx < kPdRoleCount) {
-        for (uint64_t i = 0; i < count; ++i) {
-            g_role_slots[role_idx][i] = slots[i];
-            g_role_gens[role_idx][i] = gens[i];
-            g_role_frame_phys[role_idx][i] = dma_phys[i];
-            g_role_frame_pages[role_idx][i] = dma_pages[i];
-        }
-        g_role_slot_count[role_idx] = count;
-        // Publish the TX-ring backing store (issue #51 step-c-prime):
-        // exactly one SHM spec per row, recorded only on full success.
-        // SIL3 audit #47 step-b1: g_shm_tx_* hold 6 entries (roles ≥ 6
-        // never carry SHM) while slot/frame tables span kPdRoleCount —
-        // keep the publish inside the 6-entry bound.
-        if (role_idx < 6) {
-            for (uint64_t i = 0; i < count; ++i) {
-                if (specs[i].kind == CapKind::SHM) {
-                    g_shm_tx_phys[role_idx] = g_last_shm_phys;
-                    g_shm_tx_pages[role_idx] = g_last_shm_pages;
-                    break;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-bool sdf_rebind(TaskControlBlock &task, PdRole role) {
-    // Restart path: disposal (revoke + drain) is owned by the caller;
-    // re-derive only — never inherit a domain, vector, or mapping.
-    return sdf_compose(task, role);
-}
-
-bool pd_owns_device(PdRole role) {
-    switch (role) {
-    case PdRole::SERIAL:
-        return CONFIG_DRIVER_PD_SERIAL != 0;
-    case PdRole::KBD:
-        return CONFIG_DRIVER_PD_KBD != 0;
-    case PdRole::RTC:
-        return CONFIG_DRIVER_PD_RTC != 0;
-    case PdRole::FB:
-        return CONFIG_DRIVER_PD_FB != 0;
-    case PdRole::BLOCK:
-        return CONFIG_DRIVER_PD_BLOCK != 0;
-    case PdRole::NET:
-        return CONFIG_DRIVER_PD_NET != 0;
-    case PdRole::VFS_SRV:
-        return CONFIG_VFS_SRV != 0;
-    case PdRole::BLOCK_SRV:
-        return CONFIG_BLOCK_SRV != 0;
-    case PdRole::TERM_SRV:
-    case PdRole::LOG_SRV:
-    case PdRole::CAP_BROKER:
-    case PdRole::WDOG_MON:
-    case PdRole::PROCFS_SRV:
-    case PdRole::PROC_MGR:
-    case PdRole::TIMER_SRV:
-    case PdRole::SUPERVISOR:
-    case PdRole::SYNC_SRV:
-        // Policy-only PDs never own devices (structural rule).
-        return false;
-    }
-    return false;
-}
-
-} // namespace sdf
-} // namespace kernel
-
-#endif // any CONFIG_DRIVER_PD_* / CONFIG_VFS_SRV / CONFIG_BLOCK_SRV / CONFIG_TERM_SRV / CONFIG_LOG_SRV / CONFIG_CAP_BROKER / CONFIG_WDOG_MON / CONFIG_PROCFS_SRV / CONFIG_PROC_MGR

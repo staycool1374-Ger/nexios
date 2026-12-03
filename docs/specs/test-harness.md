@@ -224,7 +224,8 @@ the guard keeps it that way.
   `spawn_thread`/elf finalize read the armed flag); the scope marks the
   harness on arm and unmarks everything on teardown. Snapshot restore
   rewinds the rest. `snapshot_restore` asserts seam-inactive (log-only,
-  same shape as the IF=0 invariant).
+  same shape as the IF=0 invariant). The seam's trap-level conjunct is
+  owner-keyed (INV-NEST-3); the predicate form is unchanged.
 - The depth-1 suite premise is **unchanged for every unflagged test**; gate
   bits 10 (`all_tasks().size() <= 1`) and 1 (`CONFIG_TICK_HZ == 0`) stay
   premise-pinning negatives (deviation recorded on #578, OQ2).

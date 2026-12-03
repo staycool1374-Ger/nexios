@@ -76,6 +76,21 @@ static_assert(kMaxHeldTcbCaps <= CONFIG_CSLOT_COUNT,
 int hold(TaskControlBlock &holder, uint64_t target_pid, uint32_t target_gen,
          errors::ProcError *err_out) noexcept;
 
+/// @brief Pre-publication hold entry point (issue #627, INV-PROC-12): for any
+///        caller-owned, not-yet-published target the id-table probe cannot
+///        serve (`id_table_insert` runs at `add_task`), so the target
+///        resolves by pointer with the same liveness checks (INV-627-3).
+/// @param holder Task whose CSpace receives the cap (ensure_cspace'd here).
+/// @param target Caller-owned live TCB the caller has not published,
+///        destroyed, or terminated; no other context can name it.
+/// @param err_out Same contract as `hold` (STALE_PID / CAP_TABLE_FULL /
+///        HOLD_INSTALL_FAILED); untouched on success.
+/// @return Same as `hold`. Callers holding only pid+gen MUST keep
+///        using `hold()` (id-table probe); ownership callers use this path.
+///        Same lock discipline as `hold`.
+int hold_unpublished(TaskControlBlock &holder, TaskControlBlock &target,
+                     errors::ProcError *err_out) noexcept;
+
 /// @brief Resolve the live target of the holder's hold on
 ///        (target_pid, target_gen). Generation equality is required: a
 ///        recycled pid never resolves (fail closed, nullptr).

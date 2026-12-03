@@ -137,7 +137,15 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
 ### 5.1 INV-PMM-1 — free-page accounting is window-scoped (FIXED #639)
 
 - **Invariant:** `free_pages_ == |{p in [window_base_page_,
-  window_end_page_) : bitmap clear}|` at every instant.
+  window_end_page_) : bitmap clear}|` at every production instant (#648).
+- **Scope (production only, #648):** the derivation and maintenance rules
+  below are production statements. In-suite the #197 post-snapshot overlay
+  (via `PMM::post_snapshot_overlay_apply()`, re-applied in snapshot
+  restore for the #197 pool overlay) sets pool bits without decrementing
+  the counter, a constant suite-owned offset (two pages observed)
+  recorded in the watermark delta-2 note at
+  `mem_pressure_watermark_baseline` (`test_mem_handover.cpp`) — not
+  restated here.
 - **Derivation:** by one in-window census at the end of `init()` /
   `init_err()` — never by span arithmetic. The census is the last
   statement that may look at the bitmap, ordered after kernel/reserved
@@ -158,6 +166,10 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   which may include non-HHDM RAM and off-x86 holes below the RAM base.
   `total − free` is therefore NOT used RAM: off-x86 it overstates "used"
   by the gap K (procfs `MemTotal` vs `MemFree` show the same split).
+  The counter is published read-only through `free_pages_snapshot()`
+  (relaxed atomic load, #654); `free_memory()` is its only byte
+  projection. `free_pages_ref()` is the quiesced snapshot/restore seam
+  and must never be used as a live reader (INV-654-1).
 - **Admission-budget consumer (#649):** `Scheduler::memory_budget_pages_`
   is sized once at boot from `PMM::window_capacity_pages()` (=
   `window_end_page_ − window_base_page_`), never from

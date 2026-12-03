@@ -36,18 +36,23 @@ bool task_live_supervisor(const TaskControlBlock *t) {
 } // namespace
 
 bool register_supervisor(TaskControlBlock &caller) noexcept {
+    // Every slot index is accessed atomically from every context (§11.6);
+    // the Leaf lock supplies the ordering, the loads are relaxed.
     SpinLockGuard<sync::SpinLock> guard(g_supervisor_lock_);
-    if (g_supervisor_used) {
-        TaskControlBlock *occupant = Scheduler::find_task(g_supervisor_id);
+    if (__atomic_load_n(&g_supervisor_used, __ATOMIC_RELAXED)) {
+        const uint64_t sup_id =
+            __atomic_load_n(&g_supervisor_id, __ATOMIC_RELAXED);
+        const uint32_t sup_gen =
+            __atomic_load_n(&g_supervisor_gen, __ATOMIC_RELAXED);
+        TaskControlBlock *occupant = Scheduler::find_task(sup_id);
         // Idempotent re-registration by the current occupant.
         if (occupant != nullptr && occupant->id == caller.id &&
-            occupant->generation == g_supervisor_gen &&
+            occupant->generation == sup_gen &&
             task_live_supervisor(occupant)) {
             return true;
         }
         // A different live occupant holds the slot: fail closed.
-        if (occupant != nullptr &&
-            occupant->generation == g_supervisor_gen &&
+        if (occupant != nullptr && occupant->generation == sup_gen &&
             task_live_supervisor(occupant)) {
             return false;
         }
@@ -88,8 +93,12 @@ void service_pending() noexcept {
                          __ATOMIC_RELAXED);
     } else if (__atomic_load_n(&g_waterline_baseline, __ATOMIC_RELAXED) >
                0) {
-        // (b) Waterline evaluation (no division, no overflow: both
-        // operands are page counts, threshold_pct() <= 100).
+        // (b) Waterline evaluation. Both operands are BYTES: the baseline
+        // was stored from `free_memory()` and `free_now` is the same
+        // accessor. No division. No overflow — window-capped: free <=
+        // HHDM_WINDOW_SIZE = 128 MiB, so `free_now * 100 < 2^34`;
+        // `100 - pct` cannot underflow (`CONFIG_MEM_PRESSURE_THRESHOLD_PCT`
+        // is `#error`-guarded to 1..100, `nexios_config.h:1560-1561`).
         uint64_t baseline =
             __atomic_load_n(&g_waterline_baseline, __ATOMIC_RELAXED);
         uint64_t free_now = PMM::free_memory();

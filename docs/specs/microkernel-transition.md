@@ -494,7 +494,10 @@ allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
 Status (F21, #573): landed + audited — dead macros deleted with resurrection
 guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
 14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
-`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. The REQUIRED
+`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. Harness
+verdict path hardened this cycle (fragment-tolerant serial recovery,
+`tools/meson/qemu_test.py`); root fix = QE atomic single-write summary
+(test scope), tracked on #573. The REQUIRED
 sentence above is retained as the invariant the gates enforce.
 
 ### 7.3 Bounds vs demand
@@ -771,6 +774,9 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    |---|---|
    | Critical class stale | restart withheld — `Logger::warn` + `DAEMON+15` WARN + role `denied++`; the Q12 fail-safe drive is M12 (R-FAILSAFE, #634), never a silent restart |
    | Restartable stale | `daemon::restart_index(i)` — the single restart mutator (INV-S2); its per-entry busy mask makes the supervisor/tick-tail overlap benign (`NOT_STALE` skip, next pass retries) |
+   | Crash-path stale (`pid == 0`, a death record armed, `CONFIG_DAEMON_CRASH_RESTART=1`) | one `restart_index(i)` attempt, then the existing budget/latch governs (issue #515 R3) |
+   | Never-spawned entry (`pid == 0`, no death record) | not stale (unchanged — the boot path owns it) |
+   | Admin stop (`daemon::terminate`, `DeathCause::Admin`) | never restarts, in either regime (#564 precedent) |
    | Restart OK | global `epoch++`, `g_server_epoch[role]++`, slot `epoch` / `restarts++` / `last_observed_tick`, `DAEMON+18` INFO row |
    | Restart failed | WARN + `DAEMON+16` ERROR carrying the `RestartOutcome` value + role `denied++` |
    | Bound | interim `MAX_RESTART_COUNT` = 10 per daemon entry, flat, no backoff, `DAEMON+7` on give-up; the interim counter is `DaemonEntry::restart_count`, the supervisor's per-role `restarts` is its own |
@@ -816,9 +822,16 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
    Cap-broker policy serving (#515, kernel consult landed behind
    `CONFIG_CAP_BROKER_ENFORCE=0`; authorize flip is the next milestone).
-   FALLBACK-1: `ENFORCE=0` → the consult code does not exist; today's
-   semantics (local CNode word) are the whole story. FALLBACK-2:
-   `ENFORCE=1` and the broker unreachable (pid 0, TCB
+   Reply `status` is a 16-bit two's-complement negated errno, sign-extended
+   by every consumer (`block_srv` precedent); a reply echoes `target_id` /
+   `target_gen`; the kernel publishes a cache word only on `status == 0`
+   plus a matching echo (FALLBACK-4: an error answer is never a word).
+   Crash-path restart rides `CONFIG_DAEMON_CRASH_RESTART` (default 0, flip
+   with the authorize flip — §13.3).
+   FALLBACK-1: `ENFORCE=0` → no *production* caller reaches the consult
+   (the syscall/VFS helpers compile it away); the gate itself remains
+   callable and consults while the PD is live (diagnostics/tests).
+   FALLBACK-2: `ENFORCE=1` and the broker unreachable (pid 0, TCB
    missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch)
    or caller == broker → kernel fallback = local CNode word (allow by
    default), `fallback++`, rate-limited `DAEMON+23`. Deleted one milestone
@@ -842,7 +855,7 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    `sup_refresh_fail_closed`, plus `failsafe_row_declaration`,
    `failsafe_watch_table_bounded`, `failsafe_two_phase_drive`;
    `mk_death_visible_bounded` (§13.3, class `servers`) under full CPU
-   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515, planned — §13.3).
+   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515, landed — §13.3).
    M12 (planned, §13.3): `srv_supervisor` — crash-restart loop with
    tracker delta 0, restart-count and backoff legs, Q12 fail-safe drive
    and reboot-loop guard.
@@ -873,16 +886,24 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    Verdicts are deny-only (INV-PROC-11): after an OK verdict
    the kernel still runs every existing gate, so a compromised PD can
    only reduce availability, never widen authority. The fork hold is
-   installed pre-publication (INV-PROC-12): hold failure destroys the
+   installed pre-publication (INV-PROC-12): the target resolves by
+   caller-owned pointer since id-table membership is a consequence of
+   publication; hold failure destroys the
    child with no death record and no waiter wake. The diagnostic surface
    is `CONFIG_PROC_MGR_FAULT_INJECT` (`procfault`, compiled out by
    default, requires the master knob) plus the `procprobe` BIND/LOOPBACK
-   seam; neither carries authority (`procfault` enters the existing
-   terminate funnel; the probes are deny-only, no state mutation beyond
-   the PD's own echo).
+   seam; neither carries authority. `procfault` is an **Admin** stop
+   (`daemon::terminate`) and therefore pins `admin-stop-never-restarts`
+   (#515 R3, I5); it is **not** a crash injector. The crash path is
+   reached from the test lane via
+   `Scheduler::terminate_err(*find_task(pid), 0, DeathCause::Fault)` and
+   restarts only under `CONFIG_DAEMON_CRASH_RESTART=1` (default 0; flip
+   rides the #515 ENFORCE milestone).
 3. **Protocol.** proc-mgr holds TCB caps for every task it created
    (CREATOR holds, lifecycle tracking only — no stop power, INV-PROC-6);
-   every hold releases from the M1 death funnel by (pid, generation)
+   the fork-path entry point is `hold_unpublished` (caller-owned
+   not-yet-published target); every hold releases from the M1 death
+   funnel by (pid, generation)
    (Stage A mechanism, #564). The funnel clears by index only and never
    dereferences a foreign CNode*; a dead target with a live holder parks
    the slot for lazy gen-checked reclaim in the holder's own syscall
@@ -894,13 +915,22 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    `proc_mgr_crash_restart`, `proc_mgr_stop_authority`,
    `proc_mgr_hold_full`, `proc_mgr_death_visible` (reusing
    `mk_death_visible_bounded`); `proc_elf` parity is the blast-radius
-   gate. Fault-drill leg (Stage E): `procfault` ⇒ death record,
-   supervisor restart (`pd_restart_proc_mgr`: `sdf_rebind` then pid cell +
-   epoch bump), holds released for dead children only, typed
-   `PROC_ERR_NO_SERVER` (proxy-mapped; `PEER_DIED` exists only as
-   `IPC_ERR_PEER_DIED` on the raw IPC face) to in-flight callers (never a
-   hang),
-   ResourceTracker delta 0. Loopback leg: `procprobe` rc 0 + matching
+   gate. Fault-drill leg (Stage E, Admin): `procfault` ⇒ death record
+   latched, pid cell 0, `proc_mgr_probe_bind() == -38`, **no** restart,
+   **no** epoch bump, single `[DAEMON] 'proc-mgr' died` line; then
+   `daemon::ensure_running("proc-mgr")` restores a live PD at
+   `priority == base_priority == 4` (G1 conviction), epoch +1, probes
+   rc 0 with echo, ResourceTracker delta 0. Crash-restart leg
+   (`CONFIG_DAEMON_CRASH_RESTART=1` leg only): Fault-cause kill ⇒
+   exactly one restart, one proxy epoch bump **and** one
+   `supervisor::server_epoch(PROC_MGR)` bump, `restart_count` 0 → 1,
+   new pid at priority 4, holds released for dead children only, typed
+   `PROC_ERR_NO_SERVER` to in-flight
+   callers (never a hang), tripwire = no second pid/epoch change. On
+   the shipped debug default the crash path does **not** restart
+   (knob 0) ⇒ post-crash proc-mgr is fail-closed (deny-only verdicts);
+   the flip is an owner decision (#515), not a #564 close item.
+   Loopback leg: `procprobe` rc 0 + matching
    echo, oracle-checked (`tools/proc-mgr-parity.sh`). The C4 coverage
    ledger maps each §8.8.5 name to a passing class or a filed coverage
    issue (owner: QE); zero `proc_mgr_*` classes exist in-tree at this
@@ -1121,7 +1151,7 @@ Only these are valid:
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
 | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
 | `pid_reuse_safe` | §8.8 |
-| `cap_broker_live` | #515 policy serving: 11-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`) |
+| `cap_broker_live` | #515 policy serving: 13-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, crash-restart (knob leg), fault-drill (admin-stop fail-closed), consult-on-miss + refresh-once-hit, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`). The policy cache is kernel `.bss` and is not snapshot-restored — every test body SHALL `policy_invalidate_all()` at entry |
 
 ### 13.4 Existing classes per step
 
@@ -1176,7 +1206,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F8 | #561 | x86_64 IRQ parity: storm limiter, level mask, `pending` saturation, single waiter | `irq_delivery.cpp`, `syscall_handlers_irq.cpp` |
 | F9 | #562 | Static bound re-sizing (Untyped, per-task objects, CNode slots, IOPB, death watches) | `nexios_config.h` |
 | F10 | #563 | mem-mgr bootstrap handover | #193 part a |
-| F11 | #564 | proc-mgr PD | landed, Stages A–D + Stage E (fault-drill + loopback surface, docs truth); release default 0 until the 2x3 matrix; close pending QE C1/C2/C4 + #627 aarch64 leg |
+| F11 | #564 | proc-mgr PD | landed, Stages A–D + Stage E (Admin fault-drill + loopback surface; crash-restart on the `CONFIG_DAEMON_CRASH_RESTART=1` leg; docs truth); restart fidelity: respawn rejoins with the row priority (proc-mgr prio 4; `daemon_mgr` previously forced 20 on every restart — fixed #564 residuals); release default 0 until the 2x3 matrix; close pending QE C1/C2/C4 + #627 aarch64 leg |
 | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
 | F13 | #566 | entropy-srv PD | new |
 | F14 | #567 | SHM-manager PD + ring epoch | new |
@@ -1186,7 +1216,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
 | F19 | done (file deleted) | Retire `docs/specs/microkernel-transition-udpate.md` (superseded; owner approval required to delete) | doc |
 | F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` (audit: audits/f20-libc-syscall-audit-572.md; PAUSE retired, 34/80–83 parked on #194) |
-| F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
+| F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out); harness verdict recovery hardened, atomic-summary root fix QE-owned (this cycle) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
 
 ## 16. Owner decisions (Q1–Q12 DECIDED per #512)
 
@@ -1222,6 +1252,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | Stage B (#564 F11) | proc-mgr PD + MOVE of 20–24/31–32 behind CONFIG_PROC_MGR (knob OFF until parity green; release stays 0); kernel-composed `clone` fork retained (fresh generation per child, INV-PROC-13); carve composition in Stage C below (F11a superseded) |
 | Stage C (#564 F11) | carve-composed fork: N10 as syscall 103 (VSPACE_FRAME_MAP — FrameCap into a non-caller VSpace), N11 as syscall 104 (VSPACE_ACTIVATE — carved root onto the unpublished composer child), retype + top-down VSPACE_MAP composition, no kernel deep copy (INV-CARVE-2), Stage B interim waiver LIFTED |
 | Stage D (#564 F11) | debug flip 1/1 (`70ee29440`), self-call guard INV-PROC-14 + terminate-self INV-PROC-15 (`e019cc467`), carve_fork include order (`6ff2207d7`), waitpid verdict bypass for kernel tasks (`3982bf537`); tagged live-CR3 retarget + tag-preserving flush (`afc3c693b`); parity oracle `tools/proc-mgr-parity.sh` |
+| Stage E residuals (#564 F11) | restart priority fidelity (G1: `DaemonEntry::priority`, respawn rejoins with the row priority — proc-mgr prio 4, legacy 20 otherwise); `procfault`/`procprobe` surface truth (Admin stop, not a crash injector); §8.8.5 two-leg split (fault-drill default-builddir + crash-restart knob leg); blocked legs #627 aa64 + #657 off-x86 release link |
 | uncommitted | #191/#515 M5 supervisor skeleton + cap-broker policy: SUPERVISOR SDF row + sdf_check_composition (INV-MK-2 close), in-kernel supervisor task (prio 30, aperiodic; watch all PDs, interim restart, epoch publish), cap-broker policy cache + consult + epoch/owner-death invalidation |
 | uncommitted | #565 F12 sync-srv PD: SYNC_SRV SDF row + restart class, policy-only, zero caps (INV-MK-2 sums unchanged); Notify::remove_waiter; in-kernel proxy (PID cell, epoch, tombstone ring, bounded RPC, tagged-notify park with reply_wait death cover + foreign-pulse hold-aside); taskdefs row + CONFIG_SYNC_SRV knob (debug 0 / release 0, OFF leg byte-identical); userspace/sync-srv.c (static group table, sticky + clear-on-exit, BIND/SET/WAIT_ARM/WAIT_CANCEL/OWNER_DEAD); docs/specs/sync-srv.md |
 | edbb38450 | #556 F3 M3 hardening: DirectSwitchOracles family + DEBUG-only increments (INV-DS-4/5); TF_DIRECT_DEPTH0 + DirectSeamScope + direct_switch_ctx_waivable (INV-DS-2/3, no IF==1 / BLOCKED-caller deviations documented); seam_mark_on_create at 4 creation sites (release-identical); bench M3 REPLY_RECV relay + slope_x100<100 FAIL gate + engagement asserts; docs (ipc §2, transition §5.6/§6.2/§13.4/§15, ipc-baseline §4/§5, test-harness §5.2, irqguard-ledger exclusion) — S3 doc residuals (F1/F2/F4) closed in the #556 close-out; F3 bench comment QE-owned |

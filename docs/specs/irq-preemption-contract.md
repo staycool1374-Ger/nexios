@@ -81,6 +81,17 @@ isr_stubs.asm:418-421; aarch64 never increments). Abandoned parked-trap
 frames never leak into task context; resumed absorbed frames saturate the
 dec (expected `g_depth_sat` noise, not an imbalance signal).
 
+INV-NEST-3 (owner-keyed trap level, #644): `in_syscall_trap_level()` is
+nesting-matched AND owner-verified (slot task pointer + generation must
+name the calling task). A per-CPU flag outlives any task parked or reaped
+inside the trap, so nesting equality alone is not identity (aarch64: the
+nesting conjunct is vacuous as nesting is never maintained; x86_64: every
+depth-1 hardware IRQ from task context matches a stale depth-1 entry;
+rv64: post-#641 collapse leaves depth-0 equality). Single-tag limit: one
+live scope per CPU, owner-checked exit (a superseded scope never clears),
+reaped-in-trap scopes never clear. Consumers: park deny narrows to genuine
+trap context only; the five-term admission discriminator widens correctly.
+
 INV-L1' (wedge hunt, #545): the guard returns with the caller's
 IRQ-enable state restored on **every** exit path (entry snapshot in the
 ctor; `take_success` repairs after park windows). INV-W1' (strengthened):

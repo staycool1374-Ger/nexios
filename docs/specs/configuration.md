@@ -208,6 +208,9 @@ daemon restarts terminate in a single `DAEMON+7` give-up row per entry
 (F21 close-out, #573): systematic `elf::load` denial counts a
 consecutive-failure budget and then goes silent instead of logging
 per-cadence warn/`+8` spam, so the pools1 verdict block stays contiguous.
+Post-freeze denial spam can no longer corrupt the verdict either: the
+harness recovers a digit-free-suffixed summary block (F21 residuals,
+#573), with the atomic single-write summary as the QE-owned root fix.
 
 ## 3. `tools/check-config.py` — Configuration Validation
 
@@ -273,6 +276,13 @@ empty-to-nonempty NOTIFY); 0 = 51c behavior (per-char WRITE RPC when
 `CONFIG_DRIVER_PD_SERIAL`, else raw UART). Reversibility knob: the ring
 path needs re-audit (rescope per operator DECISION A). Wire contract:
 `docs/specs/driver-pds.md` §Wire/Serial TX ring.
+
+`boot_sdf.cpp`'s row metadata and compose refusal contract are compiled in
+every configuration (issue #655): `taskdefs.cpp` runs the INV-MK-2
+composition check unconditionally at boot and the SDF helpers it calls
+must link in every build. Only the mint tail is gated by the 17 PD/server
+knobs (`NEXIOS_SDF_COMPOSE_ENABLED`); a knob-off build reports refusals
+exactly as a knob-on build and can never install a cap.
 
 ### 1.13 Server PD externalization — term/log (issue #51, step a)
 `CONFIG_TERM_SRV` (0) · `CONFIG_LOG_SRV` (0) ·

@@ -47,29 +47,63 @@ extern "C" uint64_t irq_guard_trace_owner[CONFIG_MAX_CPUS][32];
 extern "C" uint64_t irq_guard_trace_cur[CONFIG_MAX_CPUS][32];
 extern "C" uint64_t irq_guard_trace_site[CONFIG_MAX_CPUS][32];
 
-/// @brief Syscall-trap marker (M2 follow-up #545 FIRE): set for the
-///        duration of Syscall::handle so the lock-park predicate can tell a
-///        syscall trap (task context, may park) from a hardware ISR (must
-///        never park).  All three arches funnel through the shared C++
-///        syscall_handler, so one guard covers x86_64/aarch64/riscv64.
+/// @brief Syscall-trap marker (M2 follow-up #545 FIRE, owner-keyed #644):
+///        set for the duration of Syscall::handle so the lock-park predicate
+///        can tell a syscall trap (task context, may park) from a hardware
+///        ISR (must never park).  All three arches funnel through the shared
+///        C++ syscall_handler, so one guard covers x86_64/aarch64/riscv64.
 ///        ALSO records the ISR nesting depth at trap entry: a nested
 ///        hardware ISR inside the trap raises nesting above the entry
 ///        value, which closes the exemption (nested ISRs must never park).
-///        Non-reentrant by construction (a trap never traps again on the
-///        same hart; a discarded trap stack cannot dtor — the next trap
-///        entry overwrites both slots, and a stale set is inert: task
-///        context runs at nesting 0 which never equals a trap entry ≥ 1).
+///        The per-CPU slot additionally tags the trapping task (pointer +
+///        generation, INV-NEST-3): nesting equality alone is not identity —
+///        a task parked inside a trap keeps the slot set after it
+///        deschedules, and a later task on the same CPU with a matching
+///        nesting count must NOT read true (issue #644).  A reaped-in-trap
+///        scope never clears (the dtor runs only on the unwind path), so
+///        the tag check — not the flag — is what rejects stale sets.
+///        Single-tag limit: one live scope per CPU; a nested scope
+///        overwrites and the outer dtor will not clear it (fail closed).
+///        aa64 note: ISR nesting is never maintained there, so the nesting
+///        conjunct is vacuous and the tag does all the work.
 extern "C" uint64_t in_syscall_trap[CONFIG_MAX_CPUS];
 extern "C" uint64_t syscall_trap_nesting[CONFIG_MAX_CPUS];
+extern "C" uint64_t syscall_trap_owner[CONFIG_MAX_CPUS];
+extern "C" uint64_t syscall_trap_owner_gen[CONFIG_MAX_CPUS];
+
+/// @brief Enter a syscall-trap window on this CPU: captures the current
+///        task (pointer + generation, magic-checked) and publishes flag
+///        last with RELEASE. Single-tag: overwrites any live slot.
+/// @return Opaque entry tag (the stored owner pointer, 0 when unknown).
+uint64_t syscall_trap_enter() noexcept;
+
+/// @brief Exit a syscall-trap window: clears only when the slot still
+///        names this entry's tag (owner-checked); a foreign or superseded
+///        slot is left alone (fail closed). Flag cleared first (RELEASE),
+///        then tag/generation.
+/// @param entry_tag Value returned by the matching enter().
+void syscall_trap_exit(uint64_t entry_tag) noexcept;
+
+/// @brief True when the slot's tagged owner is the calling task (pointer
+///        identity + magic + generation). No asm reader/writer of these
+///        symbols exists — one C++ path, all arches.
+bool syscall_trap_owner_is_current(uint64_t cpu) noexcept;
 
 /// @brief True while the calling context is a syscall trap at its own
 ///        nesting level (nested hardware ISRs excluded by the entry-depth
-///        match).  False in task context, in real ISRs, and under stale
-///        nesting counts (rv64).
+///        match) AND the slot's tagged owner is the calling task
+///        (INV-NEST-3).  False in task context, in real ISRs, under stale
+///        nesting counts (rv64), and for stale per-CPU sets left by a
+///        parked-in-trap or reaped-in-trap task (#644).
 inline bool in_syscall_trap_level() noexcept {
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-    return (in_syscall_trap[cpu] != 0) &&
-           (kernel::isr_nesting_own() == syscall_trap_nesting[cpu]);
+    if (__atomic_load_n(&in_syscall_trap[cpu], __ATOMIC_ACQUIRE) == 0) {
+        return false;
+    }
+    if (kernel::isr_nesting_own() != syscall_trap_nesting[cpu]) {
+        return false;
+    }
+    return arch::syscall_trap_owner_is_current(cpu);
 }
 
 /// @brief Single IsrContext-park predicate shared by `deny_reason()` and
@@ -197,20 +231,16 @@ class [[nodiscard]] IrqGuard {
 ///        Instantiated once per syscall_handler invocation (all arches).
 class [[nodiscard]] SyscallTrapScope {
   public:
-    SyscallTrapScope() noexcept {
-        const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-        in_syscall_trap[cpu] = 1;
-        syscall_trap_nesting[cpu] = kernel::isr_nesting_own();
-    }
-    ~SyscallTrapScope() noexcept {
-        const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-        in_syscall_trap[cpu] = 0;
-    }
+    SyscallTrapScope() noexcept : tag_(arch::syscall_trap_enter()) {}
+    ~SyscallTrapScope() noexcept { arch::syscall_trap_exit(tag_); }
 
     SyscallTrapScope(const SyscallTrapScope &) = delete;
     SyscallTrapScope &operator=(const SyscallTrapScope &) = delete;
     SyscallTrapScope(SyscallTrapScope &&) = delete;
     SyscallTrapScope &operator=(SyscallTrapScope &&) = delete;
+
+  private:
+    uint64_t tag_ = 0;
 };
 
 } // namespace arch

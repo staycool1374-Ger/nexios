@@ -128,8 +128,10 @@ not a sink-only hook; no-ops when `CONFIG_SUPERVISOR=0`).
 Bounds: waterline baseline is post-freeze free memory (never total RAM —
 handover would trip every bootstrap boot); trip iff
 `free_now * 100 <= baseline * (100 - threshold_pct())`,
-`CONFIG_MEM_PRESSURE_THRESHOLD_PCT` default 90. No division, no
-overflow for any sane RAM size.
+`CONFIG_MEM_PRESSURE_THRESHOLD_PCT` default 90. Both operands are byte
+counts. No division. No overflow: the window is capped at
+`HHDM_WINDOW_SIZE` = 128 MiB, so `free_now * 100 < 2^34`; `(100 - pct)`
+cannot underflow (config guard 1..100).
 
 Not covered (explicit boundary): supervisor fail-safe drive and the
 mem-mgr-PD-side pool-dry report (SUPERVISOR `PdRole` + per-row and

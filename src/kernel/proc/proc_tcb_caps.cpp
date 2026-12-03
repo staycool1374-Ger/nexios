@@ -107,6 +107,29 @@ TaskControlBlock *resolve_live_target(uint64_t target_pid,
     return target;
 }
 
+/// @brief Pre-publication target gate (issue #627, INV-627-3): liveness
+/// twin of `resolve_live_target` for a caller-owned, not-yet-published
+/// TCB. Same checks minus the id-table probe (magic, id != 0,
+/// `validate_id`, state); the generation is read once by the caller and
+/// re-checked by the mint. No `find_task`: the target cannot be published
+/// yet (`id_table_insert` runs at `add_task`).
+bool validate_caller_owned_target(TaskControlBlock &target) noexcept {
+    if (target.magic != TaskControlBlock::TCB_MAGIC) {
+        return false;
+    }
+    if (target.id == 0) {
+        return false;
+    }
+    if (!Scheduler::validate_id(target.id)) {
+        return false;
+    }
+    if (target.state == TaskState::TERMINATED ||
+        target.state == TaskState::REAPED) {
+        return false;
+    }
+    return true;
+}
+
 /// @brief Roll back our own reserved claim (mint-window failure path).
 ///        Clears only when the slot is still reserved for this
 ///        holder/target — the funnel may already have cleared it (child
@@ -191,14 +214,10 @@ void drain_reclaim(TaskControlBlock &holder) noexcept {
 
 } // namespace
 
-int hold(TaskControlBlock &holder, uint64_t target_pid, uint32_t target_gen,
-         errors::ProcError *err_out) noexcept {
-    if (resolve_live_target(target_pid, target_gen) == nullptr) {
-        if (err_out != nullptr) {
-            *err_out = errors::PROC_ERR_STALE_PID;
-        }
-        return -1;
-    }
+static int install_hold(TaskControlBlock &holder, uint64_t target_pid,
+                        uint32_t target_gen,
+                        const TaskControlBlock *live_target,
+                        errors::ProcError *err_out) noexcept {
     // Reap our own pending reclaims first (frees capacity, keeps the
     // fail-closed bound honest). The holder is the caller here, so its
     // CNode* is stable across the drain.
@@ -255,7 +274,13 @@ int hold(TaskControlBlock &holder, uint64_t target_pid, uint32_t target_gen,
     }
     // TcbCap::create revalidates liveness (fail-closed across the probe
     // window above); folds into the existing cap_objects counter (F4).
-    cap::TcbCap *held_cap = cap::TcbCap::create(target_pid, target_gen);
+    // Pointer leg (issue #627): the caller-owned unpublished target
+    // resolves by pointer with the same checks; table leg unchanged.
+    cap::TcbCap *held_cap =
+        live_target != nullptr
+            ? cap::TcbCap::create_unpublished(*live_target, target_pid,
+                                              target_gen)
+            : cap::TcbCap::create(target_pid, target_gen);
     if (held_cap == nullptr) {
         SpinLockGuard<sync::SpinLock> table_guard(g_hold_lock);
         if (rollback_claim(static_cast<uint32_t>(free_idx), holder,
@@ -368,6 +393,30 @@ int hold(TaskControlBlock &holder, uint64_t target_pid, uint32_t target_gen,
         return -1;
     }
     return free_idx;
+}
+
+int hold(TaskControlBlock &holder, uint64_t target_pid, uint32_t target_gen,
+         errors::ProcError *err_out) noexcept {
+    if (resolve_live_target(target_pid, target_gen) == nullptr) {
+        if (err_out != nullptr) {
+            *err_out = errors::PROC_ERR_STALE_PID;
+        }
+        return -1;
+    }
+    return install_hold(holder, target_pid, target_gen, nullptr, err_out);
+}
+
+int hold_unpublished(TaskControlBlock &holder, TaskControlBlock &target,
+                     errors::ProcError *err_out) noexcept {
+    if (!validate_caller_owned_target(target)) {
+        if (err_out != nullptr) {
+            *err_out = errors::PROC_ERR_STALE_PID;
+        }
+        return -1;
+    }
+    const uint64_t pid = target.id;
+    const uint32_t gen = target.generation;
+    return install_hold(holder, pid, gen, &target, err_out);
 }
 
 TaskControlBlock *lookup(TaskControlBlock &holder, uint64_t target_pid,

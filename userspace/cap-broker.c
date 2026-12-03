@@ -38,9 +38,11 @@ static void cap_assert_shape(void) {
     char check[sizeof(struct CapBrokerRpc) <= 48 ? 1 : -1];
     char wire[sizeof(struct CapBrokerRpc) == 48 ? 1 : -1];
     char bits[CBP_MASK_KNOWN == 0x1Fu ? 1 : -1];
+    char st[sizeof(((struct CapBrokerRpc *)0)->status) == 2 ? 1 : -1];
     (void)check;
     (void)wire;
     (void)bits;
+    (void)st;
 }
 
 /* Step-a op codes are stable (issue #240 scope; no new op in #515 — the
@@ -73,6 +75,12 @@ int main(void) {
         rep.owner_id = req.owner_id;
         rep.owner_gen = req.owner_gen;
         rep.status_op = (uint16_t)req.op;
+        /* Publish gate (issue #515): the kernel fills its cache only on a
+         * validated answer, so every reply echoes the request identity.
+         * BIND/LOOPBACK send zeroed target fields, so their replies stay
+         * zero there — the kernel ignores the echo for those ops. */
+        rep.target_id = req.target_id;
+        rep.target_gen = req.target_gen;
         (void)cbp_note_epoch(&g_store, req.epoch);
         switch (req.op) {
         case CAP_OP_BIND:
@@ -83,8 +91,11 @@ int main(void) {
             rep.status = 0;
             break;
         case CAP_OP_SET_POLICY: {
+            /* Two's-complement intent (issue #515): the kernel sign-extends
+             * this 16-bit field, so a negated errno must be stored narrowed
+             * from its signed value. */
             rep.status =
-                (uint16_t)(uint16_t)cbp_set(&g_store, req.target_id,
+                (uint16_t)(int16_t)cbp_set(&g_store, req.target_id,
                                            req.target_gen, req.mask);
             break;
         }
@@ -95,17 +106,17 @@ int main(void) {
             if (got_rc == 0) {
                 rep.mask = got;
             }
-            rep.status = (uint16_t)(uint16_t)got_rc;
+            rep.status = (uint16_t)(int16_t)got_rc;
             break;
         }
         case CAP_OP_CLEAR_POLICY: {
             rep.status =
-                (uint16_t)(uint16_t)cbp_clear(&g_store, req.target_id);
+                (uint16_t)(int16_t)cbp_clear(&g_store, req.target_id);
             break;
         }
         default:
             /* Step-a diagnostic shape: policy stays kernel-side. */
-            rep.status = (uint16_t)(uint16_t)-38;
+            rep.status = (uint16_t)(int16_t)-38;
             break;
         }
         // Reply to the requester (owner_id carried in the RPC body):

@@ -59,4 +59,26 @@ if [ -f "$MODE_MARKER" ]; then
         exit 2
     fi
 fi
+# Test-TU drift self-heal (issue #657): test sources are discovered at
+# configure time, so a builddir configured before a test TU landed
+# links a stale set (undefined register_*_tests). Reconfigure once on
+# drift, fail loud if it persists. Never wipe here — the LTO marker
+# above stays the only wipe trigger.
+DRIFT_OUT="$(python3 "$ROOT/tools/meson/test_tu_drift.py" "$BUILD_DIR" 2>&1)"
+DRIFT_RC=$?
+if [ "$DRIFT_RC" -eq 3 ]; then
+    echo "[HOST] test TU set drift ($BUILD_DIR): reconfiguring"
+    echo "$DRIFT_OUT" | head -n 11
+    "$MESON_BIN" setup "$BUILD_DIR" --reconfigure
+    DRIFT_OUT2="$(python3 "$ROOT/tools/meson/test_tu_drift.py" "$BUILD_DIR" 2>&1)"
+    if [ $? -ne 0 ]; then
+        echo "[HOST] test TU drift persists after reconfigure:" >&2
+        echo "$DRIFT_OUT2" | head -n 11 >&2
+        echo "Remedy: meson setup $BUILD_DIR --reconfigure, then $0" >&2
+        exit 3
+    fi
+elif [ "$DRIFT_RC" -ne 0 ]; then
+    echo "$DRIFT_OUT" >&2
+    exit "$DRIFT_RC"
+fi
 exec "$MESON_BIN" compile -C "$BUILD_DIR"

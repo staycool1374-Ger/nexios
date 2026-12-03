@@ -20,6 +20,9 @@
 
 /// @file boot_sdf.hpp
 /// @brief Static system architecture (SDF) rows for driver PDs (issue #48).
+///        Row metadata and the compose refusal contract are build-invariant
+///        (compiled in every configuration, issue #655); only the mint
+///        tail is knob-gated.
 ///        Declares exactly which caps each driver PD receives at boot:
 ///        IrqCap/MsixCap (own vector only), MmioCap (own BARs), IoMmuDmaCap
 ///        (DMA domain), FrameCap (fb scanout RAM, not a BAR), SHM channels.
@@ -178,6 +181,8 @@ inline constexpr uint64_t kConsoleStatusPages = 1;
 /// @brief Static row: exactly-declared cap set for @p role.
 /// @param out Filled with the row (untouched on unknown role).
 /// @return Number of CapSpecs, 0 for unknown role (fail-closed).
+/// Compiled in every build (issue #655): pure / state-read only, never
+/// mints.
 uint64_t sdf_row(PdRole role, CapSpec *out);
 
 /// @brief Per-row compose-time demand bounds (F10, #563; INV-MK-2).
@@ -259,6 +264,10 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
 /// first and mints nothing (#191/#646 ordering).
 /// @return true when every cap minted+installed, false otherwise (nothing
 /// installed on failure — partial installs are unwound first).
+/// The refusal contract (INV-B clear, row demand, policy-only, R-FAILSAFE,
+/// zero-cap allowlist) is compiled in every build; the mint tail is
+/// knob-gated and a knob-off build fails a cap-bearing row closed — the
+/// same contract as a failed mint (nothing installed, issue #655).
 bool sdf_compose(TaskControlBlock &task, PdRole role);
 
 /// @brief Read back the SDF-composed TX-ring backing store for @p role
@@ -290,6 +299,7 @@ bool sdf_rebind(TaskControlBlock &task, PdRole role);
 ///         composed, when its last compose attempt was refused, or when
 ///         @p idx is out of range (fail-closed, PD keeps its BIND-only
 ///         behavior and the kernel keeps the raw path).
+/// Compiled in every build (issue #655): state-read only, never mints.
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen);
 
 /// @brief Single device owner (issue #48 S1): exactly one of {kernel, PD}
@@ -308,6 +318,7 @@ bool pd_owns_device(PdRole role);
 /// boundary test to prove the emulation side holds no device caps.
 /// @return True for VFS_SRV, TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON,
 /// PROCFS_SRV, PROC_MGR, TIMER_SRV, SUPERVISOR; false otherwise.
+/// Compiled in every build (issue #655): pure predicate, never mints.
 bool sdf_policy_only(PdRole role);
 
 /// @brief Capture block topology for the BLOCK_SRV row (issue #47 S2):
@@ -323,6 +334,7 @@ bool capture_block_topology();
 /// (logged at the call site; never a silent start); the policy-only PDs
 /// (TERM_SRV/LOG_SRV/CAP_BROKER/WDOG_MON/PROCFS_SRV/PROC_MGR, empty sets
 /// by structural rule).
+/// Compiled in every build (issue #655): pure allowlist, never mints.
 bool sdf_zero_caps_allowed(PdRole role);
 
 } // namespace sdf

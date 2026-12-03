@@ -75,6 +75,17 @@ flags host-tests only; no deletions outside the cutover list.
   list minus documented exclusions; object counts equal) +
   `test_flag_parity.py` green.
 - **Owning issue:** #170 (Phase 3).
+- **Configure-time discovery caveat (issue #657):** the test TU set is
+  discovered once at `meson setup` (`src/meson.build:20-41`, frozen into
+  `<builddir>/src/.test-file-list-<arch>`); a builddir configured before
+  a test TU landed links a stale set (undefined `register_*_tests`).
+  Both runners self-heal: `tools/meson/build.sh` and
+  `qemu_test.py::ensure_fresh_builddir` probe the frozen list via
+  `tools/meson/test_tu_drift.py` and reconfigure once on drift, failing
+  loud (`exit 3` / `SystemExit(3)`) if drift persists — never wipe.
+  Detectors: `host/test_source_set`, `host/test_gen_registry`,
+  `host/test_registry_tu_coverage` (every registry call site resolves
+  to a tree definition).
 
 ## 3 Codegen (registry, test-config, build identity)
 

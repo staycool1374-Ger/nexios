@@ -373,6 +373,30 @@ def ensure_fresh_builddir(builddir, arch, build):
                 ["meson", "setup", str(builddir), "--cross-file",
                  "cross/%s-elf.txt" % arch, "-Darch=%s" % arch],
                 cwd=str(REPO), check=True)
+    # Test-TU drift self-heal (issue #657): same check as build.sh, on
+    # the entry point the station gates use. Reconfigure (never wipe —
+    # the LTO marker above stays the only wipe trigger); raise
+    # SystemExit(3) if drift persists. No-op on a fresh or clean dir.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from test_tu_drift import drift as tu_drift
+    finally:
+        sys.path.pop(0)
+    missing, extra = tu_drift(str(builddir))
+    if missing is None:
+        pass
+    elif missing or extra:
+        print("[HOST] test TU set drift (%s): %d missing, %d extra — "
+              "reconfiguring" % (builddir, len(missing), len(extra)))
+        for name in (missing + extra)[:10]:
+            print("[HOST]   %s" % name)
+        subprocess.run(
+            ["meson", "setup", str(builddir), "--reconfigure"],
+            cwd=str(REPO), check=True)
+        missing, extra = tu_drift(str(builddir))
+        if missing or extra:
+            print("[HOST] test TU drift persists after reconfigure")
+            raise SystemExit(3)
 
 
 def pump_output(proc, log_path, stop):
@@ -646,7 +670,7 @@ def dump_counts(arch, build, builddir, paths, tag):
 
 
 _SUMMARY_LINE = re.compile(
-    r"^\s*(PLANNED|EXECUTED|TIME_ELAPSED_MS|PASSED|FAILED):[^\d\n]*(\d+)\s*$")
+    r"^\s*(PLANNED|EXECUTED|TIME_ELAPSED_MS|PASSED|FAILED):[^\d\n]*(\d+)[^\d\n]*$")
 
 
 def recover_summary_from_serial(serial_path):
@@ -664,10 +688,16 @@ def recover_summary_from_serial(serial_path):
       while PLANNED: is the first field and survives. The region stays a
       single-serial-log single-boot scan (rewound to the anchor line
       start, scanned forward to EOF).
-    - The count must be the first digit run after the colon and the line
-      must end with it; only a digit-free interleave prefix (the
-      documented [DAEMON] shape) is tolerated. Any digit-bearing
-      fragment fails to match, so a split number can never be read.
+    - The count must be the first digit run after the colon; both the
+      interleave prefix and the suffix must be digit-free (the
+      documented [DAEMON] shape). The suffix case is real: the trailing
+      "\n" is a separate raw_write (src/lib/test.cpp), so a preempting
+      writer lands after the digits ("  FAILED:          0[DAEMON]
+      'vfsd' restart denied"). A digit-bearing prefix/suffix or a split
+      label still fails to match, so a split number can never be read
+      and a foreign number can never be adopted.
+    - The root fix is QE's atomic single-write summary block (test
+      scope); this recovery is defence in depth and stays.
     - A key seen with two different values is a contradiction (no
       last-wins) and the PASS gate additionally requires PLANNED ==
       EXECUTED, PASSED + FAILED == EXECUTED and FAILED == 0.

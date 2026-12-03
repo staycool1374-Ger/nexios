@@ -41,13 +41,23 @@ namespace {
 
 /// @brief Shared factory core: validates liveness then pool-allocates.
 ///        Returns nullptr when the target is not a live task.
-TcbCap *tcb_cap_alloc(uint64_t target_id, uint32_t target_gen) {
+///        When `pinned_live` is non-null the id-table probe is skipped and
+///        the supplied pointer is validated instead (caller-owned,
+///        not-yet-published target, issue #627); otherwise resolved via
+///        `Scheduler::find_task` exactly as before.
+TcbCap *tcb_cap_alloc_checked(uint64_t target_id, uint32_t target_gen,
+                             const TaskControlBlock *pinned_live) {
     if (target_id == 0) {
         return nullptr;
     }
-    auto *target = Scheduler::find_task(target_id);
+    auto *target = pinned_live != nullptr
+                       ? pinned_live
+                       : Scheduler::find_task(target_id);
     if (target == nullptr ||
         target->magic != TaskControlBlock::TCB_MAGIC) {
+        return nullptr;
+    }
+    if (target->id != target_id) {
         return nullptr;
     }
     if (!Scheduler::validate_id(target_id)) {
@@ -74,6 +84,10 @@ TcbCap *tcb_cap_alloc(uint64_t target_id, uint32_t target_gen) {
 
 } // namespace
 
+TcbCap *tcb_cap_alloc(uint64_t target_id, uint32_t target_gen) {
+    return tcb_cap_alloc_checked(target_id, target_gen, nullptr);
+}
+
 TcbCap *TcbCap::create(uint64_t target_id, uint32_t target_gen) {
     TcbCap *cap = tcb_cap_alloc(target_id, target_gen);
     if (cap == nullptr) {
@@ -98,6 +112,19 @@ TcbCap *TcbCap::create_supervised(uint64_t target_id,
     cap->scope = static_cast<uint8_t>(Authority::SUPERVISOR);
     cap->grantee_id = grantee_id;
     cap->grantee_gen = grantee_gen;
+    return cap;
+}
+
+TcbCap *TcbCap::create_unpublished(const TaskControlBlock &live,
+                                  uint64_t target_id,
+                                  uint32_t target_gen) {
+    TcbCap *cap = tcb_cap_alloc_checked(target_id, target_gen, &live);
+    if (cap == nullptr) {
+        return nullptr;
+    }
+    cap->scope = static_cast<uint8_t>(Authority::CREATOR_ONLY);
+    cap->grantee_id = 0;
+    cap->grantee_gen = 0;
     return cap;
 }
 
