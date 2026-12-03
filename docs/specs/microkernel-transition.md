@@ -873,7 +873,9 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    Verdicts are deny-only (INV-PROC-11): after an OK verdict
    the kernel still runs every existing gate, so a compromised PD can
    only reduce availability, never widen authority. The fork hold is
-   installed pre-publication (INV-PROC-12): hold failure destroys the
+   installed pre-publication (INV-PROC-12): the target resolves by
+   caller-owned pointer since id-table membership is a consequence of
+   publication; hold failure destroys the
    child with no death record and no waiter wake. The diagnostic surface
    is `CONFIG_PROC_MGR_FAULT_INJECT` (`procfault`, compiled out by
    default, requires the master knob) plus the `procprobe` BIND/LOOPBACK
@@ -882,7 +884,9 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    the PD's own echo).
 3. **Protocol.** proc-mgr holds TCB caps for every task it created
    (CREATOR holds, lifecycle tracking only — no stop power, INV-PROC-6);
-   every hold releases from the M1 death funnel by (pid, generation)
+   the fork-path entry point is `hold_unpublished` (caller-owned
+   not-yet-published target); every hold releases from the M1 death
+   funnel by (pid, generation)
    (Stage A mechanism, #564). The funnel clears by index only and never
    dereferences a foreign CNode*; a dead target with a live holder parks
    the slot for lazy gen-checked reclaim in the holder's own syscall

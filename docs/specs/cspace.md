@@ -248,7 +248,10 @@ class FrameCap : public KernelObject {          // cap/frame.hpp/.cpp
   only by the kernel-only factory `TcbCap::create_supervised` (no syscall
   producer) and binds `(grantee_id, grantee_gen)` so a copy/grant onward
   cannot be exercised by the copy's new holder (INV-ADM-12 branch 6 —
-  deny-all in production until M5/M12, fail closed).  Owning the cap is
+  deny-all in production until M5/M12, fail closed).  `create_unpublished`
+  is the third kernel-only factory (CREATOR_ONLY, caller-owned live but
+  unpublished target for the pre-publication fork hold, no syscall
+  producer).  Owning the cap is
   the authority for TCB_CONFIGURE/SUSPEND/RESUME (99/100/101); a raw tid
   never suffices.  A carved TCB carries no live binding at F4 — the bind
   seam (retype-created TCB → TcbCap) lands with retype-only creation

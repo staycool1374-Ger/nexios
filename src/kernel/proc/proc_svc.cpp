@@ -108,17 +108,19 @@ uint64_t ProcSvc::fork(uint64_t, uint64_t, uint64_t, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
 #if CONFIG_PROC_MGR
     // INV-PROC-12 (pre-publication hold): the hold is installed before
-    // Scheduler::add_task_err publishes the child. Hold failure destroys
-    // the child pre-publication (no publish_task_death, no death record,
-    // no waiter wake — mirrors the admission-denial destroy below).
+    // Scheduler::add_task_err publishes the child. The target is
+    // caller-owned and cannot be published yet (`id_table_insert` happens
+    // at `add_task_err`), so the hold resolves it by pointer with the same
+    // liveness checks (issue #627). Hold failure destroys the child
+    // pre-publication (no publish_task_death, no death record, no waiter
+    // wake — mirrors the admission-denial destroy below).
     auto *holder = proc_mgr_proxy::proc_mgr_holder();
     if (holder == nullptr) {
         TaskControlBlock::destroy(child);
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     errors::ProcError hold_err = errors::PROC_ERR_OK;
-    if (proc_tcb_caps::hold(*holder, child->id, child->generation,
-                            &hold_err) < 0) {
+    if (proc_tcb_caps::hold_unpublished(*holder, *child, &hold_err) < 0) {
         TaskControlBlock::destroy(child);
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }

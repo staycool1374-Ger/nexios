@@ -35,6 +35,10 @@
 #include <types.hpp>
 #include <kernel/memory/kernel_object.hpp>
 
+namespace kernel {
+struct TaskControlBlock;
+}
+
 namespace kernel::cap {
 
 /// @brief Control authority over one task. Does NOT own the task.
@@ -73,6 +77,17 @@ class TcbCap : public KernelObject {
     ///        live task.  Folds into the existing cap_objects
     ///        ResourceTracker counter.
     static TcbCap *create(uint64_t target_id, uint32_t target_gen);
+
+    /// @brief Allocates a CREATOR_ONLY TcbCap for a caller-owned live but
+    ///        not-yet-published TCB (issue #627: pre-publication fork
+    ///        child). Kernel-only, no syscall producer. The pointer must
+    ///        be a caller-owned live TCB the caller has not published or
+    ///        destroyed; the same liveness checks as `create` run against
+    ///        the supplied pointer instead of the id-table probe.
+    ///        Returns nullptr when the target is not a live task.
+    static TcbCap *create_unpublished(const TaskControlBlock &live,
+                                      uint64_t target_id,
+                                      uint32_t target_gen);
 
     /// @brief Allocates a SUPERVISOR-scope TcbCap bound to
     ///        (grantee_id, grantee_gen).  Kernel compose code only —
