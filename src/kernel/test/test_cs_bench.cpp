@@ -158,7 +158,7 @@ JARVIS_TEST(cs_bench_task_pingpong_p99, "PRE: none | POST: none") {
         Logger::info("CS task<->task: %lu trips/s (%lu ctx-switches/s)",
                      trips_s, trips_s * 2);
     }
-    bench_numeric_gate(avg < 200000000ULL, "cs_bench_task_pingpong_p99",
+    test::bench_numeric_gate(avg < 200000000ULL, "cs_bench_task_pingpong_p99",
                        avg, 200000000ULL, "653", __FILE__, __LINE__);
     JARVIS_ASSERT_FMT(p99 >= mn && mx >= p99, "p99 outside [min,max]");
 

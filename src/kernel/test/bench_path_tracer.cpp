@@ -80,9 +80,9 @@ JARVIS_TEST(bench_path_trace_step_overhead, "PRE: none | POST: none") {
     // Loose bound: the step is one multiply+add + an array index. Even under TCG
     // dilation this must stay far below a context switch. Sensor on
     // virtualized x86 (#653), strict elsewhere.
-    bench_numeric_gate(step_per < 100, "bench_path_trace_step_overhead",
+    test::bench_numeric_gate(step_per < 100, "bench_path_trace_step_overhead",
                        step_per, 100, "653", __FILE__, __LINE__);
-    bench_numeric_gate(val_per < 100, "bench_path_trace_step_overhead",
+    test::bench_numeric_gate(val_per < 100, "bench_path_trace_step_overhead",
                        val_per, 100, "653", __FILE__, __LINE__);
     path_reset();
     JARVIS_TEST_PASS();

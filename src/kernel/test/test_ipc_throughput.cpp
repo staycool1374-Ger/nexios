@@ -104,7 +104,7 @@ JARVIS_TEST(ipc_throughput_self_rate, "PRE: none | POST: none") {
         uint64_t per_s = (static_cast<uint64_t>(k_n) * hz) / dt;
         Logger::info("THROUGHPUT self 0B: %lu msgs/s (tsc=%lu Hz)", per_s,
                      hz);
-        bench_numeric_gate(per_s > 20000, "ipc_throughput_self_rate",
+        test::bench_numeric_gate(per_s > 20000, "ipc_throughput_self_rate",
                            per_s, 20000, "653", __FILE__, __LINE__);
     }
     JARVIS_TEST_PASS();
@@ -147,7 +147,7 @@ JARVIS_TEST(ipc_throughput_size_sweep, "PRE: none | POST: none") {
         uint64_t avg = dt / k_n;
         Logger::info("THROUGHPUT size %u B: avg=%lu cycles/msg", k_sizes[s],
                      avg);
-        bench_numeric_gate(avg < 100000, "ipc_throughput_size_sweep", avg,
+        test::bench_numeric_gate(avg < 100000, "ipc_throughput_size_sweep", avg,
                            100000, "653", __FILE__, __LINE__);
     }
     drain_self_inbox();
@@ -187,7 +187,7 @@ JARVIS_TEST(ipc_throughput_depth_sweep, "PRE: none | POST: none") {
         uint64_t avg = (dt == 0) ? 0 : dt / drained;
         Logger::info("THROUGHPUT depth %u: drained=%u avg=%lu cycles/msg",
                      k_depths[d], drained, avg);
-        bench_numeric_gate(avg < 100000, "ipc_throughput_depth_sweep",
+        test::bench_numeric_gate(avg < 100000, "ipc_throughput_depth_sweep",
                            avg, 100000, "653", __FILE__, __LINE__);
     }
     JARVIS_TEST_PASS();
@@ -287,7 +287,7 @@ JARVIS_TEST(ipc_throughput_peer_crossing, "PRE: none | POST: none") {
         Logger::info("THROUGHPUT peer crossing: %lu trips/s (%lu "
                      "ctx-switches/s)",
                      trips_s, trips_s * 2);
-        bench_numeric_gate(trips_s > 0, "ipc_throughput_peer_crossing",
+        test::bench_numeric_gate(trips_s > 0, "ipc_throughput_peer_crossing",
                            trips_s, 0, "653", __FILE__, __LINE__);
     }
 
