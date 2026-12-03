@@ -1,5 +1,4 @@
 2026-08-12 13:31:18 synchronization_lock_validator PASSED: 6 FAILED: 0 TIME: 198ms
-2026-08-12 13:31:31 synchronization_irq_guard PASSED: 4 FAILED: 0 TIME: 143ms
 2026-08-12 13:31:44 synchronization_pip PASSED: 10 FAILED: 0 TIME: 332ms
 2026-08-12 13:31:57 synchronization_pcp PASSED: 8 FAILED: 0 TIME: 292ms
 2026-08-12 13:32:10 synchronization_pi_donation PASSED: 5 FAILED: 0 TIME: 341ms
@@ -19,10 +18,8 @@
 2026-09-08 16:25:44 synchronization_pip PASSED:10
 2026-09-08 16:25:53 synchronization_pcp PASSED:8
 2026-09-08 16:26:02 synchronization_spinlock PASSED:10
-2026-09-08 16:26:11 synchronization_irq_guard PASSED:4
 2026-09-08 16:26:28 synchronization_lock_validator PASSED:6
 2026-09-08 16:26:37 synchronization_pi_donation PASSED:5
-2026-10-23 16:58:08 synchronization_irq_guard PASSED: 4 FAILED: 0 TIME: 271ms
 2026-11-25 08:15:00 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1834ms
 2026-11-26 15:44:57 synchronization_irq_guard PASSED: 4 FAILED: 0 TIME: 302ms
 2026-11-26 15:45:12 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 702ms
@@ -43,3 +40,6 @@
 2026-11-26 17:34:19 synchronization_locking PASSED: 19 FAILED: 0 TIME: 1563ms
 2026-12-02 08:43:14 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 720ms
 2026-12-02 08:50:23 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 255ms
+2026-12-03 17:50:50 synchronization_irq_guard PASSED: 6 FAILED: 1 TIME: 1005ms
+2026-12-03 17:52:57 synchronization_irq_guard PASSED: 6 FAILED: 1 TIME: 993ms
+2026-12-03 17:56:50 synchronization_irq_guard PASSED: 7 FAILED: 0 TIME: 1025ms
