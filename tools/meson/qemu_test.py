@@ -373,6 +373,30 @@ def ensure_fresh_builddir(builddir, arch, build):
                 ["meson", "setup", str(builddir), "--cross-file",
                  "cross/%s-elf.txt" % arch, "-Darch=%s" % arch],
                 cwd=str(REPO), check=True)
+    # Test-TU drift self-heal (issue #657): same check as build.sh, on
+    # the entry point the station gates use. Reconfigure (never wipe —
+    # the LTO marker above stays the only wipe trigger); raise
+    # SystemExit(3) if drift persists. No-op on a fresh or clean dir.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from test_tu_drift import drift as tu_drift
+    finally:
+        sys.path.pop(0)
+    missing, extra = tu_drift(str(builddir))
+    if missing is None:
+        pass
+    elif missing or extra:
+        print("[HOST] test TU set drift (%s): %d missing, %d extra — "
+              "reconfiguring" % (builddir, len(missing), len(extra)))
+        for name in (missing + extra)[:10]:
+            print("[HOST]   %s" % name)
+        subprocess.run(
+            ["meson", "setup", str(builddir), "--reconfigure"],
+            cwd=str(REPO), check=True)
+        missing, extra = tu_drift(str(builddir))
+        if missing or extra:
+            print("[HOST] test TU drift persists after reconfigure")
+            raise SystemExit(3)
 
 
 def pump_output(proc, log_path, stop):

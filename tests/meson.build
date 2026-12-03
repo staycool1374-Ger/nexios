@@ -38,6 +38,7 @@ host_tests = [
   'test_flag_parity',
   'test_source_set',
   'test_gen_registry',
+  'test_registry_tu_coverage',
   'test_lto_mode',
   'test_stage_paths',
   'test_policy_timeouts',
