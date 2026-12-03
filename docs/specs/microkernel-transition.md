@@ -771,6 +771,9 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    |---|---|
    | Critical class stale | restart withheld — `Logger::warn` + `DAEMON+15` WARN + role `denied++`; the Q12 fail-safe drive is M12 (R-FAILSAFE, #634), never a silent restart |
    | Restartable stale | `daemon::restart_index(i)` — the single restart mutator (INV-S2); its per-entry busy mask makes the supervisor/tick-tail overlap benign (`NOT_STALE` skip, next pass retries) |
+   | Crash-path stale (`pid == 0`, a death record armed, `CONFIG_DAEMON_CRASH_RESTART=1`) | one `restart_index(i)` attempt, then the existing budget/latch governs (issue #515 R3) |
+   | Never-spawned entry (`pid == 0`, no death record) | not stale (unchanged — the boot path owns it) |
+   | Admin stop (`daemon::terminate`, `DeathCause::Admin`) | never restarts, in either regime (#564 precedent) |
    | Restart OK | global `epoch++`, `g_server_epoch[role]++`, slot `epoch` / `restarts++` / `last_observed_tick`, `DAEMON+18` INFO row |
    | Restart failed | WARN + `DAEMON+16` ERROR carrying the `RestartOutcome` value + role `denied++` |
    | Bound | interim `MAX_RESTART_COUNT` = 10 per daemon entry, flat, no backoff, `DAEMON+7` on give-up; the interim counter is `DaemonEntry::restart_count`, the supervisor's per-role `restarts` is its own |
@@ -816,9 +819,16 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
    Cap-broker policy serving (#515, kernel consult landed behind
    `CONFIG_CAP_BROKER_ENFORCE=0`; authorize flip is the next milestone).
-   FALLBACK-1: `ENFORCE=0` → the consult code does not exist; today's
-   semantics (local CNode word) are the whole story. FALLBACK-2:
-   `ENFORCE=1` and the broker unreachable (pid 0, TCB
+   Reply `status` is a 16-bit two's-complement negated errno, sign-extended
+   by every consumer (`block_srv` precedent); a reply echoes `target_id` /
+   `target_gen`; the kernel publishes a cache word only on `status == 0`
+   plus a matching echo (FALLBACK-4: an error answer is never a word).
+   Crash-path restart rides `CONFIG_DAEMON_CRASH_RESTART` (default 0, flip
+   with the authorize flip — §13.3).
+   FALLBACK-1: `ENFORCE=0` → no *production* caller reaches the consult
+   (the syscall/VFS helpers compile it away); the gate itself remains
+   callable and consults while the PD is live (diagnostics/tests).
+   FALLBACK-2: `ENFORCE=1` and the broker unreachable (pid 0, TCB
    missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch)
    or caller == broker → kernel fallback = local CNode word (allow by
    default), `fallback++`, rate-limited `DAEMON+23`. Deleted one milestone
@@ -842,7 +852,7 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    `sup_refresh_fail_closed`, plus `failsafe_row_declaration`,
    `failsafe_watch_table_bounded`, `failsafe_two_phase_drive`;
    `mk_death_visible_bounded` (§13.3, class `servers`) under full CPU
-   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515, planned — §13.3).
+   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515, landed — §13.3).
    M12 (planned, §13.3): `srv_supervisor` — crash-restart loop with
    tracker delta 0, restart-count and backoff legs, Q12 fail-safe drive
    and reboot-loop guard.
@@ -1125,7 +1135,7 @@ Only these are valid:
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
 | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
 | `pid_reuse_safe` | §8.8 |
-| `cap_broker_live` | #515 policy serving: 11-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`) |
+| `cap_broker_live` | #515 policy serving: 13-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, crash-restart (knob leg), fault-drill (admin-stop fail-closed), consult-on-miss + refresh-once-hit, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`). The policy cache is kernel `.bss` and is not snapshot-restored — every test body SHALL `policy_invalidate_all()` at entry |
 
 ### 13.4 Existing classes per step
 

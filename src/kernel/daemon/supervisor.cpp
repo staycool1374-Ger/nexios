@@ -172,7 +172,13 @@ void service_pending() noexcept {
         bool stale = false;
         if (entry.pid != 0) {
             stale = !daemon::daemon_alive(entry.pid);
-        } else if (entry.restart_count > 0) {
+        } else if (entry.restart_count > 0
+#if CONFIG_DAEMON_CRASH_RESTART
+                   // Issue #515 R3: a death record arms one restart
+                   // attempt for a never-restarted entry (crash path).
+                   || daemon::restart_wanted(i)
+#endif
+        ) {
             // S3-2: restarted-before = a prior restart cycle exists.
             stale = true;
         }
@@ -282,7 +288,13 @@ void service_pass(TaskControlBlock *self, uint64_t pulse) {
         bool stale = false;
         if (entry.pid != 0) {
             stale = !daemon::daemon_alive(entry.pid);
-        } else if (entry.restart_count > 0) {
+        } else if (entry.restart_count > 0
+#if CONFIG_DAEMON_CRASH_RESTART
+                   // Issue #515 R3: a death record arms one restart
+                   // attempt for a never-restarted entry (crash path).
+                   || daemon::restart_wanted(i)
+#endif
+        ) {
             stale = true;
         }
         if (!stale) {

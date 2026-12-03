@@ -77,6 +77,14 @@ static_assert(MAX_DAEMONS <= 64, "restart claim mask is one word");
 /// No new lock, no allocation, no logging on the latched path.
 static uint64_t g_restart_fail_streak[MAX_DAEMONS] = {};
 static uint64_t g_restart_suppressed_mask = 0ULL;
+#if CONFIG_DAEMON_CRASH_RESTART
+/// Per-entry death-to-restart latch (issue #515 R3): set by notify_death,
+/// cleared by admin terminate() / restart-OK / reset / snapshot rewind.
+/// One word like the suppressed mask (MAX_DAEMONS <= 64 asserted below);
+/// ISR-safe atomics (relaxed, same discipline as the streak/mask words),
+/// no lock, no allocation.
+static uint64_t g_restart_wanted_mask = 0ULL;
+#endif
 
 /// @brief Record one failed restart attempt for @p index with the
 /// outcome that refused it. Emits the single terminal row (Logger::error
@@ -180,6 +188,11 @@ void reset_clear_daemons() {
         // fresh entries at the same indices, so a stale latch would
         // silently suppress them (the latched LIMIT path is log-free).
         clear_restart_failure(i);
+#if CONFIG_DAEMON_CRASH_RESTART
+        // I7: a reboot must not resurrect a restart request.
+        __atomic_fetch_and(&g_restart_wanted_mask, ~(1ULL << i),
+                           __ATOMIC_RELAXED);
+#endif
         if (entries_[i].set_pid_fn) {
             entries_[i].set_pid_fn(0);
         }
@@ -197,6 +210,15 @@ void set_suppress_death_msg(bool v) {
 }
 
 void notify_death(uint64_t pid, bool log_only) {
+#if CONFIG_DAEMON_CRASH_RESTART
+    // A zero pid is not a valid entry key: the loop below would
+    // wildcard-match the first never-started entry and (with the latch on)
+    // arm an innocent restart request — plus the spurious 'died (PID=0x0)'
+    // row terminate() provokes after its funnel already cleared the cell.
+    if (pid == 0) {
+        return;
+    }
+#endif
     for (uint64_t i = 0; i < num_daemons_; ++i) {
         if (entries_[i].pid == pid) {
             if (!suppress_death_msg_) {
@@ -221,6 +243,13 @@ void notify_death(uint64_t pid, bool log_only) {
                 entries_[i].set_pid_fn(0);
             }
             entries_[i].pid = 0;
+#if CONFIG_DAEMON_CRASH_RESTART
+            // Arm exactly one restart attempt for this entry (issue #515
+            // R3). Admin terminate() clears it below, so an explicit stop
+            // never restarts (#564 precedent).
+            __atomic_fetch_or(&g_restart_wanted_mask, 1ULL << i,
+                              __ATOMIC_RELAXED);
+#endif
             return;
         }
     }
@@ -241,6 +270,10 @@ void capture_state(DaemonEntry *out_entries, uint64_t &num_out) {
                          __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
+#if CONFIG_DAEMON_CRASH_RESTART
+    // I7 snapshot symmetry: a round-trip must never resurrect a request.
+    __atomic_store_n(&g_restart_wanted_mask, 0ULL, __ATOMIC_RELAXED);
+#endif
 }
 
 /// @brief Restore daemon entries from a captured snapshot (test isolation).
@@ -256,6 +289,10 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
                          __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
+#if CONFIG_DAEMON_CRASH_RESTART
+    // I7 snapshot symmetry: a round-trip must never resurrect a request.
+    __atomic_store_n(&g_restart_wanted_mask, 0ULL, __ATOMIC_RELAXED);
+#endif
 }
 
 /// @brief Restart the entry at @p index — the single restart mutator
@@ -478,6 +515,12 @@ RestartOutcome restart_index(uint64_t index) {
                             entries_[i].name, task->id);
         // Genuine recovery re-arms the full consecutive-failure budget.
         clear_restart_failure(i);
+#if CONFIG_DAEMON_CRASH_RESTART
+        // Consume the armed request (issue #515 R3): exactly one attempt
+        // per death — failures keep the bit so the existing budget retries.
+        __atomic_fetch_and(&g_restart_wanted_mask, ~(1ULL << i),
+                           __ATOMIC_RELAXED);
+#endif
         return RestartOutcome::OK;
     }
 }
@@ -674,6 +717,15 @@ void terminate(const char *name) {
         // #573: keep the consecutive-failure budget symmetric with
         // restart_count — a terminated entry restarts fresh.
         clear_restart_failure(i);
+#if CONFIG_DAEMON_CRASH_RESTART
+        // Admin stop wins (issue #515 R3, I5): the funnel above already
+        // armed the latch via notify_death — clear it after, so an
+        // explicit terminate never restarts, in either regime. Order is
+        // load-bearing: later cleanup-time notify_death(this->id)
+        // (task.cpp) cannot re-arm because no entry still holds that pid.
+        __atomic_fetch_and(&g_restart_wanted_mask, ~(1ULL << i),
+                           __ATOMIC_RELAXED);
+#endif
 
         debug_write("[DAEMON] '");
         debug_write(entries_[i].name);
@@ -698,6 +750,12 @@ void reset_restart_count(const char *name) {
             // Boot/test-path entry point (never the tick tail): clear
             // the consecutive-failure budget alongside the count.
             clear_restart_failure(i);
+#if CONFIG_DAEMON_CRASH_RESTART
+            // Per-index clear (not a whole-word store: other entries'
+            // armed requests are not this entry's to drop).
+            __atomic_fetch_and(&g_restart_wanted_mask, ~(1ULL << i),
+                               __ATOMIC_RELAXED);
+#endif
             if (entries_[i].set_pid_fn) {
                 entries_[i].set_pid_fn(0);
             }
@@ -733,6 +791,15 @@ uint64_t restart_fail_streak(uint64_t index) {
     }
     return __atomic_load_n(&g_restart_fail_streak[index], __ATOMIC_RELAXED);
 }
+#if CONFIG_DAEMON_CRASH_RESTART
+bool restart_wanted(uint64_t index) {
+    if (index >= MAX_DAEMONS) {
+        return false;
+    }
+    return (__atomic_load_n(&g_restart_wanted_mask, __ATOMIC_RELAXED) &
+            (1ULL << index)) != 0;
+}
+#endif
 
 bool is_managed(uint64_t pid) {
     if (pid == 0)

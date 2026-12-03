@@ -313,7 +313,14 @@ bool policy_refresh(uint64_t target_id, uint32_t target_gen) {
         __atomic_fetch_add(&g_refresh_fail_count, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
-    if (reply.target_gen != target_gen) {
+    if (reply.status != 0) {
+        // FALLBACK-4 (issue #515): an absent or erroneous answer is not an
+        // answer — never publish a word for it (a mask = 0 word would be a
+        // final deny). Fail closed with nothing published.
+        __atomic_fetch_add(&g_refresh_fail_count, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    if (reply.target_id != target_id || reply.target_gen != target_gen) {
         __atomic_fetch_add(&g_refresh_fail_count, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
@@ -429,7 +436,7 @@ bool cap_broker_bind_op(CapBrokerOp op, uint64_t arg0, uint64_t *echo_out,
         *echo_out = reply.arg0;
     }
     if (status_out != nullptr) {
-        *status_out = reply.status;
+        *status_out = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     }
     return true;
 }
@@ -508,7 +515,7 @@ int64_t cap_broker_probe_set_policy(uint64_t target_id, uint32_t mask) {
         // Freshness (I6): the kernel must never enforce a replaced word.
         policy_forget(target_id, target->generation);
     }
-    return static_cast<int64_t>(reply.status);
+    return static_cast<int64_t>(static_cast<int16_t>(reply.status));
 }
 
 int64_t cap_broker_probe_get_policy(uint64_t target_id, uint64_t *mask) {
@@ -535,7 +542,7 @@ int64_t cap_broker_probe_get_policy(uint64_t target_id, uint64_t *mask) {
         return -38; // -ENOSYS: server unavailable pre-flip
     }
     if (reply.status != 0) {
-        return static_cast<int64_t>(reply.status);
+        return static_cast<int64_t>(static_cast<int16_t>(reply.status));
     }
     if (mask != nullptr) {
         *mask = reply.mask;
@@ -569,7 +576,7 @@ int64_t cap_broker_probe_clear_policy(uint64_t target_id) {
     if (reply.status == 0) {
         policy_forget(target_id, target->generation);
     }
-    return static_cast<int64_t>(reply.status);
+    return static_cast<int64_t>(static_cast<int16_t>(reply.status));
 }
 
 } // namespace cap_broker

@@ -121,6 +121,14 @@ bool restart_suppressed(uint64_t index);
 /// of range, or after any OK / reset / snapshot rewind). Read-only.
 /// QE may pin the budget progression on it.
 uint64_t restart_fail_streak(uint64_t index);
+#if CONFIG_DAEMON_CRASH_RESTART
+/// @brief True when @p index carries an armed death-to-restart request
+/// (issue #515 R3): a death record arms exactly one restart attempt;
+/// admin terminate clears it. Read-only, false when out of range or
+/// when the knob is off (the declaration is guarded too, so the OFF
+/// token stream is unchanged).
+bool restart_wanted(uint64_t index);
+#endif
 /// @brief Number of registered daemon entries.
 uint64_t entry_count();
 /// @brief True when @p pid names a live managed daemon task.

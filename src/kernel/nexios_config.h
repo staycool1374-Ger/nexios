@@ -1766,6 +1766,19 @@ extern "C" void panic(const char *msg);
 #endif
 #endif
 
+/// Crash-path daemon restart latch (issue #515 R3): 0 = today's shipped
+/// predicate (an entry whose PID cell was cleared restarts only when a
+/// prior restart exists, restart_count > 0), byte-identical; 1 = a death
+/// record arms exactly one restart attempt for that entry, bounded by
+/// MAX_RESTART_COUNT and the failure latch, while an explicit
+/// daemon::terminate() (Admin) never restarts. Only meaningful with
+/// CONFIG_SUPERVISOR=1 (with the supervisor off the legacy tick poll
+/// drives restarts and already restarts pid == 0 entries). ON recipe:
+/// append -DCONFIG_DAEMON_CRASH_RESTART=1 to config_defs.
+#ifndef CONFIG_DAEMON_CRASH_RESTART
+#define CONFIG_DAEMON_CRASH_RESTART 0
+#endif
+
 /// Cap-broker enforcement hook (issue #515): when 1, sys_cap_grant/copy/
 /// mint/retype consult the cached policy word and vfsd_authorize consults
 /// the VFS bit. Default 0: consult stays observation-only. Both values
@@ -1783,6 +1796,9 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_SUPERVISOR != 0 && CONFIG_SUPERVISOR != 1
 #error "CONFIG_SUPERVISOR must be 0 or 1 (default 1 on DEBUG, 0 on release)"
+#endif
+#if CONFIG_DAEMON_CRASH_RESTART != 0 && CONFIG_DAEMON_CRASH_RESTART != 1
+#error "CONFIG_DAEMON_CRASH_RESTART must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_CAP_BROKER_ENFORCE != 0 && CONFIG_CAP_BROKER_ENFORCE != 1
 #error "CONFIG_CAP_BROKER_ENFORCE must be 0 or 1 (default 0)"
@@ -1864,7 +1880,7 @@ extern "C" void panic(const char *msg);
 /// 1 = cap-broker PD serves delegation policy; kernel enforces a cached
 /// per-CNode policy word. All cap-broker kernel code is `#if
 /// CONFIG_CAP_BROKER`-guarded (empty TU when 0); no runtime `if` on this
-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
+/// knob. Default: 0 (both builds; OFF-identity baseline).
 #ifndef CONFIG_CAP_BROKER
 #define CONFIG_CAP_BROKER 0
 #endif

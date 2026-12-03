@@ -60,7 +60,11 @@ struct CapBrokerRpc {
                         ///< a mismatch reads as absent, issue #191)
     uint64_t arg0;      ///< LOOPBACK echo payload
     uint16_t status_op; ///< echoed op for mismatch detection
-    uint16_t status;    ///< reply: negated errno (0 = ok)
+    uint16_t status;    ///< reply: negated errno in 16-bit two's complement
+                        ///< (0 = ok). Every consumer SHALL sign-extend via
+                        ///< static_cast<int64_t>(static_cast<int16_t>(reply.status)):
+                        ///< a zero-extended read turns -2 into +65534
+                        ///< (block_srv.cpp precedent, issue #515).
     uint32_t rsvd3;     ///< reserved (zero)
 };
 
@@ -113,7 +117,9 @@ void policy_stats_reset() noexcept;
 /// @brief Fill one cache entry from the broker (issue #191): supervisor
 /// context only (documented). GET_POLICY via cap_broker_rpc bounded by
 /// kRpcGuardTicks; stamps both epochs; on RPC failure the entry stays
-/// invalid (fail closed) + DAEMON+22 WARN.
+/// invalid (fail closed) + DAEMON+22 WARN. Publishes only on a validated
+/// answer: reply.status == 0 plus a matching target_id/target_gen echo
+/// (issue #515: an error answer is never a word, FALLBACK-4).
 /// @return true when an entry was filled.
 bool policy_refresh(uint64_t target_id, uint32_t target_gen);
 /// @brief Invalidate the whole policy cache (epoch bump / owner death).
