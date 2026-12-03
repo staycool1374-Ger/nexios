@@ -537,7 +537,6 @@ JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
     JARVIS_ASSERT(
         await_broker_ready(cap_broker::get_cap_broker_pid()));
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
-}
 #else
     /* Pseudocode: PD absent (CONFIG_CAP_BROKER=0) => terminate/ensure
      * are no-ops on "cap-broker", probes unavailable, PASS by
