@@ -632,9 +632,12 @@ JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
 #else
     // Knob-ON: terminate_err(Fault) arms exactly one restart — the
     // full tripwire lives in cbl_crash_restart; here pin the rebound
-    // (alive, epoch bumped, store empty, probes live).
+    // (alive, epoch bumped, store empty, probes live). Drain the kill
+    // corpse so the class ends with a zero delta (crash_restart
+    // precedent).
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
         [] { return cap_broker::cap_broker_alive(); }, 2000));
+    Scheduler::drain_zombie_list();
     JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_bind());
 #endif
 #else
