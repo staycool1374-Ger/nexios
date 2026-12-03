@@ -943,7 +943,7 @@ void reboot_from_table() {
                 daemon::register_daemon_ex(
                     def.daemon_name, def.elf_path, def.set_pid_fn,
                     def.get_pid_fn, def.ss_budget, def.on_restart_fn,
-                    def.sdf_role);
+                    def.sdf_role, def.priority);
             } else {
                 daemon::register_daemon(def.daemon_name, def.elf_path,
                                         def.set_pid_fn, def.get_pid_fn);

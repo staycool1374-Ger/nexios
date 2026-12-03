@@ -158,6 +158,7 @@ bool register_daemon(const char *name, const char *initrd_path,
     entries_[num_daemons_].ss_budget = 0;
     entries_[num_daemons_].on_restart_fn = nullptr;
     entries_[num_daemons_].sdf_role = 0xFF;
+    entries_[num_daemons_].priority = 0;
     ++num_daemons_;
 
     Logger::info("daemon_mgr: registered '%s' at path '%s' (PID=%d)", name,
@@ -168,13 +169,14 @@ bool register_daemon(const char *name, const char *initrd_path,
 bool register_daemon_ex(const char *name, const char *initrd_path,
                         void (*set_pid)(uint64_t), uint64_t (*get_pid)(),
                         uint64_t ss_budget, void (*on_restart)(uint64_t),
-                        uint64_t sdf_role) {
+                        uint64_t sdf_role, uint64_t priority) {
     if (!register_daemon(name, initrd_path, set_pid, get_pid)) {
         return false;
     }
     entries_[num_daemons_ - 1].ss_budget = ss_budget;
     entries_[num_daemons_ - 1].on_restart_fn = on_restart;
     entries_[num_daemons_ - 1].sdf_role = sdf_role;
+    entries_[num_daemons_ - 1].priority = priority;
     return true;
 }
 
@@ -432,8 +434,13 @@ RestartOutcome restart_index(uint64_t index) {
             return RestartOutcome::LOAD_FAILED;
         }
 
-        task->priority = 20;
-        task->base_priority = 20;
+        // #564 F11/G1: a restarted daemon rejoins with its boot-row
+        // priority (proc-mgr 4); 0 = legacy 20 for every pre-existing
+        // row. period_ticks stays 10 — every row is 10.
+        const uint64_t restart_priority =
+            (entries_[i].priority != 0) ? entries_[i].priority : 20ULL;
+        task->priority = restart_priority;
+        task->base_priority = restart_priority;
         task->period_ticks = 10;
         {
             size_t j = 0;
@@ -596,8 +603,13 @@ void ensure_running(const char *name) {
             return;
         }
 
-        task->priority = 20;
-        task->base_priority = 20;
+        // #564 F11/G1 (twin of the restart_index resolution above, P3):
+        // a respawned daemon rejoins with its boot-row priority
+        // (proc-mgr 4); 0 = legacy 20. period_ticks stays 10.
+        const uint64_t respawn_priority =
+            (entries_[i].priority != 0) ? entries_[i].priority : 20ULL;
+        task->priority = respawn_priority;
+        task->base_priority = respawn_priority;
         task->period_ticks = 10;
         {
             size_t j = 0;

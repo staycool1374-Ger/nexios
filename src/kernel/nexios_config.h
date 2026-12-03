@@ -1696,9 +1696,12 @@ extern "C" void panic(const char *msg);
 #endif
 
 /// Proc-mgr fault-injection surface (issue #564, F11 gate discipline).
-/// 1 = compile the diagnostic `procfault` shell command (terminate the
-/// proc-mgr PD so the supervisor restart + hold-funnel release can be
-/// demonstrated). Diagnostic only; never shipped. Default: 0.
+/// 1 = compile the diagnostic `procfault` shell command (Admin-stop
+/// drill: the death record, the hold-funnel release and the
+/// admin-stop-never-restarts contract). The crash-path restart leg is a
+/// QE test leg (`Scheduler::terminate_err(..., DeathCause::Fault)` on a
+/// `CONFIG_DAEMON_CRASH_RESTART=1` builddir), not a shell command.
+/// Diagnostic only; never shipped. Default: 0.
 #ifndef CONFIG_PROC_MGR_FAULT_INJECT
 #define CONFIG_PROC_MGR_FAULT_INJECT 0
 #endif

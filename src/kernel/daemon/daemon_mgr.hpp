@@ -48,6 +48,9 @@ struct DaemonEntry {
     /// 0xFF = no SDF row (non-composed daemons vfsd/iocd/watchdogd/
     /// ramdiskd keep pre-M5 behaviour).
     uint64_t sdf_role = 0xFF;
+    /// @brief Boot-row priority to rejoin with on (re)spawn (#564 F11:
+    /// proc-mgr is the only row below 20). 0 = legacy constant 20.
+    uint64_t priority = 0;
 };
 
 /// @brief Restart outcome (issue #191): every exit of the single restart
@@ -86,11 +89,14 @@ bool register_daemon(const char *name, const char *initrd_path,
 /// @param on_restart Supervisor hook run after every (re)spawn (may be null).
 /// @param sdf_role SDF role index for the supervisor (issue #191, M5);
 ///        0xFF = no SDF row (default, preserves all current callers).
+/// @param priority Boot-row priority carried for restart fidelity
+///        (#564 F11: a respawned daemon rejoins with its row priority;
+///        0 = legacy constant 20, keeps every current caller identical).
 /// @return true if registered successfully.
 bool register_daemon_ex(const char *name, const char *initrd_path,
                         void (*set_pid)(uint64_t), uint64_t (*get_pid)(),
                         uint64_t ss_budget, void (*on_restart)(uint64_t),
-                        uint64_t sdf_role = 0xFF);
+                        uint64_t sdf_role = 0xFF, uint64_t priority = 0);
 /// @brief Notify the daemon manager that a daemon has exited.
 /// @param pid      PID of the daemon that died.
 /// @param log_only If true, skip dmesg push (test isolation cleanup).
