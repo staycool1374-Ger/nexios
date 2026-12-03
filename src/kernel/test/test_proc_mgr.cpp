@@ -33,6 +33,7 @@
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/ipc/death_notify.hpp>
 #include <kernel/ipc/ipc.hpp>
+#include <kernel/ipc/ipc_boot.hpp>
 #include <kernel/ipc/ipc_errors.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <string.hpp>
@@ -166,192 +167,43 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(sepoch0, supervisor::server_epoch(
                                   sdf::PdRole::PROC_MGR));
     JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(entry_idx).restart_count);
-    // TEMP-DIAG (#564 fault_drill triage): where is the reloaded PD
-    // parked? parked_on_q != 0 => stuck SENDING (startup READY send
-    // into a full init inbox); 0 => parked in recv (probe path
-    // suspect instead). Revert before close.
+    // The reloaded PD announces itself with MSG_DAEMON_READY to PID 1
+    // (this task) before entering its receive loop. That pulse is not
+    // an RPC reply: left queued, the first proxy call stamps and
+    // consumes it as the reply (sender-only match in stamp_from_try +
+    // pop_reply_from) and refuses it (BAD_REQUEST), and the orphaned
+    // fresh reply then poisons every later call off-by-one. Await
+    // exactly one READY announcement before probing; anything else in
+    // the inbox at this point is a finding, never drained silently.
     {
-        auto *init_task = Scheduler::find_task(1);
-        const uint64_t init_qcount =
-            (init_task != nullptr) ? init_task->msg_queue.count : 9999ULL;
-        const uint64_t parked_on_q =
-            (restored->blocked_on_queue != nullptr) ? 1ULL : 0ULL;
-        Logger::warn("TEMP-DIAG proc-mgr restore: pid=%lu init_q=%lu "
-                     "parked_on_q=%lu state=%lu",
-                     pid1, init_qcount, parked_on_q,
-                     static_cast<uint64_t>(restored->state));
+        auto *self = Scheduler::current_task();
+        JARVIS_ASSERT(self != nullptr);
+        kernel::ipc::Message announce{};
+        const bool got_ready = kernel::test::wait_until_yielding(
+            [&] {
+                return self->msg_queue.probe_pop_from_sender(announce,
+                                                             pid1) ==
+                       kernel::ipc::MessageQueue::QueueProbe::Consumed;
+            },
+            2000);
+        JARVIS_ASSERT(got_ready);
+        JARVIS_ASSERT(announce.type ==
+                      static_cast<uint64_t>(
+                          kernel::ipc::MSG_DAEMON_READY));
+        JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(announce.data_size));
+        JARVIS_ASSERT(self->msg_queue.probe_pop_from_sender(announce,
+                                                            pid1) ==
+                      kernel::ipc::MessageQueue::QueueProbe::Empty);
     }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
-    int64_t bind_rc = -999;
-    int64_t loop_rc = -999;
-    uint64_t loop_echo = 0;
-    // TEMP-DIAG v3: manual poll with per-iteration codes — which call
-    // fails first and how (TIMEOUT vs BAD_REQUEST), + iteration count.
-    // Revert before close.
-    int64_t first_bind_rc = -999;
-    int64_t first_loop_rc = -999;
-    uint64_t first_bind_tick = 0;
-    uint64_t first_loop_tick = 0;
-    uint64_t poll_iters = 0;
-    const uint64_t poll_t0 = arch::Timer::ticks();
-    auto *diag_self = Scheduler::current_task();
-    const uint64_t inbox_at_entry =
-        (diag_self != nullptr) ? diag_self->msg_queue.count : 9999ULL;
-    bool probe_ok = false;
-    while (true) {
-        kernel::proc::ProcMgrRpc breq{};
-        breq.op = static_cast<uint8_t>(kernel::proc::ProcMgrOp::BIND);
-        breq.epoch = proxy::proc_mgr_epoch();
-        breq.owner_id = static_cast<uint32_t>(diag_self->id);
-        breq.owner_gen = diag_self->generation;
-        kernel::proc::ProcMgrRpc brep{};
-        const auto berc = proxy::proc_mgr_call(breq, brep);
-        kernel::proc::ProcMgrRpc lreq = breq;
-        lreq.op = static_cast<uint8_t>(kernel::proc::ProcMgrOp::LOOPBACK);
-        lreq.arg0 = kPayload;
-        kernel::proc::ProcMgrRpc lrep{};
-        const auto lerc = proxy::proc_mgr_call(lreq, lrep);
-        if (poll_iters < 4) {
-            if (poll_iters == 0) {
-                first_bind_rc = static_cast<int64_t>(berc);
-                first_loop_rc = static_cast<int64_t>(lerc);
-                first_bind_tick = arch::Timer::ticks() - poll_t0;
-            }
-            if (poll_iters == 1) {
-                first_loop_tick = arch::Timer::ticks() - poll_t0;
-            }
-        }
-        ++poll_iters;
-        if (poll_iters == 1) {
-            // TEMP-DIAG v4: the first failure arrives with an empty
-            // inbox, so name the stranger: sender + size + body of
-            // whatever the next raw call consumes.
-            using namespace kernel::ipc;
-            Message vraw{};
-            vraw.type = 0;
-            vraw.priority = diag_self->priority;
-            kernel::proc::ProcMgrRpc vreq{};
-            vreq.op = 0;
-            vreq.epoch = proxy::proc_mgr_epoch();
-            vreq.owner_id = static_cast<uint32_t>(diag_self->id);
-            vreq.owner_gen = diag_self->generation;
-            __builtin_memcpy(vraw.data, &vreq, sizeof(vreq));
-            vraw.data_size = sizeof(vreq);
-            Message vrep{};
-            const auto vcall =
-                IPC::send_sync_bounded_err(pid1, vraw, vrep,
-                                           CONFIG_PROC_MGR_RPC_TIMEOUT_TICKS);
-            uint32_t vo_epoch = 0xFFFFFFFFUL;
-            uint16_t vo_sop = 0xFFFFU;
-            uint8_t vo_op = 0xFFU;
-            if (vrep.data_size == sizeof(vreq)) {
-                kernel::proc::ProcMgrRpc vu{};
-                __builtin_memcpy(&vu, vrep.data, sizeof(vu));
-                vo_epoch = vu.epoch;
-                vo_sop = vu.status_op;
-                vo_op = vu.op;
-            }
-            Logger::warn("TEMP-DIAG v4: berc=%d lerc=%d vcall=%s "
-                         "vsender=%lu vpid=%lu vdsize=%lu vepoch=%lu "
-                         "vsop=%u vop=%u inbox_now=%lu",
-                         static_cast<int>(berc), static_cast<int>(lerc),
-                         kernel::errors::error_string(vcall), vrep.sender_id,
-                         pid1, vrep.data_size,
-                         static_cast<uint64_t>(vo_epoch),
-                         static_cast<unsigned>(vo_sop),
-                         static_cast<unsigned>(vo_op),
-                         diag_self->msg_queue.count);
-        }
-        if (berc == errors::PROC_ERR_OK && lerc == errors::PROC_ERR_OK &&
-            lrep.arg0 == kPayload) {
-            bind_rc = 0;
-            loop_rc = 0;
-            loop_echo = lrep.arg0;
-            probe_ok = true;
-            break;
-        }
-        bind_rc = static_cast<int64_t>(berc);
-        loop_rc = static_cast<int64_t>(lerc);
-        if (arch::Timer::ticks() - poll_t0 >= 2000) {
-            break;
-        }
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
-        arch::hlt();
-    }
-    Logger::warn("TEMP-DIAG poll: iters=%lu inbox_entry=%lu "
-                 "first_bind=%ld first_loop=%ld bind_tick=%lu loop1_tick=%lu",
-                 poll_iters, inbox_at_entry, first_bind_rc, first_loop_rc,
-                 first_bind_tick, first_loop_tick);
-    // TEMP-DIAG: direct call exposes the typed refusal the probe
-    // helper folds to -38 (NO_SERVER vs RPC_BOUND vs BAD_REQUEST).
-    kernel::proc::ProcMgrRpc direct_req{};
-    direct_req.op = static_cast<uint8_t>(kernel::proc::ProcMgrOp::BIND);
-    direct_req.epoch = proxy::proc_mgr_epoch();
-    auto *diag_cur = Scheduler::current_task();
-    if (diag_cur != nullptr) {
-        direct_req.owner_id = static_cast<uint32_t>(diag_cur->id);
-        direct_req.owner_gen = diag_cur->generation;
-    }
-    kernel::proc::ProcMgrRpc direct_rep{};
-    const auto direct_err =
-        proxy::proc_mgr_call(direct_req, direct_rep);
-    Logger::warn("TEMP-DIAG call: err=%s rep_status=%u",
-                 kernel::errors::error_string(direct_err),
-                 static_cast<unsigned>(direct_rep.status));
-    // TEMP-DIAG field split: which identity conjunct refuses?
-    {
-        using namespace kernel::ipc;
-        Message raw_msg{};
-        raw_msg.type = static_cast<uint64_t>(direct_req.op);
-        auto *diag_cur2 = Scheduler::current_task();
-        raw_msg.priority =
-            (diag_cur2 != nullptr) ? diag_cur2->priority : 0ULL;
-        __builtin_memcpy(raw_msg.data, &direct_req, sizeof(direct_req));
-        raw_msg.data_size = sizeof(direct_req);
-        Message raw_rep{};
-        const auto call_err = IPC::send_sync_bounded_err(
-            pid1, raw_msg, raw_rep, CONFIG_PROC_MGR_RPC_TIMEOUT_TICKS);
-        uint32_t rep_epoch = 0xFFFFFFFFUL;
-        uint32_t rep_owner = 0xFFFFFFFFUL;
-        uint32_t rep_gen = 0xFFFFFFFFUL;
-        uint16_t rep_sop = 0xFFFFU;
-        uint16_t rep_st = 0xFFFFU;
-        uint8_t rep_op = 0xFFU;
-        if (raw_rep.data_size == sizeof(direct_rep)) {
-            kernel::proc::ProcMgrRpc unpacked{};
-            __builtin_memcpy(&unpacked, raw_rep.data, sizeof(unpacked));
-            rep_epoch = unpacked.epoch;
-            rep_owner = unpacked.owner_id;
-            rep_gen = unpacked.owner_gen;
-            rep_sop = unpacked.status_op;
-            rep_st = unpacked.status;
-            rep_op = unpacked.op;
-        }
-        Logger::warn("TEMP-DIAG raw: call=%s sender=%lu pid=%lu "
-                     "dsize=%lu exp_epoch=%lu got_epoch=%lu "
-                     "exp_owner=%lu got_owner=%lu exp_gen=%lu got_gen=%lu "
-                     "exp_sop=%u got_sop=%u got_op=%u got_st=%u",
-                     kernel::errors::error_string(call_err),
-                     raw_rep.sender_id, pid1, raw_rep.data_size,
-                     static_cast<uint64_t>(proxy::proc_mgr_epoch()),
-                     static_cast<uint64_t>(rep_epoch),
-                     static_cast<uint64_t>(direct_req.owner_id),
-                     static_cast<uint64_t>(rep_owner),
-                     static_cast<uint64_t>(direct_req.owner_gen),
-                     static_cast<uint64_t>(rep_gen),
-                     static_cast<unsigned>(direct_req.op),
-                     static_cast<unsigned>(rep_sop),
-                     static_cast<unsigned>(rep_op),
-                     static_cast<unsigned>(rep_st));
-    }
-    const uint32_t sup_tick =
-        supervisor::record(sdf::PdRole::PROC_MGR).last_observed_tick;
-    Logger::warn("TEMP-DIAG probe: bind=%ld loop=%ld echo=%lu sup_tick=%lu "
-                 "ticks=%lu",
-                 bind_rc, loop_rc, loop_echo,
-                 static_cast<uint64_t>(sup_tick), arch::Timer::ticks());
-    JARVIS_ASSERT(probe_ok);
+    uint64_t echo = 0;
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [&] {
+            return proxy::proc_mgr_probe_bind() == 0 &&
+                   proxy::proc_mgr_probe_loopback(kPayload, &echo) == 0 &&
+                   echo == kPayload;
+        },
+        2000));
 #else
     /* Pseudocode: PD absent (CONFIG_PROC_MGR=0) => terminate/ensure are
      * no-ops on "proc-mgr", probes unavailable, PASS by absence. */
@@ -405,6 +257,30 @@ JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
     JARVIS_ASSERT_EQ(sepoch0 + 1, supervisor::server_epoch(
                                       sdf::PdRole::PROC_MGR));
     JARVIS_ASSERT_EQ(1ULL, daemon::get_entry(entry_idx).restart_count);
+    // Same reload-announcement gate as fault_drill: the reborn PD
+    // sends MSG_DAEMON_READY to PID 1 (this task) before receiving;
+    // an unconsumed pulse is eaten as the first probe's reply and
+    // poisons the poll off-by-one (BAD_REQUEST cascade).
+    {
+        auto *self = Scheduler::current_task();
+        JARVIS_ASSERT(self != nullptr);
+        kernel::ipc::Message announce{};
+        const bool got_ready = kernel::test::wait_until_yielding(
+            [&] {
+                return self->msg_queue.probe_pop_from_sender(announce,
+                                                             pid1) ==
+                       kernel::ipc::MessageQueue::QueueProbe::Consumed;
+            },
+            2000);
+        JARVIS_ASSERT(got_ready);
+        JARVIS_ASSERT(announce.type ==
+                      static_cast<uint64_t>(
+                          kernel::ipc::MSG_DAEMON_READY));
+        JARVIS_ASSERT_EQ(0ULL, static_cast<uint64_t>(announce.data_size));
+        JARVIS_ASSERT(self->msg_queue.probe_pop_from_sender(announce,
+                                                            pid1) ==
+                      kernel::ipc::MessageQueue::QueueProbe::Empty);
+    }
     const uint64_t kPayload = 0x50524F43ULL; // 'PROC'
     uint64_t echo = 0;
     JARVIS_ASSERT(kernel::test::wait_until_yielding(
