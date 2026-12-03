@@ -44,12 +44,17 @@ namespace {
 
 // Count DAEMON base+delta rows naming role_name (dmesg is
 // class-global: callers take before/after deltas around the window).
+// Skips ctx == 0 rows: with CONFIG_DAEMON_CRASH_RESTART=0,
+// daemon::terminate re-enters notify_death on the already-cleared
+// cell and the wildcard match emits one spurious 'died (PID=0x0)'
+// row (#515 R3 S2; the pid == 0 guard is knob-1-only). Real death
+// and restart rows always carry the task pid as context.
 uint64_t daemon_row_count(const char *role_name, uint64_t code) {
     uint64_t count = 0;
     log::DmesgService::instance().for_each(
         [&](const log::LogEntry &entry) {
             if (entry.subsystem == log::ErrorSubsystem::DAEMON &&
-                entry.error_code == code &&
+                entry.error_code == code && entry.context != 0 &&
                 strcmp(entry.message, role_name) == 0) {
                 ++count;
             }
@@ -105,7 +110,8 @@ JARVIS_TEST(proc_mgr_loopback, "PRE: none | POST: none") {
 //        epoch +1, probes rc 0 + echo. Tracker delta 0.
 // Depends: daemon terminate/ensure_running/get_entry, proc-mgr
 //        proxy pid/epoch/probes, supervisor::server_epoch,
-//        wait_until_yielding (harness band).
+//        wait_until_yielding (harness band). dmesg tripwire counts
+//        ctx != 0 rows only (knob-0 spurious PID=0x0 row excluded).
 JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
 #if CONFIG_PROC_MGR
     namespace proxy = kernel::proc::proc_mgr_proxy;
@@ -182,7 +188,8 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
 //        reaped in-window; a surviving residual is a filed finding,
 //        never a weakened assert). Default builddir: vacuous pass.
 // Depends: terminate_err crash funnel, supervisor restart,
-//        on_restart epoch hook, wait_until_yielding.
+//        on_restart epoch hook, wait_until_yielding. dmesg tripwire
+//        counts ctx != 0 rows only (spurious PID=0x0 row excluded).
 JARVIS_TEST(proc_mgr_crash_restart, "PRE: proc-mgr | POST: proc-mgr live") {
 #if CONFIG_PROC_MGR && CONFIG_DAEMON_CRASH_RESTART
     namespace proxy = kernel::proc::proc_mgr_proxy;

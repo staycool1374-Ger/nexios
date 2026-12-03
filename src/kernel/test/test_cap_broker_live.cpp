@@ -57,12 +57,16 @@ bool broker_serving() {
 
 // Count DAEMON base+delta rows naming the broker (dmesg is
 // class-global: callers take before/after deltas around the window).
+// Skips ctx == 0 rows: the knob-0 terminate path re-enters
+// notify_death on the cleared cell and emits one spurious
+// 'died (PID=0x0)' wildcard row (#515 R3 S2; the pid == 0 guard is
+// knob-1-only). Real rows always carry the task pid as context.
 uint64_t broker_row_count(uint64_t code) {
     uint64_t count = 0;
     log::DmesgService::instance().for_each(
         [&](const log::LogEntry &entry) {
             if (entry.subsystem == log::ErrorSubsystem::DAEMON &&
-                entry.error_code == code &&
+                entry.error_code == code && entry.context != 0 &&
                 strcmp(entry.message, "cap-broker") == 0) {
                 ++count;
             }
@@ -372,6 +376,7 @@ JARVIS_TEST(cbl_rpc_bound, "PRE: none | POST: none") {
 // Expect: new TCB, epoch +1, GET -2 + CLEAR 0, probes live; then
 // stable. Default builddir: vacuous (knob 0 never restarts).
 // Depends: terminate_err crash funnel, supervisor latch, epoch hook.
+// dmesg tripwire counts ctx != 0 rows only.
 JARVIS_TEST(cbl_crash_restart, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER && CONFIG_DAEMON_CRASH_RESTART
     auto *cur = Scheduler::current_task();
@@ -440,7 +445,8 @@ JARVIS_TEST(cbl_crash_restart, "PRE: none | POST: none") {
 // Expect: still dead after the window; bind -38; enforce false;
 // fallback delta +1 with no hang; restore: bind 0. Tracker delta 0.
 // Depends: daemon terminate/ensure_running, death funnel,
-// policy_stats fallback counter.
+// policy_stats fallback counter. dmesg tripwire counts ctx != 0
+// rows only (knob-0 spurious PID=0x0 wildcard row excluded, #515).
 JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
     auto *cur = Scheduler::current_task();
