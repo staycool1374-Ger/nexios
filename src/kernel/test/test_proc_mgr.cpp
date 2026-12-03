@@ -32,9 +32,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/ipc/death_notify.hpp>
-#include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/ipc_boot.hpp>
-#include <kernel/ipc/ipc_errors.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <string.hpp>
 #endif

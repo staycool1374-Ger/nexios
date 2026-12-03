@@ -33,6 +33,7 @@
 #include <kernel/cap/cap_broker.hpp>
 #include <kernel/ipc/death_notify.hpp>
 #include <kernel/ipc/ipc.hpp>
+#include <kernel/ipc/ipc_boot.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
@@ -53,6 +54,42 @@ constexpr int64_t kEnosys = 38;
 bool broker_serving() {
     return cap_broker::cap_broker_alive() &&
            cap_broker::cap_broker_probe_bind() == 0;
+}
+
+// Await exactly one MSG_DAEMON_READY announcement from the (re)started
+// broker before probing. The pulse lands in this task's (PID 1) inbox
+// and is not an RPC reply: left queued, the first proxy call stamps
+// and consumes it as the reply (sender-only match in stamp_from_try +
+// pop_reply_from) and refuses it, and the orphaned fresh reply then
+// poisons every later call off-by-one (#564 fault_drill precedent:
+// BAD_REQUEST cascade). Returns false when no announcement arrives;
+// anything else in the inbox here is a finding, never drained
+// silently.
+bool await_broker_ready(uint64_t broker_pid) {
+    auto *self = Scheduler::current_task();
+    if (self == nullptr) {
+        return false;
+    }
+    kernel::Message announce{};
+    const bool got_ready = kernel::test::wait_until_yielding(
+        [&] {
+            return self->msg_queue.probe_pop_from_sender(announce,
+                                                         broker_pid) ==
+                   kernel::MessageQueue::QueueProbe::Consumed;
+        },
+        2000);
+    if (!got_ready) {
+        return false;
+    }
+    if (announce.type !=
+        static_cast<uint64_t>(kernel::ipc::MSG_DAEMON_READY)) {
+        return false;
+    }
+    if (announce.data_size != 0) {
+        return false;
+    }
+    return self->msg_queue.probe_pop_from_sender(announce, broker_pid) ==
+           kernel::MessageQueue::QueueProbe::Empty;
 }
 
 // Count DAEMON base+delta rows naming the broker (dmesg is
@@ -400,6 +437,10 @@ JARVIS_TEST(cbl_crash_restart, "PRE: none | POST: none") {
     JARVIS_ASSERT(pid1 != 0);
     JARVIS_ASSERT(pid1 != pid0);
     JARVIS_ASSERT_EQ(epoch0 + 1, cap_broker::cap_broker_epoch());
+    // Reload-announcement gate (see await_broker_ready): the reborn
+    // broker's READY pulse would otherwise be eaten as the first
+    // probe's reply.
+    JARVIS_ASSERT(await_broker_ready(pid1));
     uint64_t mask_out = 0;
     JARVIS_ASSERT_EQ(-kEnoent,
                      cap_broker::cap_broker_probe_get_policy(cur->id,
@@ -472,6 +513,11 @@ JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(restarted0, broker_row_count(
                                      log::kDmesgBase_DAEMON + 2));
     daemon::ensure_running("cap-broker");
+    // Reload-announcement gate (see await_broker_ready): the restored
+    // broker's READY pulse would otherwise be eaten as the first
+    // broker_serving probe's reply.
+    JARVIS_ASSERT(
+        await_broker_ready(cap_broker::get_cap_broker_pid()));
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
 #else
     /* Pseudocode: PD absent (CONFIG_CAP_BROKER=0) => terminate/ensure
