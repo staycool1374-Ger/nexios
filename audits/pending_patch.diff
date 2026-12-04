@@ -1,221 +1,315 @@
-diff --git a/docs/specs/death-notify.md b/docs/specs/death-notify.md
-index 897818735..2bac8dbf1 100644
---- a/docs/specs/death-notify.md
-+++ b/docs/specs/death-notify.md
-@@ -144,8 +144,15 @@ cleared the dead task's PTEs.  The ring itself is untouched by the death path.
- 
- - **Supervisor death while notifications pending:** its slots (ACTIVE +
-   PENDING) are freed by `drain_task` in its cleanup; pokes are safe no-ops.
--- **Registry full:** new registrations fail closed (`-1`); the supervisor must
--  drain pending records before registering more.
-+- **Registry full:** new registrations fail closed (`-1`) when all 32
-+  slots hold **live pairs**; the supervisor must drain pending records
-+  before registering more. Install is idempotent (exact live 4-tuple
-+  returns success with no mutation). When no FREE slot exists, one
-+  bounded reclaim pass frees only provably dead pairs — never a PENDING
-+  slot with a live supervisor (deliverable record), never a
-+  TERMINATED/REAPED side with a matching generation (the latch may still
-+  be in flight — pre-latch exclusion, issue #662), never an unreadable
-+  side (conservative default keeps the slot).
- - **Unwatch before death:** the watch is removed; the eventual death produces no
-   record.
- - **Exactly-once:** guaranteed by the terminate-funnel single latch
-@@ -204,7 +211,7 @@ test-only cleanup paths.
- | `death_watch_multi_fan_in` | 3 deaths → 3 records, distinct ids, baseline restored |
- | `death_watch_after_death_rejected` | watch on reaped task fails closed |
- | `death_watch_supervisor_death_drains` | supervisor death frees ACTIVE + PENDING slots |
--| `death_watch_registry_full_fails_closed` | exhaustion fails closed; consume frees a slot |
-+| `death_watch_registry_full_fails_closed` | exhaustion of live pairs fails closed; consume frees a slot (premise: pristine registry at test entry — a boundary reset on any arch must be paired with that arch's supervisor watch-cache reset, issue #662) |
- | `death_watch_exactly_once` | one death → one record under repeated drains |
- | `death_watch_unwatch_before_death` | unwatch suppresses the notification |
- | `death_recv_nonblocking_none` | empty recv returns 0 immediately |
-\ No newline at end of file
-diff --git a/src/kernel/daemon/supervisor.cpp b/src/kernel/daemon/supervisor.cpp
-index 0a1060a2f..9cf60859f 100644
---- a/src/kernel/daemon/supervisor.cpp
-+++ b/src/kernel/daemon/supervisor.cpp
-@@ -140,7 +140,19 @@ void snapshot_reset() noexcept {
-     // counters stay monotonic like the mem_pressure slot — documented.
-     __atomic_store_n(&g_ready, false, __ATOMIC_RELEASE);
-     __atomic_store_n(&g_dead_reported, 0, __ATOMIC_RELEASE);
-+    // Issue #662: release each role slot's watch before zeroing so the
-+    // registry and this cache stay capacity-correct (a reset that drops
-+    // only the cache would strand ACTIVE slots against a future full
-+    // registry). unwatch takes only the leaf DeathNotify s_lock_: no
-+    // nesting (no scheduler/zombie/VFS/queue lock), no ENSURE or throw
-+    // site on the path, single cached resolve_sup() (null-guarded), and
-+    // the loop is bounded by construction (kPdRoleCount == 17 per the
-+    // static_assert in boot_sdf.hpp × kMaxWatches compares) — the same
-+    // call shape reconcile_once() already makes from plain task context.
-+    TaskControlBlock *sup = resolve_sup();
-     for (uint64_t i = 0; i < sdf::kPdRoleCount; ++i) {
-+        if (sup != nullptr && g_slots[i].pid != 0)
-+            ipc::DeathNotify::unwatch(*sup, g_slots[i].pid);
-         g_slots[i].watched = 0;
-         g_slots[i].pid = 0;
-         g_slots[i].generation = 0;
-diff --git a/src/kernel/ipc/death_notify.cpp b/src/kernel/ipc/death_notify.cpp
-index bebe54e6d..0f65440f5 100644
---- a/src/kernel/ipc/death_notify.cpp
-+++ b/src/kernel/ipc/death_notify.cpp
-@@ -52,6 +52,44 @@ inline bool task_live(const TaskControlBlock *t) {
- 
+diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
+index 76c954826..be6342b29 100644
+--- a/docs/specs/configuration.md
++++ b/docs/specs/configuration.md
+@@ -70,7 +70,10 @@ match the active arch block.
+ `CONFIG_PAGE_TABLE_POOL_SIZE` (4096) · `CONFIG_VFS_MAX_PATH` (256) ·
+ `CONFIG_TASK_NAME_LEN` (16).
+ MemPool classes are hard-coded in `mempool.cpp` (F21: the
+-`CONFIG_MEMPOOL_*` macros were dead and are deleted).
++`CONFIG_MEMPOOL_*` macros were dead and are deleted; resurrection is a
++hard error (`tools/check-config.py`), covered by
++`host/test_check_config_dead`; the pool table's top class and every
++block count are pinned by `static_assert` in `mempool.cpp`).
+ M4 handover: `CONFIG_MEM_MGR_BOOTSTRAP` (0) ·
+ `CONFIG_MEM_HANDOVER_MAX_RUNS` (64) ·
+ `CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES` (512, Q-M4-3) ·
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index b0ffe3ac2..6b7695fc0 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -492,9 +492,13 @@ Static policy-store budgets (#515): the PD store is 32 entries × 24 B =
+ slots × 24 B plus 8 counters, all static BSS, boot-reserved, no dynamic
+ allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
+ Status (F21, #573): landed + audited — dead macros deleted with resurrection
+-guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
+-14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
+-`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. Harness
++guard (`tools/check-config.py`, permanent regression fixture
++`host/test_check_config_dead`), single live TCB size assert (`task.hpp`),
++14/14 deny legs (`pmm.cpp`) with validation-before-deny twin consistency
++(INV-F21-6) and the `kPoolCounts`-to-bitmap capacity pin
++(`MemPool::kPoolBitmapBits` + compile-time fit assert, INV-F21-7);
++close-out chain `a004f9753`/`e51347e0d`/`87d1c4cff` +
++`audits/report-20261201-134500-573-code.md`. Harness
+ verdict path hardened this cycle (fragment-tolerant serial recovery,
+ `tools/meson/qemu_test.py`); root fix = QE atomic single-write summary
+ (test scope), tracked on #573. The REQUIRED
+diff --git a/src/kernel/memory/mempool.cpp b/src/kernel/memory/mempool.cpp
+index 47ffb0578..94f9d3d3e 100644
+--- a/src/kernel/memory/mempool.cpp
++++ b/src/kernel/memory/mempool.cpp
+@@ -49,12 +49,36 @@ constexpr size_t kPoolCounts[MemPool::POOL_COUNT] = {256, 128, 320, 32, 16,
+                                                     8,   16,  64, 64};
+ static_assert(kPoolSizes[MemPool::POOL_COUNT - 1] == kMemPoolMaxBlockSize,
+               "MemPool top class must equal kMemPoolMaxBlockSize (F21 #573)");
++// Issue #573 (INV-F21-7): pool index 2 holds exactly 320 blocks —
++// MemPool::kPoolBitmapBits. A future count bump without a width bump would
++// make set_block_freed(320) write freed_bitmap[5], past the array into
++// pinned_bitmap[0] (silent cross-bitmap corruption). Pin it at compile
++// time instead of trusting the table.
++constexpr bool pool_counts_fit_bitmaps() {
++    for (size_t i = 0; i < MemPool::POOL_COUNT; ++i)
++        if (kPoolCounts[i] > MemPool::kPoolBitmapBits)
++            return false;
++    return true;
++}
++static_assert(pool_counts_fit_bitmaps(),
++              "MemPool block count exceeds bitmap capacity (F21 #573)");
  } // namespace
  
-+// Issue #662: three-way staleness classification for the reclaim pass
-+// (see death_notify.hpp for the Stale/Live/Ambiguous contract).
-+DeathNotify::SideClass DeathNotify::classify_side(
-+    const TaskControlBlock *t, uint32_t slot_gen) noexcept {
-+    if (t == nullptr)
-+        return SideClass::Stale;
-+    if (t->magic != TaskControlBlock::TCB_MAGIC)
-+        return SideClass::Ambiguous;
-+    if (t->generation != slot_gen)
-+        return SideClass::Stale;
-+    if (t->state == TaskState::TERMINATED || t->state == TaskState::REAPED)
-+        return SideClass::Ambiguous;
-+    return SideClass::Live;
-+}
-+
-+// Issue #662: a slot is reclaimable only when no live party can still use
-+// it. Ground (a): the supervisor side is provably gone (null or recycled
-+// generation — the record has no consumer). Ground (b): an ACTIVE slot
-+// whose supervisor is Live and whose watched side is provably gone.
-+// PENDING with a live supervisor is never reclaimable (deliverable
-+// record); any Ambiguous side keeps the slot (conservative default).
-+bool DeathNotify::slot_reclaimable(const DeathNotify::Slot &sl) {
-+    if (sl.state == DeathNotify::SlotState::FREE)
-+        return false;
-+    const TaskControlBlock *sup =
-+        Scheduler::find_task(sl.supervisor_id);
-+    const SideClass sup_class = classify_side(sup, sl.supervisor_gen);
-+    if (sup_class == SideClass::Stale)
-+        return true; // ground (a)
-+    if (sl.state != DeathNotify::SlotState::ACTIVE)
-+        return false;
-+    if (sup_class != SideClass::Live)
-+        return false;
-+    const TaskControlBlock *watched =
-+        Scheduler::find_task(sl.watched_id);
-+    return classify_side(watched, sl.watched_gen) == SideClass::Stale;
-+}
-+
- bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
-                         uint64_t supervisor_pid) {
-     // Authority gate: the actor must be either the watched task or the
-@@ -73,23 +111,65 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
-     SpinLockGuard<sync::SpinLock> guard(s_lock_);
-     // Re-validate under the lock: the tasks may have died between the
-     // lock-free resolution and the slot claim (find_task is lock-free).
-+    // Both resolutions use the lock-time generations below (never the
-+    // pre-lock cheap-reject snapshot) — INV-K7.
-     watched = Scheduler::find_task(watched_pid);
-     supervisor = Scheduler::find_task(sup);
-     if (!task_live(watched) || !task_live(supervisor))
-         return false;
-+    const uint32_t watched_gen = watched->generation;
-+    const uint32_t supervisor_gen = supervisor->generation;
-+    // Issue #662: idempotent install — an ACTIVE slot with the exact
-+    // lock-time 4-tuple is the same live supervision; return true with no
-+    // mutation, no record touch and no track_death_watch_add().
-+    for (size_t i = 0; i < kMaxWatches; ++i) {
-+        const auto &sl = s_slots_[i];
-+        if (sl.state == SlotState::ACTIVE &&
-+            sl.watched_id == watched_pid && sl.watched_gen == watched_gen &&
-+            sl.supervisor_id == sup && sl.supervisor_gen == supervisor_gen)
-+            return true;
+ /// @brief Initialise all 9 pool classes from page-aligned PMM allocations.
+ ///        Each pool carves its region into fixed-size blocks and builds an
+ ///        embedded free list.
+ void MemPool::init() {
++#if CONFIG_STATIC_POOLS_ONLY
++    // Issue #573 (INV-F21-5): init() is only correct before freeze_pools()
++    // (kernel.cpp:1523 runs before taskdefs.cpp:1016, single-threaded).
++    // Diagnostic for that order on the certification leg; the real
++    // fail-closed (alloc_contiguous → 0 → ENSURE) already exists.
++    // (ASSERT takes an error enum, not a condition — the if+ASSERT shape
++    // is the in-tree diagnostic idiom; debug-only, release no-op.)
++    if (PMM::is_frozen()) {
++        ASSERT(errors::PmmError::PMM_ERR_FROZEN_DENY);
 +    }
-+    for (size_t i = 0; i < kMaxWatches; ++i) {
-+        if (s_slots_[i].state == SlotState::FREE) {
-+            s_slots_[i].state = SlotState::ACTIVE;
-+            s_slots_[i].watched_id = watched_pid;
-+            s_slots_[i].watched_gen = watched_gen;
-+            s_slots_[i].supervisor_id = sup;
-+            s_slots_[i].supervisor_gen = supervisor_gen;
-+            s_slots_[i].record = {};
-+            kernel::test::ResourceTracker::instance().track_death_watch_add();
-+            return true;
-+        }
-+    }
-+    // No FREE slot: one bounded reclaim pass (each verdict is lock-time —
-+    // slot_reclaimable re-resolves both ids under this held s_lock_), then
-+    // a single retry FREE scan reusing the lock-time pointers/generations
-+    // (still inside the same section). Ambiguity keeps the slot.
-+    for (size_t i = 0; i < kMaxWatches; ++i) {
-+        if (slot_reclaimable(s_slots_[i])) {
-+            s_slots_[i].state = SlotState::FREE;
-+            s_slots_[i].watched_id = 0;
-+            s_slots_[i].watched_gen = 0;
-+            s_slots_[i].supervisor_id = 0;
-+            s_slots_[i].supervisor_gen = 0;
-+            s_slots_[i].record = {};
-+            kernel::test::ResourceTracker::instance().
-+                track_death_watch_remove();
-+        }
-+    }
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         if (s_slots_[i].state == SlotState::FREE) {
-             s_slots_[i].state = SlotState::ACTIVE;
-             s_slots_[i].watched_id = watched_pid;
--            s_slots_[i].watched_gen = watched->generation;
-+            s_slots_[i].watched_gen = watched_gen;
-             s_slots_[i].supervisor_id = sup;
--            s_slots_[i].supervisor_gen = supervisor->generation;
-+            s_slots_[i].supervisor_gen = supervisor_gen;
-             s_slots_[i].record = {};
-             kernel::test::ResourceTracker::instance().track_death_watch_add();
-             return true;
++#endif
+     sync::IrqSpinLockGuard lock(mempool_lock_);
+ 
+     for (size_t i = 0; i < POOL_COUNT; ++i) {
+diff --git a/src/kernel/memory/mempool.hpp b/src/kernel/memory/mempool.hpp
+index fe3e56e68..ae362fcd5 100644
+--- a/src/kernel/memory/mempool.hpp
++++ b/src/kernel/memory/mempool.hpp
+@@ -47,9 +47,18 @@ inline constexpr size_t kMemPoolMaxBlockSize =
+ /// @note O(1) allocation: find_pool (linear scan of 9 classes) + pop from
+ ///       free-list head.  O(1) free: linear scan of 9 pools to find owner
+ ///       + push to free-list head.  No bitmap scans or dynamic allocation.
++///
++/// @pre PMM pools not frozen: init() runs at kernel_init (kernel.cpp)
++///      before reboot_from_table() freezes pools (taskdefs.cpp), both
++///      single-threaded (INV-F21-5, issue #573).
+ class MemPool {
+   public:
+     static constexpr size_t POOL_COUNT = 9;
++    /// @brief Bitmap width in bits backing every Pool/PoolMeta bitmap pair
++    /// (issue #573 F21: single source — pool index 2 holds exactly 320
++    /// blocks, so the width must cover it; see the count-fit static_assert
++    /// in mempool.cpp).
++    static constexpr size_t kPoolBitmapBits = 320;
+ 
+     /// @brief Describes a single pool of fixed-size blocks.
+     /// @note Free-list is embedded in the data pages (each free
+@@ -88,32 +97,32 @@ class MemPool {
          }
-     }
--    return false; // registry full — fail closed
-+    return false; // registry full of live pairs — fail closed
- }
  
- void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
-diff --git a/src/kernel/ipc/death_notify.hpp b/src/kernel/ipc/death_notify.hpp
-index 6c6c15fc0..5015ae51a 100644
---- a/src/kernel/ipc/death_notify.hpp
-+++ b/src/kernel/ipc/death_notify.hpp
-@@ -81,11 +81,17 @@ class DeathNotify {
-     /// @brief Registers a death watch.  Authority: the caller may register
-     ///        (a) as the supervisor for @p watched_pid, or (b) as the watched
-     ///        task designating @p supervisor_pid.  Fails closed when the
--    ///        registry is full or the pair is invalid.
-+    ///        registry is full of live pairs or the pair is invalid.
-+    ///        Install is idempotent: an ACTIVE slot with the exact live
-+    ///        4-tuple returns true with no mutation (issue #662).
-+    ///        When no FREE slot exists, one bounded reclaim pass frees only
-+    ///        provably dead pairs (three-way staleness; TERMINATED/REAPED
-+    ///        with matching generation and unreadable sides keep the slot —
-+    ///        pre-latch exclusion, INV-K4) before a single retry scan.
-     /// @param actor         The calling task.
-     /// @param watched_pid   Task to watch.
-     /// @param supervisor_pid Task to notify on death; 0 = actor.
--    /// @return true when the watch was installed.
-+    /// @return true when the watch was installed (or already live).
-     static bool watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
-                       uint64_t supervisor_pid);
+         /// @brief Copy the freed bitmap to an external buffer.
+-        /// @param[out] dst Destination array (5 x uint64_t).
++        /// @param[out] dst Destination array (kPoolBitmapBits/64 x uint64_t).
+         void copy_freed_bitmap(uint64_t *dst) const {
+-            for (int i = 0; i < 5; ++i)
++            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
+                 dst[i] = freed_bitmap[i];
+         }
  
-@@ -127,6 +133,12 @@ class DeathNotify {
-   private:
-     static constexpr size_t kMaxWatches = CONFIG_CAP_MAX_DEATH_WATCHES;
-     enum class SlotState : uint8_t { FREE = 0, ACTIVE, PENDING };
-+    // Issue #662: three-way staleness for the reclaim pass. STALE =
-+    // provably dead (null resolve or recycled generation); LIVE = magic
-+    // valid, generation matches, state outside {TERMINATED, REAPED};
-+    // AMBIGUOUS = unreadable or TERMINATED/REAPED-with-matching-generation
-+    // (latch may be in flight — keeps the slot, INV-K4).
-+    enum class SideClass : uint8_t { Stale, Live, Ambiguous };
-     struct Slot {
-         SlotState state = SlotState::FREE;
-         uint64_t watched_id = 0;     ///< watched task id
-@@ -135,6 +147,9 @@ class DeathNotify {
-         uint32_t supervisor_gen = 0; ///< TCB generation at watch time
-         DeathRecord record = {};     ///< latched record (PENDING only)
+-        /// @param src Source array (5 x uint64_t).
++        /// @param src Source array (kPoolBitmapBits/64 x uint64_t).
+         void write_freed_bitmap(const uint64_t *src) {
+-            for (int i = 0; i < 5; ++i)
++            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
+                 freed_bitmap[i] = src[i];
+         }
+         /// @brief Copy the pinned bitmap to an external buffer.
+-        /// @param[out] dst Destination array (5 x uint64_t).
++        /// @param[out] dst Destination array (kPoolBitmapBits/64 x uint64_t).
+         void copy_pinned_bitmap(uint64_t *dst) const {
+-            for (int i = 0; i < 5; ++i)
++            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
+                 dst[i] = pinned_bitmap[i];
+         }
+ 
+-        /// @param src Source array (5 x uint64_t).
++        /// @param src Source array (kPoolBitmapBits/64 x uint64_t).
+         void write_pinned_bitmap(const uint64_t *src) {
+-            for (int i = 0; i < 5; ++i)
++            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
+                 pinned_bitmap[i] = src[i];
+         }
+         /// @brief Clear all pinned flags.
+         void clear_pinned_bitmap() {
+-            for (int i = 0; i < 5; ++i)
++            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
+                 pinned_bitmap[i] = 0;
+         }
+ 
+@@ -137,8 +146,8 @@ class MemPool {
+         }
+ 
+       private:
+-        uint64_t freed_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
+-        uint64_t pinned_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
++        uint64_t freed_bitmap[kPoolBitmapBits / 64]; // covers largest pool
++        uint64_t pinned_bitmap[kPoolBitmapBits / 64]; // covers largest pool
      };
-+    static SideClass classify_side(const TaskControlBlock *t,
-+                                   uint32_t slot_gen) noexcept;
-+    static bool slot_reclaimable(const Slot &sl);
-     static Slot s_slots_[kMaxWatches];
-     static sync::SpinLock s_lock_;
- };
+ 
+     /// @brief Initialises all pool classes from pre-allocated memory.
+@@ -192,8 +201,8 @@ class MemPool {
+         size_t block_count;
+         size_t block_size;
+         uint8_t *data;
+-        uint64_t freed_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
+-        uint64_t pinned_bitmap[5]; // 320 bits — pinned (never freed/reused)
++        uint64_t freed_bitmap[kPoolBitmapBits / 64]; // covers largest pool
++        uint64_t pinned_bitmap[kPoolBitmapBits / 64]; // pinned (never freed/reused)
+     };
+     /// @brief Return the number of pool classes.
+     static size_t pool_count() {
+diff --git a/src/kernel/memory/pmm.cpp b/src/kernel/memory/pmm.cpp
+index cfc59d966..011a87dba 100644
+--- a/src/kernel/memory/pmm.cpp
++++ b/src/kernel/memory/pmm.cpp
+@@ -743,6 +743,10 @@ static bool handover_owns(uint64_t index) noexcept {
+ /// @param count Number of pages.
+ /// @return Physical address, or 0 (asserts on persistent OOM).
+ uint64_t PMM::alloc_contiguous(size_t count) {
++    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
++    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
++    if (count == 0 || count > total_pages_)
++        return 0;
+ #if CONFIG_STATIC_POOLS_ONLY
+     if (g_pmm_frozen) {
+         note_frozen_deny();
+@@ -750,8 +754,6 @@ uint64_t PMM::alloc_contiguous(size_t count) {
+         return 0;
+     }
+ #endif
+-    if (count == 0 || count > total_pages_)
+-        return 0;
+     sync::IrqSpinLockGuard lock(pmm_lock_);
+     auto *cur = Scheduler::current_task(); // issue #284: always-on read
+ #if CONFIG_MEMORY_BUDGET
+@@ -972,6 +974,10 @@ errors::PmmError PMM::alloc_user_page_colored_err(uint64_t color,
+ /// @param count Number of pages.
+ /// @return Physical address, or 0 (asserts on persistent OOM).
+ uint64_t PMM::alloc_user_contiguous(size_t count) {
++    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
++    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
++    if (count == 0 || count > total_pages_)
++        return 0;
+ #if CONFIG_STATIC_POOLS_ONLY
+     if (g_pmm_frozen) {
+         note_frozen_deny();
+@@ -979,8 +985,6 @@ uint64_t PMM::alloc_user_contiguous(size_t count) {
+         return 0;
+     }
+ #endif
+-    if (count == 0 || count > total_pages_)
+-        return 0;
+     sync::IrqSpinLockGuard lock(pmm_lock_);
+     auto *cur = Scheduler::current_task(); // issue #284: always-on read
+ #if CONFIG_MEMORY_BUDGET
+diff --git a/src/kernel/memory/pmm.hpp b/src/kernel/memory/pmm.hpp
+index cc5b88b26..0cbc7478b 100644
+--- a/src/kernel/memory/pmm.hpp
++++ b/src/kernel/memory/pmm.hpp
+@@ -75,7 +75,11 @@ class PMM {
+     /// denies with typed PMM_ERR_FROZEN_DENY on the `_err` paths (ASSERT +
+     /// 0 on the uint64_t paths); the reserved page-table pool is drawable
+     /// only pre-freeze (F21, #573); handover accounting is live in all
+-    /// builds.
++    /// builds. Every leg refuses BEFORE pmm_lock_ and before any
++    /// counter/tracker/bitmap write (INV-F21-1/2); within a twin pair the
++    /// argument validation precedes the freeze deny, so invalid input
++    /// never latches (INV-F21-6). alloc_page_table's single deny covers
++    /// both the pool fast path and the alloc_page() fallback (INV-F21-3).
+     static void freeze_pools() noexcept;
+     /// @brief True once freeze_pools() has run.
+     static bool is_frozen() noexcept;
+@@ -132,7 +136,8 @@ class PMM {
+     /// @brief Allocates a single 4 KiB page for page tables (KERNEL
+     /// ownership, from reserved low-memory pool). Post-freeze: denies
+     /// under CONFIG_STATIC_POOLS_ONLY (PMM_ERR_FROZEN_DENY); pool fast
+-    /// path and fallback alike.
++    /// path and fallback alike. The typed FROZEN_DENY (vs the generic OOM
++    /// on the other _err twins) is deliberate, pending M5 typed denial.
+     static uint64_t alloc_page_table();
+     /// @brief Allocates a single 4 KiB page for page tables with error code.
+     /// @param[out] out_phys_addr Physical address of allocated page table page.
+diff --git a/tests/meson.build b/tests/meson.build
+index 3df69f8d3..7109a7874 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -44,6 +44,7 @@ host_tests = [
+   'test_policy_timeouts',
+   'test_history_lock',
+   'test_verdict_parser',
++  'test_check_config_dead',
+ ]
+ foreach name : host_tests
+   test('host/' + name,
+diff --git a/tools/meson/tests/test_check_config_dead.py b/tools/meson/tests/test_check_config_dead.py
+new file mode 100644
+index 000000000..6811877d0
+--- /dev/null
++++ b/tools/meson/tests/test_check_config_dead.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""Host fixture: dead CONFIG_MEMPOOL_* names are hard errors (F21, #573).
++
++Proves all three dead names are hard errors on resurrection, and that
++the shipping header passes. Stdlib only; tempdir copies only (the
++working-tree header is never modified — asserted). Accepts and ignores
++the harness argv (builddir, arch) like the sibling fixtures.
++"""
++
++import hashlib
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++REPO = Path(__file__).resolve().parent.parent.parent.parent
++CHECK = REPO / "tools" / "check-config.py"
++HEADER = REPO / "src" / "kernel" / "nexios_config.h"
++DEAD = (
++    "CONFIG_MEMPOOL_NUM_POOLS",
++    "CONFIG_MEMPOOL_BLOCK_SIZES",
++    "CONFIG_MEMPOOL_BLOCK_COUNTS",
++)
++
++
++def run_cfg(header, arch):
++    proc = subprocess.run(
++        [sys.executable, str(CHECK), "--nexios-config", str(header),
++         "--arch", arch],
++        capture_output=True, text=True, cwd=str(REPO))
++    return proc.returncode, proc.stdout
++
++
++def main():
++    arch = sys.argv[2] if len(sys.argv) > 2 else "x86_64"
++    baseline = hashlib.sha256(HEADER.read_bytes()).hexdigest()
++    rc, out = run_cfg(HEADER, arch)
++    if rc != 0:
++        print("FAIL baseline rc=%d\n%s" % (rc, out))
++        return 1
++    for name in DEAD:
++        with tempfile.TemporaryDirectory() as tmpdir:
++            probe = Path(tmpdir) / "nexios_config.h"
++            probe.write_bytes(
++                HEADER.read_bytes() + ("\n#define %s 1\n" % name).encode())
++            rc, out = run_cfg(probe, arch)
++            if rc != 1:
++                print("FAIL %s: rc=%d want 1\n%s" % (name, rc, out))
++                return 1
++            if ("%s is dead (F21)" % name) not in out:
++                print("FAIL %s: exact message missing\n%s" % (name, out))
++                return 1
++    if hashlib.sha256(HEADER.read_bytes()).hexdigest() != baseline:
++        print("FAIL working-tree header was modified")
++        return 1
++    print("test_check_config_dead: PASS (4 runs)")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

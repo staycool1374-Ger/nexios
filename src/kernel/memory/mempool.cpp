@@ -49,12 +49,36 @@ constexpr size_t kPoolCounts[MemPool::POOL_COUNT] = {256, 128, 320, 32, 16,
                                                     8,   16,  64, 64};
 static_assert(kPoolSizes[MemPool::POOL_COUNT - 1] == kMemPoolMaxBlockSize,
               "MemPool top class must equal kMemPoolMaxBlockSize (F21 #573)");
+// Issue #573 (INV-F21-7): pool index 2 holds exactly 320 blocks —
+// MemPool::kPoolBitmapBits. A future count bump without a width bump would
+// make set_block_freed(320) write freed_bitmap[5], past the array into
+// pinned_bitmap[0] (silent cross-bitmap corruption). Pin it at compile
+// time instead of trusting the table.
+constexpr bool pool_counts_fit_bitmaps() {
+    for (size_t i = 0; i < MemPool::POOL_COUNT; ++i)
+        if (kPoolCounts[i] > MemPool::kPoolBitmapBits)
+            return false;
+    return true;
+}
+static_assert(pool_counts_fit_bitmaps(),
+              "MemPool block count exceeds bitmap capacity (F21 #573)");
 } // namespace
 
 /// @brief Initialise all 9 pool classes from page-aligned PMM allocations.
 ///        Each pool carves its region into fixed-size blocks and builds an
 ///        embedded free list.
 void MemPool::init() {
+#if CONFIG_STATIC_POOLS_ONLY
+    // Issue #573 (INV-F21-5): init() is only correct before freeze_pools()
+    // (kernel.cpp:1523 runs before taskdefs.cpp:1016, single-threaded).
+    // Diagnostic for that order on the certification leg; the real
+    // fail-closed (alloc_contiguous → 0 → ENSURE) already exists.
+    // (ASSERT takes an error enum, not a condition — the if+ASSERT shape
+    // is the in-tree diagnostic idiom; debug-only, release no-op.)
+    if (PMM::is_frozen()) {
+        ASSERT(errors::PmmError::PMM_ERR_FROZEN_DENY);
+    }
+#endif
     sync::IrqSpinLockGuard lock(mempool_lock_);
 
     for (size_t i = 0; i < POOL_COUNT; ++i) {

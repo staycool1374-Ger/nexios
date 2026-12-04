@@ -44,6 +44,7 @@ host_tests = [
   'test_policy_timeouts',
   'test_history_lock',
   'test_verdict_parser',
+  'test_check_config_dead',
 ]
 foreach name : host_tests
   test('host/' + name,

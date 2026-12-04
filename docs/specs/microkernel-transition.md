@@ -492,9 +492,13 @@ Static policy-store budgets (#515): the PD store is 32 entries × 24 B =
 slots × 24 B plus 8 counters, all static BSS, boot-reserved, no dynamic
 allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
 Status (F21, #573): landed + audited — dead macros deleted with resurrection
-guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
-14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
-`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. Harness
+guard (`tools/check-config.py`, permanent regression fixture
+`host/test_check_config_dead`), single live TCB size assert (`task.hpp`),
+14/14 deny legs (`pmm.cpp`) with validation-before-deny twin consistency
+(INV-F21-6) and the `kPoolCounts`-to-bitmap capacity pin
+(`MemPool::kPoolBitmapBits` + compile-time fit assert, INV-F21-7);
+close-out chain `a004f9753`/`e51347e0d`/`87d1c4cff` +
+`audits/report-20261201-134500-573-code.md`. Harness
 verdict path hardened this cycle (fragment-tolerant serial recovery,
 `tools/meson/qemu_test.py`); root fix = QE atomic single-write summary
 (test scope), tracked on #573. The REQUIRED

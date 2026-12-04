@@ -47,9 +47,18 @@ inline constexpr size_t kMemPoolMaxBlockSize =
 /// @note O(1) allocation: find_pool (linear scan of 9 classes) + pop from
 ///       free-list head.  O(1) free: linear scan of 9 pools to find owner
 ///       + push to free-list head.  No bitmap scans or dynamic allocation.
+///
+/// @pre PMM pools not frozen: init() runs at kernel_init (kernel.cpp)
+///      before reboot_from_table() freezes pools (taskdefs.cpp), both
+///      single-threaded (INV-F21-5, issue #573).
 class MemPool {
   public:
     static constexpr size_t POOL_COUNT = 9;
+    /// @brief Bitmap width in bits backing every Pool/PoolMeta bitmap pair
+    /// (issue #573 F21: single source — pool index 2 holds exactly 320
+    /// blocks, so the width must cover it; see the count-fit static_assert
+    /// in mempool.cpp).
+    static constexpr size_t kPoolBitmapBits = 320;
 
     /// @brief Describes a single pool of fixed-size blocks.
     /// @note Free-list is embedded in the data pages (each free
@@ -88,32 +97,32 @@ class MemPool {
         }
 
         /// @brief Copy the freed bitmap to an external buffer.
-        /// @param[out] dst Destination array (5 x uint64_t).
+        /// @param[out] dst Destination array (kPoolBitmapBits/64 x uint64_t).
         void copy_freed_bitmap(uint64_t *dst) const {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
                 dst[i] = freed_bitmap[i];
         }
 
-        /// @param src Source array (5 x uint64_t).
+        /// @param src Source array (kPoolBitmapBits/64 x uint64_t).
         void write_freed_bitmap(const uint64_t *src) {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
                 freed_bitmap[i] = src[i];
         }
         /// @brief Copy the pinned bitmap to an external buffer.
-        /// @param[out] dst Destination array (5 x uint64_t).
+        /// @param[out] dst Destination array (kPoolBitmapBits/64 x uint64_t).
         void copy_pinned_bitmap(uint64_t *dst) const {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
                 dst[i] = pinned_bitmap[i];
         }
 
-        /// @param src Source array (5 x uint64_t).
+        /// @param src Source array (kPoolBitmapBits/64 x uint64_t).
         void write_pinned_bitmap(const uint64_t *src) {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
                 pinned_bitmap[i] = src[i];
         }
         /// @brief Clear all pinned flags.
         void clear_pinned_bitmap() {
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
                 pinned_bitmap[i] = 0;
         }
 
@@ -137,8 +146,8 @@ class MemPool {
         }
 
       private:
-        uint64_t freed_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
-        uint64_t pinned_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
+        uint64_t freed_bitmap[kPoolBitmapBits / 64]; // covers largest pool
+        uint64_t pinned_bitmap[kPoolBitmapBits / 64]; // covers largest pool
     };
 
     /// @brief Initialises all pool classes from pre-allocated memory.
@@ -192,8 +201,8 @@ class MemPool {
         size_t block_count;
         size_t block_size;
         uint8_t *data;
-        uint64_t freed_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
-        uint64_t pinned_bitmap[5]; // 320 bits — pinned (never freed/reused)
+        uint64_t freed_bitmap[kPoolBitmapBits / 64]; // covers largest pool
+        uint64_t pinned_bitmap[kPoolBitmapBits / 64]; // pinned (never freed/reused)
     };
     /// @brief Return the number of pool classes.
     static size_t pool_count() {

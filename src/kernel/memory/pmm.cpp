@@ -743,6 +743,10 @@ static bool handover_owns(uint64_t index) noexcept {
 /// @param count Number of pages.
 /// @return Physical address, or 0 (asserts on persistent OOM).
 uint64_t PMM::alloc_contiguous(size_t count) {
+    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
+    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
+    if (count == 0 || count > total_pages_)
+        return 0;
 #if CONFIG_STATIC_POOLS_ONLY
     if (g_pmm_frozen) {
         note_frozen_deny();
@@ -750,8 +754,6 @@ uint64_t PMM::alloc_contiguous(size_t count) {
         return 0;
     }
 #endif
-    if (count == 0 || count > total_pages_)
-        return 0;
     sync::IrqSpinLockGuard lock(pmm_lock_);
     auto *cur = Scheduler::current_task(); // issue #284: always-on read
 #if CONFIG_MEMORY_BUDGET
@@ -972,6 +974,10 @@ errors::PmmError PMM::alloc_user_page_colored_err(uint64_t color,
 /// @param count Number of pages.
 /// @return Physical address, or 0 (asserts on persistent OOM).
 uint64_t PMM::alloc_user_contiguous(size_t count) {
+    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
+    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
+    if (count == 0 || count > total_pages_)
+        return 0;
 #if CONFIG_STATIC_POOLS_ONLY
     if (g_pmm_frozen) {
         note_frozen_deny();
@@ -979,8 +985,6 @@ uint64_t PMM::alloc_user_contiguous(size_t count) {
         return 0;
     }
 #endif
-    if (count == 0 || count > total_pages_)
-        return 0;
     sync::IrqSpinLockGuard lock(pmm_lock_);
     auto *cur = Scheduler::current_task(); // issue #284: always-on read
 #if CONFIG_MEMORY_BUDGET
