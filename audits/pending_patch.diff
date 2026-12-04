@@ -1,315 +1,485 @@
-diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
-index 76c954826..be6342b29 100644
---- a/docs/specs/configuration.md
-+++ b/docs/specs/configuration.md
-@@ -70,7 +70,10 @@ match the active arch block.
- `CONFIG_PAGE_TABLE_POOL_SIZE` (4096) · `CONFIG_VFS_MAX_PATH` (256) ·
- `CONFIG_TASK_NAME_LEN` (16).
- MemPool classes are hard-coded in `mempool.cpp` (F21: the
--`CONFIG_MEMPOOL_*` macros were dead and are deleted).
-+`CONFIG_MEMPOOL_*` macros were dead and are deleted; resurrection is a
-+hard error (`tools/check-config.py`), covered by
-+`host/test_check_config_dead`; the pool table's top class and every
-+block count are pinned by `static_assert` in `mempool.cpp`).
- M4 handover: `CONFIG_MEM_MGR_BOOTSTRAP` (0) ·
- `CONFIG_MEM_HANDOVER_MAX_RUNS` (64) ·
- `CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES` (512, Q-M4-3) ·
-diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
-index b0ffe3ac2..6b7695fc0 100644
---- a/docs/specs/microkernel-transition.md
-+++ b/docs/specs/microkernel-transition.md
-@@ -492,9 +492,13 @@ Static policy-store budgets (#515): the PD store is 32 entries × 24 B =
- slots × 24 B plus 8 counters, all static BSS, boot-reserved, no dynamic
- allocation and no new ResourceTracker counters (INV-MK-1 unaffected).
- Status (F21, #573): landed + audited — dead macros deleted with resurrection
--guard (`tools/check-config.py`), single live TCB size assert (`task.hpp`),
--14/14 deny legs (`pmm.cpp`); close-out chain `a004f9753`/`e51347e0d`/
--`87d1c4cff` + `audits/report-20261201-134500-573-code.md`. Harness
-+guard (`tools/check-config.py`, permanent regression fixture
-+`host/test_check_config_dead`), single live TCB size assert (`task.hpp`),
-+14/14 deny legs (`pmm.cpp`) with validation-before-deny twin consistency
-+(INV-F21-6) and the `kPoolCounts`-to-bitmap capacity pin
-+(`MemPool::kPoolBitmapBits` + compile-time fit assert, INV-F21-7);
-+close-out chain `a004f9753`/`e51347e0d`/`87d1c4cff` +
-+`audits/report-20261201-134500-573-code.md`. Harness
- verdict path hardened this cycle (fragment-tolerant serial recovery,
- `tools/meson/qemu_test.py`); root fix = QE atomic single-write summary
- (test scope), tracked on #573. The REQUIRED
-diff --git a/src/kernel/memory/mempool.cpp b/src/kernel/memory/mempool.cpp
-index 47ffb0578..94f9d3d3e 100644
---- a/src/kernel/memory/mempool.cpp
-+++ b/src/kernel/memory/mempool.cpp
-@@ -49,12 +49,36 @@ constexpr size_t kPoolCounts[MemPool::POOL_COUNT] = {256, 128, 320, 32, 16,
-                                                     8,   16,  64, 64};
- static_assert(kPoolSizes[MemPool::POOL_COUNT - 1] == kMemPoolMaxBlockSize,
-               "MemPool top class must equal kMemPoolMaxBlockSize (F21 #573)");
-+// Issue #573 (INV-F21-7): pool index 2 holds exactly 320 blocks —
-+// MemPool::kPoolBitmapBits. A future count bump without a width bump would
-+// make set_block_freed(320) write freed_bitmap[5], past the array into
-+// pinned_bitmap[0] (silent cross-bitmap corruption). Pin it at compile
-+// time instead of trusting the table.
-+constexpr bool pool_counts_fit_bitmaps() {
-+    for (size_t i = 0; i < MemPool::POOL_COUNT; ++i)
-+        if (kPoolCounts[i] > MemPool::kPoolBitmapBits)
-+            return false;
-+    return true;
-+}
-+static_assert(pool_counts_fit_bitmaps(),
-+              "MemPool block count exceeds bitmap capacity (F21 #573)");
- } // namespace
+diff --git a/docs/specs/fpu-context.md b/docs/specs/fpu-context.md
+index 8620beb0b..2e374fd0b 100644
+--- a/docs/specs/fpu-context.md
++++ b/docs/specs/fpu-context.md
+@@ -159,12 +159,26 @@ x86 stays lazy (#NM + `fpu_owner` protocol, §0-§5 unchanged). aarch64
+ | Switch | `fpu_switch_area` in `scheduler_on_context_switch` (save old, restore new) iff either side is a user task; fork flushes the parent's live area (task.cpp `clone`, issue #403) | same |
+ | Trap | EC=0x07 fires only when disabled/absent → terminate path (no resume surgery; enable is sticky-global) | illegal-insn with FS=0 → same |
  
- /// @brief Initialise all 9 pool classes from page-aligned PMM allocations.
- ///        Each pool carves its region into fixed-size blocks and builds an
- ///        embedded free list.
- void MemPool::init() {
-+#if CONFIG_STATIC_POOLS_ONLY
-+    // Issue #573 (INV-F21-5): init() is only correct before freeze_pools()
-+    // (kernel.cpp:1523 runs before taskdefs.cpp:1016, single-threaded).
-+    // Diagnostic for that order on the certification leg; the real
-+    // fail-closed (alloc_contiguous → 0 → ENSURE) already exists.
-+    // (ASSERT takes an error enum, not a condition — the if+ASSERT shape
-+    // is the in-tree diagnostic idiom; debug-only, release no-op.)
-+    if (PMM::is_frozen()) {
-+        ASSERT(errors::PmmError::PMM_ERR_FROZEN_DENY);
-+    }
-+#endif
-     sync::IrqSpinLockGuard lock(mempool_lock_);
+-Soundness basis: the kernel image contains no FP/SIMD instructions
+-outside `fpu_save/restore` (verified by objdump scan), so handler code
+-cannot clobber live user FP state between trap entry and the switch;
+-save-first ordering then preserves everything via memory. If a future
+-toolchain emits kernel FP, revisit (either `-mgeneral-regs-only` for
+-that arch or entry/exit save/restore).
++Soundness basis (ENFORCED, issue #661 — no longer a one-time scan claim):
++the kernel is compiled with `-mgeneral-regs-only` (aarch64) so integer
++codegen cannot allocate v-registers, AND every build runs
++`tools/meson/check_no_kernel_fp.py` post-link (fail-closed: absent
++objdump/addr2line, zero objects, empty disassembly, or a missing
++allowlist symbol all fail the build). The gate scans the LINKED image
++(post-LTO truth — per-object objdump is vacuous on lto-on slim bytecode)
++and allowlists only the save/restore symbols (plus x86 fxsave/fxrstor
++hosts, inline by design). A pre-flag FAIL (aa64 release: 531 functions)
++vs post-flag PASS pair is recorded on #661 before wiring; riscv64 rides
++`--mode fail` (premise evidenced clean pre-change — a firing gate flips
++it to warn + a scoped follow-up, since no `-mgeneral-regs-only`
++equivalent exists there). aarch64 integer codegen DOES emit NEON
++(memset/memcpy/struct-copy expansion to stp/str q/v — the defect that
++motivated the flag), so the flag + gate are load-bearing, not hygiene.
++`noinline` on both arch pairs keeps the allowlisted shape exact under
++LTO; an inlined copy would attribute to its enclosing function and fail.
++Handler code therefore cannot clobber live user FP state between trap
++entry and the switch; save-first ordering then preserves everything via
++memory.
  
-     for (size_t i = 0; i < POOL_COUNT; ++i) {
-diff --git a/src/kernel/memory/mempool.hpp b/src/kernel/memory/mempool.hpp
-index fe3e56e68..ae362fcd5 100644
---- a/src/kernel/memory/mempool.hpp
-+++ b/src/kernel/memory/mempool.hpp
-@@ -47,9 +47,18 @@ inline constexpr size_t kMemPoolMaxBlockSize =
- /// @note O(1) allocation: find_pool (linear scan of 9 classes) + pop from
- ///       free-list head.  O(1) free: linear scan of 9 pools to find owner
- ///       + push to free-list head.  No bitmap scans or dynamic allocation.
-+///
-+/// @pre PMM pools not frozen: init() runs at kernel_init (kernel.cpp)
-+///      before reboot_from_table() freezes pools (taskdefs.cpp), both
-+///      single-threaded (INV-F21-5, issue #573).
- class MemPool {
-   public:
-     static constexpr size_t POOL_COUNT = 9;
-+    /// @brief Bitmap width in bits backing every Pool/PoolMeta bitmap pair
-+    /// (issue #573 F21: single source — pool index 2 holds exactly 320
-+    /// blocks, so the width must cover it; see the count-fit static_assert
-+    /// in mempool.cpp).
-+    static constexpr size_t kPoolBitmapBits = 320;
+ Degraded contract: `fpu_supported()==false` → loud dmesg + `fpu_init`
+ no-op; user FP faults terminate via existing fault paths; QE
+diff --git a/meson.build b/meson.build
+index f706f2e9e..63d001f0d 100644
+--- a/meson.build
++++ b/meson.build
+@@ -82,7 +82,12 @@ elif arch == 'aarch64'
+   # Issue #439: -fno-pie — Debian/Ubuntu linux-gnu drivers default to PIE
+   # (same precedent as x86_64 above, riscv64 below); without it the CI
+   # aarch64-linux-gnu link emits orphan .rela.dyn that collides with .data.
+-  arch_flags = ['-march=armv8-a', '-mno-outline-atomics', '-fno-pie']
++  # Issue #661: -mgeneral-regs-only — the eager FP switch assumes kernel
++  # code allocates no v-register (INV-FP-FREE); without the flag, ordinary
++  # integer codegen (memset/memcpy/struct-copy expansion to NEON) destroys
++  # live user FP state outside the save/restore window.
++  arch_flags = ['-march=armv8-a', '-mno-outline-atomics', '-fno-pie',
++                '-mgeneral-regs-only']
+ elif arch == 'riscv64'
+   arch_flags = ['-march=rv64imafdc', '-mabi=lp64d', '-mcmodel=medany', '-fno-pie']
+ endif
+diff --git a/src/kernel/arch/aarch64/hal/fpu.cpp b/src/kernel/arch/aarch64/hal/fpu.cpp
+index 97a608107..6a0d4aaff 100644
+--- a/src/kernel/arch/aarch64/hal/fpu.cpp
++++ b/src/kernel/arch/aarch64/hal/fpu.cpp
+@@ -61,7 +61,13 @@ void fpu_init() {
+     log_fpu("fpu: NEON enabled (eager switch)", false);
+ }
  
-     /// @brief Describes a single pool of fixed-size blocks.
-     /// @note Free-list is embedded in the data pages (each free
-@@ -88,32 +97,32 @@ class MemPool {
-         }
+-void fpu_save(void *area) {
++// Issue #661 (INV-FP-FREE): these primitives run with live user FP state
++// in q0-q31. They are correct only because the kernel is compiled with
++// -mgeneral-regs-only: no other kernel instruction may touch v0-v31,
++// FPCR, or FPSR. `noinline` pins the audited out-of-line shape (the gate
++// allowlists these symbols). If the gate ever reports FP outside them,
++// the build fails — do not silence it by widening the allowlist.
++void __attribute__((noinline)) fpu_save(void *area) {
+     auto *p = static_cast<uint8_t *>(area);
+     // Reads Q-regs only (no FP state modified); x1 scratch is declared
+     // so the compiler cannot hold a live value across it.  Q-reg reads
+@@ -92,7 +98,7 @@ void fpu_save(void *area) {
+         : "x1", "memory");
+ }
  
-         /// @brief Copy the freed bitmap to an external buffer.
--        /// @param[out] dst Destination array (5 x uint64_t).
-+        /// @param[out] dst Destination array (kPoolBitmapBits/64 x uint64_t).
-         void copy_freed_bitmap(uint64_t *dst) const {
--            for (int i = 0; i < 5; ++i)
-+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
-                 dst[i] = freed_bitmap[i];
-         }
+-void fpu_restore(const void *area) {
++void __attribute__((noinline)) fpu_restore(const void *area) {
+     auto *p = static_cast<const uint8_t *>(area);
+     // Writes every Q-reg (contract: replaces all FP state — callers must
+     // save first).  All Q-regs are declared clobbered so the compiler
+diff --git a/src/kernel/arch/aarch64/hal/fpu.hpp b/src/kernel/arch/aarch64/hal/fpu.hpp
+index b1ce4d7e7..67e1a768f 100644
+--- a/src/kernel/arch/aarch64/hal/fpu.hpp
++++ b/src/kernel/arch/aarch64/hal/fpu.hpp
+@@ -26,9 +26,12 @@
+ ///   [520..528) reserved (zero)
+ ///
+ /// Model: EAGER save/restore at task switch (unlike x86 lazy #NM).
+-/// Rationale: no kernel -mgeneral-regs-only build change is required —
+-/// save-before-restore ordering inside one asm block preserves compiler
+-/// temporaries via memory, and only integer regs are used as scratch.
++/// Requires -mgeneral-regs-only (issue #661, INV-FP-FREE): the eager
++/// switch saves live user FP registers late in the trap epilogue, so the
++/// compiler must not allocate v-registers anywhere in kernel code.
++/// Removing the flag re-opens silent EL0 FP corruption AND the AAPCS64
++/// v8-v15 hazard below (the out-of-line clobber lists are invisible to
++/// callers, so only the flag makes "no caller holds FP values" true).
  
--        /// @param src Source array (5 x uint64_t).
-+        /// @param src Source array (kPoolBitmapBits/64 x uint64_t).
-         void write_freed_bitmap(const uint64_t *src) {
--            for (int i = 0; i < 5; ++i)
-+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
-                 freed_bitmap[i] = src[i];
-         }
-         /// @brief Copy the pinned bitmap to an external buffer.
--        /// @param[out] dst Destination array (5 x uint64_t).
-+        /// @param[out] dst Destination array (kPoolBitmapBits/64 x uint64_t).
-         void copy_pinned_bitmap(uint64_t *dst) const {
--            for (int i = 0; i < 5; ++i)
-+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
-                 dst[i] = pinned_bitmap[i];
-         }
+ #pragma once
  
--        /// @param src Source array (5 x uint64_t).
-+        /// @param src Source array (kPoolBitmapBits/64 x uint64_t).
-         void write_pinned_bitmap(const uint64_t *src) {
--            for (int i = 0; i < 5; ++i)
-+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
-                 pinned_bitmap[i] = src[i];
-         }
-         /// @brief Clear all pinned flags.
-         void clear_pinned_bitmap() {
--            for (int i = 0; i < 5; ++i)
-+            for (int i = 0; i < static_cast<int>(kPoolBitmapBits / 64); ++i)
-                 pinned_bitmap[i] = 0;
-         }
+@@ -53,9 +56,15 @@ bool fpu_available();
+ /// @brief Enable FP/SIMD (CPACR.FPEN) + loud log; idempotent.
+ void fpu_init();
+ /// @brief Save Q0-Q31 + FPCR/FPSR into area (528 bytes).
+-void fpu_save(void *area);
++/// @pre Callers hold no live FP-register values (guaranteed by
++///      -mgeneral-regs-only, issue #661). Clobbers q0-q31 invisibly to
++///      callers (out-of-line list) — AAPCS64 v8-v15 hazard if violated.
++__attribute__((noinline)) void fpu_save(void *area);
+ /// @brief Restore Q0-Q31 + FPCR/FPSR from area.
+-void fpu_restore(const void *area);
++/// @pre Same FP-freedom contract as fpu_save. `noinline` keeps the
++///      audited out-of-line shape under LTO so the build gate's
++///      symbol-scoped allowlist stays exact (issue #661).
++__attribute__((noinline)) void fpu_restore(const void *area);
+ /// @brief Ensure FP is enabled for the following save/restore (issue
+ ///        #353 step 1b safety net for stale frames).  No-op on aarch64:
+ ///        CPACR_EL1.FPEN is global and never restored per-task, so once
+diff --git a/src/kernel/arch/riscv64/hal/fpu.cpp b/src/kernel/arch/riscv64/hal/fpu.cpp
+index a39dd4937..fd0e4eed9 100644
+--- a/src/kernel/arch/riscv64/hal/fpu.cpp
++++ b/src/kernel/arch/riscv64/hal/fpu.cpp
+@@ -68,7 +68,11 @@ void fpu_init() {
+     log_fpu("fpu: F/D enabled (eager switch)", false);
+ }
  
-@@ -137,8 +146,8 @@ class MemPool {
-         }
+-void fpu_save(void *area) {
++// Issue #661: `noinline` pins the audited out-of-line shape (the gate
++// allowlists these symbols). No -mgeneral-regs-only equivalent exists on
++// riscv64; the gate premise (no kernel FP outside these) is evidenced,
++// not enforced — a firing gate warns + files a follow-up.
++void __attribute__((noinline)) fpu_save(void *area) {
+     auto *p = static_cast<uint64_t *>(area);
+     // Reads f-regs only (no FP state modified); t0 scratch is declared
+     // so the compiler cannot hold a live value across it.
+@@ -112,7 +116,7 @@ void fpu_save(void *area) {
+         : "t0", "memory");
+ }
  
-       private:
--        uint64_t freed_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
--        uint64_t pinned_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
-+        uint64_t freed_bitmap[kPoolBitmapBits / 64]; // covers largest pool
-+        uint64_t pinned_bitmap[kPoolBitmapBits / 64]; // covers largest pool
-     };
- 
-     /// @brief Initialises all pool classes from pre-allocated memory.
-@@ -192,8 +201,8 @@ class MemPool {
-         size_t block_count;
-         size_t block_size;
-         uint8_t *data;
--        uint64_t freed_bitmap[5]; // 320 bits — covers largest pool (320 blocks)
--        uint64_t pinned_bitmap[5]; // 320 bits — pinned (never freed/reused)
-+        uint64_t freed_bitmap[kPoolBitmapBits / 64]; // covers largest pool
-+        uint64_t pinned_bitmap[kPoolBitmapBits / 64]; // pinned (never freed/reused)
-     };
-     /// @brief Return the number of pool classes.
-     static size_t pool_count() {
-diff --git a/src/kernel/memory/pmm.cpp b/src/kernel/memory/pmm.cpp
-index cfc59d966..011a87dba 100644
---- a/src/kernel/memory/pmm.cpp
-+++ b/src/kernel/memory/pmm.cpp
-@@ -743,6 +743,10 @@ static bool handover_owns(uint64_t index) noexcept {
- /// @param count Number of pages.
- /// @return Physical address, or 0 (asserts on persistent OOM).
- uint64_t PMM::alloc_contiguous(size_t count) {
-+    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
-+    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
-+    if (count == 0 || count > total_pages_)
-+        return 0;
- #if CONFIG_STATIC_POOLS_ONLY
-     if (g_pmm_frozen) {
-         note_frozen_deny();
-@@ -750,8 +754,6 @@ uint64_t PMM::alloc_contiguous(size_t count) {
-         return 0;
-     }
- #endif
--    if (count == 0 || count > total_pages_)
--        return 0;
-     sync::IrqSpinLockGuard lock(pmm_lock_);
-     auto *cur = Scheduler::current_task(); // issue #284: always-on read
- #if CONFIG_MEMORY_BUDGET
-@@ -972,6 +974,10 @@ errors::PmmError PMM::alloc_user_page_colored_err(uint64_t color,
- /// @param count Number of pages.
- /// @return Physical address, or 0 (asserts on persistent OOM).
- uint64_t PMM::alloc_user_contiguous(size_t count) {
-+    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
-+    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
-+    if (count == 0 || count > total_pages_)
-+        return 0;
- #if CONFIG_STATIC_POOLS_ONLY
-     if (g_pmm_frozen) {
-         note_frozen_deny();
-@@ -979,8 +985,6 @@ uint64_t PMM::alloc_user_contiguous(size_t count) {
-         return 0;
-     }
- #endif
--    if (count == 0 || count > total_pages_)
--        return 0;
-     sync::IrqSpinLockGuard lock(pmm_lock_);
-     auto *cur = Scheduler::current_task(); // issue #284: always-on read
- #if CONFIG_MEMORY_BUDGET
-diff --git a/src/kernel/memory/pmm.hpp b/src/kernel/memory/pmm.hpp
-index cc5b88b26..0cbc7478b 100644
---- a/src/kernel/memory/pmm.hpp
-+++ b/src/kernel/memory/pmm.hpp
-@@ -75,7 +75,11 @@ class PMM {
-     /// denies with typed PMM_ERR_FROZEN_DENY on the `_err` paths (ASSERT +
-     /// 0 on the uint64_t paths); the reserved page-table pool is drawable
-     /// only pre-freeze (F21, #573); handover accounting is live in all
--    /// builds.
-+    /// builds. Every leg refuses BEFORE pmm_lock_ and before any
-+    /// counter/tracker/bitmap write (INV-F21-1/2); within a twin pair the
-+    /// argument validation precedes the freeze deny, so invalid input
-+    /// never latches (INV-F21-6). alloc_page_table's single deny covers
-+    /// both the pool fast path and the alloc_page() fallback (INV-F21-3).
-     static void freeze_pools() noexcept;
-     /// @brief True once freeze_pools() has run.
-     static bool is_frozen() noexcept;
-@@ -132,7 +136,8 @@ class PMM {
-     /// @brief Allocates a single 4 KiB page for page tables (KERNEL
-     /// ownership, from reserved low-memory pool). Post-freeze: denies
-     /// under CONFIG_STATIC_POOLS_ONLY (PMM_ERR_FROZEN_DENY); pool fast
--    /// path and fallback alike.
-+    /// path and fallback alike. The typed FROZEN_DENY (vs the generic OOM
-+    /// on the other _err twins) is deliberate, pending M5 typed denial.
-     static uint64_t alloc_page_table();
-     /// @brief Allocates a single 4 KiB page for page tables with error code.
-     /// @param[out] out_phys_addr Physical address of allocated page table page.
-diff --git a/tests/meson.build b/tests/meson.build
-index 3df69f8d3..7109a7874 100644
---- a/tests/meson.build
-+++ b/tests/meson.build
-@@ -44,6 +44,7 @@ host_tests = [
-   'test_policy_timeouts',
-   'test_history_lock',
-   'test_verdict_parser',
-+  'test_check_config_dead',
- ]
- foreach name : host_tests
-   test('host/' + name,
-diff --git a/tools/meson/tests/test_check_config_dead.py b/tools/meson/tests/test_check_config_dead.py
+-void fpu_restore(const void *area) {
++void __attribute__((noinline)) fpu_restore(const void *area) {
+     auto *p = static_cast<const uint64_t *>(area);
+     // Writes every f-reg (contract: replaces all FP state — callers must
+     // save first).  All f-regs are declared clobbered so the compiler
+diff --git a/src/kernel/arch/riscv64/hal/fpu.hpp b/src/kernel/arch/riscv64/hal/fpu.hpp
+index 04632fc73..cd7b2f28d 100644
+--- a/src/kernel/arch/riscv64/hal/fpu.hpp
++++ b/src/kernel/arch/riscv64/hal/fpu.hpp
+@@ -49,9 +49,15 @@ bool fpu_available();
+ /// @brief Enable FP (sstatus.FS=0b11) + loud log; idempotent.
+ void fpu_init();
+ /// @brief Save f0-f31 + fcsr into area (272 bytes).
+-void fpu_save(void *area);
++/// @pre Callers hold no live FP-register values (issue #661 gate
++///      premise, evidenced clean pre-change: no `-mgeneral-regs-only`
++///      equivalent exists on riscv64, so this is a verified property, not
++///      an enforced one — a firing gate flips to warn + follow-up).
++__attribute__((noinline)) void fpu_save(void *area);
+ /// @brief Restore f0-f31 + fcsr from area.
+-void fpu_restore(const void *area);
++/// @pre Same contract as fpu_save. `noinline` keeps the out-of-line shape
++///      under LTO so the build gate's symbol-scoped allowlist stays exact.
++__attribute__((noinline)) void fpu_restore(const void *area);
+ /// @brief Ensure FP is enabled for the following save/restore (issue
+ ///        #353 step 1b safety net): sret restores sstatus.FS from the
+ ///        task frame, so a stale FS=0 frame (synthetic/old) would fault
+diff --git a/tools/meson/build.sh b/tools/meson/build.sh
+index e44d6270f..cc7c3bb34 100755
+--- a/tools/meson/build.sh
++++ b/tools/meson/build.sh
+@@ -81,4 +81,30 @@ elif [ "$DRIFT_RC" -ne 0 ]; then
+     echo "$DRIFT_OUT" >&2
+     exit "$DRIFT_RC"
+ fi
+-exec "$MESON_BIN" compile -C "$BUILD_DIR"
++"$MESON_BIN" compile -C "$BUILD_DIR"
++COMPILE_RC=$?
++if [ "$COMPILE_RC" -ne 0 ]; then
++    exit "$COMPILE_RC"
++fi
++# Kernel FP-freedom tripwire (issue #661, INV-GATE-LIVE): the linked image
++# must contain no FP/SIMD outside the save/restore primitives. Runs
++# post-link on every build (all arches, all builddirs — the flag is
++# arch-gated but the gate is universal). Fail-closed: any gate failure
++# fails the build. riscv64 rides --mode fail (premise evidenced clean
++# pre-change); a firing gate flips it to warn + a scoped follow-up.
++case "$ARCH_GUESS" in
++    x86_64*) GATE_ARCH=x86_64 ;;
++    aarch64*) GATE_ARCH=aarch64 ;;
++    riscv64*) GATE_ARCH=riscv64 ;;
++    *) GATE_ARCH="" ;;
++esac
++if [ -n "$GATE_ARCH" ]; then
++    python3 "$ROOT/tools/meson/check_no_kernel_fp.py" \
++        --objects-dir "$BUILD_DIR" --arch "$GATE_ARCH" --mode fail
++    GATE_RC=$?
++    if [ "$GATE_RC" -ne 0 ]; then
++        echo "[HOST] kernel FP-freedom gate FAILED ($GATE_ARCH rc=$GATE_RC)" >&2
++        exit "$GATE_RC"
++    fi
++fi
++exit 0
+diff --git a/tools/meson/check_no_kernel_fp.py b/tools/meson/check_no_kernel_fp.py
 new file mode 100644
-index 000000000..6811877d0
+index 000000000..47de1700c
 --- /dev/null
-+++ b/tools/meson/tests/test_check_config_dead.py
-@@ -0,0 +1,61 @@
++++ b/tools/meson/check_no_kernel_fp.py
+@@ -0,0 +1,262 @@
 +#!/usr/bin/env python3
-+"""Host fixture: dead CONFIG_MEMPOOL_* names are hard errors (F21, #573).
++"""Build-time tripwire: the linked kernel image contains no FP/SIMD outside
++the save/restore primitives (issue #661, INV-FP-FREE / INV-GATE-LIVE).
 +
-+Proves all three dead names are hard errors on resurrection, and that
-+the shipping header passes. Stdlib only; tempdir copies only (the
-+working-tree header is never modified — asserted). Accepts and ignores
-+the harness argv (builddir, arch) like the sibling fixtures.
++Substrate is the LINKED kernel ELF (post-LTO truth): per-object objdump is
++vacuous on lto-on builds (slim bytecode disassembles to headers only), while
++the linked image always disassembles and inline clones attribute to their
++enclosing function, so they cannot hide from the gate.
++
++Method: disassemble once, attribute FP/SIMD-form hits to functions,
++addr2line TU attribution dropping test/libc/userspace/tools hits.
++Allowlist is symbol-scoped: aa64/riscv64 fpu_save/fpu_restore/
++fpu_switch_area; x86_64 functions dynamically hosting an fxsave/fxrstor
++instruction (arch::fxsave is header-inline by design — no standalone
++symbol exists). Never widened silently: a hit anywhere else fails.
++
++Fail-closed inputs (hard errors in BOTH modes):
++  missing/unresolvable objdump or addr2line -> exit 2
++  ELF missing/unreadable                     -> exit 3
++  objdump non-zero exit / empty disassembly  -> exit 4
++  required primitive absent (aa64/riscv64: fpu_save + fpu_restore
++  symbols; x86_64: >= 1 fxsave/fxrstor host) -> exit 5
++
++Modes: fail (default) exits 1 on any non-allowlisted hit; warn prints the
++hit list and exits 0 (riscv64 contingency until its premise is proven).
 +"""
 +
-+import hashlib
++import argparse
++import re
++import shutil
 +import subprocess
 +import sys
-+import tempfile
 +from pathlib import Path
 +
-+REPO = Path(__file__).resolve().parent.parent.parent.parent
-+CHECK = REPO / "tools" / "check-config.py"
-+HEADER = REPO / "src" / "kernel" / "nexios_config.h"
-+DEAD = (
-+    "CONFIG_MEMPOOL_NUM_POOLS",
-+    "CONFIG_MEMPOOL_BLOCK_SIZES",
-+    "CONFIG_MEMPOOL_BLOCK_COUNTS",
-+)
++AA64_ALLOW = ("fpu_save", "fpu_restore", "fpu_switch_area")
++RV64_ALLOW = ("fpu_save", "fpu_restore", "fpu_switch_area")
++
++AA64_FP = re.compile(
++    r"\bv[0-9]+\b|\b[qs][0-9]+\b|\bd(?:[0-9]|[12][0-9]|3[01])\b"
++    r"|\bf(?:mov|add|mul|sub|div|cmp|ccmp|csel|cvt|abs|neg|sqrt"
++    r"|madd|msub|nmul)\b|\bscvtf\b|\bucvtf\b|\bfcvtzs\b|\bfcvtzu\b"
++    r"|\bfpcr\b|\bfpsr\b")
++AA64_BRANCH = re.compile(r"^\s*(b(\.\w+)?|cbz|cbnz|tbz|tbnz)\s")
++AA64_STATE = re.compile(r"mrs.*fpcr|mrs.*fpsr|msr.*fpcr|msr.*fpsr")
++
++X86_FP = re.compile(
++    r"\b(xmm|ymm|zmm)[0-9]+\b|\bmxcsr\b|\bfxsave\b|\bfxrstor\b"
++    r"|\bxsave\b|\bxrstor\b")
++X86_STATE = re.compile(r"fxsave|fxrstor")
++
++RV64_FP = re.compile(
++    r"\bf(?:[0-9]|[12][0-9]|3[01])\b|\bd(?:[0-9]|[12][0-9]|3[01])\b"
++    r"|\bfmv\.\b|\bfcvt\b|\bfmadd\b|\bfmsub\b|\bfmul\b|\bfdiv\b"
++    r"|\bfadd\b|\bfsub\b|\bfsgnj\b|\bfmin\b|\bfmax\b|\bfsqrt\b"
++    r"|\bfclass\b|\bfld\b|\bfsd\b")
++RV64_STATE = re.compile(r"fmv\.|fcvt|fmadd|fmsub|fmul|fdiv|fadd|fsub"
++                         r"|fsgnj|fmin|fmax|fsqrt|fclass|fld|fsd")
++
++ADDR_STRIP = re.compile(r"^\s*[0-9a-f]+:")
++HEX_ADDR = re.compile(r"^[0-9a-f]+$")
++FN_LINE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
++DROP_TU = ("/test/", "/libc/", "/userspace/", "/tools/")
++# Fallback for hits addr2line cannot attribute to a file (LTO-merged debug
++# info yields "??:?"): test TUs intentionally exercise FP, so a hit in an
++# obviously test-named function is out of the gate's scope. Production
++# names never contain "test"/"TEST" (verified against the symbol table at
++# gate-proof time); anything else with unknown TU stays fail-closed.
++TEST_FN = re.compile(r"test|TEST")
++UNKNOWN_TU = ("", "??", "??:0")
++
++PER_ARCH = {
++    "aarch64": {"objdump": "aarch64-elf-objdump", "fp": AA64_FP,
++                "branch": AA64_BRANCH, "state": AA64_STATE,
++                "allow": AA64_ALLOW, "need_symbols": True},
++    "x86_64": {"objdump": "x86_64-elf-objdump", "fp": X86_FP,
++               "branch": None, "state": X86_STATE,
++               "allow": (), "need_symbols": False},
++    "riscv64": {"objdump": "riscv64-elf-objdump", "fp": RV64_FP,
++               "branch": None, "state": RV64_STATE,
++               "allow": RV64_ALLOW, "need_symbols": True},
++}
 +
 +
-+def run_cfg(header, arch):
-+    proc = subprocess.run(
-+        [sys.executable, str(CHECK), "--nexios-config", str(header),
-+         "--arch", arch],
-+        capture_output=True, text=True, cwd=str(REPO))
-+    return proc.returncode, proc.stdout
++def resolve_tool(explicit, triplet_name):
++    if explicit is not None:
++        path = Path(explicit)
++        if path.exists():
++            return str(path)
++        return None
++    found = shutil.which(triplet_name)
++    return found if found is not None else None
 +
 +
 +def main():
-+    arch = sys.argv[2] if len(sys.argv) > 2 else "x86_64"
-+    baseline = hashlib.sha256(HEADER.read_bytes()).hexdigest()
-+    rc, out = run_cfg(HEADER, arch)
-+    if rc != 0:
-+        print("FAIL baseline rc=%d\n%s" % (rc, out))
-+        return 1
-+    for name in DEAD:
-+        with tempfile.TemporaryDirectory() as tmpdir:
-+            probe = Path(tmpdir) / "nexios_config.h"
-+            probe.write_bytes(
-+                HEADER.read_bytes() + ("\n#define %s 1\n" % name).encode())
-+            rc, out = run_cfg(probe, arch)
-+            if rc != 1:
-+                print("FAIL %s: rc=%d want 1\n%s" % (name, rc, out))
-+                return 1
-+            if ("%s is dead (F21)" % name) not in out:
-+                print("FAIL %s: exact message missing\n%s" % (name, out))
-+                return 1
-+    if hashlib.sha256(HEADER.read_bytes()).hexdigest() != baseline:
-+        print("FAIL working-tree header was modified")
-+        return 1
-+    print("test_check_config_dead: PASS (4 runs)")
++    parser = argparse.ArgumentParser(
++        description="Fail closed if the linked kernel image uses FP/SIMD "
++                    "outside the save/restore primitives.")
++    parser.add_argument("--elf", default=None,
++                        help="linked kernel ELF (else <objects-dir>/src/"
++                             "kernel-debug.elf)")
++    parser.add_argument("--objects-dir", default=None,
++                        help="Meson builddir holding src/kernel-debug.elf")
++    parser.add_argument("--arch", required=True,
++                        choices=("aarch64", "x86_64", "riscv64"))
++    parser.add_argument("--mode", default="fail", choices=("fail", "warn"))
++    parser.add_argument("--allow-object", default="",
++                        help="extra permitted TU path substring")
++    parser.add_argument("--objdump", default=None)
++    parser.add_argument("--addr2line", default=None)
++    args = parser.parse_args()
++
++    cfg = PER_ARCH[args.arch]
++    objdump = resolve_tool(args.objdump, cfg["objdump"])
++    if objdump is None:
++        print("check_no_kernel_fp: objdump %s not found" % cfg["objdump"])
++        return 2
++    addr2line = resolve_tool(
++        args.addr2line, cfg["objdump"].replace("objdump", "addr2line"))
++    if addr2line is None:
++        print("check_no_kernel_fp: addr2line not found")
++        return 2
++    if args.elf is not None:
++        elf = Path(args.elf)
++    elif args.objects_dir is not None:
++        elf = Path(args.objects_dir) / "src" / "kernel-debug.elf"
++    else:
++        print("check_no_kernel_fp: need --elf or --objects-dir")
++        return 3
++    if not elf.exists():
++        print("check_no_kernel_fp: ELF missing: %s" % elf)
++        return 3
++
++    try:
++        proc = subprocess.run([objdump, "-d", "--no-show-raw-insn",
++                               str(elf)], capture_output=True, text=True)
++    except OSError:
++        print("check_no_kernel_fp: objdump exec failed")
++        return 4
++    if proc.returncode != 0:
++        print("check_no_kernel_fp: objdump exit %d" % proc.returncode)
++        return 4
++
++    try:
++        syms = subprocess.run([objdump, "-t", str(elf)],
++                              capture_output=True, text=True)
++    except OSError:
++        print("check_no_kernel_fp: objdump -t exec failed")
++        return 4
++    if syms.returncode != 0:
++        print("check_no_kernel_fp: objdump -t exit %d" % syms.returncode)
++        return 4
++
++    fn_hits = {}
++    fn = "<unknown>"
++    saw_code = False
++    for line in proc.stdout.splitlines():
++        match = FN_LINE.match(line)
++        if match:
++            fn = match.group(1)
++            continue
++        stripped = ADDR_STRIP.sub("", line, count=1)
++        if not stripped.strip():
++            continue
++        saw_code = True
++        if cfg["branch"] is not None and cfg["branch"].match(stripped):
++            continue
++        if cfg["fp"].search(stripped):
++            toks = line.split()
++            addr = toks[0].rstrip(":") if toks else ""
++            fn_hits.setdefault(fn, []).append(addr)
++    if not saw_code:
++        print("check_no_kernel_fp: empty disassembly")
++        return 4
++
++    # Dynamic hosts: functions containing the primitive sequence itself.
++    # Full second pass (cheap, exact).
++    state_hosts = set()
++    fn = "<unknown>"
++    for line in proc.stdout.splitlines():
++        match = FN_LINE.match(line)
++        if match:
++            fn = match.group(1)
++            continue
++        stripped = ADDR_STRIP.sub("", line, count=1)
++        if cfg["state"].search(stripped):
++            state_hosts.add(fn)
++    if cfg["need_symbols"]:
++        for name in cfg["allow"]:
++            if name == "fpu_switch_area":
++                continue  # header-inline; presence not guaranteed
++            present = any(name in known for known in fn_hits)
++            if not present:
++                present = re.search(r"\b%s\b" % re.escape(name),
++                                    syms.stdout) is not None
++            if not present:
++                print("check_no_kernel_fp: allowlist symbol %s absent"
++                      % name)
++                return 5
++    elif not state_hosts:
++        print("check_no_kernel_fp: no fxsave/fxrstor host found")
++        return 5
++
++    # TU attribution for the hit set only.
++    need_at = sorted({a for addrs in fn_hits.values() for a in addrs
++                      if HEX_ADDR.fullmatch(a)})
++    tu_of = {}
++    if need_at:
++        try:
++            addr_proc = subprocess.run(
++                [addr2line, "-e", str(elf), "-f", "-C"] + need_at,
++                capture_output=True, text=True)
++        except OSError:
++            print("check_no_kernel_fp: addr2line exec failed")
++            return 4
++        if addr_proc.returncode != 0:
++            print("check_no_kernel_fp: addr2line exit %d"
++                  % addr_proc.returncode)
++            return 4
++        out_lines = addr_proc.stdout.splitlines()
++        for i, addr in enumerate(need_at):
++            file_line = out_lines[2 * i + 1] if 2 * i + 1 < len(out_lines) \
++                else "??:?"
++            tu_of[addr] = file_line.split(":")[0]
++
++    bad = {}
++    nongated = 0
++    for fn_name, addrs in fn_hits.items():
++        allowed = any(name in fn_name for name in cfg["allow"])
++        if not allowed and fn_name in state_hosts:
++            allowed = True  # hosts the primitive sequence itself
++        kept = []
++        all_test = True
++        for addr in addrs:
++            tu = tu_of.get(addr, "")
++            if any(drop in tu for drop in DROP_TU):
++                continue
++            if tu in UNKNOWN_TU and TEST_FN.search(fn_name):
++                continue
++            if args.allow_object and args.allow_object in tu:
++                continue
++            all_test = False
++            kept.append((addr, tu))
++        if not all_test:
++            nongated += 1
++        if not allowed and kept:
++            bad[fn_name] = kept
++
++    if bad:
++        total = sum(len(h) for h in bad.values())
++        print("check_no_kernel_fp: %d FP/SIMD hits in %d non-allowlisted "
++              "functions:" % (total, len(bad)))
++        for fn_name in sorted(bad):
++            for addr, tu in bad[fn_name][:3]:
++                print("  %s @%s (%s)" % (fn_name, addr, tu))
++        return 0 if args.mode == "warn" else 1
++    print("check_no_kernel_fp: PASS (%s, %d gated functions with FP, all "
++          "allowlisted)" % (elf.name, nongated))
 +    return 0
 +
 +
 +if __name__ == "__main__":
 +    sys.exit(main())
+diff --git a/tools/meson/flag-manifest-aarch64.txt b/tools/meson/flag-manifest-aarch64.txt
+index 4793bd8e5..4550247d1 100644
+--- a/tools/meson/flag-manifest-aarch64.txt
++++ b/tools/meson/flag-manifest-aarch64.txt
+@@ -20,6 +20,7 @@
+ -march=armv8-a
+ -mno-outline-atomics
+ -fno-pie
++-mgeneral-regs-only
+ -g
+ -Og
+ -DCONFIG_DEBUG

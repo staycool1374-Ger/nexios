@@ -61,7 +61,13 @@ void fpu_init() {
     log_fpu("fpu: NEON enabled (eager switch)", false);
 }
 
-void fpu_save(void *area) {
+// Issue #661 (INV-FP-FREE): these primitives run with live user FP state
+// in q0-q31. They are correct only because the kernel is compiled with
+// -mgeneral-regs-only: no other kernel instruction may touch v0-v31,
+// FPCR, or FPSR. `noinline` pins the audited out-of-line shape (the gate
+// allowlists these symbols). If the gate ever reports FP outside them,
+// the build fails — do not silence it by widening the allowlist.
+void __attribute__((noinline)) fpu_save(void *area) {
     auto *p = static_cast<uint8_t *>(area);
     // Reads Q-regs only (no FP state modified); x1 scratch is declared
     // so the compiler cannot hold a live value across it.  Q-reg reads
@@ -92,7 +98,7 @@ void fpu_save(void *area) {
         : "x1", "memory");
 }
 
-void fpu_restore(const void *area) {
+void __attribute__((noinline)) fpu_restore(const void *area) {
     auto *p = static_cast<const uint8_t *>(area);
     // Writes every Q-reg (contract: replaces all FP state — callers must
     // save first).  All Q-regs are declared clobbered so the compiler

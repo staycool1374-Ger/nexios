@@ -26,9 +26,12 @@
 ///   [520..528) reserved (zero)
 ///
 /// Model: EAGER save/restore at task switch (unlike x86 lazy #NM).
-/// Rationale: no kernel -mgeneral-regs-only build change is required —
-/// save-before-restore ordering inside one asm block preserves compiler
-/// temporaries via memory, and only integer regs are used as scratch.
+/// Requires -mgeneral-regs-only (issue #661, INV-FP-FREE): the eager
+/// switch saves live user FP registers late in the trap epilogue, so the
+/// compiler must not allocate v-registers anywhere in kernel code.
+/// Removing the flag re-opens silent EL0 FP corruption AND the AAPCS64
+/// v8-v15 hazard below (the out-of-line clobber lists are invisible to
+/// callers, so only the flag makes "no caller holds FP values" true).
 
 #pragma once
 
@@ -53,9 +56,15 @@ bool fpu_available();
 /// @brief Enable FP/SIMD (CPACR.FPEN) + loud log; idempotent.
 void fpu_init();
 /// @brief Save Q0-Q31 + FPCR/FPSR into area (528 bytes).
-void fpu_save(void *area);
+/// @pre Callers hold no live FP-register values (guaranteed by
+///      -mgeneral-regs-only, issue #661). Clobbers q0-q31 invisibly to
+///      callers (out-of-line list) — AAPCS64 v8-v15 hazard if violated.
+__attribute__((noinline)) void fpu_save(void *area);
 /// @brief Restore Q0-Q31 + FPCR/FPSR from area.
-void fpu_restore(const void *area);
+/// @pre Same FP-freedom contract as fpu_save. `noinline` keeps the
+///      audited out-of-line shape under LTO so the build gate's
+///      symbol-scoped allowlist stays exact (issue #661).
+__attribute__((noinline)) void fpu_restore(const void *area);
 /// @brief Ensure FP is enabled for the following save/restore (issue
 ///        #353 step 1b safety net for stale frames).  No-op on aarch64:
 ///        CPACR_EL1.FPEN is global and never restored per-task, so once

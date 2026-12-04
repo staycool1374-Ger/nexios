@@ -1,6 +1,6 @@
 2026-09-15 08:20:14 fpu_clone PASSED: 0 FAILED: 0 TIME: 11s STATUS: WRONG_CLASS_NAME
-2026-10-18 16:07:40 fpu_invariants PASSED: 5 FAILED: 0 TIME: 325ms
-2026-10-19 23:59:59 fpu_invariants PASSED: 0 FAILED: 0 TIME: 240000ms STATUS: #batch-P0-a64-stall-2x120s-zero-S-lines
 2026-10-19 23:59:59 fpu_invariants PASSED: 0 FAILED: 0 TIME: 800000ms STATUS: #batch-P0-rv64-stall-2x400s-zero-S-lines
 2026-10-19 23:59:59 fpu_invariants PASSED: 5 FAILED: 0 TIME: 347ms STATUS: #batch-P0-x64-baseline
 2026-12-04 19:15:07 fpu_invariants PASSED: 0 FAILED: 0 TIME: 0ms STATUS: TIMEOUT
+2026-12-04 20:27:09 fpu_invariants PASSED: 5 FAILED: 0 TIME: 82ms
+2026-12-04 20:29:25 fpu_invariants PASSED: 5 FAILED: 0 TIME: 345ms

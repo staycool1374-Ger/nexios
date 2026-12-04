@@ -159,12 +159,26 @@ x86 stays lazy (#NM + `fpu_owner` protocol, §0-§5 unchanged). aarch64
 | Switch | `fpu_switch_area` in `scheduler_on_context_switch` (save old, restore new) iff either side is a user task; fork flushes the parent's live area (task.cpp `clone`, issue #403) | same |
 | Trap | EC=0x07 fires only when disabled/absent → terminate path (no resume surgery; enable is sticky-global) | illegal-insn with FS=0 → same |
 
-Soundness basis: the kernel image contains no FP/SIMD instructions
-outside `fpu_save/restore` (verified by objdump scan), so handler code
-cannot clobber live user FP state between trap entry and the switch;
-save-first ordering then preserves everything via memory. If a future
-toolchain emits kernel FP, revisit (either `-mgeneral-regs-only` for
-that arch or entry/exit save/restore).
+Soundness basis (ENFORCED, issue #661 — no longer a one-time scan claim):
+the kernel is compiled with `-mgeneral-regs-only` (aarch64) so integer
+codegen cannot allocate v-registers, AND every build runs
+`tools/meson/check_no_kernel_fp.py` post-link (fail-closed: absent
+objdump/addr2line, zero objects, empty disassembly, or a missing
+allowlist symbol all fail the build). The gate scans the LINKED image
+(post-LTO truth — per-object objdump is vacuous on lto-on slim bytecode)
+and allowlists only the save/restore symbols (plus x86 fxsave/fxrstor
+hosts, inline by design). A pre-flag FAIL (aa64 release: 531 functions)
+vs post-flag PASS pair is recorded on #661 before wiring; riscv64 rides
+`--mode fail` (premise evidenced clean pre-change — a firing gate flips
+it to warn + a scoped follow-up, since no `-mgeneral-regs-only`
+equivalent exists there). aarch64 integer codegen DOES emit NEON
+(memset/memcpy/struct-copy expansion to stp/str q/v — the defect that
+motivated the flag), so the flag + gate are load-bearing, not hygiene.
+`noinline` on both arch pairs keeps the allowlisted shape exact under
+LTO; an inlined copy would attribute to its enclosing function and fail.
+Handler code therefore cannot clobber live user FP state between trap
+entry and the switch; save-first ordering then preserves everything via
+memory.
 
 Degraded contract: `fpu_supported()==false` → loud dmesg + `fpu_init`
 no-op; user FP faults terminate via existing fault paths; QE

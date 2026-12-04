@@ -81,4 +81,30 @@ elif [ "$DRIFT_RC" -ne 0 ]; then
     echo "$DRIFT_OUT" >&2
     exit "$DRIFT_RC"
 fi
-exec "$MESON_BIN" compile -C "$BUILD_DIR"
+"$MESON_BIN" compile -C "$BUILD_DIR"
+COMPILE_RC=$?
+if [ "$COMPILE_RC" -ne 0 ]; then
+    exit "$COMPILE_RC"
+fi
+# Kernel FP-freedom tripwire (issue #661, INV-GATE-LIVE): the linked image
+# must contain no FP/SIMD outside the save/restore primitives. Runs
+# post-link on every build (all arches, all builddirs — the flag is
+# arch-gated but the gate is universal). Fail-closed: any gate failure
+# fails the build. riscv64 rides --mode fail (premise evidenced clean
+# pre-change); a firing gate flips it to warn + a scoped follow-up.
+case "$ARCH_GUESS" in
+    x86_64*) GATE_ARCH=x86_64 ;;
+    aarch64*) GATE_ARCH=aarch64 ;;
+    riscv64*) GATE_ARCH=riscv64 ;;
+    *) GATE_ARCH="" ;;
+esac
+if [ -n "$GATE_ARCH" ]; then
+    python3 "$ROOT/tools/meson/check_no_kernel_fp.py" \
+        --objects-dir "$BUILD_DIR" --arch "$GATE_ARCH" --mode fail
+    GATE_RC=$?
+    if [ "$GATE_RC" -ne 0 ]; then
+        echo "[HOST] kernel FP-freedom gate FAILED ($GATE_ARCH rc=$GATE_RC)" >&2
+        exit "$GATE_RC"
+    fi
+fi
+exit 0
