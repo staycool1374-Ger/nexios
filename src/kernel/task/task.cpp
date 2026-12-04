@@ -654,6 +654,12 @@ static uint64_t stack_size_for_priority(uint64_t priority) {
 // real user entry (e.g. a per-test spinner page) is left executable —
 // that is what makes per-test fault injection work on every arch
 // (issue #533; the stub replaces a placeholder only, never a real entry).
+// Parity contract (issue #660, INV-STUB-1/2): on ALL THREE arches the
+// installer rewrites the frame slot the dispatcher actually consumes
+// (x86_64: iret RIP/RDI at context.rsp; riscv64: stacked SEPC at
+// frame[31]; aarch64: stacked ELR at frame[32] = context.sp_el0 + 256)
+// and skips install for a caller-supplied user entry before any
+// allocation (no orphan page/PTE on the miss path).
 // The stub VA is in low user space and never collides with test buffer VAs
 // (>= 0x100000000) or the stack/heap (0x60000000/0x70000000).
 // ---------------------------------------------------------------------------
@@ -663,6 +669,16 @@ static uint64_t stack_size_for_priority(uint64_t priority) {
 ///        test VAs (>= 0x100000000).  Canonical value lives in task.hpp
 ///        (kernel::task::kUserYieldStubVa) for debugger tests.
 constexpr uint64_t kUserYieldStubVa = task::kUserYieldStubVa;
+
+#if defined(CONFIG_ARCH_AARCH64)
+// Frame-slot contract for the stacked trap frame (vectors.S save_all /
+// restore_all: 36 qwords / 288 B; sp+248 SP_EL0, sp+256 ELR_EL1, sp+264
+// SPSR_EL1). The dispatcher restores ELR from the stacked slot
+// (scheduler_switch.cpp:665 reads f[256/8]), never from context.elr_el1
+// (display-only exit_rip, scheduler_switch.cpp:604). Issue #660.
+constexpr size_t kAa64TrapFrameQwords = 36;
+constexpr size_t kAa64FrameElrIdx = 256 / 8; // == 32: stacked ELR slot
+#endif
 
 /// @brief Per-arch machine code for "yield forever" (syscall YIELD=0 loop).
 #if defined(CONFIG_ARCH_X86_64)
@@ -695,11 +711,14 @@ static constexpr uint8_t kUserYieldStub[] = {
 #endif
 
 /// @brief Map the user-mode yield stub into @p tcb's user PML4 and rewrite the
-///        saved iret frame's entry slots to point at it.  Returns false if the
-///        stub page cannot be allocated/mapped, or if the saved entry is not
-///        a kernel-half placeholder (issue #533: a caller-supplied real user
-///        entry, e.g. a per-test spinner page, is executed as-is — the stub
-///        is never installed and no page is allocated or mapped).
+///        DISPATCHED frame slot to point at it (x86_64: iret RIP/RDI;
+///        riscv64: stacked SEPC frame[31]; aarch64: stacked ELR frame[32]).
+///        Returns false if the stub page cannot be allocated/mapped, or if
+///        the saved entry is not a kernel-half placeholder (issue #533:
+///        a caller-supplied real user entry is executed as-is — the stub
+///        is never installed and no page is allocated or mapped; issue
+///        #660: the aarch64 gate inspects the stacked slot, since
+///        context.elr_el1 is display-only).
 /// @post After a successful call, dispatching @p tcb enters user mode at the
 ///       yield stub (never a kernel address) and cooperatively yields forever.
 static bool install_user_yield_stub(TaskControlBlock &tcb) {
@@ -733,6 +752,21 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
     auto *frame = reinterpret_cast<uint64_t *>(tcb.context.sp);
     if (frame == nullptr || !TaskControlBlock::is_kernel_address(frame[31]))
         return false;
+#elif defined(CONFIG_ARCH_AARCH64)
+    // Issue #660 (INV-STUB-2/3): the dispatcher consumes the STACKED ELR
+    // slot at context.sp_el0 + 256 (frame[32]), so the placeholder gate
+    // must inspect that slot — context.elr_el1 is display-only.  Hoisted
+    // above PMM::alloc_user_page() so the user-entry miss path maps
+    // nothing (x86/riscv64 parity: no orphan PTE).
+    uint64_t frame_va = tcb.context.sp_el0;
+    if (frame_va < reinterpret_cast<uint64_t>(tcb.kernel_stack) ||
+        frame_va + kAa64TrapFrameQwords * sizeof(uint64_t) >
+            tcb.kernel_stack_top)
+        return false;
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *frame = reinterpret_cast<uint64_t *>(frame_va);
+    if (!TaskControlBlock::is_kernel_address(frame[kAa64FrameElrIdx]))
+        return false;
 #endif
 
     uint64_t stub_phys = PMM::alloc_user_page();
@@ -760,11 +794,14 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
         if (frame[i] == original_entry)
             frame[i] = kUserYieldStubVa;
 #elif defined(CONFIG_ARCH_AARCH64)
-    // The rewrite lands in context.elr_el1, which initial dispatch never
-    // consumes (it restores the stacked frame at context.sp_el0) — see
-    // scheduler_switch.cpp.  A caller-supplied user entry therefore already
-    // survives on this arch (documented arch-equivalent, issue #533);
-    // exit_rip still reports the stub for such tasks (display-only).
+    // Issue #660: rewrite the DISPATCHED source — the stacked ELR slot
+    // (frame[kAa64FrameElrIdx], context.sp_el0 + 256).  Writing only
+    // context.elr_el1 left the kernel-half placeholder dispatched, so the
+    // first EL0 fetch faulted (esr=0x82000004) and the child died before
+    // attach (-ESRCH).  `frame` is the hoisted gate pointer; nothing
+    // between the gate and this line mutates sp_el0.  The elr_el1 write
+    // stays as the display-only exit_rip source (scheduler_switch.cpp:604).
+    frame[kAa64FrameElrIdx] = kUserYieldStubVa;
     tcb.context.elr_el1 = kUserYieldStubVa;
 #elif defined(CONFIG_ARCH_RISCV64)
     // Entry validation hoisted above (issue #533): reaching here means the
