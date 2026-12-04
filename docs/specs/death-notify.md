@@ -144,8 +144,15 @@ cleared the dead task's PTEs.  The ring itself is untouched by the death path.
 
 - **Supervisor death while notifications pending:** its slots (ACTIVE +
   PENDING) are freed by `drain_task` in its cleanup; pokes are safe no-ops.
-- **Registry full:** new registrations fail closed (`-1`); the supervisor must
-  drain pending records before registering more.
+- **Registry full:** new registrations fail closed (`-1`) when all 32
+  slots hold **live pairs**; the supervisor must drain pending records
+  before registering more. Install is idempotent (exact live 4-tuple
+  returns success with no mutation). When no FREE slot exists, one
+  bounded reclaim pass frees only provably dead pairs — never a PENDING
+  slot with a live supervisor (deliverable record), never a
+  TERMINATED/REAPED side with a matching generation (the latch may still
+  be in flight — pre-latch exclusion, issue #662), never an unreadable
+  side (conservative default keeps the slot).
 - **Unwatch before death:** the watch is removed; the eventual death produces no
   record.
 - **Exactly-once:** guaranteed by the terminate-funnel single latch
@@ -204,7 +211,7 @@ test-only cleanup paths.
 | `death_watch_multi_fan_in` | 3 deaths → 3 records, distinct ids, baseline restored |
 | `death_watch_after_death_rejected` | watch on reaped task fails closed |
 | `death_watch_supervisor_death_drains` | supervisor death frees ACTIVE + PENDING slots |
-| `death_watch_registry_full_fails_closed` | exhaustion fails closed; consume frees a slot |
+| `death_watch_registry_full_fails_closed` | exhaustion of live pairs fails closed; consume frees a slot (premise: pristine registry at test entry — a boundary reset on any arch must be paired with that arch's supervisor watch-cache reset, issue #662) |
 | `death_watch_exactly_once` | one death → one record under repeated drains |
 | `death_watch_unwatch_before_death` | unwatch suppresses the notification |
 | `death_recv_nonblocking_none` | empty recv returns 0 immediately |

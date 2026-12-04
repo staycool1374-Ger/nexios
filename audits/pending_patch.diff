@@ -1,112 +1,221 @@
-diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
-index c727d4a5a..0bb1cce49 100644
---- a/src/kernel/task/task.cpp
-+++ b/src/kernel/task/task.cpp
-@@ -654,6 +654,12 @@ static uint64_t stack_size_for_priority(uint64_t priority) {
- // real user entry (e.g. a per-test spinner page) is left executable —
- // that is what makes per-test fault injection work on every arch
- // (issue #533; the stub replaces a placeholder only, never a real entry).
-+// Parity contract (issue #660, INV-STUB-1/2): on ALL THREE arches the
-+// installer rewrites the frame slot the dispatcher actually consumes
-+// (x86_64: iret RIP/RDI at context.rsp; riscv64: stacked SEPC at
-+// frame[31]; aarch64: stacked ELR at frame[32] = context.sp_el0 + 256)
-+// and skips install for a caller-supplied user entry before any
-+// allocation (no orphan page/PTE on the miss path).
- // The stub VA is in low user space and never collides with test buffer VAs
- // (>= 0x100000000) or the stack/heap (0x60000000/0x70000000).
- // ---------------------------------------------------------------------------
-@@ -664,6 +670,16 @@ static uint64_t stack_size_for_priority(uint64_t priority) {
- ///        (kernel::task::kUserYieldStubVa) for debugger tests.
- constexpr uint64_t kUserYieldStubVa = task::kUserYieldStubVa;
+diff --git a/docs/specs/death-notify.md b/docs/specs/death-notify.md
+index 897818735..2bac8dbf1 100644
+--- a/docs/specs/death-notify.md
++++ b/docs/specs/death-notify.md
+@@ -144,8 +144,15 @@ cleared the dead task's PTEs.  The ring itself is untouched by the death path.
  
-+#if defined(CONFIG_ARCH_AARCH64)
-+// Frame-slot contract for the stacked trap frame (vectors.S save_all /
-+// restore_all: 36 qwords / 288 B; sp+248 SP_EL0, sp+256 ELR_EL1, sp+264
-+// SPSR_EL1). The dispatcher restores ELR from the stacked slot
-+// (scheduler_switch.cpp:665 reads f[256/8]), never from context.elr_el1
-+// (display-only exit_rip, scheduler_switch.cpp:604). Issue #660.
-+constexpr size_t kAa64TrapFrameQwords = 36;
-+constexpr size_t kAa64FrameElrIdx = 256 / 8; // == 32: stacked ELR slot
-+#endif
+ - **Supervisor death while notifications pending:** its slots (ACTIVE +
+   PENDING) are freed by `drain_task` in its cleanup; pokes are safe no-ops.
+-- **Registry full:** new registrations fail closed (`-1`); the supervisor must
+-  drain pending records before registering more.
++- **Registry full:** new registrations fail closed (`-1`) when all 32
++  slots hold **live pairs**; the supervisor must drain pending records
++  before registering more. Install is idempotent (exact live 4-tuple
++  returns success with no mutation). When no FREE slot exists, one
++  bounded reclaim pass frees only provably dead pairs — never a PENDING
++  slot with a live supervisor (deliverable record), never a
++  TERMINATED/REAPED side with a matching generation (the latch may still
++  be in flight — pre-latch exclusion, issue #662), never an unreadable
++  side (conservative default keeps the slot).
+ - **Unwatch before death:** the watch is removed; the eventual death produces no
+   record.
+ - **Exactly-once:** guaranteed by the terminate-funnel single latch
+@@ -204,7 +211,7 @@ test-only cleanup paths.
+ | `death_watch_multi_fan_in` | 3 deaths → 3 records, distinct ids, baseline restored |
+ | `death_watch_after_death_rejected` | watch on reaped task fails closed |
+ | `death_watch_supervisor_death_drains` | supervisor death frees ACTIVE + PENDING slots |
+-| `death_watch_registry_full_fails_closed` | exhaustion fails closed; consume frees a slot |
++| `death_watch_registry_full_fails_closed` | exhaustion of live pairs fails closed; consume frees a slot (premise: pristine registry at test entry — a boundary reset on any arch must be paired with that arch's supervisor watch-cache reset, issue #662) |
+ | `death_watch_exactly_once` | one death → one record under repeated drains |
+ | `death_watch_unwatch_before_death` | unwatch suppresses the notification |
+ | `death_recv_nonblocking_none` | empty recv returns 0 immediately |
+\ No newline at end of file
+diff --git a/src/kernel/daemon/supervisor.cpp b/src/kernel/daemon/supervisor.cpp
+index 0a1060a2f..9cf60859f 100644
+--- a/src/kernel/daemon/supervisor.cpp
++++ b/src/kernel/daemon/supervisor.cpp
+@@ -140,7 +140,19 @@ void snapshot_reset() noexcept {
+     // counters stay monotonic like the mem_pressure slot — documented.
+     __atomic_store_n(&g_ready, false, __ATOMIC_RELEASE);
+     __atomic_store_n(&g_dead_reported, 0, __ATOMIC_RELEASE);
++    // Issue #662: release each role slot's watch before zeroing so the
++    // registry and this cache stay capacity-correct (a reset that drops
++    // only the cache would strand ACTIVE slots against a future full
++    // registry). unwatch takes only the leaf DeathNotify s_lock_: no
++    // nesting (no scheduler/zombie/VFS/queue lock), no ENSURE or throw
++    // site on the path, single cached resolve_sup() (null-guarded), and
++    // the loop is bounded by construction (kPdRoleCount == 17 per the
++    // static_assert in boot_sdf.hpp × kMaxWatches compares) — the same
++    // call shape reconcile_once() already makes from plain task context.
++    TaskControlBlock *sup = resolve_sup();
+     for (uint64_t i = 0; i < sdf::kPdRoleCount; ++i) {
++        if (sup != nullptr && g_slots[i].pid != 0)
++            ipc::DeathNotify::unwatch(*sup, g_slots[i].pid);
+         g_slots[i].watched = 0;
+         g_slots[i].pid = 0;
+         g_slots[i].generation = 0;
+diff --git a/src/kernel/ipc/death_notify.cpp b/src/kernel/ipc/death_notify.cpp
+index bebe54e6d..0f65440f5 100644
+--- a/src/kernel/ipc/death_notify.cpp
++++ b/src/kernel/ipc/death_notify.cpp
+@@ -52,6 +52,44 @@ inline bool task_live(const TaskControlBlock *t) {
+ 
+ } // namespace
+ 
++// Issue #662: three-way staleness classification for the reclaim pass
++// (see death_notify.hpp for the Stale/Live/Ambiguous contract).
++DeathNotify::SideClass DeathNotify::classify_side(
++    const TaskControlBlock *t, uint32_t slot_gen) noexcept {
++    if (t == nullptr)
++        return SideClass::Stale;
++    if (t->magic != TaskControlBlock::TCB_MAGIC)
++        return SideClass::Ambiguous;
++    if (t->generation != slot_gen)
++        return SideClass::Stale;
++    if (t->state == TaskState::TERMINATED || t->state == TaskState::REAPED)
++        return SideClass::Ambiguous;
++    return SideClass::Live;
++}
 +
- /// @brief Per-arch machine code for "yield forever" (syscall YIELD=0 loop).
- #if defined(CONFIG_ARCH_X86_64)
- //   xor eax,eax     31 C0     ; rax = SyscallNumber::YIELD (0)
-@@ -695,11 +711,14 @@ static constexpr uint8_t kUserYieldStub[] = {
- #endif
- 
- /// @brief Map the user-mode yield stub into @p tcb's user PML4 and rewrite the
--///        saved iret frame's entry slots to point at it.  Returns false if the
--///        stub page cannot be allocated/mapped, or if the saved entry is not
--///        a kernel-half placeholder (issue #533: a caller-supplied real user
--///        entry, e.g. a per-test spinner page, is executed as-is — the stub
--///        is never installed and no page is allocated or mapped).
-+///        DISPATCHED frame slot to point at it (x86_64: iret RIP/RDI;
-+///        riscv64: stacked SEPC frame[31]; aarch64: stacked ELR frame[32]).
-+///        Returns false if the stub page cannot be allocated/mapped, or if
-+///        the saved entry is not a kernel-half placeholder (issue #533:
-+///        a caller-supplied real user entry is executed as-is — the stub
-+///        is never installed and no page is allocated or mapped; issue
-+///        #660: the aarch64 gate inspects the stacked slot, since
-+///        context.elr_el1 is display-only).
- /// @post After a successful call, dispatching @p tcb enters user mode at the
- ///       yield stub (never a kernel address) and cooperatively yields forever.
- static bool install_user_yield_stub(TaskControlBlock &tcb) {
-@@ -733,6 +752,21 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
-     auto *frame = reinterpret_cast<uint64_t *>(tcb.context.sp);
-     if (frame == nullptr || !TaskControlBlock::is_kernel_address(frame[31]))
++// Issue #662: a slot is reclaimable only when no live party can still use
++// it. Ground (a): the supervisor side is provably gone (null or recycled
++// generation — the record has no consumer). Ground (b): an ACTIVE slot
++// whose supervisor is Live and whose watched side is provably gone.
++// PENDING with a live supervisor is never reclaimable (deliverable
++// record); any Ambiguous side keeps the slot (conservative default).
++bool DeathNotify::slot_reclaimable(const DeathNotify::Slot &sl) {
++    if (sl.state == DeathNotify::SlotState::FREE)
++        return false;
++    const TaskControlBlock *sup =
++        Scheduler::find_task(sl.supervisor_id);
++    const SideClass sup_class = classify_side(sup, sl.supervisor_gen);
++    if (sup_class == SideClass::Stale)
++        return true; // ground (a)
++    if (sl.state != DeathNotify::SlotState::ACTIVE)
++        return false;
++    if (sup_class != SideClass::Live)
++        return false;
++    const TaskControlBlock *watched =
++        Scheduler::find_task(sl.watched_id);
++    return classify_side(watched, sl.watched_gen) == SideClass::Stale;
++}
++
+ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
+                         uint64_t supervisor_pid) {
+     // Authority gate: the actor must be either the watched task or the
+@@ -73,23 +111,65 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
+     SpinLockGuard<sync::SpinLock> guard(s_lock_);
+     // Re-validate under the lock: the tasks may have died between the
+     // lock-free resolution and the slot claim (find_task is lock-free).
++    // Both resolutions use the lock-time generations below (never the
++    // pre-lock cheap-reject snapshot) — INV-K7.
+     watched = Scheduler::find_task(watched_pid);
+     supervisor = Scheduler::find_task(sup);
+     if (!task_live(watched) || !task_live(supervisor))
          return false;
-+#elif defined(CONFIG_ARCH_AARCH64)
-+    // Issue #660 (INV-STUB-2/3): the dispatcher consumes the STACKED ELR
-+    // slot at context.sp_el0 + 256 (frame[32]), so the placeholder gate
-+    // must inspect that slot — context.elr_el1 is display-only.  Hoisted
-+    // above PMM::alloc_user_page() so the user-entry miss path maps
-+    // nothing (x86/riscv64 parity: no orphan PTE).
-+    uint64_t frame_va = tcb.context.sp_el0;
-+    if (frame_va < reinterpret_cast<uint64_t>(tcb.kernel_stack) ||
-+        frame_va + kAa64TrapFrameQwords * sizeof(uint64_t) >
-+            tcb.kernel_stack_top)
-+        return false;
-+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-+    auto *frame = reinterpret_cast<uint64_t *>(frame_va);
-+    if (!TaskControlBlock::is_kernel_address(frame[kAa64FrameElrIdx]))
-+        return false;
- #endif
++    const uint32_t watched_gen = watched->generation;
++    const uint32_t supervisor_gen = supervisor->generation;
++    // Issue #662: idempotent install — an ACTIVE slot with the exact
++    // lock-time 4-tuple is the same live supervision; return true with no
++    // mutation, no record touch and no track_death_watch_add().
++    for (size_t i = 0; i < kMaxWatches; ++i) {
++        const auto &sl = s_slots_[i];
++        if (sl.state == SlotState::ACTIVE &&
++            sl.watched_id == watched_pid && sl.watched_gen == watched_gen &&
++            sl.supervisor_id == sup && sl.supervisor_gen == supervisor_gen)
++            return true;
++    }
++    for (size_t i = 0; i < kMaxWatches; ++i) {
++        if (s_slots_[i].state == SlotState::FREE) {
++            s_slots_[i].state = SlotState::ACTIVE;
++            s_slots_[i].watched_id = watched_pid;
++            s_slots_[i].watched_gen = watched_gen;
++            s_slots_[i].supervisor_id = sup;
++            s_slots_[i].supervisor_gen = supervisor_gen;
++            s_slots_[i].record = {};
++            kernel::test::ResourceTracker::instance().track_death_watch_add();
++            return true;
++        }
++    }
++    // No FREE slot: one bounded reclaim pass (each verdict is lock-time —
++    // slot_reclaimable re-resolves both ids under this held s_lock_), then
++    // a single retry FREE scan reusing the lock-time pointers/generations
++    // (still inside the same section). Ambiguity keeps the slot.
++    for (size_t i = 0; i < kMaxWatches; ++i) {
++        if (slot_reclaimable(s_slots_[i])) {
++            s_slots_[i].state = SlotState::FREE;
++            s_slots_[i].watched_id = 0;
++            s_slots_[i].watched_gen = 0;
++            s_slots_[i].supervisor_id = 0;
++            s_slots_[i].supervisor_gen = 0;
++            s_slots_[i].record = {};
++            kernel::test::ResourceTracker::instance().
++                track_death_watch_remove();
++        }
++    }
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         if (s_slots_[i].state == SlotState::FREE) {
+             s_slots_[i].state = SlotState::ACTIVE;
+             s_slots_[i].watched_id = watched_pid;
+-            s_slots_[i].watched_gen = watched->generation;
++            s_slots_[i].watched_gen = watched_gen;
+             s_slots_[i].supervisor_id = sup;
+-            s_slots_[i].supervisor_gen = supervisor->generation;
++            s_slots_[i].supervisor_gen = supervisor_gen;
+             s_slots_[i].record = {};
+             kernel::test::ResourceTracker::instance().track_death_watch_add();
+             return true;
+         }
+     }
+-    return false; // registry full — fail closed
++    return false; // registry full of live pairs — fail closed
+ }
  
-     uint64_t stub_phys = PMM::alloc_user_page();
-@@ -760,11 +794,14 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
-         if (frame[i] == original_entry)
-             frame[i] = kUserYieldStubVa;
- #elif defined(CONFIG_ARCH_AARCH64)
--    // The rewrite lands in context.elr_el1, which initial dispatch never
--    // consumes (it restores the stacked frame at context.sp_el0) — see
--    // scheduler_switch.cpp.  A caller-supplied user entry therefore already
--    // survives on this arch (documented arch-equivalent, issue #533);
--    // exit_rip still reports the stub for such tasks (display-only).
-+    // Issue #660: rewrite the DISPATCHED source — the stacked ELR slot
-+    // (frame[kAa64FrameElrIdx], context.sp_el0 + 256).  Writing only
-+    // context.elr_el1 left the kernel-half placeholder dispatched, so the
-+    // first EL0 fetch faulted (esr=0x82000004) and the child died before
-+    // attach (-ESRCH).  `frame` is the hoisted gate pointer; nothing
-+    // between the gate and this line mutates sp_el0.  The elr_el1 write
-+    // stays as the display-only exit_rip source (scheduler_switch.cpp:604).
-+    frame[kAa64FrameElrIdx] = kUserYieldStubVa;
-     tcb.context.elr_el1 = kUserYieldStubVa;
- #elif defined(CONFIG_ARCH_RISCV64)
-     // Entry validation hoisted above (issue #533): reaching here means the
-diff --git a/src/kernel/task/task.hpp b/src/kernel/task/task.hpp
-index 4a91f058e..c2580de47 100644
---- a/src/kernel/task/task.hpp
-+++ b/src/kernel/task/task.hpp
-@@ -236,7 +236,10 @@ void dmesg_task_main();
- ///        whose saved entry is a kernel-half placeholder (issue #226:
- ///        tests plant faults at a VA the task is guaranteed to execute;
- ///        issue #533: a caller-supplied real user entry is executed as-is
--///        and the stub is never installed for it).
-+///        and the stub is never installed for it; issue #660: on all
-+///        three arches the installer rewrites the dispatched frame slot
-+///        when the stacked entry is kernel-half, so kUserYieldStubVa is
-+///        only ever installed for placeholders).
- constexpr uint64_t kUserYieldStubVa = 0x40000000ULL;
- } // namespace task
+ void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
+diff --git a/src/kernel/ipc/death_notify.hpp b/src/kernel/ipc/death_notify.hpp
+index 6c6c15fc0..5015ae51a 100644
+--- a/src/kernel/ipc/death_notify.hpp
++++ b/src/kernel/ipc/death_notify.hpp
+@@ -81,11 +81,17 @@ class DeathNotify {
+     /// @brief Registers a death watch.  Authority: the caller may register
+     ///        (a) as the supervisor for @p watched_pid, or (b) as the watched
+     ///        task designating @p supervisor_pid.  Fails closed when the
+-    ///        registry is full or the pair is invalid.
++    ///        registry is full of live pairs or the pair is invalid.
++    ///        Install is idempotent: an ACTIVE slot with the exact live
++    ///        4-tuple returns true with no mutation (issue #662).
++    ///        When no FREE slot exists, one bounded reclaim pass frees only
++    ///        provably dead pairs (three-way staleness; TERMINATED/REAPED
++    ///        with matching generation and unreadable sides keep the slot —
++    ///        pre-latch exclusion, INV-K4) before a single retry scan.
+     /// @param actor         The calling task.
+     /// @param watched_pid   Task to watch.
+     /// @param supervisor_pid Task to notify on death; 0 = actor.
+-    /// @return true when the watch was installed.
++    /// @return true when the watch was installed (or already live).
+     static bool watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
+                       uint64_t supervisor_pid);
  
+@@ -127,6 +133,12 @@ class DeathNotify {
+   private:
+     static constexpr size_t kMaxWatches = CONFIG_CAP_MAX_DEATH_WATCHES;
+     enum class SlotState : uint8_t { FREE = 0, ACTIVE, PENDING };
++    // Issue #662: three-way staleness for the reclaim pass. STALE =
++    // provably dead (null resolve or recycled generation); LIVE = magic
++    // valid, generation matches, state outside {TERMINATED, REAPED};
++    // AMBIGUOUS = unreadable or TERMINATED/REAPED-with-matching-generation
++    // (latch may be in flight — keeps the slot, INV-K4).
++    enum class SideClass : uint8_t { Stale, Live, Ambiguous };
+     struct Slot {
+         SlotState state = SlotState::FREE;
+         uint64_t watched_id = 0;     ///< watched task id
+@@ -135,6 +147,9 @@ class DeathNotify {
+         uint32_t supervisor_gen = 0; ///< TCB generation at watch time
+         DeathRecord record = {};     ///< latched record (PENDING only)
+     };
++    static SideClass classify_side(const TaskControlBlock *t,
++                                   uint32_t slot_gen) noexcept;
++    static bool slot_reclaimable(const Slot &sl);
+     static Slot s_slots_[kMaxWatches];
+     static sync::SpinLock s_lock_;
+ };

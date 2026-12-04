@@ -81,11 +81,17 @@ class DeathNotify {
     /// @brief Registers a death watch.  Authority: the caller may register
     ///        (a) as the supervisor for @p watched_pid, or (b) as the watched
     ///        task designating @p supervisor_pid.  Fails closed when the
-    ///        registry is full or the pair is invalid.
+    ///        registry is full of live pairs or the pair is invalid.
+    ///        Install is idempotent: an ACTIVE slot with the exact live
+    ///        4-tuple returns true with no mutation (issue #662).
+    ///        When no FREE slot exists, one bounded reclaim pass frees only
+    ///        provably dead pairs (three-way staleness; TERMINATED/REAPED
+    ///        with matching generation and unreadable sides keep the slot —
+    ///        pre-latch exclusion, INV-K4) before a single retry scan.
     /// @param actor         The calling task.
     /// @param watched_pid   Task to watch.
     /// @param supervisor_pid Task to notify on death; 0 = actor.
-    /// @return true when the watch was installed.
+    /// @return true when the watch was installed (or already live).
     static bool watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
                       uint64_t supervisor_pid);
 
@@ -127,6 +133,12 @@ class DeathNotify {
   private:
     static constexpr size_t kMaxWatches = CONFIG_CAP_MAX_DEATH_WATCHES;
     enum class SlotState : uint8_t { FREE = 0, ACTIVE, PENDING };
+    // Issue #662: three-way staleness for the reclaim pass. STALE =
+    // provably dead (null resolve or recycled generation); LIVE = magic
+    // valid, generation matches, state outside {TERMINATED, REAPED};
+    // AMBIGUOUS = unreadable or TERMINATED/REAPED-with-matching-generation
+    // (latch may be in flight — keeps the slot, INV-K4).
+    enum class SideClass : uint8_t { Stale, Live, Ambiguous };
     struct Slot {
         SlotState state = SlotState::FREE;
         uint64_t watched_id = 0;     ///< watched task id
@@ -135,6 +147,9 @@ class DeathNotify {
         uint32_t supervisor_gen = 0; ///< TCB generation at watch time
         DeathRecord record = {};     ///< latched record (PENDING only)
     };
+    static SideClass classify_side(const TaskControlBlock *t,
+                                   uint32_t slot_gen) noexcept;
+    static bool slot_reclaimable(const Slot &sl);
     static Slot s_slots_[kMaxWatches];
     static sync::SpinLock s_lock_;
 };
