@@ -1646,17 +1646,31 @@ TaskControlBlock::create_user(void (*entry)(), uint64_t priority,
     init_task_common(*tcb);
 
     size_t kernel_stack_pages = (STACK_SIZE + 4095) / arch::PAGE_SIZE;
-    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_stack_pages);
-    if (!kstack_phys) {
-        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+    // Issue #659: reserve the kernel-stack budget before the PMM alloc,
+    // symmetric to create()/clone(). cleanup() unconditionally releases
+    // on stack_phys_, so a missing reserve inflates the budget.
+    if (!Scheduler::reserve_memory_pages(kernel_stack_pages)) {
+        Logger::warn("TCB::create_user: budget OOM for %zu-page stack",
+                     kernel_stack_pages);
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                            log::kDmesgBase_TASK + 1, log::LogSeverity::ERROR,
+                            "TCB stack budget OOM", kernel_stack_pages);
         TaskControlBlock::destroy(tcb);
         return nullptr;
     }
+#endif
+    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_stack_pages);
+    if (!kstack_phys) {
+        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+        Scheduler::release_memory_pages(kernel_stack_pages);
+#endif
+        TaskControlBlock::destroy(tcb);
+        return nullptr;
+    }
+    // INV-BUD-1 (#659): cleanup() releases exactly these pages.
     tcb->stack_phys_ = kstack_phys;
-
-    // Route through kslot for guard page below kernel stack.
-    // #434 P1: unconditional backend map (C3); backend no-ops only on
-    // exhaustion, never on arch.
     uint64_t slot_va = alloc_kslot(STACK_SIZE);
     if (slot_va) {
         tcb->kstack_slot_va_ = slot_va;
@@ -2181,9 +2195,11 @@ TaskControlBlock *TaskControlBlock::clone(uint64_t *regs) {
     // budget, symmetric to create(). Fail-closed before any allocation;
     // later failure paths destroy() the TCB, which releases exactly
     // these pages (stack_phys_ set below), so no rollback is needed
-    // here. User-stack/PML4/table pages stay uncharged — create_user()
-    // charges nothing either, and destroy() has no matching release
-    // for them (charging without release would drain the budget).
+    // here. Only the kernel stack is charged: create_user(),
+    // spawn_thread(), and the ELF birth sites reserve identically
+    // (#659); user-stack/PML4/table pages stay uncharged because
+    // destroy()/cleanup() has no matching release for them (charging
+    // without release would drain the budget).
     if (!Scheduler::reserve_memory_pages(stack_pages)) {
         Logger::warn("TCB::clone: budget OOM for %zu-page stack",
                      stack_pages);
@@ -2549,12 +2565,30 @@ TaskControlBlock *TaskControlBlock::spawn_thread(TaskControlBlock &owner,
 
     // Allocate and set up the kernel stack (mirrors clone's kslot path).
     size_t kernel_pages = (STACK_SIZE + 4095) / arch::PAGE_SIZE;
-    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_pages);
-    if (!kstack_phys) {
-        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+    // Issue #659: reserve the kernel-stack budget before the PMM alloc,
+    // symmetric to create()/clone()/create_user(). cleanup() releases on
+    // stack_phys_, so a missing reserve inflates the budget.
+    if (!Scheduler::reserve_memory_pages(kernel_pages)) {
+        Logger::warn("TCB::spawn_thread: budget OOM for %zu-page stack",
+                     kernel_pages);
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                            log::kDmesgBase_TASK + 1, log::LogSeverity::ERROR,
+                            "TCB stack budget OOM", kernel_pages);
         TaskControlBlock::destroy(tcb);
         return nullptr;
     }
+#endif
+    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_pages);
+    if (!kstack_phys) {
+        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+        Scheduler::release_memory_pages(kernel_pages);
+#endif
+        TaskControlBlock::destroy(tcb);
+        return nullptr;
+    }
+    // INV-BUD-1 (#659): cleanup() releases exactly these pages.
     tcb->stack_phys_ = kstack_phys;
 
     uint64_t slot_va = alloc_kslot(STACK_SIZE);
@@ -3185,6 +3219,11 @@ void TaskControlBlock::complete_teardown() noexcept {
         for (size_t i = 0; i < pages; ++i)
             PMM::free_page(stack_phys_ + i * arch::PAGE_SIZE);
 #if CONFIG_MEMORY_BUDGET
+        // INV-BUD-1 (#659): this is the single release for every
+        // cleanup()-routed teardown. `pages` equals the amount reserved
+        // at the corresponding birth site (create/create_user/clone/
+        // spawn_thread/ELF). Any new kernel-stack birth site must
+        // reserve, or the budget inflates without bound.
         Scheduler::release_memory_pages(pages);
 #endif
         stack_phys_ = 0;

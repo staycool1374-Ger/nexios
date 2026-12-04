@@ -36,10 +36,15 @@ static sync::SpinLock pmm_lock_{};
 
 // Issue #575: single funnel for all budget denies (11 call sites route
 // through is_over_budget). Kept TU-static next to note_frozen_deny so
-// the two emit helpers stay adjacent.
+// the two emit helpers stay adjacent. Budget-gated: with
+// CONFIG_MEMORY_BUDGET=0 every caller is compiled out (is_over_budget
+// takes the (void)-cast #else arm), so the definition is gated too.
+// (Convicted by the #659 plan step-12 opt-out leg; pre-existing.)
+#if CONFIG_MEMORY_BUDGET
 static void note_budget_deny() noexcept {
     mem_pressure::latch(mem_pressure::MemPressureReason::BUDGET_DENY);
 }
+#endif
 
 // M4 (#563): post-freeze denial diagnostic. Emits one dmesg row per
 // denial (fixed ring, bounded) + the one-shot pressure latch. Called
@@ -428,7 +433,8 @@ PMM::OomOutcome PMM::run_oom_handler_locked(sync::IrqSpinLockGuard &lock) {
     return {true, retry};
 }
 
-void PMM::attribute_alloc_to_current(TaskControlBlock *cur, size_t count) {
+void PMM::attribute_alloc_to_current(TaskControlBlock *cur,
+                                       [[maybe_unused]] size_t count) {
     if (cur && cur->magic == TaskControlBlock::TCB_MAGIC) {
 #if CONFIG_MEMORY_BUDGET
         // Issue #375: §11.6 all-or-nothing — the reap path reads these

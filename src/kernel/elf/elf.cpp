@@ -614,14 +614,33 @@ TaskControlBlock *finalize_loaded_task(const ELF64Header *hdr, uint64_t pml4,
 
     size_t kstack_pages =
         (TaskControlBlock::STACK_SIZE + 4095) / arch::PAGE_SIZE;
-    uint64_t kstack_phys = PMM::alloc_contiguous(kstack_pages);
-    if (!kstack_phys) {
-        // Issue #542: init_task_common above already ran the birth
-        // track_task_add; cleanup() pairs it via complete_teardown.
+#if CONFIG_MEMORY_BUDGET
+    // Issue #659: reserve the kernel-stack budget before the PMM alloc,
+    // symmetric to create()/clone()/create_user(). cleanup() releases on
+    // stack_phys_, so a missing reserve inflates the budget.
+    if (!Scheduler::reserve_memory_pages(kstack_pages)) {
+        Logger::warn("ELF::finalize_loaded_task: budget OOM for %zu-page stack",
+                     kstack_pages);
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                            log::kDmesgBase_TASK + 1, log::LogSeverity::ERROR,
+                            "TCB stack budget OOM", kstack_pages);
         tcb->cleanup();
         delete tcb;
         return nullptr;
     }
+#endif
+    uint64_t kstack_phys = PMM::alloc_contiguous(kstack_pages);
+    if (!kstack_phys) {
+        // Issue #542: init_task_common above already ran the birth
+        // track_task_add; cleanup() pairs it via complete_teardown.
+#if CONFIG_MEMORY_BUDGET
+        Scheduler::release_memory_pages(kstack_pages);
+#endif
+        tcb->cleanup();
+        delete tcb;
+        return nullptr;
+    }
+    // INV-BUD-1 (#659): cleanup() releases exactly these pages.
     tcb->stack_phys_ = kstack_phys;
     // #434 P2: route through the kslot window (guard page below the
     // stack) via the shared funnel — HHDM fallback only on exhaustion.
