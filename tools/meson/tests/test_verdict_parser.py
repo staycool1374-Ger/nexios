@@ -71,10 +71,31 @@ def main():
         ("task_fpu empty is NO_TESTS_REGISTERED",
          "No tests registered\n", "task_fpu",
          (0, "0", "0", "0ms", " STATUS: NO_TESTS_REGISTERED")),
+        # Issue #663: the empty gate is the policy marker AND the text AND
+        # no panic — a non-task_fpu name proves the policy drives it.
+        ("policy-marked empty class passes",
+         "No tests registered\n", "sync_irq_guard",
+         {"expected_empty": True},
+         (0, "0", "0", "0ms", " STATUS: NO_TESTS_REGISTERED")),
+        ("unmarked empty class fails closed",
+         "No tests registered\n", "sync_irq_guard",
+         {"expected_empty": False},
+         (1, "0", "0", "0ms", " STATUS: NO_SUMMARY")),
+        ("marked class with panic fails closed",
+         "No tests registered\nKERNEL PANIC: x\n", "sync_irq_guard",
+         {"expected_empty": True},
+         (1, "0", "0", "0ms", " STATUS: PANIC")),
     ]
     failures = 0
-    for name, text, cls, want in cases:
-        got = classify_verdict(text, cls)
+    for case in cases:
+        # 4-tuple = legacy 2-arg call; 5-tuple appends the classify_verdict
+        # keyword dict (expected_empty) without touching existing tuples.
+        if len(case) == 5:
+            name, text, cls, kwargs, want = case
+            got = classify_verdict(text, cls, **kwargs)
+        else:
+            name, text, cls, want = case
+            got = classify_verdict(text, cls)
         if got != want:
             print("FAIL %s: got %r want %r" % (name, got, want))
             failures += 1

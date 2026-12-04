@@ -92,6 +92,7 @@
 - IDLE is a global claim: gate every IDLE acceptance on a cross-room work scan and deny with an assignment when work waits; auditor sessions are one-shot (kill after handed verdict, restart when >3 ticks silent with no progress, answered demand+tip never re-rings, same-text new-tip is new work) (#463/#464).
 - ACK is receipt, done-by is delivery: every engine order carries a done-by stamp plus evidence kind, overdue re-rings once without a new oid and then escalates NEED-only (never auto-recreate — the lane is alive), and ACK (-1) or ledger cleanup never clears the delivery record; backlog briefs carry the same finish line so DONE is defined before the work starts (#466).
 - Best-effort shell probes under `set -euo pipefail` carry `|| true` (a probe that finds nothing must skip, never abort its caller); lifecycle paths get fixture-room dry-tick smoke — green pure-function rows prove nothing about the wiring (#466).
+- Guest serial grammars carry non-text bytes: every harness log probe is `-a`/decode-replace by default — a text-mode grep failure prints `binary file matches` and reads as a green class while it silently loses the summary (#663).
 
 ## Entry format
 

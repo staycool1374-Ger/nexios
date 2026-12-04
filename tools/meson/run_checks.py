@@ -37,6 +37,8 @@ def test_policy_check(_arch):
         cwd=str(REPO))
     run(["bash", str(REPO / "tools" / "test-policy-test.sh")],
         cwd=str(REPO))
+    run(["bash", str(REPO / "tools" / "log-verdict-test.sh")],
+        cwd=str(REPO))
 
 
 def audit(_arch):
