@@ -15,8 +15,9 @@
 #   tools/qe/project-board.sh set <num> STATUS    # move an issue (must already be on the board)
 #   tools/qe/project-board.sh resolve             # re-discover project/field/option IDs by name
 #
-# Status names: Todo | In Progress | Done | Waiting-QE | Waiting-DEV
-# (shorthands accepted: todo, in-progress, done, waiting-qe, waiting-dev)
+# Status names: Todo | In Progress | Done | Waiting-QE | Waiting-DEV | On Hold
+# (shorthands accepted: todo, in-progress, done, waiting-qe, waiting-dev,
+#  on-hold)
 #
 # Auth: GH_TOKEN or GITHUB_PERSONAL_ACCESS_TOKEN in the environment.
 # macOS bash 3.2 compatible (no associative arrays, no mapfile).
@@ -54,13 +55,14 @@ canonical_status() {
         done) echo "Done" ;;
         waiting-qe|waiting_qe) echo "Waiting-QE" ;;
         waiting-dev|waiting_dev) echo "Waiting-DEV" ;;
+        on\ hold|on-hold|on_hold) echo "On Hold" ;;
         *) return 1 ;;
     esac
 }
 
 need_status() {
     local out
-    out="$(canonical_status "$1")" || die "unknown status '$1' (want: Todo | In Progress | Done | Waiting-QE | Waiting-DEV)"
+    out="$(canonical_status "$1")" || die "unknown status '$1' (want: Todo | In Progress | Done | Waiting-QE | Waiting-DEV | On Hold)"
     printf '%s' "$out"
 }
 
