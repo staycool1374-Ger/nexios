@@ -55,6 +55,7 @@
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/sync/sync_srv.hpp>
+#include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/mutex.hpp>
 #include <kernel/sync/queue.hpp>
@@ -3076,6 +3077,13 @@ void TaskControlBlock::complete_teardown() noexcept {
     // ring (lock-free write, no IPC — same discipline as the timer-srv
     // latch directly above).
     sync::sync_srv::note_dead_owner(static_cast<uint32_t>(id), generation);
+#endif
+#if CONFIG_SHM_MGR
+    // Issue #567 F14: latch the dead owner for the shm-mgr grant cache
+    // and advance the ring epoch (D5: live peers rebind, never read a
+    // dead owner's ring). Lock-free, no IPC — cleanup holds no
+    // scheduler lock (same discipline as the latches above).
+    shm::shm_mgr::note_dead_owner(static_cast<uint32_t>(id), generation);
 #endif
     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
 

@@ -700,6 +700,47 @@
 #define CONFIG_SYNC_SRV_FAULT_INJECT 0
 #endif
 
+/// SHM-manager externalization master switch (issue #567, F14 strangler a).
+/// 0 = kernel BufferPool path (shipped default; bit-identical behavior).
+/// 1 = shm-mgr PD owns SHM bind authority + ring epochs; kernel keeps
+/// page-table/PMM mechanism only. All shm-mgr kernel code is
+/// `#if CONFIG_SHM_MGR`-guarded (empty TUs when 0); no runtime `if` on
+/// this knob. Default: 0.
+/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
+/// `meson setup build/meson-<arch>-shm --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_SHM_MGR=1"`
+/// (ENFORCE leg adds `-DCONFIG_SHM_MGR_ENFORCE=1`).
+#ifndef CONFIG_SHM_MGR
+#define CONFIG_SHM_MGR 0
+#endif
+
+/// SHM-manager enforcement switch (issue #567, F14). 1 = an absent grant
+/// entry denies BUF_ALLOC/BUF_FREE/BUF_MAP/BUF_UNMAP (the manager is
+/// authoritative); 0 = advisory consult only. Requires CONFIG_SHM_MGR.
+/// Default: 0 (the M15 flip turns it on).
+#ifndef CONFIG_SHM_MGR_ENFORCE
+#define CONFIG_SHM_MGR_ENFORCE 0
+#endif
+
+/// SHM-manager ring table bound (issue #567, F14): one registry entry per
+/// composed SHM ring. Mirrors the frame-map bound (same backing objects).
+#ifndef CONFIG_SHM_MGR_MAX_RINGS
+#define CONFIG_SHM_MGR_MAX_RINGS CONFIG_CAP_MAX_FRAME_MAPS
+#endif
+
+/// SHM-manager RPC bound (issue #567, F14; Q5 interim uniform guard):
+/// every kernel→server call is bounded by this many ticks, fail-closed
+/// past it.
+#ifndef CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS
+#define CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS 5000
+#endif
+
+/// SHM-manager fault-injection surface (issue #567, F14).
+/// 1 = compile the diagnostic `shmfault` shell command (terminate the
+/// shm-mgr PD). Debug-only; never shipped. Default: 0.
+#ifndef CONFIG_SHM_MGR_FAULT_INJECT
+#define CONFIG_SHM_MGR_FAULT_INJECT 0
+#endif
+
 /// Driver PD externalization (issue #48, strangler step a). One knob per
 /// role so each PD flips independently; 0 = in-kernel driver (shipped
 /// default, bit-identical behavior). All driver-PD kernel code is
@@ -1619,6 +1660,25 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_SYNC_SRV_FAULT_INJECT != 0 && CONFIG_SYNC_SRV_FAULT_INJECT != 1
 #error "CONFIG_SYNC_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SHM_MGR != 0 && CONFIG_SHM_MGR != 1
+#error "CONFIG_SHM_MGR must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SHM_MGR_ENFORCE != 0 && CONFIG_SHM_MGR_ENFORCE != 1
+#error "CONFIG_SHM_MGR_ENFORCE must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SHM_MGR_ENFORCE && !CONFIG_SHM_MGR
+#error "CONFIG_SHM_MGR_ENFORCE requires CONFIG_SHM_MGR=1"
+#endif
+#if CONFIG_SHM_MGR_MAX_RINGS < 1 || \
+    CONFIG_SHM_MGR_MAX_RINGS > CONFIG_CAP_MAX_FRAME_MAPS
+#error "CONFIG_SHM_MGR_MAX_RINGS must be in [1, CONFIG_CAP_MAX_FRAME_MAPS]"
+#endif
+#if CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS < 1
+#error "CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
+#endif
+#if CONFIG_SHM_MGR_FAULT_INJECT != 0 && CONFIG_SHM_MGR_FAULT_INJECT != 1
+#error "CONFIG_SHM_MGR_FAULT_INJECT must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_TIMER_SRV_MAX_TIMERS < 1
 #error "CONFIG_TIMER_SRV_MAX_TIMERS must be >= 1 (default 50)"

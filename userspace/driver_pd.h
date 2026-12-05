@@ -65,12 +65,12 @@ static inline int drv_recv(void *buf, unsigned long max_size,
 
 /* Serial TX SHM ring (issue #51 step-c-prime, mirrors the kernel
  * SharedRingHeader layout byte-for-byte — see src/kernel/ipc/shm_ring.hpp;
- * keep in sync: magic/version/capacity/element_size + 64 B-aligned
- * head/tail + 64 B-aligned drain_hold (v2 quiesce hook). Element:
- * {uint8 len, char data[7]}. */
+ * keep in sync: magic/version/capacity/element_size/epoch + 64 B-aligned
+ * head/tail + 64 B-aligned drain_hold (v2 quiesce hook, v3 epoch at
+ * offset 32). Element: {uint8 len, char data[7]}. */
 #define SERIAL_TX_RING_ESZ 8
 #define SERIAL_TX_RING_MAGIC 0x4E455852494E47UL
-#define SERIAL_TX_RING_VERSION 2
+#define SERIAL_TX_RING_VERSION 3
 #define SERIAL_TX_NOTIFY 0x5458
 
 /* Console PD bounded-render contract (issue #51). The text ring reuses the

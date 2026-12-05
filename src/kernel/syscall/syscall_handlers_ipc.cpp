@@ -29,12 +29,29 @@
 #include <kernel/arch/timer.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
+#include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/irq_contract.hpp> // issue #546-A DeclaredWaitScope (W-2)
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/arch/io.hpp>
 
 namespace kernel {
+
+namespace {
+// Issue #567 F14: SHM-manager consult for the BUF_* shims. Routing only:
+// the ENFORCE leg consults the manager gate, everything else (including
+// OFF) behaves exactly as today. The helper pair keeps the four call
+// sites identical; the OFF token set compiles to a constant true.
+#if CONFIG_SHM_MGR && CONFIG_SHM_MGR_ENFORCE
+inline bool shm_allows(uint32_t bit) {
+    return shm::shm_mgr::gate(bit);
+}
+#else
+inline bool shm_allows(uint32_t) {
+    return true;
+}
+#endif
+} // namespace
 
 uint64_t Syscall::sys_send(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                            uint64_t arg3, uint64_t *) {
@@ -613,6 +630,8 @@ uint64_t Syscall::sys_buf_alloc(uint64_t arg0, uint64_t, uint64_t, uint64_t,
     auto *cur = syscall_task();
     if (!cur)
         return static_cast<uint64_t>(errors::SYS_ERR_OK);
+    if (!shm_allows(shm::shm_mgr::kShmBitAlloc))
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     uint64_t va = arg0;
     // M4 (#563): typed path underneath (exhaustion latches pressure
     // inside alloc_err); the syscall ABI stays handle-or-0.
@@ -627,6 +646,8 @@ uint64_t Syscall::sys_buf_free(uint64_t arg0, uint64_t, uint64_t, uint64_t,
     auto *cur = syscall_task();
     if (!cur)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (!shm_allows(shm::shm_mgr::kShmBitFree))
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     if (!BufferPool::free(*cur, arg0))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
@@ -639,6 +660,8 @@ uint64_t Syscall::sys_buf_map(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     uint64_t handle = arg0;
     uint64_t va = arg1;
+    if (!shm_allows(shm::shm_mgr::kShmBitMap))
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     if (!BufferPool::map(*cur, handle, va))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
@@ -648,6 +671,8 @@ uint64_t Syscall::sys_buf_unmap(uint64_t arg0, uint64_t, uint64_t, uint64_t,
                                 uint64_t *) {
     auto *cur = syscall_task();
     if (!cur)
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (!shm_allows(shm::shm_mgr::kShmBitUnmap))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     if (!BufferPool::unmap(*cur, arg0))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);

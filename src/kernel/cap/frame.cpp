@@ -23,6 +23,7 @@
 #include <kernel/cap/frame_map.hpp>
 #include <kernel/cap/frame_foreign_map.hpp>
 #include <kernel/ipc/pager_registry.hpp>
+#include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/test/resource_tracker.hpp>
@@ -69,6 +70,12 @@ void FrameCap::dispose() noexcept {
     // non-owning (equality-match only) in the map registry — never
     // dereferenced after this point.
     FrameUserMap::invalidate_cap(this);
+#if CONFIG_SHM_MGR
+    // Issue #567 F14: unregister a disposed ring and bump the epoch
+    // (D5: live peers rebind). Address-keyed only, never dereferenced;
+    // runs before the frames are freed below.
+    kernel::shm::shm_mgr::note_ring_disposed(phys);
+#endif
     // Issue #564 audit (Stage C code r1, S2): same closure for the foreign
     // registry — a frame mapped into a non-caller VSpace (103) must not
     // outlive the capability either.  Normally empty here (teardown drains
@@ -94,6 +101,12 @@ void FrameCap::revoke() noexcept {
     // Issue #106 Part B: same closure as dispose — a revoked capability must
     // not leave stale frame mappings behind (fail-closed, MMIO parity).
     FrameUserMap::invalidate_cap(this);
+#if CONFIG_SHM_MGR
+    // Issue #567 F14: revoke closes the SHM epoch too (same rationale as
+    // dispose — a revoked ring must not stay readable under a stale
+    // epoch). Address-keyed only; the binding pin keeps the pages owned.
+    kernel::shm::shm_mgr::note_ring_disposed(phys);
+#endif
     // Issue #564 audit (Stage C code r1, S2): the foreign-registry half of
     // the revocation closure.  The binding pin keeps the pages owned (no
     // UAF), but without this a revoked frame stays readable+writable in

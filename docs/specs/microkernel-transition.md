@@ -341,6 +341,10 @@ message between servers SHALL fit 48 B (`BlockRpc` is `static_assert`ed
 - REQUIRED: the ring header gains an `epoch` field (header version bump). A
   peer SHALL reject a ring whose epoch differs from the epoch it bound to,
   and rebind (§10 D5).
+- IMPLEMENTED (F14 #567, strangler step-a): `epoch` at offset 32
+  (`SHM_RING_VERSION = 3`); kernel-only writer; `epoch == 0` sentinel =
+  unmanaged ring (pre-F14 behaviour, byte-identical); `shm_ring_epoch_ok`
+  at batch entry; mismatch ⇒ drop + one re-resolve (INV-SHM6/INV-SHM7).
 - Wake-ups for rings use Notify, never polling loops without a bound.
 
 ### 5.5 Donation (if Q1 selects donation)
@@ -461,10 +465,10 @@ The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
 (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
 DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
 TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
-SUPERVISOR, SYNC_SRV (17; timer-srv #194, supervisor #191 and sync-srv
-#565 landed — sync-srv knob 0, flip at M15).
+SUPERVISOR, SYNC_SRV, SHM_MGR (18; timer-srv #194, supervisor #191,
+sync-srv #565 and shm-mgr #567 landed — knobs 0, flips at M15).
 REQUIRED additions: rows for mem-mgr, irq-mux,
-entropy-srv, SHM-manager, sched-policy; per row a
+entropy-srv, sched-policy; per row a
 priority, a budget/period, an Untyped quota, its channels, and its restart
 class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
 any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
@@ -1060,7 +1064,7 @@ R-MEM (owner, #512): memory exhaustion is unrecoverable — the manager MUST emi
 | D2 | in-flight DMA | quiesce the device (mask its IRQ, bounded wait) and detach its IOMMU domain before any of its frames are reclaimed; no domain ⇒ no DMA cap (INV-MK-9) |
 | D3 | IRQ slot | mask the line, drain `pending`, clear `waiter`, bump slot generation |
 | D4 | capability derivations | revoke the dead PD's derivations (not other holders, INV-MK-7) before `sdf_compose` re-derives |
-| D5 | SHM rings | epoch-tag; peers unmap and rebind on epoch mismatch |
+| D5 | SHM rings | epoch-tagged (offset 32, single kernel writer); peers check at batch entry, drop the batch, re-resolve once, and rebind on mismatch; epoch 0 = unmanaged (pre-F14 behaviour, byte-identical); re-init resets to 0 (fail-closed ABA) |
 | D6 | timer tombstones | ring overflow is counted and reported; capacity from SDF |
 | D7 | BufferPool handles | released on owner death; no PMM fallback after M4 |
 | D8 | death-watch slots | 32 static slots fail closed (Q7); a supervisor with more watched PDs SHALL be split or the bound raised |
@@ -1146,7 +1150,8 @@ Only these are valid:
 | `mk_retype_target_types` | §4.2 |
 | `mk_supervisor_stop` | N2 (100) / N3 (101); also exercises the N1 (99) authority gate (same TcbCap, same Q9 rule) |
 | `mk_vspace_map_*` (`cap_vspace`, F5 #558) | N4 (102): link at depth 1–3, occupied/aliased/kernel-half/path-bits refusals, ownership mismatch, delete-unlinks, vspace-delete zeroes tree, revoke cascade, dispatch end-to-end (13-test QE sketch, plan-558 TEST STRATEGY) |
-| `mk_ring_epoch_reject` | D5 |
+| `mk_ring_epoch_reject` | D5: `shm_ring_epoch_ok` false on stale bound, true on rebind, false after re-init (header epoch 0); driver `shm_epoch_rejects` increments on a forced bump (QE-owned, `test_shm_mgr.cpp`) |
+| `shm_mgr_live` | F14 #567: 8-test kernel↔PD contract — BIND/LOOPBACK echo, GRANT round-trip, ENFORCE deny, RPC bound, PD-restart FALLBACK-2 with ring epochs unchanged, owner-death bump, revoke bump, max-rings no-leak (QE-owned, `test_shm_mgr_live.cpp`). The grant cache + ring registry are kernel `.bss` and are not snapshot-restored — every test body SHALL `snapshot_reset()` at entry |
 | `mk_irq_slot_death_drain` | D3 |
 | `cap_schedctx`, `mm_usermgr`, `irq_mux`, `srv_supervisor`, `srv_timer` | §8.1–§8.4, §8.7 |
 | `srv_sync` | §8.10, T-1 29/30 (F12 #565; flips at M15) |
@@ -1160,7 +1165,8 @@ Only these are valid:
 ### 13.4 Existing classes per step
 
 `core_sched`, `core_sync`, `ipc`, `capability`, `servers`, `cap_broker`,
-`cap_broker_live` (QE-owned, #515 contract above),
+`cap_broker_live` (QE-owned, #515 contract above), `shm_mgr`,
+`shm_mgr_live` (QE-owned, #567 contract above),
 `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
 `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
 only, per `tools/test-policy.tsv`).
@@ -1189,7 +1195,7 @@ before every kernel deletion.
 | M12 | mem-mgr policy: retype-only creation; retire FRAME_CREATE; supervisor switches to the full §8.7 item 3 restart protocol | M4, M5, M11 | `core_memory`, `capability`, `servers` |
 | M13 | SchedContext donation or enforced priority rule (#190, Q1) | M3, M11 | `cap_schedctx`, `core_sched` |
 | M14 | proc-mgr | M11, M12 | `proc_elf`, `core_task` |
-| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv landed knob 0; rest TBD) |
+| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv landed knob 0; rest TBD) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) |
 | M16 | Per-subsystem kernel deletion after its gate, then 2×3 matrix | each flip | 2×3 matrix |
 
 Rationale: mem-mgr is bootstrap-early and policy-late because every server
@@ -1213,7 +1219,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F11 | #564 | proc-mgr PD | landed, Stages A–D + Stage E (Admin fault-drill + loopback surface; crash-restart on the `CONFIG_DAEMON_CRASH_RESTART=1` leg; docs truth); restart fidelity: respawn rejoins with the row priority (proc-mgr prio 4; `daemon_mgr` previously forced 20 on every restart — fixed #564 residuals); release default 0 until the 2x3 matrix; close pending QE C1/C2/C4 + #627 aarch64 leg |
 | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
 | F13 | #566 | entropy-srv PD | new |
-| F14 | #567 | SHM-manager PD + ring epoch | new |
+| F14 | #567 | SHM-manager PD + ring epoch | landed step-a (knobs 0, flip at M15) |
 | F15 | #568 | Scheduler-policy server | new |
 | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |
 | F17 | #570 | IPC baseline and overhead harness | `bench` |

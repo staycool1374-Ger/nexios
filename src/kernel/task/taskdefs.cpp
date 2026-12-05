@@ -31,6 +31,7 @@
 #include <kernel/daemon/supervisor.hpp> // issue #191: supervisor::main row
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/sync/sync_srv.hpp>
+#include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/driver/block_srv.hpp>
 #include <kernel/term/term_srv.hpp>
@@ -155,6 +156,22 @@ void pd_restart_timer_srv(uint64_t pid) {
 void pd_restart_sync_srv(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::SYNC_SRV, pid);
     kernel::sync::sync_srv::on_restart(pid);
+}
+#endif
+#if CONFIG_SHM_MGR
+// shm-mgr: SHM-manager PD (issue #567, F14 strangler a).
+// Restart rebinds the role row, then the proxy records the pid and
+// bumps the proxy epoch (rings keep their epochs — I14). Cap-broker
+// triple shape (no driver_pds dependency — SHM has no driver row).
+void pd_restart_shm_mgr(uint64_t pid) {
+    auto *t = kernel::Scheduler::find_task(pid);
+    if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
+        return;
+    }
+    if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::SHM_MGR)) {
+        return;
+    }
+    kernel::shm::shm_mgr::on_restart(pid);
 }
 #endif
 #if CONFIG_DRIVER_PD_FB
@@ -518,6 +535,21 @@ constexpr TaskDef g_task_defs[] = {
      ServerMode::SPORADIC, pd_restart_sync_srv,
      static_cast<uint64_t>(sdf::PdRole::SYNC_SRV)},
 #endif
+#if CONFIG_SHM_MGR
+    // shm-mgr: SHM-manager PD (issue #567, F14 strangler a).
+    // Sporadic server SS(1,10,0); bind authority + ring epochs only, no
+    // device caps (SDF row is the empty set by structural rule). Guarded
+    // row: absent at OFF (shipped default), so the boot table is
+    // unchanged when 0. Placed after sync-srv and before supervisor so
+    // earlier PIDs stay stable and the daemon set is complete when the
+    // supervisor first reconciles.
+    {"shm-mgr", TaskType::SPORADIC_SERVER, true, nullptr,
+     "bin/shm-mgr.c.elf", 20, 10, 0, 1, 10, 0, "shm-mgr",
+     kernel::shm::shm_mgr::set_pid,
+     kernel::shm::shm_mgr::get_pid, 1, 0, false,
+     ServerMode::SPORADIC, pd_restart_shm_mgr,
+     static_cast<uint64_t>(sdf::PdRole::SHM_MGR)},
+#endif
 #if CONFIG_SUPERVISOR
     // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
     // after every SPORADIC_SERVER row so the daemon set is complete when
@@ -593,7 +625,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
         if (d.on_restart_fn == nullptr)
             return false;
         if (d.sdf_role >
-            static_cast<uint64_t>(sdf::PdRole::SYNC_SRV))
+            static_cast<uint64_t>(sdf::PdRole::SHM_MGR))
             return false;
     }
     return true;
@@ -954,7 +986,7 @@ void reboot_from_table() {
     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
-    CONFIG_SYNC_SRV
+    CONFIG_SYNC_SRV || CONFIG_SHM_MGR
             if (def.sdf_role != 0xFF) {
                 // SDF compose (issues #47/#48/#51/#240/#390/#54): mint the
                 // role caps into the fresh task. Fail-closed: compose failure
