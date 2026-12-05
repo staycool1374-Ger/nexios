@@ -465,6 +465,23 @@ priorities, orphaned flags, dangling pointers).
   stopgap. Priority changes must still call `move_priority()` (INV-6).
 - **SCHED-007:** non-nullable APIs `TaskControlBlock*` → `TaskControlBlock&`
   (incremental UAF hardening) — not yet landed.
+- **TCB hot-field cache map (issue #647, measured baseline — no action).**
+  `sizeof(TaskControlBlock)` = 8192 B = 128 lines (x86_64
+  `kernel-debug.elf` @ `259eef3f9`; re-derive per arch via
+  `ptype /o kernel::TaskControlBlock`). Tick/switch hot fields span
+  ~5 lines: `magic`/`state`/`priority` @856–895 (lines 13–14),
+  `kernel_stack`/`page_table_` @1280–1327 (line 20),
+  `runq_next_/prev_`/`in_ready_queue_`/`rq_priority_` @4608–4671
+  (line 72), `sleep_armed/expired/gen` + gens @5060–5104 (line 79),
+  `admin_parked` @7955 (line 124), `generation` @8184 (line 127).
+  Steady-state all five are L1-resident; a 33-tick strand is five
+  orders of magnitude above any miss cost, so layout is not a
+  #647 candidate. If clustering is ever pursued: reorder-only
+  (size-neutral), measured before/after, own plan+audit; shrinking
+  buys nothing for span, and bit-packing atomically-accessed
+  fields (`sleep_armed` et al. via `__atomic_*`) is UB, not
+  optimization. Guarded by `static_assert(sizeof <=
+  kMemPoolMaxBlockSize)` (`task.hpp:1601`) + `test_mempool` size test.
 
 ## 9. Observability — cpuinfo/top (issue #172)
 

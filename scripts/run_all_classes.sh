@@ -37,6 +37,13 @@ policy() { # <class> <key> — print resolved value, fail loud on empty
     printf '%s' "$out"
 }
 
+# Log-probe wrapper (issue #663): the per-class log carries the guest
+# serial stream verbatim (riscv64 OpenSBI/QEMU emit non-text bytes);
+# without -a grep prints `binary file matches` instead of the matched
+# line, silently losing the harness summary. Exit-code-only -q probes
+# are unaffected either way.
+lgraep() { grep -a "$@"; }
+
 # 22 aggregates + 4 standalone specials.  testrunner runs last: its
 # expected-panic test halts the kernel, so it gets its own boot at the
 # end and deterministic log ordering.
@@ -153,6 +160,132 @@ done
 LOGDIR=/tmp/jarvis_classruns-$(basename "$PWD" | sed 's/[^A-Za-z0-9_]/_/g')
 mkdir -p "$LOGDIR"
 
+# Verdict derivation as a pure function (issue #663 step 4): byte-move of
+# the count-probe → validation → status-battery → row → verdict block
+# below, so the derivation is host-testable without QEMU (step 5).
+# Prints "<row>|<verdict>"; rows/verdicts never contain `|`. No `exit`
+# inside — the caller fails loud on empty output. The OK/FAIL tallies
+# stay in the loop (a $(...) subshell cannot increment them).
+derive_row() { # <class> <log> <rc> <wall_ms> — print "<row>|<verdict>"
+    local c="$1" log="$2" rc="$3" wall_ms="$4"
+    local npass nfail nms ts status expected_panic_pass expected_empty_pass
+    local row verdict npass_n
+    # Harness summary (authoritative when present). Each probe carries
+    # || true: under set -euo pipefail a bare grep-no-match aborts the
+    # caller (LEARNINGS); empty output is a valid "absent" signal here.
+    npass=$(lgraep -E '^\s*PASSED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
+    nfail=$(lgraep -E '^\s*FAILED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
+    nms=$(lgraep -E '^\s*TIME_ELAPSED_MS:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
+
+    ts="$(date '+%Y-%m-%d %H:%M:%S')"
+    status=""
+    # Expected-panic classes (testrunner) end with "RESULT: PASS (expected
+    # panic: ...)" — that is a PASS, not a PANIC.  Detect it first, gated
+    # on the table marker.
+    expected_panic_pass=0
+    if [ "$(policy "$c" expected_panic)" = "1" ] && lgraep -qE 'RESULT: PASS \(expected panic|PRESULT: PASS \(expected panic' "$log"; then
+        expected_panic_pass=1
+    fi
+    # Policy-gated empty class (issue #663): a clean boot that registers
+    # nothing is the correct outcome, not a failure. The gate is the
+    # triple conjunction of the policy marker (expected_empty=1,
+    # arch-qualified rows name per-arch empty classes), the registry-empty
+    # string, and the absence of any panic signature; an unmarked empty
+    # registry stays fail-closed (NO_SUMMARY/TIMEOUT below).
+    expected_empty_pass=0
+    if [ "$(policy "$c" expected_empty)" = "1" ] && lgraep -q "No tests registered" "$log" \
+        && ! lgraep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log"; then
+        expected_empty_pass=1
+    fi
+    # Field validation + harness-verdict fallback (#573 F21 close-out).
+    # Runs AFTER the status probes above so the expected_panic →
+    # expected_empty → STALL-UNRECOVERED → panic → stall precedence below
+    # is literally unchanged. A polluted field can never write a bogus
+    # history row or a false PASS: non-numeric fields clear to empty, and
+    # the fallback only re-reads a RESULT: line the harness already
+    # printed in the same log — and only when the log carries none of the
+    # panic/stall/expected-panic/empty signatures. Precedence guard
+    # (explicit): with any such signature present the fallback is
+    # unreachable, so a panic+RESULT log can never take the OK arm.
+    case "${npass:-}" in ''|*[!0-9]*) npass="" ;; esac
+    case "${nfail:-}" in ''|*[!0-9]*) nfail="" ;; esac
+    case "${nms:-}" in ''|*[!0-9]*) nms="" ;; esac
+    if { [ -z "${npass:-}" ] || [ -z "${nfail:-}" ]; } \
+        && [ "$expected_panic_pass" -eq 0 ] && [ "$expected_empty_pass" -eq 0 ] \
+        && ! lgraep -q 'STALL-UNRECOVERED' "$log" \
+        && ! lgraep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log" \
+        && ! lgraep -qiE 'RESULT: TIMEOUT|Terminated: 15|\[STALL\]|watchdog' "$log"; then
+        if lgraep -qE 'RESULT: PASS \(([0-9]+) tests' "$log"; then
+            npass=$(lgraep -E 'RESULT: PASS \([0-9]+ tests' "$log" | tail -1 | sed -E 's/.*RESULT: PASS \(([0-9]+) tests.*/\1/' || true)
+            nfail=0
+            case "${npass:-}" in ''|*[!0-9]*) npass=""; nfail="" ;; esac
+        elif lgraep -qE 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log"; then
+            nfail=$(lgraep -E 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log" | tail -1 | sed -E 's/.*failed=([0-9]+)\).*/\1/' || true)
+            npass_n=$(lgraep -E 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log" | tail -1 | sed -E 's/.*executed=([0-9]+) failed=.*/\1/' || true)
+            case "${nfail:-}" in ''|*[!0-9]*) nfail=""; npass="" ;;
+            *) case "${npass_n:-}" in ''|*[!0-9]*) nfail=""; npass="" ;;
+               *) npass=$((npass_n - nfail)) ;; esac ;;
+            esac
+        fi
+    fi
+    if [ -z "${npass:-}" ] || [ -z "${nfail:-}" ]; then
+        # No PASS/FAIL summary → abnormal termination
+        npass=0; nfail=0; nms="${wall_ms}ms"
+        if [ "$expected_panic_pass" -eq 1 ]; then
+            status="STATUS: EXPECTED_PANIC_PASS"
+        elif [ "$expected_empty_pass" -eq 1 ]; then
+            status="STATUS: NO_TESTS_REGISTERED"
+        elif lgraep -q 'STALL-UNRECOVERED' "$log"; then
+            # Issue #322: the harness retried the identical binary once and it
+            # still produced no summary (zero-S-line TIMEOUT / QEMU_EXIT) — a
+            # host/TCG stall, not a code verdict.
+            status="STATUS: STALL"
+        elif lgraep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log"; then
+            status="STATUS: PANIC"
+        elif lgraep -qiE 'RESULT: TIMEOUT|Terminated: 15|\[STALL\]|watchdog' "$log"; then
+            status="STATUS: TIMEOUT"
+        else
+            status="STATUS: NO_SUMMARY"
+        fi
+    elif [ -n "${nms:-}" ]; then
+        nms="${nms}ms"
+    else
+        nms="${wall_ms}ms"
+    fi
+
+    row="$ts $c PASSED: $npass FAILED: $nfail TIME: $nms"
+    if [ -n "$status" ]; then row="$row $status"; fi
+    # Issue #322: a run that stalled once and went green on the identical-binary
+    # retry is a PASS, but the stall is recorded so the flake rate is visible.
+    if [ -z "$status" ] && [ "${nfail:-0}" -eq 0 ] && lgraep -q 'STALL-RECOVERED' "$log"; then
+        row="$row STATUS: STALL-RECOVERED"
+    fi
+
+    # Verdict: OK iff summary present or expected-panic/empty PASS, 0 fails, rc==0
+    if [ -n "$status" ] && [ "$expected_panic_pass" -eq 0 ] && [ "$expected_empty_pass" -eq 0 ]; then
+        verdict="FAIL"
+    elif [ "$nfail" -eq 0 ] && [ "$rc" -eq 0 ]; then
+        verdict="OK"
+    elif [ "$expected_empty_pass" -eq 1 ]; then
+        # Empty-class boot exits nonzero (no summary to report); the
+        # STATUS above already records the benign outcome.
+        verdict="OK"
+    else
+        verdict="FAIL"
+    fi
+    printf '%s|%s' "$row" "$verdict"
+}
+
+# Inspection mode: derive the row+verdict for a fixture log, no QEMU, no
+# history write — exists so the verdict derivation is host-testable
+# (issue #663). Class from NEXIOS_TEST_CLASSES (first word). Placed after
+# derive_row is defined (bash defines functions at parse time in order).
+if [ -n "${NEXIOS_VERDICT_PARSE:-}" ]; then
+    cls=${NEXIOS_TEST_CLASSES%% *}
+    derive_row "$cls" "$NEXIOS_VERDICT_PARSE" "${NEXIOS_VERDICT_RC:-0}" "${NEXIOS_VERDICT_WALL_MS:-0}"
+    exit 0
+fi
+
 total=0; passed_classes=0; failed_classes=0
 for c in $RUN; do
     total=$((total+1))
@@ -172,111 +305,11 @@ for c in $RUN; do
     end=$(date +%s%N)
     wall_ms=$(( (end - start) / 1000000 ))
 
-    # Harness summary (authoritative when present). Each probe carries
-    # || true: under set -euo pipefail a bare grep-no-match aborts the
-    # caller (LEARNINGS); empty output is a valid "absent" signal here.
-    npass=$(grep -E '^\s*PASSED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
-    nfail=$(grep -E '^\s*FAILED:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
-    nms=$(grep -E '^\s*TIME_ELAPSED_MS:' "$log" | tail -1 | awk '{print $2}' | tr -d '[:space:]' || true)
-
-    ts="$(date '+%Y-%m-%d %H:%M:%S')"
-    status=""
-    # Expected-panic classes (testrunner) end with "RESULT: PASS (expected
-    # panic: ...)" — that is a PASS, not a PANIC.  Detect it first, gated
-    # on the table marker.
-    expected_panic_pass=0
-    if [ "$(policy "$c" expected_panic)" = "1" ] && grep -qE 'RESULT: PASS \(expected panic|PRESULT: PASS \(expected panic' "$log"; then
-        expected_panic_pass=1
-    fi
-    # Env-gated empty class (task_fpu: legacy test_fpu*.cpp filtered out of
-    # the x86_64 build, expected count 0): a clean boot that registers
-    # nothing is the correct outcome, not a failure. Gated on the table
-    # marker (the task_fpu name check stays as defense).
-    expected_empty_pass=0
-    if [ "$(policy "$c" expected_empty)" = "1" ] && [ "$c" = "task_fpu" ] && grep -q "No tests registered" "$log" \
-        && ! grep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log"; then
-        expected_empty_pass=1
-    fi
-    # Field validation + harness-verdict fallback (#573 F21 close-out).
-    # Runs AFTER the status probes above so the expected_panic →
-    # expected_empty → STALL-UNRECOVERED → panic → stall precedence below
-    # is literally unchanged. A polluted field can never write a bogus
-    # history row or a false PASS: non-numeric fields clear to empty, and
-    # the fallback only re-reads a RESULT: line the harness already
-    # printed in the same log — and only when the log carries none of the
-    # panic/stall/expected-panic/empty signatures. Precedence guard
-    # (explicit): with any such signature present the fallback is
-    # unreachable, so a panic+RESULT log can never take the OK arm.
-    case "${npass:-}" in ''|*[!0-9]*) npass="" ;; esac
-    case "${nfail:-}" in ''|*[!0-9]*) nfail="" ;; esac
-    case "${nms:-}" in ''|*[!0-9]*) nms="" ;; esac
-    if { [ -z "${npass:-}" ] || [ -z "${nfail:-}" ]; } \
-        && [ "$expected_panic_pass" -eq 0 ] && [ "$expected_empty_pass" -eq 0 ] \
-        && ! grep -q 'STALL-UNRECOVERED' "$log" \
-        && ! grep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log" \
-        && ! grep -qiE 'RESULT: TIMEOUT|Terminated: 15|\[STALL\]|watchdog' "$log"; then
-        if grep -qE 'RESULT: PASS \(([0-9]+) tests' "$log"; then
-            npass=$(grep -E 'RESULT: PASS \([0-9]+ tests' "$log" | tail -1 | sed -E 's/.*RESULT: PASS \(([0-9]+) tests.*/\1/' || true)
-            nfail=0
-            case "${npass:-}" in ''|*[!0-9]*) npass=""; nfail="" ;; esac
-        elif grep -qE 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log"; then
-            nfail=$(grep -E 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log" | tail -1 | sed -E 's/.*failed=([0-9]+)\).*/\1/' || true)
-            npass_n=$(grep -E 'RESULT: FAIL \(planned=[0-9]+ executed=[0-9]+ failed=[0-9]+\)' "$log" | tail -1 | sed -E 's/.*executed=([0-9]+) failed=.*/\1/' || true)
-            case "${nfail:-}" in ''|*[!0-9]*) nfail=""; npass="" ;;
-            *) case "${npass_n:-}" in ''|*[!0-9]*) nfail=""; npass="" ;;
-               *) npass=$((npass_n - nfail)) ;; esac ;;
-            esac
-        fi
-    fi
-    if [ -z "${npass:-}" ] || [ -z "${nfail:-}" ]; then
-        # No PASS/FAIL summary → abnormal termination
-        npass=0; nfail=0; nms="${wall_ms}ms"
-        if [ "$expected_panic_pass" -eq 1 ]; then
-            status="STATUS: EXPECTED_PANIC_PASS"
-        elif [ "$expected_empty_pass" -eq 1 ]; then
-            status="STATUS: NO_TESTS_REGISTERED"
-        elif grep -q 'STALL-UNRECOVERED' "$log"; then
-            # Issue #322: the harness retried the identical binary once and it
-            # still produced no summary (zero-S-line TIMEOUT / QEMU_EXIT) — a
-            # host/TCG stall, not a code verdict.
-            status="STATUS: STALL"
-        elif grep -qiE 'kernel panic|page fault|triple fault|#PF|PANIC:' "$log"; then
-            status="STATUS: PANIC"
-        elif grep -qiE 'RESULT: TIMEOUT|Terminated: 15|\[STALL\]|watchdog' "$log"; then
-            status="STATUS: TIMEOUT"
-        else
-            status="STATUS: NO_SUMMARY"
-        fi
-    elif [ -n "${nms:-}" ]; then
-        nms="${nms}ms"
-    else
-        nms="${wall_ms}ms"
-    fi
-
-    row="$ts $c PASSED: $npass FAILED: $nfail TIME: $nms"
-    if [ -n "$status" ]; then row="$row $status"; fi
-    # Issue #322: a run that stalled once and went green on the identical-binary
-    # retry is a PASS, but the stall is recorded so the flake rate is visible.
-    if [ -z "$status" ] && [ "${nfail:-0}" -eq 0 ] && grep -q 'STALL-RECOVERED' "$log"; then
-        row="$row STATUS: STALL-RECOVERED"
-    fi
-
-    # Verdict: OK iff summary present or expected-panic/empty PASS, 0 fails, rc==0
-    if [ -n "$status" ] && [ "$expected_panic_pass" -eq 0 ] && [ "$expected_empty_pass" -eq 0 ]; then
-        verdict="FAIL"
-        failed_classes=$((failed_classes+1))
-    elif [ "$nfail" -eq 0 ] && [ "$rc" -eq 0 ]; then
-        verdict="OK"
-        passed_classes=$((passed_classes+1))
-    elif [ "$expected_empty_pass" -eq 1 ]; then
-        # Empty-class boot exits nonzero (no summary to report); the
-        # STATUS above already records the benign outcome.
-        verdict="OK"
-        passed_classes=$((passed_classes+1))
-    else
-        verdict="FAIL"
-        failed_classes=$((failed_classes+1))
-    fi
+    parsed=$(derive_row "$c" "$log" "$rc" "$wall_ms")
+    if [ -z "$parsed" ]; then echo "ERROR: derive_row produced no output for $c" >&2; exit 1; fi
+    row=${parsed%|*}
+    verdict=${parsed##*|}
+    if [ "$verdict" = "OK" ]; then passed_classes=$((passed_classes+1)); else failed_classes=$((failed_classes+1)); fi
 
     # Per-prefix history (2026-11-29): test_history.py resolves
     # auto:<class> to src/kernel/test/<prefix>-testhistory.txt and trims

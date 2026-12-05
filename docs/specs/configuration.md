@@ -70,7 +70,10 @@ match the active arch block.
 `CONFIG_PAGE_TABLE_POOL_SIZE` (4096) · `CONFIG_VFS_MAX_PATH` (256) ·
 `CONFIG_TASK_NAME_LEN` (16).
 MemPool classes are hard-coded in `mempool.cpp` (F21: the
-`CONFIG_MEMPOOL_*` macros were dead and are deleted).
+`CONFIG_MEMPOOL_*` macros were dead and are deleted; resurrection is a
+hard error (`tools/check-config.py`), covered by
+`host/test_check_config_dead`; the pool table's top class and every
+block count are pinned by `static_assert` in `mempool.cpp`).
 M4 handover: `CONFIG_MEM_MGR_BOOTSTRAP` (0) ·
 `CONFIG_MEM_HANDOVER_MAX_RUNS` (64) ·
 `CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES` (512, Q-M4-3) ·

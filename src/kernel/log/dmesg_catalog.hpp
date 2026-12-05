@@ -87,6 +87,12 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
      "Cap-broker: policy consult fallback"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 24, LogSeverity::WARN,
      "Cap-broker: policy consult deny/timeout"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 25, LogSeverity::WARN,
+     "SHM-manager: ring epoch mismatch, peer rebind"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 26, LogSeverity::WARN,
+     "SHM-manager: gate fallback"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 27, LogSeverity::ERROR,
+     "SHM-manager: ring table full"},
 };
 
 /// @brief ELF loader records (canonical base kDmesgBase_ELF).

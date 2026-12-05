@@ -52,6 +52,44 @@ inline bool task_live(const TaskControlBlock *t) {
 
 } // namespace
 
+// Issue #662: three-way staleness classification for the reclaim pass
+// (see death_notify.hpp for the Stale/Live/Ambiguous contract).
+DeathNotify::SideClass DeathNotify::classify_side(
+    const TaskControlBlock *t, uint32_t slot_gen) noexcept {
+    if (t == nullptr)
+        return SideClass::Stale;
+    if (t->magic != TaskControlBlock::TCB_MAGIC)
+        return SideClass::Ambiguous;
+    if (t->generation != slot_gen)
+        return SideClass::Stale;
+    if (t->state == TaskState::TERMINATED || t->state == TaskState::REAPED)
+        return SideClass::Ambiguous;
+    return SideClass::Live;
+}
+
+// Issue #662: a slot is reclaimable only when no live party can still use
+// it. Ground (a): the supervisor side is provably gone (null or recycled
+// generation — the record has no consumer). Ground (b): an ACTIVE slot
+// whose supervisor is Live and whose watched side is provably gone.
+// PENDING with a live supervisor is never reclaimable (deliverable
+// record); any Ambiguous side keeps the slot (conservative default).
+bool DeathNotify::slot_reclaimable(const DeathNotify::Slot &sl) {
+    if (sl.state == DeathNotify::SlotState::FREE)
+        return false;
+    const TaskControlBlock *sup =
+        Scheduler::find_task(sl.supervisor_id);
+    const SideClass sup_class = classify_side(sup, sl.supervisor_gen);
+    if (sup_class == SideClass::Stale)
+        return true; // ground (a)
+    if (sl.state != DeathNotify::SlotState::ACTIVE)
+        return false;
+    if (sup_class != SideClass::Live)
+        return false;
+    const TaskControlBlock *watched =
+        Scheduler::find_task(sl.watched_id);
+    return classify_side(watched, sl.watched_gen) == SideClass::Stale;
+}
+
 bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
                         uint64_t supervisor_pid) {
     // Authority gate: the actor must be either the watched task or the
@@ -73,23 +111,65 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
     SpinLockGuard<sync::SpinLock> guard(s_lock_);
     // Re-validate under the lock: the tasks may have died between the
     // lock-free resolution and the slot claim (find_task is lock-free).
+    // Both resolutions use the lock-time generations below (never the
+    // pre-lock cheap-reject snapshot) — INV-K7.
     watched = Scheduler::find_task(watched_pid);
     supervisor = Scheduler::find_task(sup);
     if (!task_live(watched) || !task_live(supervisor))
         return false;
+    const uint32_t watched_gen = watched->generation;
+    const uint32_t supervisor_gen = supervisor->generation;
+    // Issue #662: idempotent install — an ACTIVE slot with the exact
+    // lock-time 4-tuple is the same live supervision; return true with no
+    // mutation, no record touch and no track_death_watch_add().
+    for (size_t i = 0; i < kMaxWatches; ++i) {
+        const auto &sl = s_slots_[i];
+        if (sl.state == SlotState::ACTIVE &&
+            sl.watched_id == watched_pid && sl.watched_gen == watched_gen &&
+            sl.supervisor_id == sup && sl.supervisor_gen == supervisor_gen)
+            return true;
+    }
     for (size_t i = 0; i < kMaxWatches; ++i) {
         if (s_slots_[i].state == SlotState::FREE) {
             s_slots_[i].state = SlotState::ACTIVE;
             s_slots_[i].watched_id = watched_pid;
-            s_slots_[i].watched_gen = watched->generation;
+            s_slots_[i].watched_gen = watched_gen;
             s_slots_[i].supervisor_id = sup;
-            s_slots_[i].supervisor_gen = supervisor->generation;
+            s_slots_[i].supervisor_gen = supervisor_gen;
             s_slots_[i].record = {};
             kernel::test::ResourceTracker::instance().track_death_watch_add();
             return true;
         }
     }
-    return false; // registry full — fail closed
+    // No FREE slot: one bounded reclaim pass (each verdict is lock-time —
+    // slot_reclaimable re-resolves both ids under this held s_lock_), then
+    // a single retry FREE scan reusing the lock-time pointers/generations
+    // (still inside the same section). Ambiguity keeps the slot.
+    for (size_t i = 0; i < kMaxWatches; ++i) {
+        if (slot_reclaimable(s_slots_[i])) {
+            s_slots_[i].state = SlotState::FREE;
+            s_slots_[i].watched_id = 0;
+            s_slots_[i].watched_gen = 0;
+            s_slots_[i].supervisor_id = 0;
+            s_slots_[i].supervisor_gen = 0;
+            s_slots_[i].record = {};
+            kernel::test::ResourceTracker::instance().
+                track_death_watch_remove();
+        }
+    }
+    for (size_t i = 0; i < kMaxWatches; ++i) {
+        if (s_slots_[i].state == SlotState::FREE) {
+            s_slots_[i].state = SlotState::ACTIVE;
+            s_slots_[i].watched_id = watched_pid;
+            s_slots_[i].watched_gen = watched_gen;
+            s_slots_[i].supervisor_id = sup;
+            s_slots_[i].supervisor_gen = supervisor_gen;
+            s_slots_[i].record = {};
+            kernel::test::ResourceTracker::instance().track_death_watch_add();
+            return true;
+        }
+    }
+    return false; // registry full of live pairs — fail closed
 }
 
 void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,

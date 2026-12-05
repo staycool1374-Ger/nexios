@@ -18,6 +18,7 @@
 2026-09-08 16:25:44 synchronization_pip PASSED:10
 2026-09-08 16:25:53 synchronization_pcp PASSED:8
 2026-09-08 16:26:02 synchronization_spinlock PASSED:10
+2026-09-08 16:26:11 synchronization_irq_guard PASSED:4
 2026-09-08 16:26:28 synchronization_lock_validator PASSED:6
 2026-09-08 16:26:37 synchronization_pi_donation PASSED:5
 2026-11-25 08:15:00 synchronization_sync PASSED: 20 FAILED: 0 TIME: 1834ms
@@ -43,3 +44,4 @@
 2026-12-03 17:50:50 synchronization_irq_guard PASSED: 6 FAILED: 1 TIME: 1005ms
 2026-12-03 17:52:57 synchronization_irq_guard PASSED: 6 FAILED: 1 TIME: 993ms
 2026-12-03 17:56:50 synchronization_irq_guard PASSED: 7 FAILED: 0 TIME: 1025ms
+2026-12-05 12:29:10 synchronization_spinlock PASSED: 10 FAILED: 0 TIME: 818ms

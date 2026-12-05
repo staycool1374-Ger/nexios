@@ -14,6 +14,7 @@
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/park_trace.hpp>
 #include <kernel/time/posix_time.hpp>
 #include <kernel/task/tick_watchdog.hpp>
 #if defined(CONFIG_DEBUG)
@@ -135,15 +136,20 @@ enum class ParkWindowResult : uint8_t { Acquired, Contended, ArmFailed };
 ///        behavior to what the gates already validated.
 ParkWindowResult park_window(SpinLock &lock, const char *site,
                              TaskControlBlock &task, uint64_t park_ns,
-                             bool entry_if) noexcept {
+                             bool entry_if,
+                             uint64_t attempt_idx) noexcept {
     if (!time::PosixTime::sleep_arm(task, park_ns)) {
         note_denied(ParkDenyReason::ArmFailed);
         return ParkWindowResult::ArmFailed;
     }
+    // #647 Phase-2: window-arm witness (stores the traced parker id).
+    park_trace_record(ParkTraceKind::WinArm, task, attempt_idx, 0);
     {
         arch::IrqGuard irq_guard{};
         Scheduler::dequeue_ready(task);
         task.state = TaskState::BLOCKED;
+        // #647 Phase-2: block witness (observation only, INV-P2).
+        park_trace_record(ParkTraceKind::WinBlock, task, 0, 0);
         Scheduler::note_block_transition("park_window", &task);
     }
     Scheduler::reschedule();
@@ -155,13 +161,24 @@ ParkWindowResult park_window(SpinLock &lock, const char *site,
     // IF; declare it so the IRQ contract can verify the scope restores
     // the entry triple (depth, owner, entry_if) on exit.
     irq_contract::DeclaredWaitScope park_wait_scope("park:window");
+    bool resume_in_rq_at_break = false;
     for (;;) {
         arch::sti();
         arch::hlt();
         arch::cli();
+        // #647 Phase-2: hlt-iteration witness (after cli, never
+        // between sti and hlt — INV-P5).
+        park_trace_hlt_iter();
         if (task.state != TaskState::BLOCKED)
             break;
     }
+    resume_in_rq_at_break = task.in_ready_queue_;
+    // #647 Phase-2: resume witness. S1 cure: observe here (arg0 +
+    // bit0), fill bit1 from the existing acquire below — the
+    // instrumentation performs no try_lock of its own (INV-P2).
+    park_trace_record(ParkTraceKind::WinResume, task,
+                      static_cast<uint64_t>(task.state),
+                      resume_in_rq_at_break ? 0x01 : 0x00);
     time::PosixTime::sleep_cancel(task);
     // INV-L2 resume: the tick scan READY+enqueued us; resuming on-CPU
     // without a dispatch would leave RUNNING+queued, so unlink first
@@ -169,7 +186,11 @@ ParkWindowResult park_window(SpinLock &lock, const char *site,
     Scheduler::dequeue_ready(task);
     task.state = TaskState::RUNNING;
     tick_watchdog::checkpoint("lock_park_resume");
-    if (lock.try_lock()) {
+    const bool resume_acquired = lock.try_lock();
+    // #647 Phase-2 S1 cure: fill the WinResume bit1 from the
+    // EXISTING acquire above — no second lock call (INV-P2).
+    park_trace_note_resume_acquired(task, resume_acquired);
+    if (resume_acquired) {
         take_success(lock, site, entry_if);
         return ParkWindowResult::Acquired;
     }
@@ -361,6 +382,8 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
     uint64_t h_qcount = 0;
 #if CONFIG_PARK_DIAG
     uint32_t holder_gen = 0;
+    uint64_t h_admin_parked = 0;
+    uint64_t h_wake_pending = 0;
 #endif
     if (holder_known && holder_task != 0) {
         auto *h = Scheduler::find_task(holder_task);
@@ -368,6 +391,14 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
             h_valid = 1;
 #if CONFIG_PARK_DIAG
             holder_gen = h->generation;
+            h_admin_parked =
+                __atomic_load_n(&h->admin_parked, __ATOMIC_ACQUIRE)
+                    ? 1
+                    : 0;
+            h_wake_pending =
+                __atomic_load_n(&h->admin_wake_pending, __ATOMIC_ACQUIRE)
+                    ? 1
+                    : 0;
 #endif
             h_state = static_cast<uint64_t>(h->state);
             h_in_rq = h->in_ready_queue_ ? 1 : 0;
@@ -578,6 +609,54 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
                 Scheduler::resched_park_entries_count(),
                 Scheduler::resched_park_wakeups_count());
         }
+        // #647 Phase-2: phase-resolution trace line (same one-shot
+        // latch as the dump above; diagnostic-only, read by no gate).
+        {
+            ParkTraceSnapshot trace_snap{};
+            park_trace_snapshot(trace_snap, holder_task, holder_gen);
+            const uint64_t trace_elapsed =
+                arch::Timer::ticks() - g_park_diag_start_tick;
+            const uint64_t trace_truncated =
+                trace_snap.phase_sum != trace_elapsed ? 1 : 0;
+            kernel::Logger::error(
+                "[PARK-TRACE] site=%s max_attempts=%lu dropped=%lu "
+                "truncated=%lu A=%lu B=%lu C=%lu D=%lu sum=%lu "
+                "elapsed=%lu raw_per_tick_x1000=%lu "
+                "hlt{total=%lu max=%lu} "
+                "flags{absorbed=%lu gen_mismatch=%lu "
+                "resume_no_dispatch=%lu} "
+                "holder{admin_parked=%lu wake_pending=%lu state=%lu "
+                "in_rq=%lu} "
+                "last={%lu,%lu,%lu}{%lu,%lu,%lu}{%lu,%lu,%lu}"
+                "{%lu,%lu,%lu}{%lu,%lu,%lu}{%lu,%lu,%lu}",
+                site,
+                static_cast<uint64_t>(CONFIG_LOCK_PARK_MAX_ATTEMPTS),
+                trace_snap.dropped, trace_truncated, trace_snap.phase_a,
+                trace_snap.phase_b, trace_snap.phase_c,
+                trace_snap.phase_d, trace_snap.phase_sum, trace_elapsed,
+                trace_snap.raw_per_tick_x1000, trace_snap.hlt_total,
+                trace_snap.hlt_max, trace_snap.absorbed,
+                trace_snap.gen_mismatch, trace_snap.resume_no_dispatch,
+                h_admin_parked, h_wake_pending, h_state, h_in_rq,
+                static_cast<uint64_t>(static_cast<uint8_t>(
+                    trace_snap.last[0].kind)),
+                trace_snap.last[0].arg0, trace_snap.last[0].tick,
+                static_cast<uint64_t>(static_cast<uint8_t>(
+                    trace_snap.last[1].kind)),
+                trace_snap.last[1].arg0, trace_snap.last[1].tick,
+                static_cast<uint64_t>(static_cast<uint8_t>(
+                    trace_snap.last[2].kind)),
+                trace_snap.last[2].arg0, trace_snap.last[2].tick,
+                static_cast<uint64_t>(static_cast<uint8_t>(
+                    trace_snap.last[3].kind)),
+                trace_snap.last[3].arg0, trace_snap.last[3].tick,
+                static_cast<uint64_t>(static_cast<uint8_t>(
+                    trace_snap.last[4].kind)),
+                trace_snap.last[4].arg0, trace_snap.last[4].tick,
+                static_cast<uint64_t>(static_cast<uint8_t>(
+                    trace_snap.last[5].kind)),
+                trace_snap.last[5].arg0, trace_snap.last[5].tick);
+        }
 #endif
     }
 #else
@@ -703,7 +782,7 @@ ParkLockGuard::ParkLockGuard(SpinLock &lock, const char *site) noexcept
     for (uint64_t attempt = 0;
          attempt < CONFIG_LOCK_PARK_MAX_ATTEMPTS && arm_ok; ++attempt) {
         const ParkWindowResult result =
-            park_window(lock_, site, *task, park_ns, entry_if_);
+            park_window(lock_, site, *task, park_ns, entry_if_, attempt);
 #if CONFIG_PARK_DIAG
         // One store per attempt (INV-D3); kinds: 0 contended / 1 acquired
         // / 2 arm-failed (ParkDiagKind). Slots are fixed; the loop bound
@@ -757,7 +836,8 @@ ParkLockGuard::ParkLockGuard(SpinLock &lock, const char *site) noexcept
             note_escape(lock_, site, "lock_spin_rearm", why);
             continue;
         }
-        switch (park_window(lock_, site, *task, park_ns, entry_if_)) {
+        switch (park_window(lock_, site, *task, park_ns, entry_if_,
+                             rearm)) {
             case ParkWindowResult::Acquired:
                 owned_ = true;
                 return;
@@ -920,7 +1000,8 @@ SpinContendAction spin_contended_hook(SpinLock &lock) noexcept {
     uint64_t park_ns = static_cast<uint64_t>(CONFIG_LOCK_PARK_TICKS);
     park_ns *= 1000000000ULL;
     park_ns /= static_cast<uint64_t>(CONFIG_TICK_HZ);
-    switch (park_window(lock, "lock:contend", *task, park_ns, entry_if)) {
+    switch (park_window(lock, "lock:contend", *task, park_ns, entry_if,
+                        0)) {
         case ParkWindowResult::Acquired:
             return SpinContendAction::Acquired;
         default:

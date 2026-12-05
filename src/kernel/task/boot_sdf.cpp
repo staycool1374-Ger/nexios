@@ -9,13 +9,15 @@
     CONFIG_DRIVER_PD_NET || CONFIG_VFS_SRV || CONFIG_BLOCK_SRV ||             \
     CONFIG_TERM_SRV || CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                 \
     CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
-    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV)
+    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV ||            \
+    CONFIG_SHM_MGR)
 
 // Row-metadata includes (unconditional: sdf_row and friends compile in
 // every build, issue #655).
 #include <constants.hpp>
 #include <kernel/task/task_fwd.hpp>
 #include <kernel/log/dmesg.hpp>
+#include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/arch/hal/device_regions.hpp>
 #include <kernel/arch/hal/irq_vectors.hpp>
 #include <services/terminal/framebuffer.hpp>
@@ -237,6 +239,15 @@ int mint_one(TaskControlBlock &task, const CapSpec &spec, uint32_t *gen_out) {
             cap->release();
             return -1;
         }
+#if CONFIG_SHM_MGR
+        // F14 (#567): register the ring with the SHM manager (bind epoch
+        // authority). Roll back through the existing compose path on a
+        // full table — the compose fails closed at the same gate.
+        if (!shm::shm_mgr::register_ring(phys, pages)) {
+            cap->release();
+            return -1;
+        }
+#endif
         g_last_shm_phys = phys;
         g_last_shm_pages = pages;
         obj = cap;
@@ -718,6 +729,12 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // No device caps ever; the row is the empty set by structural
         // rule (see sdf_policy_only).
         return 0;
+    case PdRole::SHM_MGR:
+        // Bind-authority policy only (issue #567, F14): SHM bind
+        // decisions + ring epochs live in the PD's static table; the
+        // kernel keeps page-table/PMM mechanism. No device caps ever;
+        // the row is the empty set by structural rule.
+        return 0;
     }
     return 0;
 }
@@ -725,7 +742,7 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
-    // (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
+    // + SHM_MGR (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
     // captured) may start capless. Every other zero-cap row is a compose
     // failure.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
@@ -733,19 +750,20 @@ bool sdf_zero_caps_allowed(PdRole role) {
            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
            role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||
-           role == PdRole::SYNC_SRV;
+           role == PdRole::SYNC_SRV || role == PdRole::SHM_MGR;
 }
 
 bool sdf_policy_only(PdRole role) {
     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
-    // #54, #564, #194, #191, #565): policy-only roles must never hold
+    // #54, #564, #194, #191, #565, #567): policy-only roles must never hold
     // device caps. The #48 SDF boundary test consumes this predicate
     // directly.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::CAP_BROKER ||
            role == PdRole::WDOG_MON || role == PdRole::PROCFS_SRV ||
            role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV ||
-           role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV;
+           role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV ||
+           role == PdRole::SHM_MGR;
 }
 
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
@@ -953,6 +971,7 @@ bool pd_owns_device(PdRole role) {
     case PdRole::TIMER_SRV:
     case PdRole::SUPERVISOR:
     case PdRole::SYNC_SRV:
+    case PdRole::SHM_MGR:
         // Policy-only PDs never own devices (structural rule).
         return false;
     }
@@ -1058,6 +1077,10 @@ RestartClass sdf_role_restart_class(PdRole role) {
         // Message-only sync PD (issue #565, F12): restartable — the Q12
         // critical set is supervisor + mem-mgr only.
         return RestartClass::Restartable;
+    case PdRole::SHM_MGR:
+        // Bind-authority PD (issue #567, F14): restartable — the Q12
+        // critical set is supervisor + mem-mgr only.
+        return RestartClass::Restartable;
     }
     return RestartClass::Critical;
 }
@@ -1088,6 +1111,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     case PdRole::TIMER_SRV:
     case PdRole::SUPERVISOR:
     case PdRole::SYNC_SRV:
+    case PdRole::SHM_MGR:
         bit_out = 1;
         return true;
     }

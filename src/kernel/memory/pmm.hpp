@@ -75,7 +75,11 @@ class PMM {
     /// denies with typed PMM_ERR_FROZEN_DENY on the `_err` paths (ASSERT +
     /// 0 on the uint64_t paths); the reserved page-table pool is drawable
     /// only pre-freeze (F21, #573); handover accounting is live in all
-    /// builds.
+    /// builds. Every leg refuses BEFORE pmm_lock_ and before any
+    /// counter/tracker/bitmap write (INV-F21-1/2); within a twin pair the
+    /// argument validation precedes the freeze deny, so invalid input
+    /// never latches (INV-F21-6). alloc_page_table's single deny covers
+    /// both the pool fast path and the alloc_page() fallback (INV-F21-3).
     static void freeze_pools() noexcept;
     /// @brief True once freeze_pools() has run.
     static bool is_frozen() noexcept;
@@ -132,7 +136,8 @@ class PMM {
     /// @brief Allocates a single 4 KiB page for page tables (KERNEL
     /// ownership, from reserved low-memory pool). Post-freeze: denies
     /// under CONFIG_STATIC_POOLS_ONLY (PMM_ERR_FROZEN_DENY); pool fast
-    /// path and fallback alike.
+    /// path and fallback alike. The typed FROZEN_DENY (vs the generic OOM
+    /// on the other _err twins) is deliberate, pending M5 typed denial.
     static uint64_t alloc_page_table();
     /// @brief Allocates a single 4 KiB page for page tables with error code.
     /// @param[out] out_phys_addr Physical address of allocated page table page.

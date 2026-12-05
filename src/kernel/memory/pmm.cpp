@@ -36,10 +36,15 @@ static sync::SpinLock pmm_lock_{};
 
 // Issue #575: single funnel for all budget denies (11 call sites route
 // through is_over_budget). Kept TU-static next to note_frozen_deny so
-// the two emit helpers stay adjacent.
+// the two emit helpers stay adjacent. Budget-gated: with
+// CONFIG_MEMORY_BUDGET=0 every caller is compiled out (is_over_budget
+// takes the (void)-cast #else arm), so the definition is gated too.
+// (Convicted by the #659 plan step-12 opt-out leg; pre-existing.)
+#if CONFIG_MEMORY_BUDGET
 static void note_budget_deny() noexcept {
     mem_pressure::latch(mem_pressure::MemPressureReason::BUDGET_DENY);
 }
+#endif
 
 // M4 (#563): post-freeze denial diagnostic. Emits one dmesg row per
 // denial (fixed ring, bounded) + the one-shot pressure latch. Called
@@ -428,7 +433,8 @@ PMM::OomOutcome PMM::run_oom_handler_locked(sync::IrqSpinLockGuard &lock) {
     return {true, retry};
 }
 
-void PMM::attribute_alloc_to_current(TaskControlBlock *cur, size_t count) {
+void PMM::attribute_alloc_to_current(TaskControlBlock *cur,
+                                       [[maybe_unused]] size_t count) {
     if (cur && cur->magic == TaskControlBlock::TCB_MAGIC) {
 #if CONFIG_MEMORY_BUDGET
         // Issue #375: §11.6 all-or-nothing — the reap path reads these
@@ -737,6 +743,10 @@ static bool handover_owns(uint64_t index) noexcept {
 /// @param count Number of pages.
 /// @return Physical address, or 0 (asserts on persistent OOM).
 uint64_t PMM::alloc_contiguous(size_t count) {
+    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
+    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
+    if (count == 0 || count > total_pages_)
+        return 0;
 #if CONFIG_STATIC_POOLS_ONLY
     if (g_pmm_frozen) {
         note_frozen_deny();
@@ -744,8 +754,6 @@ uint64_t PMM::alloc_contiguous(size_t count) {
         return 0;
     }
 #endif
-    if (count == 0 || count > total_pages_)
-        return 0;
     sync::IrqSpinLockGuard lock(pmm_lock_);
     auto *cur = Scheduler::current_task(); // issue #284: always-on read
 #if CONFIG_MEMORY_BUDGET
@@ -966,6 +974,10 @@ errors::PmmError PMM::alloc_user_page_colored_err(uint64_t color,
 /// @param count Number of pages.
 /// @return Physical address, or 0 (asserts on persistent OOM).
 uint64_t PMM::alloc_user_contiguous(size_t count) {
+    // Issue #573 (INV-F21-6): validate before the freeze deny, matching
+    // the _err twin — invalid input must never latch PMM_FROZEN_DENY.
+    if (count == 0 || count > total_pages_)
+        return 0;
 #if CONFIG_STATIC_POOLS_ONLY
     if (g_pmm_frozen) {
         note_frozen_deny();
@@ -973,8 +985,6 @@ uint64_t PMM::alloc_user_contiguous(size_t count) {
         return 0;
     }
 #endif
-    if (count == 0 || count > total_pages_)
-        return 0;
     sync::IrqSpinLockGuard lock(pmm_lock_);
     auto *cur = Scheduler::current_task(); // issue #284: always-on read
 #if CONFIG_MEMORY_BUDGET

@@ -284,6 +284,14 @@ the guard keeps it that way.
   timeout (table-driven: `tools/test-policy.tsv`, default 120 s, heavy
   aggregates 250 s, riscv64 400 s; outer 600 s / 1200 s riscv64) → TIMEOUT;
   eof → QEMU_EXIT; host stall-watchdog 220s of no serial growth → pkill.
+  Zero-test registry with `expected_empty=1` → `RESULT: NONE
+  (NO_TESTS_REGISTERED)` decided on sight (no retry; row
+  `STATUS: NO_TESTS_REGISTERED`, verdict OK) — accepted only when the log
+  carries the registry-empty string and no panic signature
+  (issue #663); `run-test.exp` argv is `<timeout> <verdict> <serial>
+  <empty_ok> <spawn…>`. Every `run_all_classes.sh` log probe is `grep -a`
+  and the pump emits replacement-decoded text on stdout while the file
+  backend keeps raw serial bytes.
 
 ## 7. Invariants (binding)
 

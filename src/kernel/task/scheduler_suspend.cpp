@@ -27,6 +27,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/park_trace.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/core/global_state.hpp>
@@ -113,6 +114,263 @@ bool Scheduler::admin_absorb_wake(TaskControlBlock &task) noexcept {
     __atomic_fetch_add(&adm_wake_absorbed_count_, 1ULL, __ATOMIC_RELAXED);
     return true;
 }
+
+#if CONFIG_PARK_DIAG
+namespace {
+
+// #647 Phase-2 PARK-TRACE ring (DEBUG-only). Best-effort evidence:
+// multi-writer index via fetch_add, relaxed per-slot stores, relaxed
+// reader with a drop counter. Read by no gate/service/escalation path.
+ParkTraceEvent g_park_trace[kParkTraceSlots] = {};
+uint64_t g_park_trace_idx = 0;
+uint64_t g_park_trace_dropped = 0;
+uint64_t g_trace_parker_id = 0;
+uint32_t g_trace_parker_gen = 0;
+uint64_t g_trace_resume_no_dispatch = 0;
+uint64_t g_trace_gen_mismatch = 0;
+uint64_t g_trace_absorbed_hits = 0;
+uint64_t g_trace_hlt_total = 0;
+uint64_t g_trace_hlt_window = 0;
+uint64_t g_trace_hlt_max = 0;
+uint64_t g_trace_last_dispatch_id = 0;
+uint64_t g_trace_arm_raw = 0;
+uint64_t g_trace_arm_tick = 0;
+
+} // namespace
+#endif
+
+#if CONFIG_PARK_DIAG
+void park_trace_record(ParkTraceKind kind, const TaskControlBlock &task,
+                       uint64_t arg0, uint8_t flags) noexcept {
+    if (kind == ParkTraceKind::WinArm) {
+        __atomic_store_n(&g_trace_parker_id, task.id, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_trace_parker_gen, task.generation,
+                         __ATOMIC_RELAXED);
+        g_trace_arm_raw = arch::Timer::raw_counter();
+        g_trace_arm_tick = arch::Timer::ticks();
+        __atomic_store_n(&g_trace_hlt_window, 0, __ATOMIC_RELAXED);
+    }
+    if (kind == ParkTraceKind::ReschedParkEnter) {
+        __atomic_store_n(&g_trace_hlt_window, 0, __ATOMIC_RELAXED);
+    }
+    // INV-P6 filter: sleep-armed targets plus the traced parker only
+    // (<= 2 candidates/tick in the suite, bounds the store rate).
+    const bool sleep_on =
+        __atomic_load_n(&task.sleep_armed, __ATOMIC_ACQUIRE);
+    const uint64_t parker =
+        __atomic_load_n(&g_trace_parker_id, __ATOMIC_RELAXED);
+    if (!sleep_on && task.id != parker) {
+        return;
+    }
+    if (kind == ParkTraceKind::WakeScanHit && (flags & 0x01) != 0) {
+        __atomic_fetch_add(&g_trace_absorbed_hits, 1, __ATOMIC_RELAXED);
+    }
+    if (kind == ParkTraceKind::WakeScanHit && (flags & 0x10) != 0) {
+        __atomic_fetch_add(&g_trace_gen_mismatch, 1, __ATOMIC_RELAXED);
+    }
+    if (kind == ParkTraceKind::SleepFire && flags == 2) {
+        __atomic_fetch_add(&g_trace_gen_mismatch, 1, __ATOMIC_RELAXED);
+    }
+    if (kind == ParkTraceKind::WinResume) {
+        const uint64_t last_disp = __atomic_load_n(
+            &g_trace_last_dispatch_id, __ATOMIC_RELAXED);
+        if (last_disp != task.id) {
+            __atomic_fetch_add(&g_trace_resume_no_dispatch, 1,
+                               __ATOMIC_RELAXED);
+        }
+        const uint64_t window =
+            __atomic_load_n(&g_trace_hlt_window, __ATOMIC_RELAXED);
+        const uint64_t folded_max =
+            __atomic_load_n(&g_trace_hlt_max, __ATOMIC_RELAXED);
+        if (window > folded_max) {
+            __atomic_store_n(&g_trace_hlt_max, window, __ATOMIC_RELAXED);
+        }
+    }
+    if (kind == ParkTraceKind::ReschedParkExit) {
+        const uint64_t window =
+            __atomic_load_n(&g_trace_hlt_window, __ATOMIC_RELAXED);
+        const uint64_t folded_max =
+            __atomic_load_n(&g_trace_hlt_max, __ATOMIC_RELAXED);
+        if (window > folded_max) {
+            __atomic_store_n(&g_trace_hlt_max, window, __ATOMIC_RELAXED);
+        }
+    }
+    if (kind == ParkTraceKind::Dispatch) {
+        __atomic_store_n(&g_trace_last_dispatch_id, task.id,
+                         __ATOMIC_RELAXED);
+    }
+    const uint64_t slot =
+        __atomic_fetch_add(&g_park_trace_idx, 1, __ATOMIC_RELAXED);
+    if (slot >= kParkTraceSlots) {
+        __atomic_fetch_add(&g_park_trace_dropped, 1, __ATOMIC_RELAXED);
+    }
+    ParkTraceEvent trace_event{};
+    trace_event.tick = arch::Timer::ticks();
+    trace_event.ns = arch::Timer::ns_monotonic();
+    trace_event.raw = arch::Timer::raw_counter();
+    trace_event.arg0 = arg0;
+    trace_event.task_id = static_cast<uint32_t>(task.id);
+    trace_event.generation = task.generation;
+    trace_event.kind = kind;
+    trace_event.flags = flags;
+    g_park_trace[slot % kParkTraceSlots] = trace_event;
+}
+#endif
+
+#if CONFIG_PARK_DIAG
+void park_trace_hlt_iter() noexcept {
+    __atomic_fetch_add(&g_trace_hlt_total, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_trace_hlt_window, 1, __ATOMIC_RELAXED);
+}
+#endif
+
+#if CONFIG_PARK_DIAG
+void park_trace_note_resume_acquired(const TaskControlBlock &task,
+                                     bool acquired) noexcept {
+    // S1 cure: fill WinResume bit1 from the existing acquire result.
+    // Bounded backward scan for this task's latest WinResume.
+    if (!acquired) {
+        return;
+    }
+    const uint64_t total =
+        __atomic_load_n(&g_park_trace_idx, __ATOMIC_RELAXED);
+    const uint64_t want = static_cast<uint32_t>(task.id);
+    const uint64_t depth =
+        total < kParkTraceSlots ? total : kParkTraceSlots;
+    for (uint64_t back = 0; back < depth; ++back) {
+        const uint64_t slot = (total - 1 - back) % kParkTraceSlots;
+        ParkTraceEvent seen = g_park_trace[slot];
+        if (seen.kind == ParkTraceKind::WinResume &&
+            seen.task_id == want) {
+            seen.flags = static_cast<uint8_t>(seen.flags | 0x02);
+            g_park_trace[slot] = seen;
+            return;
+        }
+    }
+}
+#endif
+
+#if CONFIG_PARK_DIAG
+void park_trace_snapshot(ParkTraceSnapshot &out, uint64_t holder_id,
+                         uint32_t holder_gen) noexcept {
+    out = ParkTraceSnapshot{};
+    out.dropped =
+        __atomic_load_n(&g_park_trace_dropped, __ATOMIC_RELAXED);
+    out.absorbed =
+        __atomic_load_n(&g_trace_absorbed_hits, __ATOMIC_RELAXED);
+    out.gen_mismatch =
+        __atomic_load_n(&g_trace_gen_mismatch, __ATOMIC_RELAXED);
+    out.resume_no_dispatch =
+        __atomic_load_n(&g_trace_resume_no_dispatch, __ATOMIC_RELAXED);
+    out.hlt_total =
+        __atomic_load_n(&g_trace_hlt_total, __ATOMIC_RELAXED);
+    out.hlt_max = __atomic_load_n(&g_trace_hlt_max, __ATOMIC_RELAXED);
+    const uint64_t parker =
+        __atomic_load_n(&g_trace_parker_id, __ATOMIC_RELAXED);
+    const uint64_t raw_now = arch::Timer::raw_counter();
+    const uint64_t tick_now = arch::Timer::ticks();
+    const uint64_t raw_span = raw_now >= g_trace_arm_raw
+                                  ? raw_now - g_trace_arm_raw
+                                  : 0;
+    const uint64_t tick_span = tick_now >= g_trace_arm_tick
+                                   ? tick_now - g_trace_arm_tick
+                                   : 0;
+    if (tick_span != 0) {
+        const uint64_t scaled = raw_span > 0xFFFFFFFFFFFFULL
+                                    ? 0xFFFFFFFFFFFFFFFFULL
+                                    : (raw_span * 1000ULL) / tick_span;
+        out.raw_per_tick_x1000 = scaled;
+    }
+    // Chronological scan of the live ring (bounded, relaxed reads).
+    const uint64_t total =
+        __atomic_load_n(&g_park_trace_idx, __ATOMIC_RELAXED);
+    const uint64_t depth =
+        total < kParkTraceSlots ? total : kParkTraceSlots;
+    const uint32_t holder_low = static_cast<uint32_t>(holder_id);
+    const uint32_t parker_low = static_cast<uint32_t>(parker);
+    uint64_t arm_tick = 0;
+    uint64_t fire_tick = 0;
+    uint64_t wake_tick = 0;
+    uint64_t disp_tick = 0;
+    uint64_t resume_tick = 0;
+    uint64_t kept = 0;
+    for (uint64_t fwd = 0; fwd < depth; ++fwd) {
+        const uint64_t slot = (total - depth + fwd) % kParkTraceSlots;
+        const ParkTraceEvent seen = g_park_trace[slot];
+        if (kept < 6) {
+            out.last[kept] = seen;
+            ++kept;
+        } else {
+            for (uint64_t mv = 0; mv < 5; ++mv) {
+                out.last[mv] = out.last[mv + 1];
+            }
+            out.last[5] = seen;
+        }
+        const bool holder_match = seen.task_id == holder_low &&
+                                  seen.generation == holder_gen;
+        const bool parker_match = seen.task_id == parker_low;
+        switch (seen.kind) {
+            case ParkTraceKind::SleepArm:
+                if (holder_match) {
+                    arm_tick = seen.tick;
+                }
+                break;
+            case ParkTraceKind::SleepFire:
+                if (holder_match) {
+                    fire_tick = seen.tick;
+                }
+                break;
+            case ParkTraceKind::WakeScanHit:
+                if (holder_match) {
+                    wake_tick = seen.tick;
+                }
+                break;
+            case ParkTraceKind::Dispatch:
+                if (parker_match &&
+                    (resume_tick == 0 || seen.tick <= resume_tick)) {
+                    disp_tick = seen.tick;
+                }
+                break;
+            case ParkTraceKind::WinResume:
+                if (parker_match) {
+                    resume_tick = seen.tick;
+                }
+                break;
+            default:
+                break;
+        }
+    }
+    // Latest-wins for arm/fire/wake; dispatch must causally precede the
+    // resume, so re-resolve it against the final resume tick.
+    if (resume_tick != 0) {
+        uint64_t causal_disp = 0;
+        for (uint64_t fwd = 0; fwd < depth; ++fwd) {
+            const uint64_t slot =
+                (total - depth + fwd) % kParkTraceSlots;
+            const ParkTraceEvent seen = g_park_trace[slot];
+            if (seen.kind == ParkTraceKind::Dispatch &&
+                seen.task_id == parker_low && seen.tick <= resume_tick) {
+                causal_disp = seen.tick;
+            }
+        }
+        disp_tick = causal_disp;
+    }
+    if (arm_tick != 0 && fire_tick >= arm_tick) {
+        out.phase_a = fire_tick - arm_tick;
+    }
+    if (fire_tick != 0 && wake_tick >= fire_tick) {
+        out.phase_b = wake_tick - fire_tick;
+    }
+    if (wake_tick != 0 && disp_tick >= wake_tick) {
+        out.phase_c = disp_tick - wake_tick;
+    }
+    if (disp_tick != 0 && resume_tick >= disp_tick) {
+        out.phase_d = resume_tick - disp_tick;
+    }
+    out.phase_sum =
+        out.phase_a + out.phase_b + out.phase_c + out.phase_d;
+}
+#endif
 
 namespace {
 

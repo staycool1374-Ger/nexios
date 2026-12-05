@@ -38,7 +38,9 @@ namespace kernel::shm {
 constexpr uint64_t SHM_RING_MAGIC = 0x4E455852494E47ULL;
 /// @brief Protocol version.  v2 adds drain_hold (issue #51 QE quiesce
 ///        hook); v1 readers ignore the trailing word (zero = drain).
-constexpr uint64_t SHM_RING_VERSION = 2;
+///        v3 adds epoch at offset 32 (issue #567 F14 SHM-manager bind
+///        epoch; cache line 0, v2 payload-line layout unchanged).
+constexpr uint64_t SHM_RING_VERSION = 3;
 
 /// @brief Shared ring header — lives at the start of page 0 of the frame cap.
 ///        The head (producer-write-only) and tail (consumer-write-only) are
@@ -54,6 +56,15 @@ struct alignas(64) SharedRingHeader {
     uint64_t capacity = 0;
     /// @brief Element size in bytes (fixed-size elements).
     uint64_t element_size = 0;
+    /// @brief Bind epoch (issue #567 F14).  Single writer = the kernel
+    ///        (`shm::shm_mgr`: compose/registration + every bump); peers
+    ///        read it via `shm_ring_epoch_ok` at a batch boundary — never
+    ///        inside `push`/`pop`.  0 = unmanaged ring (no epoch authority).
+    ///        Written at compose/registration and on every bump; read by
+    ///        peers to detect rebind.  Offset 32: shares cache line 0 with
+    ///        the other read-mostly header words; `head`/`tail`/`drain_hold`
+    ///        keep offsets 64/128/192 and `sizeof` stays 256.
+    uint64_t epoch = 0;
     /// @brief Producer index (bytes).  Written only by the producer.
     alignas(64) uint64_t head = 0;
     /// @brief Consumer index (bytes).  Written only by the consumer.
@@ -91,6 +102,7 @@ inline void shm_ring_init(SharedRingHeader *header, uint64_t frame_count,
     __atomic_store_n(&header->version, SHM_RING_VERSION, __ATOMIC_RELEASE);
     __atomic_store_n(&header->capacity, cap, __ATOMIC_RELEASE);
     __atomic_store_n(&header->element_size, element_size, __ATOMIC_RELEASE);
+    __atomic_store_n(&header->epoch, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&header->head, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&header->tail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&header->drain_hold, 0, __ATOMIC_RELEASE);
@@ -103,6 +115,57 @@ inline bool shm_ring_valid(const SharedRingHeader *header) {
            __atomic_load_n(&header->version, __ATOMIC_ACQUIRE) ==
                SHM_RING_VERSION;
 }
+
+/// @brief Read the bind epoch (issue #567 F14).  Null header reads 0
+///        (unmanaged — never matches a nonzero bound per `shm_ring_epoch_ok`).
+inline uint64_t shm_ring_epoch(const SharedRingHeader *header) {
+    if (!header) {
+        return 0;
+    }
+    return __atomic_load_n(&header->epoch, __ATOMIC_ACQUIRE);
+}
+
+/// @brief Whether @p header may be used under bind epoch @p bound
+///        (issue #567 F14, D5 peer rebind).  Fail-closed both directions:
+///        null header never matches; `bound == 0` accepts (unmanaged peer,
+///        today's behaviour, byte-identical); otherwise the header epoch
+///        must equal the bound epoch — a re-initialised header (epoch reset
+///        to 0 by `shm_ring_init`) rejects a previously bound peer, forcing
+///        a rebind instead of a stale-header read.
+inline bool shm_ring_epoch_ok(const SharedRingHeader *header,
+                              uint64_t bound) {
+    if (!header) {
+        return false;
+    }
+    if (bound == 0) {
+        return true;
+    }
+    return __atomic_load_n(&header->epoch, __ATOMIC_ACQUIRE) == bound;
+}
+
+/// @brief Publish bind epoch @p epoch (issue #567 F14).  Single writer =
+///        the kernel (`shm::shm_mgr`).  Refuses 0 (epochs are monotone and
+///        never rewind to the unmanaged sentinel) and null headers.
+inline bool shm_ring_set_epoch(SharedRingHeader *header, uint64_t epoch) {
+    if (!header || epoch == 0) {
+        return false;
+    }
+    __atomic_store_n(&header->epoch, epoch, __ATOMIC_RELEASE);
+    return true;
+}
+
+static_assert(sizeof(SharedRingHeader) == 256,
+              "SharedRingHeader must stay 256 bytes (v3 wire)");
+static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, epoch) ==
+                  32,
+              "epoch must sit at offset 32 (cache line 0)");
+static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, head) ==
+                      64 &&
+                  __builtin_offsetof(kernel::shm::SharedRingHeader, tail) ==
+                      128 &&
+                  __builtin_offsetof(kernel::shm::SharedRingHeader,
+                                     drain_hold) == 192,
+              "head/tail/drain_hold must keep offsets 64/128/192");
 
 /// @brief Whether the ring has room for one more element.
 inline bool shm_ring_has_space(const SharedRingHeader *header) {

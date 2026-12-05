@@ -306,6 +306,11 @@ uint64_t g_tx_phys = 0;
 uint64_t g_tx_pages = 0;
 uint32_t g_tx_epoch = 0;
 uint64_t g_tx_dropped = 0;
+// Issue #567 F14: bound ring epoch (D5 peer rebind). Set at resolve from
+// the header the producer will write; checked at batch entry. Shared
+// reject counter for the serial + console paths (diagnostics only).
+uint64_t g_tx_bound_epoch = 0;
+uint64_t g_epoch_rejects = 0;
 
 bool serial_tx_resolve() {
     if (g_tx_phys != 0 && g_tx_epoch == pd_epoch()) {
@@ -319,6 +324,11 @@ bool serial_tx_resolve() {
     }
     g_tx_phys = phys;
     g_tx_pages = pages;
+    // Bind the current header epoch (read-only; resolve changes no
+    // header state). A later bump is observed at batch entry below.
+    g_tx_bound_epoch = shm::shm_ring_epoch(
+        reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
+                                                  phys));
     g_tx_epoch = pd_epoch();
     return true;
 }
@@ -341,6 +351,14 @@ bool serial_tx_write(const char *data, uint64_t len) {
     auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
                                                            g_tx_phys);
     if (!shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    // Issue #567 F14: D5 peer rebind. A bumped header epoch (owner death,
+    // revoke/dispose) rejects this batch: count it, force one re-resolve
+    // on the next call, and drop (never push into a re-epoch'd ring).
+    if (!shm::shm_ring_epoch_ok(hdr, g_tx_bound_epoch)) {
+        __atomic_fetch_add(&g_epoch_rejects, 1, __ATOMIC_RELAXED);
+        g_tx_epoch = 0;
         return false;
     }
     uint8_t *data_base = reinterpret_cast<uint8_t *>(kernel::HHDM_OFFSET +
@@ -387,6 +405,10 @@ uint64_t serial_tx_dropped() {
     return __atomic_load_n(&g_tx_dropped, __ATOMIC_RELAXED);
 }
 
+uint64_t shm_epoch_rejects() {
+    return __atomic_load_n(&g_epoch_rejects, __ATOMIC_RELAXED);
+}
+
 bool serial_tx_test_hold(bool hold) {
     if (!serial_tx_resolve()) {
         return false;
@@ -426,6 +448,10 @@ uint64_t g_con_status_pages = 0;
 uint32_t g_con_epoch = 0;
 bool g_con_bound = false;
 uint64_t g_con_dropped = 0;
+// Issue #567 F14: bound ring epoch for the console ring (D5 peer
+// rebind). Set at resolve from the validated header; checked at batch
+// entry on the drain path.
+uint64_t g_con_bound_epoch = 0;
 
 bool console_resolve() {
     if (g_con_bound && g_con_epoch == pd_epoch()) {
@@ -449,6 +475,9 @@ bool console_resolve() {
         return false;
     }
     g_con_epoch = pd_epoch();
+    // Issue #567 F14: bind the validated header epoch (D5). A later
+    // bump is observed at the drain batch entry below.
+    g_con_bound_epoch = shm::shm_ring_epoch(hdr);
     g_con_bound = true;
     return true;
 }
@@ -629,6 +658,13 @@ uint64_t console_write(const char *data, uint64_t len) {
     auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
                                                            g_con_ring_phys);
     if (!shm::shm_ring_valid(hdr)) {
+        return 0;
+    }
+    // Issue #567 F14: D5 peer rebind — same contract as the serial TX
+    // path (reject the batch, force one re-resolve, drop counted).
+    if (!shm::shm_ring_epoch_ok(hdr, g_con_bound_epoch)) {
+        __atomic_fetch_add(&g_epoch_rejects, 1, __ATOMIC_RELAXED);
+        g_con_bound = false;
         return 0;
     }
     uint8_t *data_base = reinterpret_cast<uint8_t *>(kernel::HHDM_OFFSET +

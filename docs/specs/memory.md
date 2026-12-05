@@ -174,7 +174,14 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   is sized once at boot from `PMM::window_capacity_pages()` (=
   `window_end_page_ − window_base_page_`), never from
   `total_memory()`/the span. It is a capacity bound on drainable pages,
-  not a free count; `PMM::alloc_*` remains the hard gate.
+  not a free count; `PMM::alloc_*` remains the hard gate. Pairing
+  invariant INV-BUD-1 (#659): every kernel-stack birth site
+  (`create`/`create_user`/`clone`/`spawn_thread`/ELF finalize/fresh
+  rebuild/proc-carve) holds exactly one outstanding
+  `reserve_memory_pages(kstack_pages)` while `stack_phys_ != 0`; release
+  sites are exactly `cleanup()` (all `cleanup()`-routed teardowns) and
+  the ELF never-scheduled free path, plus per-birth alloc-fail
+  releases. Only kernel-stack pages are budgeted.
 
 ## 6. Snapshot / Restore Isolation Contract
 

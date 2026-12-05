@@ -25,6 +25,7 @@
 #include <kernel/arch/hal/rtc.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/park_trace.hpp> // issue #647 Phase-2 arm/fire witness
 #include <kernel/test/resource_tracker.hpp>
 
 namespace kernel {
@@ -532,6 +533,18 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
         rec.budget_ns = budget_ns;
         rec.fired = 0;
         __atomic_fetch_add(&g_sleep_arm_total, 1, __ATOMIC_RELAXED);
+        // #647 Phase-2: arm witness. Ticks from the same integer
+        // formula as the PARK-DIAG budget_ticks (ceil-free).
+        {
+            const uint64_t arm_ticks =
+                CONFIG_TICK_HZ != 0
+                    ? (budget_ns *
+                       static_cast<uint64_t>(CONFIG_TICK_HZ)) /
+                          1000000000ULL
+                    : 0;
+            park_trace_record(ParkTraceKind::SleepArm, task, arm_ticks,
+                              0);
+        }
     }
 #endif
     return true;
@@ -640,18 +653,24 @@ void PosixTime::sleep_fire(void *context) noexcept {
     if (!TaskControlBlock::is_valid(task)) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_invalid, 1, __ATOMIC_RELAXED);
+        // #647 Phase-2: fire witness, gate index 1 (invalid).
+        park_trace_record(ParkTraceKind::SleepFire, *task, 0, 1);
 #endif
         return;
     }
     if (task->generation != task->sleep_gen) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_generation, 1, __ATOMIC_RELAXED);
+        // #647 Phase-2: fire witness, gate index 2 (generation).
+        park_trace_record(ParkTraceKind::SleepFire, *task, 0, 2);
 #endif
         return;
     }
     if (!__atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE)) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_unarmed, 1, __ATOMIC_RELAXED);
+        // #647 Phase-2: fire witness, gate index 3 (unarmed).
+        park_trace_record(ParkTraceKind::SleepFire, *task, 0, 3);
 #endif
         return;
     }
@@ -674,6 +693,8 @@ void PosixTime::sleep_fire(void *context) noexcept {
             }
             __atomic_fetch_add(&g_sleep_lat_hist[bucket], 1,
                                __ATOMIC_RELAXED);
+            // #647 Phase-2: fire witness, gate index 0 (passed).
+            park_trace_record(ParkTraceKind::SleepFire, *task, lat, 0);
         }
         __atomic_fetch_add(&g_sleep_fire_total, 1, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_sleep_fire_total_wheel, 1, __ATOMIC_RELAXED);

@@ -140,7 +140,19 @@ void snapshot_reset() noexcept {
     // counters stay monotonic like the mem_pressure slot — documented.
     __atomic_store_n(&g_ready, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_dead_reported, 0, __ATOMIC_RELEASE);
+    // Issue #662: release each role slot's watch before zeroing so the
+    // registry and this cache stay capacity-correct (a reset that drops
+    // only the cache would strand ACTIVE slots against a future full
+    // registry). unwatch takes only the leaf DeathNotify s_lock_: no
+    // nesting (no scheduler/zombie/VFS/queue lock), no ENSURE or throw
+    // site on the path, single cached resolve_sup() (null-guarded), and
+    // the loop is bounded by construction (kPdRoleCount == 17 per the
+    // static_assert in boot_sdf.hpp × kMaxWatches compares) — the same
+    // call shape reconcile_once() already makes from plain task context.
+    TaskControlBlock *sup = resolve_sup();
     for (uint64_t i = 0; i < sdf::kPdRoleCount; ++i) {
+        if (sup != nullptr && g_slots[i].pid != 0)
+            ipc::DeathNotify::unwatch(*sup, g_slots[i].pid);
         g_slots[i].watched = 0;
         g_slots[i].pid = 0;
         g_slots[i].generation = 0;

@@ -68,7 +68,11 @@ void fpu_init() {
     log_fpu("fpu: F/D enabled (eager switch)", false);
 }
 
-void fpu_save(void *area) {
+// Issue #661: `noinline` pins the audited out-of-line shape (the gate
+// allowlists these symbols). No -mgeneral-regs-only equivalent exists on
+// riscv64; the gate premise (no kernel FP outside these) is evidenced,
+// not enforced — a firing gate warns + files a follow-up.
+void __attribute__((noinline)) fpu_save(void *area) {
     auto *p = static_cast<uint64_t *>(area);
     // Reads f-regs only (no FP state modified); t0 scratch is declared
     // so the compiler cannot hold a live value across it.
@@ -112,7 +116,7 @@ void fpu_save(void *area) {
         : "t0", "memory");
 }
 
-void fpu_restore(const void *area) {
+void __attribute__((noinline)) fpu_restore(const void *area) {
     auto *p = static_cast<const uint64_t *>(area);
     // Writes every f-reg (contract: replaces all FP state — callers must
     // save first).  All f-regs are declared clobbered so the compiler

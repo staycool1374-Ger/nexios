@@ -55,6 +55,7 @@
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/sync/sync_srv.hpp>
+#include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/mutex.hpp>
 #include <kernel/sync/queue.hpp>
@@ -654,6 +655,12 @@ static uint64_t stack_size_for_priority(uint64_t priority) {
 // real user entry (e.g. a per-test spinner page) is left executable —
 // that is what makes per-test fault injection work on every arch
 // (issue #533; the stub replaces a placeholder only, never a real entry).
+// Parity contract (issue #660, INV-STUB-1/2): on ALL THREE arches the
+// installer rewrites the frame slot the dispatcher actually consumes
+// (x86_64: iret RIP/RDI at context.rsp; riscv64: stacked SEPC at
+// frame[31]; aarch64: stacked ELR at frame[32] = context.sp_el0 + 256)
+// and skips install for a caller-supplied user entry before any
+// allocation (no orphan page/PTE on the miss path).
 // The stub VA is in low user space and never collides with test buffer VAs
 // (>= 0x100000000) or the stack/heap (0x60000000/0x70000000).
 // ---------------------------------------------------------------------------
@@ -663,6 +670,16 @@ static uint64_t stack_size_for_priority(uint64_t priority) {
 ///        test VAs (>= 0x100000000).  Canonical value lives in task.hpp
 ///        (kernel::task::kUserYieldStubVa) for debugger tests.
 constexpr uint64_t kUserYieldStubVa = task::kUserYieldStubVa;
+
+#if defined(CONFIG_ARCH_AARCH64)
+// Frame-slot contract for the stacked trap frame (vectors.S save_all /
+// restore_all: 36 qwords / 288 B; sp+248 SP_EL0, sp+256 ELR_EL1, sp+264
+// SPSR_EL1). The dispatcher restores ELR from the stacked slot
+// (scheduler_switch.cpp:665 reads f[256/8]), never from context.elr_el1
+// (display-only exit_rip, scheduler_switch.cpp:604). Issue #660.
+constexpr size_t kAa64TrapFrameQwords = 36;
+constexpr size_t kAa64FrameElrIdx = 256 / 8; // == 32: stacked ELR slot
+#endif
 
 /// @brief Per-arch machine code for "yield forever" (syscall YIELD=0 loop).
 #if defined(CONFIG_ARCH_X86_64)
@@ -695,11 +712,14 @@ static constexpr uint8_t kUserYieldStub[] = {
 #endif
 
 /// @brief Map the user-mode yield stub into @p tcb's user PML4 and rewrite the
-///        saved iret frame's entry slots to point at it.  Returns false if the
-///        stub page cannot be allocated/mapped, or if the saved entry is not
-///        a kernel-half placeholder (issue #533: a caller-supplied real user
-///        entry, e.g. a per-test spinner page, is executed as-is — the stub
-///        is never installed and no page is allocated or mapped).
+///        DISPATCHED frame slot to point at it (x86_64: iret RIP/RDI;
+///        riscv64: stacked SEPC frame[31]; aarch64: stacked ELR frame[32]).
+///        Returns false if the stub page cannot be allocated/mapped, or if
+///        the saved entry is not a kernel-half placeholder (issue #533:
+///        a caller-supplied real user entry is executed as-is — the stub
+///        is never installed and no page is allocated or mapped; issue
+///        #660: the aarch64 gate inspects the stacked slot, since
+///        context.elr_el1 is display-only).
 /// @post After a successful call, dispatching @p tcb enters user mode at the
 ///       yield stub (never a kernel address) and cooperatively yields forever.
 static bool install_user_yield_stub(TaskControlBlock &tcb) {
@@ -733,6 +753,21 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
     auto *frame = reinterpret_cast<uint64_t *>(tcb.context.sp);
     if (frame == nullptr || !TaskControlBlock::is_kernel_address(frame[31]))
         return false;
+#elif defined(CONFIG_ARCH_AARCH64)
+    // Issue #660 (INV-STUB-2/3): the dispatcher consumes the STACKED ELR
+    // slot at context.sp_el0 + 256 (frame[32]), so the placeholder gate
+    // must inspect that slot — context.elr_el1 is display-only.  Hoisted
+    // above PMM::alloc_user_page() so the user-entry miss path maps
+    // nothing (x86/riscv64 parity: no orphan PTE).
+    uint64_t frame_va = tcb.context.sp_el0;
+    if (frame_va < reinterpret_cast<uint64_t>(tcb.kernel_stack) ||
+        frame_va + kAa64TrapFrameQwords * sizeof(uint64_t) >
+            tcb.kernel_stack_top)
+        return false;
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *frame = reinterpret_cast<uint64_t *>(frame_va);
+    if (!TaskControlBlock::is_kernel_address(frame[kAa64FrameElrIdx]))
+        return false;
 #endif
 
     uint64_t stub_phys = PMM::alloc_user_page();
@@ -760,11 +795,14 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
         if (frame[i] == original_entry)
             frame[i] = kUserYieldStubVa;
 #elif defined(CONFIG_ARCH_AARCH64)
-    // The rewrite lands in context.elr_el1, which initial dispatch never
-    // consumes (it restores the stacked frame at context.sp_el0) — see
-    // scheduler_switch.cpp.  A caller-supplied user entry therefore already
-    // survives on this arch (documented arch-equivalent, issue #533);
-    // exit_rip still reports the stub for such tasks (display-only).
+    // Issue #660: rewrite the DISPATCHED source — the stacked ELR slot
+    // (frame[kAa64FrameElrIdx], context.sp_el0 + 256).  Writing only
+    // context.elr_el1 left the kernel-half placeholder dispatched, so the
+    // first EL0 fetch faulted (esr=0x82000004) and the child died before
+    // attach (-ESRCH).  `frame` is the hoisted gate pointer; nothing
+    // between the gate and this line mutates sp_el0.  The elr_el1 write
+    // stays as the display-only exit_rip source (scheduler_switch.cpp:604).
+    frame[kAa64FrameElrIdx] = kUserYieldStubVa;
     tcb.context.elr_el1 = kUserYieldStubVa;
 #elif defined(CONFIG_ARCH_RISCV64)
     // Entry validation hoisted above (issue #533): reaching here means the
@@ -1646,17 +1684,31 @@ TaskControlBlock::create_user(void (*entry)(), uint64_t priority,
     init_task_common(*tcb);
 
     size_t kernel_stack_pages = (STACK_SIZE + 4095) / arch::PAGE_SIZE;
-    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_stack_pages);
-    if (!kstack_phys) {
-        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+    // Issue #659: reserve the kernel-stack budget before the PMM alloc,
+    // symmetric to create()/clone(). cleanup() unconditionally releases
+    // on stack_phys_, so a missing reserve inflates the budget.
+    if (!Scheduler::reserve_memory_pages(kernel_stack_pages)) {
+        Logger::warn("TCB::create_user: budget OOM for %zu-page stack",
+                     kernel_stack_pages);
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                            log::kDmesgBase_TASK + 1, log::LogSeverity::ERROR,
+                            "TCB stack budget OOM", kernel_stack_pages);
         TaskControlBlock::destroy(tcb);
         return nullptr;
     }
+#endif
+    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_stack_pages);
+    if (!kstack_phys) {
+        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+        Scheduler::release_memory_pages(kernel_stack_pages);
+#endif
+        TaskControlBlock::destroy(tcb);
+        return nullptr;
+    }
+    // INV-BUD-1 (#659): cleanup() releases exactly these pages.
     tcb->stack_phys_ = kstack_phys;
-
-    // Route through kslot for guard page below kernel stack.
-    // #434 P1: unconditional backend map (C3); backend no-ops only on
-    // exhaustion, never on arch.
     uint64_t slot_va = alloc_kslot(STACK_SIZE);
     if (slot_va) {
         tcb->kstack_slot_va_ = slot_va;
@@ -2181,9 +2233,11 @@ TaskControlBlock *TaskControlBlock::clone(uint64_t *regs) {
     // budget, symmetric to create(). Fail-closed before any allocation;
     // later failure paths destroy() the TCB, which releases exactly
     // these pages (stack_phys_ set below), so no rollback is needed
-    // here. User-stack/PML4/table pages stay uncharged — create_user()
-    // charges nothing either, and destroy() has no matching release
-    // for them (charging without release would drain the budget).
+    // here. Only the kernel stack is charged: create_user(),
+    // spawn_thread(), and the ELF birth sites reserve identically
+    // (#659); user-stack/PML4/table pages stay uncharged because
+    // destroy()/cleanup() has no matching release for them (charging
+    // without release would drain the budget).
     if (!Scheduler::reserve_memory_pages(stack_pages)) {
         Logger::warn("TCB::clone: budget OOM for %zu-page stack",
                      stack_pages);
@@ -2549,12 +2603,30 @@ TaskControlBlock *TaskControlBlock::spawn_thread(TaskControlBlock &owner,
 
     // Allocate and set up the kernel stack (mirrors clone's kslot path).
     size_t kernel_pages = (STACK_SIZE + 4095) / arch::PAGE_SIZE;
-    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_pages);
-    if (!kstack_phys) {
-        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+    // Issue #659: reserve the kernel-stack budget before the PMM alloc,
+    // symmetric to create()/clone()/create_user(). cleanup() releases on
+    // stack_phys_, so a missing reserve inflates the budget.
+    if (!Scheduler::reserve_memory_pages(kernel_pages)) {
+        Logger::warn("TCB::spawn_thread: budget OOM for %zu-page stack",
+                     kernel_pages);
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                            log::kDmesgBase_TASK + 1, log::LogSeverity::ERROR,
+                            "TCB stack budget OOM", kernel_pages);
         TaskControlBlock::destroy(tcb);
         return nullptr;
     }
+#endif
+    uint64_t kstack_phys = PMM::alloc_contiguous(kernel_pages);
+    if (!kstack_phys) {
+        ASSERT(errors::TaskError::TASK_ERR_STACK_ALLOC);
+#if CONFIG_MEMORY_BUDGET
+        Scheduler::release_memory_pages(kernel_pages);
+#endif
+        TaskControlBlock::destroy(tcb);
+        return nullptr;
+    }
+    // INV-BUD-1 (#659): cleanup() releases exactly these pages.
     tcb->stack_phys_ = kstack_phys;
 
     uint64_t slot_va = alloc_kslot(STACK_SIZE);
@@ -3006,6 +3078,13 @@ void TaskControlBlock::complete_teardown() noexcept {
     // latch directly above).
     sync::sync_srv::note_dead_owner(static_cast<uint32_t>(id), generation);
 #endif
+#if CONFIG_SHM_MGR
+    // Issue #567 F14: latch the dead owner for the shm-mgr grant cache
+    // and advance the ring epoch (D5: live peers rebind, never read a
+    // dead owner's ring). Lock-free, no IPC — cleanup holds no
+    // scheduler lock (same discipline as the latches above).
+    shm::shm_mgr::note_dead_owner(static_cast<uint32_t>(id), generation);
+#endif
     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
 
     // Remove self from any message queue's blocked-senders list *before*
@@ -3185,6 +3264,11 @@ void TaskControlBlock::complete_teardown() noexcept {
         for (size_t i = 0; i < pages; ++i)
             PMM::free_page(stack_phys_ + i * arch::PAGE_SIZE);
 #if CONFIG_MEMORY_BUDGET
+        // INV-BUD-1 (#659): this is the single release for every
+        // cleanup()-routed teardown. `pages` equals the amount reserved
+        // at the corresponding birth site (create/create_user/clone/
+        // spawn_thread/ELF). Any new kernel-stack birth site must
+        // reserve, or the budget inflates without bound.
         Scheduler::release_memory_pages(pages);
 #endif
         stack_phys_ = 0;

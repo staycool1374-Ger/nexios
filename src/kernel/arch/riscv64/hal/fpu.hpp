@@ -49,9 +49,15 @@ bool fpu_available();
 /// @brief Enable FP (sstatus.FS=0b11) + loud log; idempotent.
 void fpu_init();
 /// @brief Save f0-f31 + fcsr into area (272 bytes).
-void fpu_save(void *area);
+/// @pre Callers hold no live FP-register values (issue #661 gate
+///      premise, evidenced clean pre-change: no `-mgeneral-regs-only`
+///      equivalent exists on riscv64, so this is a verified property, not
+///      an enforced one — a firing gate flips to warn + follow-up).
+__attribute__((noinline)) void fpu_save(void *area);
 /// @brief Restore f0-f31 + fcsr from area.
-void fpu_restore(const void *area);
+/// @pre Same contract as fpu_save. `noinline` keeps the out-of-line shape
+///      under LTO so the build gate's symbol-scoped allowlist stays exact.
+__attribute__((noinline)) void fpu_restore(const void *area);
 /// @brief Ensure FP is enabled for the following save/restore (issue
 ///        #353 step 1b safety net): sret restores sstatus.FS from the
 ///        task frame, so a stale FS=0 frame (synthetic/old) would fault

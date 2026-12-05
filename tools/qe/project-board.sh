@@ -8,15 +8,29 @@
 # (`repo` + `project` scopes only). Verified against live board traffic;
 # see PROMPT-testdev.md "Project Board" for the status contract.
 #
+# DESTRUCTIVE-OP RULE (2026-12-05 incident: adding the On Hold option via
+# updateProjectV2Field re-minted EVERY option ID and orphaned all ~465
+# stored statuses, which had to be reconstructed from comments + state).
+#  1. Before ANY field-structure change (options, renames, deletes):
+#     take a snapshot first (`snapshot` below) and keep the file.
+#  2. `updateProjectV2Field(singleSelectOptions:)` REPLACES the whole
+#     list — there is no append. Re-sending the same names still mints
+#     new IDs and detaches every item value. Prefer additive paths;
+#     if replace is unavoidable, re-apply all item values after.
+#  3. Option surgery is deliberately NOT a helper command. It stays a
+#     manual, snapshot-first, operator-confirmed GraphQL operation.
+#
 # Usage:
 #   tools/qe/project-board.sh list [STATUS]      # issues on the board (+status filter)
 #   tools/qe/project-board.sh get <num>           # single issue's board status
 #   tools/qe/project-board.sh add <num> [STATUS]  # add issue to board (default: Todo)
 #   tools/qe/project-board.sh set <num> STATUS    # move an issue (must already be on the board)
 #   tools/qe/project-board.sh resolve             # re-discover project/field/option IDs by name
+#   tools/qe/project-board.sh snapshot [FILE]     # dump number<TAB>status<TAB>item-id (backup before surgery)
 #
-# Status names: Todo | In Progress | Done | Waiting-QE | Waiting-DEV
-# (shorthands accepted: todo, in-progress, done, waiting-qe, waiting-dev)
+# Status names: Todo | In Progress | Done | Waiting-QE | Waiting-DEV | On Hold
+# (shorthands accepted: todo, in-progress, done, waiting-qe, waiting-dev,
+#  on-hold)
 #
 # Auth: GH_TOKEN or GITHUB_PERSONAL_ACCESS_TOKEN in the environment.
 # macOS bash 3.2 compatible (no associative arrays, no mapfile).
@@ -54,13 +68,14 @@ canonical_status() {
         done) echo "Done" ;;
         waiting-qe|waiting_qe) echo "Waiting-QE" ;;
         waiting-dev|waiting_dev) echo "Waiting-DEV" ;;
+        on\ hold|on-hold|on_hold) echo "On Hold" ;;
         *) return 1 ;;
     esac
 }
 
 need_status() {
     local out
-    out="$(canonical_status "$1")" || die "unknown status '$1' (want: Todo | In Progress | Done | Waiting-QE | Waiting-DEV)"
+    out="$(canonical_status "$1")" || die "unknown status '$1' (want: Todo | In Progress | Done | Waiting-QE | Waiting-DEV | On Hold)"
     printf '%s' "$out"
 }
 
@@ -218,12 +233,19 @@ for f in p['fields']['nodes']:
 "; rm -f "$qf"
 }
 
+cmd_snapshot() {
+    local dest="${1:-board-snapshot-$(date -u +%Y%m%dT%H%M%SZ).tsv}"
+    cmd_list > "$dest" || die "snapshot failed"
+    echo "snapshot: $dest ($(grep -c . "$dest") rows)"
+}
+
 cmd="${1:-help}"
 case "$cmd" in
     list) shift; cmd_list "$@" ;;
     get) shift; cmd_get "$@" ;;
     add) shift; cmd_add "$@" ;;
     set) shift; cmd_set "$@" ;;
+    snapshot) shift; cmd_snapshot "$@" ;;
     resolve) cmd_resolve ;;
     *) sed -n '2,17p' "$0" | sed 's/^# \?//'; exit 1 ;;
 esac

@@ -236,7 +236,10 @@ void dmesg_task_main();
 ///        whose saved entry is a kernel-half placeholder (issue #226:
 ///        tests plant faults at a VA the task is guaranteed to execute;
 ///        issue #533: a caller-supplied real user entry is executed as-is
-///        and the stub is never installed for it).
+///        and the stub is never installed for it; issue #660: on all
+///        three arches the installer rewrites the dispatched frame slot
+///        when the stacked entry is kernel-half, so kUserYieldStubVa is
+///        only ever installed for placeholders).
 constexpr uint64_t kUserYieldStubVa = 0x40000000ULL;
 } // namespace task
 

@@ -88,9 +88,9 @@ dump() { # <arch> <build> <classes...>
         bash scripts/run_all_classes.sh "$arch" "$build"
 }
 out=$(dump aarch64 release "smp ahci_live iommu_live core_basic")
-echo "$out" | grep -q "SKIP smp" || { echo "FAIL dump: smp kept on aarch64" >&2; fail=1; }
-echo "$out" | grep -q "SKIP ahci_live" || { echo "FAIL dump: ahci_live kept on aarch64/release" >&2; fail=1; }
-echo "$out" | grep -q "SKIP iommu_live" || { echo "FAIL dump: iommu_live kept on aarch64/release" >&2; fail=1; }
+echo "$out" | grep -q "HOLE smp on ARCH=aarch64" || { echo "FAIL dump: smp not reported HOLE on aarch64" >&2; fail=1; }
+echo "$out" | grep -q "UNSUPPORTED ahci_live on ARCH=aarch64" || { echo "FAIL dump: ahci_live not reported UNSUPPORTED on aarch64" >&2; fail=1; }
+echo "$out" | grep -q "UNSUPPORTED iommu_live on ARCH=aarch64" || { echo "FAIL dump: iommu_live not reported UNSUPPORTED on aarch64" >&2; fail=1; }
 echo "$out" | grep -q "core_basic|600|" || { echo "FAIL dump: core_basic dropped on aarch64/release" >&2; fail=1; }
 out=$(dump x86_64 debug "smp ahci_live iommu_live core_basic")
 for c in smp ahci_live iommu_live core_basic; do

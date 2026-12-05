@@ -25,6 +25,7 @@
 #include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #323 g_diag_switch_count
 #include <kernel/task/scheduler_path.hpp>
+#include <kernel/task/park_trace.hpp> // issue #647 Phase-2 Dispatch witness
 #include <kernel/task/idle_monitor.hpp> // issue #323 idle_note_progress
 #include <kernel/core/global_state.hpp>
 #include <kernel/memory/vmm.hpp> // issue #323 VMM::get_kernel_pml4 (switch publish path)
@@ -851,6 +852,11 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
     __atomic_store_n(&next.running_on_cpu, Scheduler::sched_cpu(),
                      __ATOMIC_RELEASE);
     kernel::dispatch_step(kernel::SchedDispatchSteps::Publish); // issue #347
+    // #647 Phase-2: dispatch witness. Recorded after the
+    // preempted-current bookkeeping and before the asm transfer arm
+    // below; the INV-P6 filter inside keeps the per-tick cost to one
+    // atomic load for non-traced targets.
+    park_trace_record(ParkTraceKind::Dispatch, next, current->id, 0);
 
     {
         arch::IrqGuard ig{};

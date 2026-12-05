@@ -92,6 +92,7 @@
 - IDLE is a global claim: gate every IDLE acceptance on a cross-room work scan and deny with an assignment when work waits; auditor sessions are one-shot (kill after handed verdict, restart when >3 ticks silent with no progress, answered demand+tip never re-rings, same-text new-tip is new work) (#463/#464).
 - ACK is receipt, done-by is delivery: every engine order carries a done-by stamp plus evidence kind, overdue re-rings once without a new oid and then escalates NEED-only (never auto-recreate — the lane is alive), and ACK (-1) or ledger cleanup never clears the delivery record; backlog briefs carry the same finish line so DONE is defined before the work starts (#466).
 - Best-effort shell probes under `set -euo pipefail` carry `|| true` (a probe that finds nothing must skip, never abort its caller); lifecycle paths get fixture-room dry-tick smoke — green pure-function rows prove nothing about the wiring (#466).
+- Guest serial grammars carry non-text bytes: every harness log probe is `-a`/decode-replace by default — a text-mode grep failure prints `binary file matches` and reads as a green class while it silently loses the summary (#663).
 
 ## Entry format
 
@@ -103,6 +104,11 @@
 ```
 
 ## Entries
+
+### #661 — aarch64 NEON FP state loss: enforce kernel FP-freedom
+- **Learned:** (1) aarch64 integer codegen emits NEON — `memset`/`memcpy`/struct-copy lower to `stp/str q/v` even with no FP source in the TU — so "kernel contains no FP outside save/restore" must be a build gate, never a one-time objdump-scan claim (the old spec §7 sentence was false since #393; release had 116 objects / 531 functions saturated). (2) Per-object objdump is vacuous on lto-on builds (slim bytecode disassembles to headers only — proven on the pre-flag fpu.o) — a tripwire must scan the LINKED image (post-LTO truth), where inline clones attribute to their enclosing function and cannot hide. (3) `addr2line` TU attribution degrades under LTO (`??:?`); pair it with a test-name fallback for the gate's test-TU exclusion, and verify the no-production-test-name premise explicitly.
+- **Adapted:** `tools/meson/check_no_kernel_fp.py` (fail-closed: absent objdump/addr2line, zero/empty scan, missing allowlist symbol; red→green standalone pair recorded before wiring) + `build.sh` post-link invocation + `fpu-context.md` §7 enforced-invariant rewrite + vault mirror; `-mgeneral-regs-only` on aarch64 + `noinline` on both arch FPU pairs.
+- **Style re-surface:** gate the invariant, not the claim (§6 debug/release must not diverge: the gate runs on every build type); fail closed on unmeasurable inputs; prove every check bites (pre-flag FAIL recorded).
 
 ### #466 — engine delivery enforcement + cursor-true phase/pending (R1–R4 implementation)
 

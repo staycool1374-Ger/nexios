@@ -1,5 +1,5 @@
 # NexIOS RTOS — autonomous test runner (expect driver)
-# Usage: expect run-test.exp <timeout_sec> <verdict_log> <serial_log> <spawn_cmd...>
+# Usage: expect run-test.exp <timeout_sec> <verdict_log> <serial_log> <empty_ok> <spawn_cmd...>
 # The spawned command is normally `sh tools/qemu-file-log.sh <serial> <com1>
 # <qemu> [args...]` (issue #345: QEMU writes file backends so no host pipe can
 # stall the vCPU; the wrapper tails <serial_log> for matching and exits when
@@ -28,7 +28,8 @@
 set timeout [lindex $argv 0]
 set verdict_log [lindex $argv 1]
 set serial_log [lindex $argv 2]
-set qemu_args [lrange $argv 3 end]
+set empty_ok [lindex $argv 3]
+set qemu_args [lrange $argv 4 end]
 fconfigure stdout -buffering none
 spawn {*}$qemu_args
 # Verdict state (issue #181): pre-initialized so no path can reference
@@ -76,6 +77,23 @@ expect {
         puts $verdict; flush stdout
         set fh [open $verdict_log w]; puts $fh $verdict; close $fh
         exit 0
+    }
+    # ── Zero-test registry (issue #663): decided on sight, no retry ───
+    #    The string is emitted only by src/lib/test.cpp on a zero-test
+    #    registry before the suite is marked active (hence UART/serial
+    #    visible). Gated on empty_ok==1 (the class's expected_empty policy
+    #    flag, forwarded by qemu_test.py); unmarked classes exp_continue
+    #    (today's timeout/unmarked-fail path is unchanged). Exists to avoid
+    #    burning expect_timeout + the identical-binary retry on a decided
+    #    verdict, mirroring the #181/#608 early-PASS precedent above.
+    -re {No tests registered} {
+        if {$empty_ok == "1"} {
+            set verdict "RESULT: NONE (NO_TESTS_REGISTERED)"
+            puts $verdict; flush stdout
+            set fh [open $verdict_log w]; puts $fh $verdict; close $fh
+            exit 0
+        }
+        exp_continue
     }
     # ── Any other KERNEL PANIC: line — record, keep waiting for summary ─
     -re {KERNEL PANIC:} {

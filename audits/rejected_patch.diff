@@ -1,19 +1,12 @@
-diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
---- a/docs/specs/microkernel-transition.md
-+++ b/docs/specs/microkernel-transition.md
-@@ -794,6 +794,6 @@
-    authorizes. Death observation: the supervisor holds one `DEATH_NOTIFY`
-    watch per supervised PD (bound §7.3, §10 D8), fed by syscalls 66–68 and
--   drained through 35 (`SYS_DEATH_RECV`) to exhaustion on every wake — the
-+   drained through 67 (`SYS_DEATH_RECV`) to exhaustion on every wake — the
-    record carries id + generation + cause + tick — with stop authority
-    (N2/100, N3/101) coming from a compose-minted TcbCap held by the
-    supervisor, never from a watch slot (Q9).
-@@ -805,6 +805,6 @@
-    format above), `sup_epoch_monotonic`, `sup_slot_empty_after_boundary`,
-    `sup_refresh_fail_closed`, plus `failsafe_row_declaration`,
-    `failsafe_watch_table_bounded`, `failsafe_two_phase_drive`;
-    `mk_death_visible_bounded` (§13.3, class `servers`) under full CPU
--   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515).
-+   load — a fault-killed PD is reported (#516); `cap_broker_live` (#515, planned — §13.3).
-    M12 (planned, §13.3): `srv_supervisor` — crash-restart loop with
+diff --git a/audits/plan-647-p2.md b/audits/plan-647-p2.md
+--- a/audits/plan-647-p2.md
++++ b/audits/plan-647-p2.md
+@@ -39,0 +40,8 @@
++> **AMENDMENT (SIL 3 plan audit `audits/report-20261205-111516-647-p2-plan.md`, finding [S1]):** the step-6
++> `WinResume ... flags bit1 = lock.try_lock() result` clause above is SUPERSEDED and must NOT be
++> implemented verbatim. Corrected spec: record `WinResume` immediately after the wait loop breaks (`:164`)
++> with arg0 = observed state and flags bit0 = `in_ready_queue_` observed, flags bit1 left CLEAR there;
++> fill flags bit1 from the result of the EXISTING `lock.try_lock()` at (`:172`). The instrumentation
++> performs NO additional `try_lock`/`lock`/`unlock` call anywhere (INV-P2). `WinArm` arg0 (attempt index)
++> is threaded as a new by-value parameter (no TCB field per INV-P1, existing parameter order unchanged).
++> Body otherwise untouched (IRQ sequence, `sleep_cancel` position, acquire semantics unchanged).

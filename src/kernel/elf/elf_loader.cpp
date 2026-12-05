@@ -834,9 +834,32 @@ TaskControlBlock *ElfLoader::try_rerun(const char **reason) {
 
     size_t kstack_pages =
         (TaskControlBlock::STACK_SIZE + 4095) / arch::PAGE_SIZE;
+#if CONFIG_MEMORY_BUDGET
+    // Issue #659: reserve the kernel-stack budget before the PMM alloc,
+    // symmetric to create()/clone()/create_user(). The never-scheduled
+    // free path (destroy_completed_tcb) releases below, so a missing
+    // reserve inflates the budget.
+    if (!Scheduler::reserve_memory_pages(kstack_pages)) {
+        Logger::warn("ElfLoader::rebuild: budget OOM for %zu-page stack",
+                     kstack_pages);
+        log::dmesg_push_sev(log::ErrorSubsystem::TASK,
+                            log::kDmesgBase_TASK + 1, log::LogSeverity::ERROR,
+                            "TCB stack budget OOM", kstack_pages);
+        destroy_completed_tcb(tcb);
+        arch::IrqGuard irq_guard{};
+        SpinLockGuard<sync::SpinLock> guard(lock_);
+        fail_fresh_build_locked(pml4, view.ranges, view.range_count);
+        drop_builder_ref_locked(view.epoch);
+        if (reason) *reason = kRebuildKstack;
+        return nullptr;
+    }
+#endif
     uint64_t kstack_phys = PMM::alloc_contiguous(kstack_pages);
     if (!kstack_phys) {
         // No page_table_ yet: destroy handles IPC/fds/cwd teardown.
+#if CONFIG_MEMORY_BUDGET
+        Scheduler::release_memory_pages(kstack_pages);
+#endif
         destroy_completed_tcb(tcb);
         arch::IrqGuard irq_guard{};
         SpinLockGuard<sync::SpinLock> guard(lock_);
@@ -1080,6 +1103,11 @@ void ElfLoader::destroy_completed_tcb(TaskControlBlock *tcb) {
         size_t pages = (TaskControlBlock::STACK_SIZE + 4095) / arch::PAGE_SIZE;
         for (size_t i = 0; i < pages; ++i)
             PMM::free_page(tcb->stack_phys_ + i * arch::PAGE_SIZE);
+#if CONFIG_MEMORY_BUDGET
+        // Issue #659 (INV-BUD-1): this never-scheduled path bypasses
+        // cleanup(), so it must release the reserve taken at birth.
+        Scheduler::release_memory_pages(pages);
+#endif
         tcb->stack_phys_ = 0;
     }
     // IPC objects (track_*_add'd by init_task_common).

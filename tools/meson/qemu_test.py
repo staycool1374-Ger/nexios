@@ -17,6 +17,7 @@ Exit 0 on PASS, 1 otherwise. `none` is refused (use the run_* targets).
 """
 
 import argparse
+import codecs
 import json
 import os
 import re
@@ -404,8 +405,13 @@ def pump_output(proc, log_path, stop):
 
     Binary-safe (serial carries arbitrary bytes); terminal gets
     errors-replaced text. Host-side only — the guest serial path stays
-    file-backed (issue #345).
+    file-backed (issue #345). The file backend keeps raw bytes; stdout
+    carries replacement-decoded text. The decoded text MUST be re-encoded
+    to bytes: `out` is sys.stdout.buffer, and writing str raises
+    TypeError, which would kill the pump thread and truncate the class
+    log (issue #663).
     """
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     with open(log_path, "ab", buffering=0) as log_fh:
         out = getattr(sys.stdout, "buffer", sys.stdout)
         while True:
@@ -417,7 +423,7 @@ def pump_output(proc, log_path, stop):
             except OSError:
                 pass
             try:
-                out.write(chunk)
+                out.write(decoder.decode(chunk).encode("utf-8"))
                 out.flush()
             except (OSError, ValueError):
                 pass
@@ -448,6 +454,7 @@ def run_attempt(arch, build, cls, builddir, paths, tag, logdir):
     expect_timeout = int(policy(arch, cls, "expect_timeout"))
     watchdog_stall = int(policy(arch, cls, "watchdog_stall"))
     max_attempts = int(policy(arch, cls, "max_attempts"))
+    expected_empty = policy(arch, cls, "expected_empty") == "1"
     stall_sigs = [s for s in policy(arch, cls, "stall_signatures").split(",")
                   if s]
 
@@ -480,7 +487,8 @@ def run_attempt(arch, build, cls, builddir, paths, tag, logdir):
         monitor.start()
         cmd = qemu_argv(arch, build, cls, paths, tag)
         expect_cmd = (["expect", str(RUN_TEST_EXP), str(expect_timeout),
-                       paths["verdict"], paths["serial"], "sh",
+                       paths["verdict"], paths["serial"],
+                       "1" if expected_empty else "0", "sh",
                        str(QEMU_FILE_LOG), paths["serial"], paths["com1"]]
                       + cmd)
         class_log = os.path.join(logdir, "%s.log" % cls)
@@ -746,11 +754,17 @@ def recover_summary_from_serial(serial_path):
                                     vals["FAILED"]))
 
 
-def classify_verdict(text, cls):
+def classify_verdict(text, cls, expected_empty=None):
     """Map captured output to (rc, passed, failed, elapsed_ms, status).
 
     Single source of truth for the verdict contract (mirrors the
     run_all_classes.sh parsing). test_verdict_parser.py exercises it.
+
+    The empty-class gate is the triple conjunction gate (issue #663),
+    mirroring the run_all_classes.sh guard: the policy marker
+    (expected_empty=1), the registry-empty string, AND the absence of any
+    panic signature. `expected_empty=None` selects the legacy 2-arg path
+    used by test_verdict_parser.py (task_fpu name check, back-compat).
     """
     passed = failed = elapsed_ms = None
     match = re.search(r"^\s*PASSED:\s*(\d+)", text, re.M)
@@ -763,16 +777,19 @@ def classify_verdict(text, cls):
     if match:
         elapsed_ms = match.group(1) + "ms"
     status = ""
+    panic_seen = re.search(r"kernel panic|page fault|triple fault|#PF|PANIC:",
+                           text, re.IGNORECASE)
     if passed is None or failed is None:
         passed, failed, elapsed_ms = "0", "0", "0ms"
         if re.search(r"RESULT: PASS \(expected panic", text):
             status = " STATUS: EXPECTED_PANIC_PASS"
-        elif "No tests registered" in text and "task_fpu" in cls:
+        elif "No tests registered" in text and (
+                ("task_fpu" in cls) if expected_empty is None
+                else expected_empty) and not panic_seen:
             status = " STATUS: NO_TESTS_REGISTERED"
         elif "STALL-UNRECOVERED" in text:
             status = " STATUS: STALL"
-        elif re.search(r"kernel panic|page fault|triple fault|#PF|PANIC:",
-                       text, re.IGNORECASE):
+        elif panic_seen:
             status = " STATUS: PANIC"
         elif re.search(r"RESULT: TIMEOUT|Terminated: 15|\[STALL\]|watchdog",
                        text, re.IGNORECASE):
@@ -843,7 +860,9 @@ def main():
     with open(log_path, encoding="utf-8", errors="replace") as handle:
         text = handle.read()
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    rc, passed, failed, elapsed_ms, status = classify_verdict(text, args.cls)
+    rc, passed, failed, elapsed_ms, status = classify_verdict(
+        text, args.cls,
+        expected_empty=(policy(args.arch, args.cls, "expected_empty") == "1"))
     import datetime
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     row = "%s %s PASSED: %s FAILED: %s TIME: %s%s" % (

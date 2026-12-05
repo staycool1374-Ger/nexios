@@ -82,7 +82,12 @@ elif arch == 'aarch64'
   # Issue #439: -fno-pie — Debian/Ubuntu linux-gnu drivers default to PIE
   # (same precedent as x86_64 above, riscv64 below); without it the CI
   # aarch64-linux-gnu link emits orphan .rela.dyn that collides with .data.
-  arch_flags = ['-march=armv8-a', '-mno-outline-atomics', '-fno-pie']
+  # Issue #661: -mgeneral-regs-only — the eager FP switch assumes kernel
+  # code allocates no v-register (INV-FP-FREE); without the flag, ordinary
+  # integer codegen (memset/memcpy/struct-copy expansion to NEON) destroys
+  # live user FP state outside the save/restore window.
+  arch_flags = ['-march=armv8-a', '-mno-outline-atomics', '-fno-pie',
+                '-mgeneral-regs-only']
 elif arch == 'riscv64'
   arch_flags = ['-march=rv64imafdc', '-mabi=lp64d', '-mcmodel=medany', '-fno-pie']
 endif

@@ -174,6 +174,11 @@ void pd_note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
 bool serial_tx_write(const char *data, uint64_t len);
 /// @brief Lifetime dropped-byte counter (backpressure evidence).
 uint64_t serial_tx_dropped();
+/// @brief Lifetime ring-epoch reject counter (issue #567, F14 D5 peer
+/// rebind): batches refused because the header epoch moved past the
+/// bound epoch, forcing exactly one re-resolve. Shared serial + console
+/// counter (diagnostics only, never an invariant input).
+uint64_t shm_epoch_rejects();
 /// @brief Quiesce hook for exact producer tests (issue #51 QE finding):
 ///        sets/clears the live ring's drain_hold word so the PD skips
 ///        pops while held — drop accounting is then exact.  Fail-closed
