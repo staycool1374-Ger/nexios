@@ -166,6 +166,63 @@ def main():
          SUMMARY_PASS.replace("   PASSED:          22",
                               "   PA[DAEMON]SSED:          22"),
          None),
+        ("recover pools1 split executed proves quorum",
+         "S: x a 1/2: PASS\nS: x b 2/2: PASS\n"
+         "[TEST_END] ns=1 elapsed_ms=844\n"
+         "==============================\n"
+         " TEST SUMMARY\n"
+         "==============================\n"
+         "   PLANNED:         2\n"
+         "   EXECUTED[DAEMON] 'elf-load' died (PID=9)\n"
+         ":        2\n"
+         "   TIME_ELAPSED_MS: 844\n"
+         "   PASSED:          2\n"
+         "   FAILED:          0\n"
+         "==============================",
+         "RESULT: PASS (2 tests, test=844 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover pools1 mid-label split proves quorum",
+         "S: x a 1/2: PASS\nS: x b 2/2: PASS\n"
+         "[TEST_END] ns=1 elapsed_ms=829\n"
+         "   PLANNED:         2\n"
+         "   EXECUTED:        2\n"
+         "   TIME_ELAP[DAEMON] 'elf-load' died\n"
+         "SED_MS: 829\n"
+         "   PASSED:          2\n"
+         "   FAILED:          0\n",
+         "RESULT: PASS (2 tests, test=829 ms, failed=0) "
+         "[serial-recovered]"),
+        ("recover quorum fail stays fail",
+         "S: x a 1/2: PASS\nS: x b 2/2: FAIL [LEAK: PMM +1]\n"
+         "[TEST_END] ns=1 elapsed_ms=100\n"
+         "   PLANNED:         2\n",
+         "RESULT: FAIL (planned=2 executed=2 failed=1) "
+         "[serial-recovered]"),
+        ("recover quorum summary-executed conflict abstains",
+         "S: x a 1/2: PASS\nS: x b 2/2: FAIL [LEAK: PMM +1]\n"
+         "[TEST_END] ns=1 elapsed_ms=100\n"
+         "   PLANNED:         2\n"
+         "   EXECUTED:        9\n",
+         None),
+        ("recover quorum count mismatch abstains",
+         "S: x a 1/2: PASS\n"
+         "[TEST_END] ns=1 elapsed_ms=100\n"
+         "   PLANNED:         2\n",
+         None),
+        ("recover quorum missing test-end abstains",
+         "S: x a 1/1: PASS\n"
+         "   PLANNED:         1\n",
+         None),
+        ("recover quorum panic abstains",
+         "S: x a 1/1: PASS\n"
+         "[TEST_END] ns=1 elapsed_ms=100\n"
+         "   PLANNED:         1\n"
+         "kernel panic: test\n",
+         None),
+        ("recover quorum zero s-lines abstains",
+         "[TEST_END] ns=1 elapsed_ms=100\n"
+         "   PLANNED:         2\n",
+         None),
         ("recover digit-bearing prefix abstains",
          SUMMARY_PASS.replace("   FAILED:          0",
                               "   FAILED:   [DAEMON] pid=9 0"),

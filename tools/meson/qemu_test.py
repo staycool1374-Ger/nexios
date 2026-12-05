@@ -679,6 +679,63 @@ def dump_counts(arch, build, builddir, paths, tag):
 
 _SUMMARY_LINE = re.compile(
     r"^\s*(PLANNED|EXECUTED|TIME_ELAPSED_MS|PASSED|FAILED):[^\d\n]*(\d+)[^\d\n]*$")
+# First-order evidence for the quorum fallback below: one S-line per
+# executed test (uniform "S: <class> <name> <n/m>: PASS|FAIL" shape),
+# the suite-completion marker carrying the measured wall time, and the
+# same panic vocabulary as classify_verdict (a panic anywhere in the
+# region vetoes the quorum — a mid-suite panic must never pass).
+_QUORUM_S = re.compile(r"^S:\s+\S+\s+\S+\s+\d+/\d+:\s*(PASS|FAIL)\b")
+_QUORUM_END = re.compile(r"\[TEST_END\][^\n]*elapsed_ms=(\d+)")
+_QUORUM_PANIC = re.compile(
+    r"kernel panic|page fault|triple fault|#PF|PANIC:", re.IGNORECASE)
+
+
+def _quorum_verdict(region, planned, exec_seen):
+    """Verdict from per-test evidence when the summary block is split.
+
+    (issue #573 pools1 trailer spam: daemon-death lines split the
+    label from its value at an arbitrary byte, so no summary line
+    matches and the anchor gate above abstains.) Returns a RESULT
+    string or None. Never fabricates:
+    - PLANNED must be known and positive (the anchor already proved
+      the region belongs to this run).
+    - Every S-line in the region is counted; a panic vetoes outright.
+    - PASS needs zero FAIL lines, S-pass count == PLANNED, and a
+      TEST_END marker supplying the measured wall time (TIME 0 is
+      never reported: an unfinished suite has no TEST_END).
+    - FAIL needs a coherent executed triple (pass+fail == PLANNED).
+    - Anything else (count mismatch, missing TEST_END, panic)
+      abstains with None instead of guessing.
+    """
+    if planned is None or planned <= 0:
+        return None
+    if _QUORUM_PANIC.search(region):
+        return None
+    npass = nfail = 0
+    for line in region.splitlines():
+        match = _QUORUM_S.match(line)
+        if match:
+            if match.group(1) == "PASS":
+                npass += 1
+            else:
+                nfail += 1
+    if exec_seen:
+        # An intact EXECUTED field outvotes nothing: when it disagrees
+        # with the S-line count the evidence conflicts and the verdict
+        # abstains instead of reporting either count.
+        if len(exec_seen) != 1 or next(iter(exec_seen)) != npass + nfail:
+            return None
+    end = _QUORUM_END.search(region)
+    if end is None:
+        return None
+    elapsed = int(end.group(1))
+    if nfail == 0 and npass == planned:
+        return ("RESULT: PASS (%d tests, test=%d ms, failed=0) "
+                "[serial-recovered]" % (planned, elapsed))
+    if nfail > 0 and npass + nfail == planned:
+        return ("RESULT: FAIL (planned=%d executed=%d failed=%d) "
+                "[serial-recovered]" % (planned, npass + nfail, nfail))
+    return None
 
 
 def recover_summary_from_serial(serial_path):
@@ -691,11 +748,11 @@ def recover_summary_from_serial(serial_path):
     the printed verdict and the retry decision. Returns a RESULT string
     with a [serial-recovered] marker, or None when no usable summary
     exists. Never fabricates:
-    - The anchor is the last "PLANNED:", not the " TEST SUMMARY" banner:
-      the banner is the fragment that splits (" TE[spam]ST SUMMARY")
-      while PLANNED: is the first field and survives. The region stays a
-      single-serial-log single-boot scan (rewound to the anchor line
-      start, scanned forward to EOF).
+    - The anchor is the latest "[TEST_START]" (the summary anchor stays
+      the last "PLANNED:" within it): the banner is the fragment that
+      splits (" TE[DAEMON]ST SUMMARY") while PLANNED: is the first field
+      and survives. The region stays a single-serial-log single-run scan
+      (rewound to the run start, scanned forward to EOF).
     - The count must be the first digit run after the colon; both the
       interleave prefix and the suffix must be digit-free (the
       documented [DAEMON] shape). The suffix case is real: the trailing
@@ -709,31 +766,46 @@ def recover_summary_from_serial(serial_path):
     - A key seen with two different values is a contradiction (no
       last-wins) and the PASS gate additionally requires PLANNED ==
       EXECUTED, PASSED + FAILED == EXECUTED and FAILED == 0.
-    Missing/truncated block, EXECUTED == 0, contradiction, or a broken
-    relation all return None.
+    - When a field is missing (never contradictory) the quorum
+      fallback gets one chance: an S-line per executed test plus the
+      TEST_END wall time prove the outcome without the summary block
+      (see _quorum_verdict). Truncated evidence, a count mismatch, a
+      missing TEST_END, or any panic still abstain with None.
     """
     try:
         text = Path(serial_path).read_text(encoding="utf-8",
                                             errors="replace")
     except OSError:
         return None
-    idx = text.rfind("PLANNED:")
+    # Quorum evidence (S-lines, TEST_END) precedes the summary block,
+    # so the scan region starts at the latest run, not at PLANNED:.
+    run_start = text.rfind("[TEST_START]")
+    region = text[run_start:] if run_start >= 0 else text
+    idx = region.rfind("PLANNED:")
     if idx < 0:
         return None
-    line_start = text.rfind("\n", 0, idx) + 1
+    line_start = region.rfind("\n", 0, idx) + 1
     found = {}
-    for line in text[line_start:].splitlines():
+    for line in region[line_start:].splitlines():
         match = _SUMMARY_LINE.match(line)
         if match:
             found.setdefault(match.group(1), set()).add(
                 int(match.group(2)))
     vals = {}
+    missing = False
     for key in ("PLANNED", "EXECUTED", "TIME_ELAPSED_MS", "PASSED",
                 "FAILED"):
         seen = found.get(key)
         if not seen or len(seen) != 1:
-            return None
+            if seen:
+                return None  # contradiction: no last-wins, no fallback
+            missing = True
+            continue
         vals[key] = next(iter(seen))
+    if missing:
+        return _quorum_verdict(region,
+                               vals.get("PLANNED"),
+                               found.get("EXECUTED"))
     if vals["EXECUTED"] <= 0:
         return None
     elapsed = vals["TIME_ELAPSED_MS"]
