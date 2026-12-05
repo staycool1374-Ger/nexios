@@ -1695,10 +1695,15 @@ JARVIS_TEST(mem_pressure_inv_s11_sink_contract,
 //        quiesced point, free_memory() is the byte projection of the
 //        snapshot (INV-654-2), and one alloc/free moves both domains by
 //        exactly one page (the :91-92 byte-vs-page drift class).
-// Input: quiesced PMM reads; one alloc_page() + free_page().
+//        Frozen pools1 leg pins the complementary contract: with the
+//        PMM frozen, alloc_page() refuses (0) and both domains stay
+//        put — no partial movement.
+// Input: quiesced PMM reads; one alloc_page() + free_page() (default);
+//        frozen PMM alloc_page() probe (pools1).
 // Expect: snapshot == ref; memory == snapshot * PAGE_SIZE; after
 //        alloc: snapshot == before - 1 and memory == bytes -
 //        PAGE_SIZE; after free: both restored; tracker delta 0.
+//        Pools1: refusal (0), both domains unmoved.
 // Depends: PMM::free_pages_snapshot/free_pages_ref/free_memory/
 //        alloc_page/free_page (INV-654-1/INV-654-2).
 JARVIS_TEST(mem_pressure_snapshot_byte_domain, "PRE: none | POST: none") {
@@ -1706,6 +1711,13 @@ JARVIS_TEST(mem_pressure_snapshot_byte_domain, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(PMM::free_pages_ref(), snap_before);
     const uint64_t mem_before = PMM::free_memory();
     JARVIS_ASSERT_EQ(snap_before * arch::PAGE_SIZE, mem_before);
+#if CONFIG_STATIC_POOLS_ONLY
+    // Frozen pools1: the domain walk refuses instead of moving —
+//        assert the refusal is clean (no partial counter movement).
+    JARVIS_ASSERT_EQ(0ULL, PMM::alloc_page());
+    JARVIS_ASSERT_EQ(snap_before, PMM::free_pages_snapshot());
+    JARVIS_ASSERT_EQ(mem_before, PMM::free_memory());
+#else
     const uint64_t page = PMM::alloc_page();
     JARVIS_ASSERT(page != 0);
     JARVIS_ASSERT_EQ(snap_before - 1, PMM::free_pages_snapshot());
@@ -1713,6 +1725,7 @@ JARVIS_TEST(mem_pressure_snapshot_byte_domain, "PRE: none | POST: none") {
     PMM::free_page(page);
     JARVIS_ASSERT_EQ(snap_before, PMM::free_pages_snapshot());
     JARVIS_ASSERT_EQ(mem_before, PMM::free_memory());
+#endif
     JARVIS_TEST_PASS();
 }
 
