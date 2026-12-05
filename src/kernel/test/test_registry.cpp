@@ -248,6 +248,8 @@ void register_aperiodic_servers_tests();
 void register_srv_timer_tests();void register_syscall_fastpath_tests();
 void register_fpu_inv_tests();
 void register_cap_shm_tests();
+void register_shm_mgr_tests();      // issue #567 F14 ring-epoch (QE)
+void register_shm_mgr_live_tests(); // issue #567 live PD contract (QE)
 void register_cap_death_tests();
 void register_cap_pager_tests();
 void register_cap_broker_tests(); // issue #240 step-a stubs, #515 M5 pins
@@ -471,6 +473,8 @@ static void run_cap_msix_group() { register_cap_msix_tests(); }
 #endif
 static void run_cap_iommu_group() { register_cap_iommu_tests(); }
 static void run_cap_shm_group() { register_cap_shm_tests(); }
+static void run_shm_mgr_group() { register_shm_mgr_tests(); }
+static void run_shm_mgr_live_group() { register_shm_mgr_live_tests(); }
 static void run_cap_death_group() { register_cap_death_tests(); }
 static void run_cap_pager_group() { register_cap_pager_tests(); }
 static void run_cap_broker_group() { register_cap_broker_tests(); }
@@ -859,6 +863,12 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
 
     // -- cap_shm: capability-gated shared-memory rings (issue #106 Part B) --
     {"cap_shm", []() { run_cap_shm_group(); }},
+
+    // -- shm_mgr: SHM-manager ring epochs (issue #567 F14, QE) --
+    {"shm_mgr", []() { run_shm_mgr_group(); }},
+
+    // -- shm_mgr_live: live PD contract (issue #567, QE) --
+    {"shm_mgr_live", []() { run_shm_mgr_live_group(); }},
 
     // -- cap_death: asynchronous task-death notifications (issue #105 Part B) --
     {"cap_death", []() { run_cap_death_group(); }},
@@ -1271,6 +1281,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
 #endif
          run_cap_iommu_group();
          run_cap_shm_group();
+          run_shm_mgr_group();
          run_cap_death_group();
          run_cap_pager_group();
          run_cap_broker_group();
