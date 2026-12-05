@@ -1,485 +1,795 @@
-diff --git a/docs/specs/fpu-context.md b/docs/specs/fpu-context.md
-index 8620beb0b..2e374fd0b 100644
---- a/docs/specs/fpu-context.md
-+++ b/docs/specs/fpu-context.md
-@@ -159,12 +159,26 @@ x86 stays lazy (#NM + `fpu_owner` protocol, §0-§5 unchanged). aarch64
- | Switch | `fpu_switch_area` in `scheduler_on_context_switch` (save old, restore new) iff either side is a user task; fork flushes the parent's live area (task.cpp `clone`, issue #403) | same |
- | Trap | EC=0x07 fires only when disabled/absent → terminate path (no resume surgery; enable is sticky-global) | illegal-insn with FS=0 → same |
+diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
+index e47ec8daf..c6a752480 100644
+--- a/docs/specs/irq-preemption-contract.md
++++ b/docs/specs/irq-preemption-contract.md
+@@ -73,6 +73,10 @@ dequeue (INV-L2). The wake-latency instrument is `[PARK-DIAG]`
+ (`CONFIG_PARK_DIAG`, debug-only opt-in, one-shot at exhaustion): arm/fire/wake
+ ticks are reported in the tick domain and ns spans in the `ns_monotonic`
+ domain, and the line is diagnostic-only, read by no gate (#647).
++`[PARK-TRACE]` is the sanctioned phase-resolution instrument
++(`CONFIG_PARK_DIAG` + `CONFIG_DEBUG`, one-shot at exhaustion): A/B/C/D
++are tick-domain phase deltas that must sum to `elapsed_ticks`, and the
++line is read by no gate.
  
--Soundness basis: the kernel image contains no FP/SIMD instructions
--outside `fpu_save/restore` (verified by objdump scan), so handler code
--cannot clobber live user FP state between trap entry and the switch;
--save-first ordering then preserves everything via memory. If a future
--toolchain emits kernel FP, revisit (either `-mgeneral-regs-only` for
--that arch or entry/exit save/restore).
-+Soundness basis (ENFORCED, issue #661 — no longer a one-time scan claim):
-+the kernel is compiled with `-mgeneral-regs-only` (aarch64) so integer
-+codegen cannot allocate v-registers, AND every build runs
-+`tools/meson/check_no_kernel_fp.py` post-link (fail-closed: absent
-+objdump/addr2line, zero objects, empty disassembly, or a missing
-+allowlist symbol all fail the build). The gate scans the LINKED image
-+(post-LTO truth — per-object objdump is vacuous on lto-on slim bytecode)
-+and allowlists only the save/restore symbols (plus x86 fxsave/fxrstor
-+hosts, inline by design). A pre-flag FAIL (aa64 release: 531 functions)
-+vs post-flag PASS pair is recorded on #661 before wiring; riscv64 rides
-+`--mode fail` (premise evidenced clean pre-change — a firing gate flips
-+it to warn + a scoped follow-up, since no `-mgeneral-regs-only`
-+equivalent exists there). aarch64 integer codegen DOES emit NEON
-+(memset/memcpy/struct-copy expansion to stp/str q/v — the defect that
-+motivated the flag), so the flag + gate are load-bearing, not hygiene.
-+`noinline` on both arch pairs keeps the allowlisted shape exact under
-+LTO; an inlined copy would attribute to its enclosing function and fail.
-+Handler code therefore cannot clobber live user FP state between trap
-+entry and the switch; save-first ordering then preserves everything via
-+memory.
- 
- Degraded contract: `fpu_supported()==false` → loud dmesg + `fpu_init`
- no-op; user FP faults terminate via existing fault paths; QE
-diff --git a/meson.build b/meson.build
-index f706f2e9e..63d001f0d 100644
---- a/meson.build
-+++ b/meson.build
-@@ -82,7 +82,12 @@ elif arch == 'aarch64'
-   # Issue #439: -fno-pie — Debian/Ubuntu linux-gnu drivers default to PIE
-   # (same precedent as x86_64 above, riscv64 below); without it the CI
-   # aarch64-linux-gnu link emits orphan .rela.dyn that collides with .data.
--  arch_flags = ['-march=armv8-a', '-mno-outline-atomics', '-fno-pie']
-+  # Issue #661: -mgeneral-regs-only — the eager FP switch assumes kernel
-+  # code allocates no v-register (INV-FP-FREE); without the flag, ordinary
-+  # integer codegen (memset/memcpy/struct-copy expansion to NEON) destroys
-+  # live user FP state outside the save/restore window.
-+  arch_flags = ['-march=armv8-a', '-mno-outline-atomics', '-fno-pie',
-+                '-mgeneral-regs-only']
- elif arch == 'riscv64'
-   arch_flags = ['-march=rv64imafdc', '-mabi=lp64d', '-mcmodel=medany', '-fno-pie']
- endif
-diff --git a/src/kernel/arch/aarch64/hal/fpu.cpp b/src/kernel/arch/aarch64/hal/fpu.cpp
-index 97a608107..6a0d4aaff 100644
---- a/src/kernel/arch/aarch64/hal/fpu.cpp
-+++ b/src/kernel/arch/aarch64/hal/fpu.cpp
-@@ -61,7 +61,13 @@ void fpu_init() {
-     log_fpu("fpu: NEON enabled (eager switch)", false);
- }
- 
--void fpu_save(void *area) {
-+// Issue #661 (INV-FP-FREE): these primitives run with live user FP state
-+// in q0-q31. They are correct only because the kernel is compiled with
-+// -mgeneral-regs-only: no other kernel instruction may touch v0-v31,
-+// FPCR, or FPSR. `noinline` pins the audited out-of-line shape (the gate
-+// allowlists these symbols). If the gate ever reports FP outside them,
-+// the build fails — do not silence it by widening the allowlist.
-+void __attribute__((noinline)) fpu_save(void *area) {
-     auto *p = static_cast<uint8_t *>(area);
-     // Reads Q-regs only (no FP state modified); x1 scratch is declared
-     // so the compiler cannot hold a live value across it.  Q-reg reads
-@@ -92,7 +98,7 @@ void fpu_save(void *area) {
-         : "x1", "memory");
- }
- 
--void fpu_restore(const void *area) {
-+void __attribute__((noinline)) fpu_restore(const void *area) {
-     auto *p = static_cast<const uint8_t *>(area);
-     // Writes every Q-reg (contract: replaces all FP state — callers must
-     // save first).  All Q-regs are declared clobbered so the compiler
-diff --git a/src/kernel/arch/aarch64/hal/fpu.hpp b/src/kernel/arch/aarch64/hal/fpu.hpp
-index b1ce4d7e7..67e1a768f 100644
---- a/src/kernel/arch/aarch64/hal/fpu.hpp
-+++ b/src/kernel/arch/aarch64/hal/fpu.hpp
-@@ -26,9 +26,12 @@
- ///   [520..528) reserved (zero)
- ///
- /// Model: EAGER save/restore at task switch (unlike x86 lazy #NM).
--/// Rationale: no kernel -mgeneral-regs-only build change is required —
--/// save-before-restore ordering inside one asm block preserves compiler
--/// temporaries via memory, and only integer regs are used as scratch.
-+/// Requires -mgeneral-regs-only (issue #661, INV-FP-FREE): the eager
-+/// switch saves live user FP registers late in the trap epilogue, so the
-+/// compiler must not allocate v-registers anywhere in kernel code.
-+/// Removing the flag re-opens silent EL0 FP corruption AND the AAPCS64
-+/// v8-v15 hazard below (the out-of-line clobber lists are invisible to
-+/// callers, so only the flag makes "no caller holds FP values" true).
- 
- #pragma once
- 
-@@ -53,9 +56,15 @@ bool fpu_available();
- /// @brief Enable FP/SIMD (CPACR.FPEN) + loud log; idempotent.
- void fpu_init();
- /// @brief Save Q0-Q31 + FPCR/FPSR into area (528 bytes).
--void fpu_save(void *area);
-+/// @pre Callers hold no live FP-register values (guaranteed by
-+///      -mgeneral-regs-only, issue #661). Clobbers q0-q31 invisibly to
-+///      callers (out-of-line list) — AAPCS64 v8-v15 hazard if violated.
-+__attribute__((noinline)) void fpu_save(void *area);
- /// @brief Restore Q0-Q31 + FPCR/FPSR from area.
--void fpu_restore(const void *area);
-+/// @pre Same FP-freedom contract as fpu_save. `noinline` keeps the
-+///      audited out-of-line shape under LTO so the build gate's
-+///      symbol-scoped allowlist stays exact (issue #661).
-+__attribute__((noinline)) void fpu_restore(const void *area);
- /// @brief Ensure FP is enabled for the following save/restore (issue
- ///        #353 step 1b safety net for stale frames).  No-op on aarch64:
- ///        CPACR_EL1.FPEN is global and never restored per-task, so once
-diff --git a/src/kernel/arch/riscv64/hal/fpu.cpp b/src/kernel/arch/riscv64/hal/fpu.cpp
-index a39dd4937..fd0e4eed9 100644
---- a/src/kernel/arch/riscv64/hal/fpu.cpp
-+++ b/src/kernel/arch/riscv64/hal/fpu.cpp
-@@ -68,7 +68,11 @@ void fpu_init() {
-     log_fpu("fpu: F/D enabled (eager switch)", false);
- }
- 
--void fpu_save(void *area) {
-+// Issue #661: `noinline` pins the audited out-of-line shape (the gate
-+// allowlists these symbols). No -mgeneral-regs-only equivalent exists on
-+// riscv64; the gate premise (no kernel FP outside these) is evidenced,
-+// not enforced — a firing gate warns + files a follow-up.
-+void __attribute__((noinline)) fpu_save(void *area) {
-     auto *p = static_cast<uint64_t *>(area);
-     // Reads f-regs only (no FP state modified); t0 scratch is declared
-     // so the compiler cannot hold a live value across it.
-@@ -112,7 +116,7 @@ void fpu_save(void *area) {
-         : "t0", "memory");
- }
- 
--void fpu_restore(const void *area) {
-+void __attribute__((noinline)) fpu_restore(const void *area) {
-     auto *p = static_cast<const uint64_t *>(area);
-     // Writes every f-reg (contract: replaces all FP state — callers must
-     // save first).  All f-regs are declared clobbered so the compiler
-diff --git a/src/kernel/arch/riscv64/hal/fpu.hpp b/src/kernel/arch/riscv64/hal/fpu.hpp
-index 04632fc73..cd7b2f28d 100644
---- a/src/kernel/arch/riscv64/hal/fpu.hpp
-+++ b/src/kernel/arch/riscv64/hal/fpu.hpp
-@@ -49,9 +49,15 @@ bool fpu_available();
- /// @brief Enable FP (sstatus.FS=0b11) + loud log; idempotent.
- void fpu_init();
- /// @brief Save f0-f31 + fcsr into area (272 bytes).
--void fpu_save(void *area);
-+/// @pre Callers hold no live FP-register values (issue #661 gate
-+///      premise, evidenced clean pre-change: no `-mgeneral-regs-only`
-+///      equivalent exists on riscv64, so this is a verified property, not
-+///      an enforced one — a firing gate flips to warn + follow-up).
-+__attribute__((noinline)) void fpu_save(void *area);
- /// @brief Restore f0-f31 + fcsr from area.
--void fpu_restore(const void *area);
-+/// @pre Same contract as fpu_save. `noinline` keeps the out-of-line shape
-+///      under LTO so the build gate's symbol-scoped allowlist stays exact.
-+__attribute__((noinline)) void fpu_restore(const void *area);
- /// @brief Ensure FP is enabled for the following save/restore (issue
- ///        #353 step 1b safety net): sret restores sstatus.FS from the
- ///        task frame, so a stale FS=0 frame (synthetic/old) would fault
-diff --git a/tools/meson/build.sh b/tools/meson/build.sh
-index e44d6270f..cc7c3bb34 100755
---- a/tools/meson/build.sh
-+++ b/tools/meson/build.sh
-@@ -81,4 +81,30 @@ elif [ "$DRIFT_RC" -ne 0 ]; then
-     echo "$DRIFT_OUT" >&2
-     exit "$DRIFT_RC"
- fi
--exec "$MESON_BIN" compile -C "$BUILD_DIR"
-+"$MESON_BIN" compile -C "$BUILD_DIR"
-+COMPILE_RC=$?
-+if [ "$COMPILE_RC" -ne 0 ]; then
-+    exit "$COMPILE_RC"
-+fi
-+# Kernel FP-freedom tripwire (issue #661, INV-GATE-LIVE): the linked image
-+# must contain no FP/SIMD outside the save/restore primitives. Runs
-+# post-link on every build (all arches, all builddirs — the flag is
-+# arch-gated but the gate is universal). Fail-closed: any gate failure
-+# fails the build. riscv64 rides --mode fail (premise evidenced clean
-+# pre-change); a firing gate flips it to warn + a scoped follow-up.
-+case "$ARCH_GUESS" in
-+    x86_64*) GATE_ARCH=x86_64 ;;
-+    aarch64*) GATE_ARCH=aarch64 ;;
-+    riscv64*) GATE_ARCH=riscv64 ;;
-+    *) GATE_ARCH="" ;;
-+esac
-+if [ -n "$GATE_ARCH" ]; then
-+    python3 "$ROOT/tools/meson/check_no_kernel_fp.py" \
-+        --objects-dir "$BUILD_DIR" --arch "$GATE_ARCH" --mode fail
-+    GATE_RC=$?
-+    if [ "$GATE_RC" -ne 0 ]; then
-+        echo "[HOST] kernel FP-freedom gate FAILED ($GATE_ARCH rc=$GATE_RC)" >&2
-+        exit "$GATE_RC"
-+    fi
-+fi
-+exit 0
-diff --git a/tools/meson/check_no_kernel_fp.py b/tools/meson/check_no_kernel_fp.py
+ INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
+ trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail
+diff --git a/src/kernel/sync/park_lock.cpp b/src/kernel/sync/park_lock.cpp
+index fed9b7682..a7e033c9e 100644
+--- a/src/kernel/sync/park_lock.cpp
++++ b/src/kernel/sync/park_lock.cpp
+@@ -14,6 +14,7 @@
+ #include <kernel/arch/hal/timer.hpp>
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/task.hpp>
++#include <kernel/task/park_trace.hpp>
+ #include <kernel/time/posix_time.hpp>
+ #include <kernel/task/tick_watchdog.hpp>
+ #if defined(CONFIG_DEBUG)
+@@ -135,15 +136,20 @@ enum class ParkWindowResult : uint8_t { Acquired, Contended, ArmFailed };
+ ///        behavior to what the gates already validated.
+ ParkWindowResult park_window(SpinLock &lock, const char *site,
+                              TaskControlBlock &task, uint64_t park_ns,
+-                             bool entry_if) noexcept {
++                             bool entry_if,
++                             uint64_t attempt_idx) noexcept {
+     if (!time::PosixTime::sleep_arm(task, park_ns)) {
+         note_denied(ParkDenyReason::ArmFailed);
+         return ParkWindowResult::ArmFailed;
+     }
++    // #647 Phase-2: window-arm witness (stores the traced parker id).
++    park_trace_record(ParkTraceKind::WinArm, task, attempt_idx, 0);
+     {
+         arch::IrqGuard irq_guard{};
+         Scheduler::dequeue_ready(task);
+         task.state = TaskState::BLOCKED;
++        // #647 Phase-2: block witness (observation only, INV-P2).
++        park_trace_record(ParkTraceKind::WinBlock, task, 0, 0);
+         Scheduler::note_block_transition("park_window", &task);
+     }
+     Scheduler::reschedule();
+@@ -155,13 +161,24 @@ ParkWindowResult park_window(SpinLock &lock, const char *site,
+     // IF; declare it so the IRQ contract can verify the scope restores
+     // the entry triple (depth, owner, entry_if) on exit.
+     irq_contract::DeclaredWaitScope park_wait_scope("park:window");
++    bool resume_in_rq_at_break = false;
+     for (;;) {
+         arch::sti();
+         arch::hlt();
+         arch::cli();
++        // #647 Phase-2: hlt-iteration witness (after cli, never
++        // between sti and hlt — INV-P5).
++        park_trace_hlt_iter();
+         if (task.state != TaskState::BLOCKED)
+             break;
+     }
++    resume_in_rq_at_break = task.in_ready_queue_;
++    // #647 Phase-2: resume witness. S1 cure: observe here (arg0 +
++    // bit0), fill bit1 from the existing acquire below — the
++    // instrumentation performs no try_lock of its own (INV-P2).
++    park_trace_record(ParkTraceKind::WinResume, task,
++                      static_cast<uint64_t>(task.state),
++                      resume_in_rq_at_break ? 0x01 : 0x00);
+     time::PosixTime::sleep_cancel(task);
+     // INV-L2 resume: the tick scan READY+enqueued us; resuming on-CPU
+     // without a dispatch would leave RUNNING+queued, so unlink first
+@@ -169,7 +186,11 @@ ParkWindowResult park_window(SpinLock &lock, const char *site,
+     Scheduler::dequeue_ready(task);
+     task.state = TaskState::RUNNING;
+     tick_watchdog::checkpoint("lock_park_resume");
+-    if (lock.try_lock()) {
++    const bool resume_acquired = lock.try_lock();
++    // #647 Phase-2 S1 cure: fill the WinResume bit1 from the
++    // EXISTING acquire above — no second lock call (INV-P2).
++    park_trace_note_resume_acquired(task, resume_acquired);
++    if (resume_acquired) {
+         take_success(lock, site, entry_if);
+         return ParkWindowResult::Acquired;
+     }
+@@ -361,6 +382,8 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
+     uint64_t h_qcount = 0;
+ #if CONFIG_PARK_DIAG
+     uint32_t holder_gen = 0;
++    uint64_t h_admin_parked = 0;
++    uint64_t h_wake_pending = 0;
+ #endif
+     if (holder_known && holder_task != 0) {
+         auto *h = Scheduler::find_task(holder_task);
+@@ -368,6 +391,14 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
+             h_valid = 1;
+ #if CONFIG_PARK_DIAG
+             holder_gen = h->generation;
++            h_admin_parked =
++                __atomic_load_n(&h->admin_parked, __ATOMIC_ACQUIRE)
++                    ? 1
++                    : 0;
++            h_wake_pending =
++                __atomic_load_n(&h->admin_wake_pending, __ATOMIC_ACQUIRE)
++                    ? 1
++                    : 0;
+ #endif
+             h_state = static_cast<uint64_t>(h->state);
+             h_in_rq = h->in_ready_queue_ ? 1 : 0;
+@@ -578,6 +609,54 @@ static void note_exhaustion(const SpinLock &lock, const char *site,
+                 Scheduler::resched_park_entries_count(),
+                 Scheduler::resched_park_wakeups_count());
+         }
++        // #647 Phase-2: phase-resolution trace line (same one-shot
++        // latch as the dump above; diagnostic-only, read by no gate).
++        {
++            ParkTraceSnapshot trace_snap{};
++            park_trace_snapshot(trace_snap, holder_task, holder_gen);
++            const uint64_t trace_elapsed =
++                arch::Timer::ticks() - g_park_diag_start_tick;
++            const uint64_t trace_truncated =
++                trace_snap.phase_sum != trace_elapsed ? 1 : 0;
++            kernel::Logger::error(
++                "[PARK-TRACE] site=%s max_attempts=%lu dropped=%lu "
++                "truncated=%lu A=%lu B=%lu C=%lu D=%lu sum=%lu "
++                "elapsed=%lu raw_per_tick_x1000=%lu "
++                "hlt{total=%lu max=%lu} "
++                "flags{absorbed=%lu gen_mismatch=%lu "
++                "resume_no_dispatch=%lu} "
++                "holder{admin_parked=%lu wake_pending=%lu state=%lu "
++                "in_rq=%lu} "
++                "last={%lu,%lu,%lu}{%lu,%lu,%lu}{%lu,%lu,%lu}"
++                "{%lu,%lu,%lu}{%lu,%lu,%lu}{%lu,%lu,%lu}",
++                site,
++                static_cast<uint64_t>(CONFIG_LOCK_PARK_MAX_ATTEMPTS),
++                trace_snap.dropped, trace_truncated, trace_snap.phase_a,
++                trace_snap.phase_b, trace_snap.phase_c,
++                trace_snap.phase_d, trace_snap.phase_sum, trace_elapsed,
++                trace_snap.raw_per_tick_x1000, trace_snap.hlt_total,
++                trace_snap.hlt_max, trace_snap.absorbed,
++                trace_snap.gen_mismatch, trace_snap.resume_no_dispatch,
++                h_admin_parked, h_wake_pending, h_state, h_in_rq,
++                static_cast<uint64_t>(static_cast<uint8_t>(
++                    trace_snap.last[0].kind)),
++                trace_snap.last[0].arg0, trace_snap.last[0].tick,
++                static_cast<uint64_t>(static_cast<uint8_t>(
++                    trace_snap.last[1].kind)),
++                trace_snap.last[1].arg0, trace_snap.last[1].tick,
++                static_cast<uint64_t>(static_cast<uint8_t>(
++                    trace_snap.last[2].kind)),
++                trace_snap.last[2].arg0, trace_snap.last[2].tick,
++                static_cast<uint64_t>(static_cast<uint8_t>(
++                    trace_snap.last[3].kind)),
++                trace_snap.last[3].arg0, trace_snap.last[3].tick,
++                static_cast<uint64_t>(static_cast<uint8_t>(
++                    trace_snap.last[4].kind)),
++                trace_snap.last[4].arg0, trace_snap.last[4].tick,
++                static_cast<uint64_t>(static_cast<uint8_t>(
++                    trace_snap.last[5].kind)),
++                trace_snap.last[5].arg0, trace_snap.last[5].tick);
++        }
+ #endif
+     }
+ #else
+@@ -703,7 +782,7 @@ ParkLockGuard::ParkLockGuard(SpinLock &lock, const char *site) noexcept
+     for (uint64_t attempt = 0;
+          attempt < CONFIG_LOCK_PARK_MAX_ATTEMPTS && arm_ok; ++attempt) {
+         const ParkWindowResult result =
+-            park_window(lock_, site, *task, park_ns, entry_if_);
++            park_window(lock_, site, *task, park_ns, entry_if_, attempt);
+ #if CONFIG_PARK_DIAG
+         // One store per attempt (INV-D3); kinds: 0 contended / 1 acquired
+         // / 2 arm-failed (ParkDiagKind). Slots are fixed; the loop bound
+@@ -757,7 +836,8 @@ ParkLockGuard::ParkLockGuard(SpinLock &lock, const char *site) noexcept
+             note_escape(lock_, site, "lock_spin_rearm", why);
+             continue;
+         }
+-        switch (park_window(lock_, site, *task, park_ns, entry_if_)) {
++        switch (park_window(lock_, site, *task, park_ns, entry_if_,
++                             rearm)) {
+             case ParkWindowResult::Acquired:
+                 owned_ = true;
+                 return;
+@@ -920,7 +1000,8 @@ SpinContendAction spin_contended_hook(SpinLock &lock) noexcept {
+     uint64_t park_ns = static_cast<uint64_t>(CONFIG_LOCK_PARK_TICKS);
+     park_ns *= 1000000000ULL;
+     park_ns /= static_cast<uint64_t>(CONFIG_TICK_HZ);
+-    switch (park_window(lock, "lock:contend", *task, park_ns, entry_if)) {
++    switch (park_window(lock, "lock:contend", *task, park_ns, entry_if,
++                        0)) {
+         case ParkWindowResult::Acquired:
+             return SpinContendAction::Acquired;
+         default:
+diff --git a/src/kernel/task/park_trace.hpp b/src/kernel/task/park_trace.hpp
 new file mode 100644
-index 000000000..47de1700c
+index 000000000..84538ab2f
 --- /dev/null
-+++ b/tools/meson/check_no_kernel_fp.py
-@@ -0,0 +1,262 @@
-+#!/usr/bin/env python3
-+"""Build-time tripwire: the linked kernel image contains no FP/SIMD outside
-+the save/restore primitives (issue #661, INV-FP-FREE / INV-GATE-LIVE).
++++ b/src/kernel/task/park_trace.hpp
+@@ -0,0 +1,89 @@
++/// @file src/kernel/task/park_trace.hpp
++/// @brief #647 Phase-2 PARK-TRACE ring (DEBUG-only, CONFIG_PARK_DIAG).
++#pragma once
++#include <types.hpp>
++#include <kernel/task/task.hpp>
 +
-+Substrate is the LINKED kernel ELF (post-LTO truth): per-object objdump is
-+vacuous on lto-on builds (slim bytecode disassembles to headers only), while
-+the linked image always disassembles and inline clones attribute to their
-+enclosing function, so they cannot hide from the gate.
++namespace kernel {
 +
-+Method: disassemble once, attribute FP/SIMD-form hits to functions,
-+addr2line TU attribution dropping test/libc/userspace/tools hits.
-+Allowlist is symbol-scoped: aa64/riscv64 fpu_save/fpu_restore/
-+fpu_switch_area; x86_64 functions dynamically hosting an fxsave/fxrstor
-+instruction (arch::fxsave is header-inline by design — no standalone
-+symbol exists). Never widened silently: a hit anywhere else fails.
++/// @brief PARK-TRACE event kinds (issue #647 Phase-2). Ordered by the
++///        holder-lifecycle phase they witness: window, clock, scan/gates,
++///        dispatch, resched-park.
++enum class ParkTraceKind : uint8_t {
++    WinArm = 0,
++    WinBlock = 1,
++    WinResume = 2,
++    SleepArm = 3,
++    SleepFire = 4,
++    WakeScanHit = 5,
++    Dispatch = 6,
++    ReschedParkEnter = 7,
++    ReschedParkExit = 8
++};
 +
-+Fail-closed inputs (hard errors in BOTH modes):
-+  missing/unresolvable objdump or addr2line -> exit 2
-+  ELF missing/unreadable                     -> exit 3
-+  objdump non-zero exit / empty disassembly  -> exit 4
-+  required primitive absent (aa64/riscv64: fpu_save + fpu_restore
-+  symbols; x86_64: >= 1 fxsave/fxrstor host) -> exit 5
++/// @brief Fixed slot count for the trace ring (bounded, allocation-free).
++inline constexpr uint64_t kParkTraceSlots = 256;
 +
-+Modes: fail (default) exits 1 on any non-allowlisted hit; warn prints the
-+hit list and exits 0 (riscv64 contingency until its premise is proven).
-+"""
++/// @brief One trace event. Tick/ns/raw are sampled together at record
++///        time; domains are never mixed inside one delta (INV-P7).
++struct ParkTraceEvent {
++    uint64_t tick = 0;
++    uint64_t ns = 0;
++    uint64_t raw = 0;
++    uint64_t arg0 = 0;
++    uint32_t task_id = 0;
++    uint32_t generation = 0;
++    ParkTraceKind kind = ParkTraceKind::WinArm;
++    uint8_t flags = 0;
++};
 +
-+import argparse
-+import re
-+import shutil
-+import subprocess
-+import sys
-+from pathlib import Path
++/// @brief Derived Phase-2 summary for one exhaustion dump. Phases are
++///        tick-domain deltas: A clock (fire-arm), B scan/gates
++///        (wake-fire), C dispatch (dispatch-wake), D resume
++///        (resume-dispatch). Zero means the endpoint was absent.
++struct ParkTraceSnapshot {
++    uint64_t phase_a = 0;
++    uint64_t phase_b = 0;
++    uint64_t phase_c = 0;
++    uint64_t phase_d = 0;
++    uint64_t phase_sum = 0;
++    uint64_t dropped = 0;
++    uint64_t absorbed = 0;
++    uint64_t gen_mismatch = 0;
++    uint64_t resume_no_dispatch = 0;
++    uint64_t hlt_total = 0;
++    uint64_t hlt_max = 0;
++    uint64_t raw_per_tick_x1000 = 0;
++    ParkTraceEvent last[6] = {};
++};
 +
-+AA64_ALLOW = ("fpu_save", "fpu_restore", "fpu_switch_area")
-+RV64_ALLOW = ("fpu_save", "fpu_restore", "fpu_switch_area")
-+
-+AA64_FP = re.compile(
-+    r"\bv[0-9]+\b|\b[qs][0-9]+\b|\bd(?:[0-9]|[12][0-9]|3[01])\b"
-+    r"|\bf(?:mov|add|mul|sub|div|cmp|ccmp|csel|cvt|abs|neg|sqrt"
-+    r"|madd|msub|nmul)\b|\bscvtf\b|\bucvtf\b|\bfcvtzs\b|\bfcvtzu\b"
-+    r"|\bfpcr\b|\bfpsr\b")
-+AA64_BRANCH = re.compile(r"^\s*(b(\.\w+)?|cbz|cbnz|tbz|tbnz)\s")
-+AA64_STATE = re.compile(r"mrs.*fpcr|mrs.*fpsr|msr.*fpcr|msr.*fpsr")
-+
-+X86_FP = re.compile(
-+    r"\b(xmm|ymm|zmm)[0-9]+\b|\bmxcsr\b|\bfxsave\b|\bfxrstor\b"
-+    r"|\bxsave\b|\bxrstor\b")
-+X86_STATE = re.compile(r"fxsave|fxrstor")
-+
-+RV64_FP = re.compile(
-+    r"\bf(?:[0-9]|[12][0-9]|3[01])\b|\bd(?:[0-9]|[12][0-9]|3[01])\b"
-+    r"|\bfmv\.\b|\bfcvt\b|\bfmadd\b|\bfmsub\b|\bfmul\b|\bfdiv\b"
-+    r"|\bfadd\b|\bfsub\b|\bfsgnj\b|\bfmin\b|\bfmax\b|\bfsqrt\b"
-+    r"|\bfclass\b|\bfld\b|\bfsd\b")
-+RV64_STATE = re.compile(r"fmv\.|fcvt|fmadd|fmsub|fmul|fdiv|fadd|fsub"
-+                         r"|fsgnj|fmin|fmax|fsqrt|fclass|fld|fsd")
-+
-+ADDR_STRIP = re.compile(r"^\s*[0-9a-f]+:")
-+HEX_ADDR = re.compile(r"^[0-9a-f]+$")
-+FN_LINE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-+DROP_TU = ("/test/", "/libc/", "/userspace/", "/tools/")
-+# Fallback for hits addr2line cannot attribute to a file (LTO-merged debug
-+# info yields "??:?"): test TUs intentionally exercise FP, so a hit in an
-+# obviously test-named function is out of the gate's scope. Production
-+# names never contain "test"/"TEST" (verified against the symbol table at
-+# gate-proof time); anything else with unknown TU stays fail-closed.
-+TEST_FN = re.compile(r"test|TEST")
-+UNKNOWN_TU = ("", "??", "??:0")
-+
-+PER_ARCH = {
-+    "aarch64": {"objdump": "aarch64-elf-objdump", "fp": AA64_FP,
-+                "branch": AA64_BRANCH, "state": AA64_STATE,
-+                "allow": AA64_ALLOW, "need_symbols": True},
-+    "x86_64": {"objdump": "x86_64-elf-objdump", "fp": X86_FP,
-+               "branch": None, "state": X86_STATE,
-+               "allow": (), "need_symbols": False},
-+    "riscv64": {"objdump": "riscv64-elf-objdump", "fp": RV64_FP,
-+               "branch": None, "state": RV64_STATE,
-+               "allow": RV64_ALLOW, "need_symbols": True},
++#if CONFIG_PARK_DIAG
++/// @brief Record one event (relaxed slot claim + stores, never logs).
++///        Filtered (INV-P6): recorded only when the task has sleep_armed
++///        set or its id equals the traced parker id.
++void park_trace_record(ParkTraceKind kind, const TaskControlBlock &task,
++                       uint64_t arg0, uint8_t flags) noexcept;
++/// @brief Derive the phase summary for an exhaustion dump (bounded ring
++///        scan, relaxed reads, no lock). Zero phases mark absent
++///        endpoints; the caller compares phase_sum against elapsed.
++void park_trace_snapshot(ParkTraceSnapshot &out, uint64_t holder_id,
++                         uint32_t holder_gen) noexcept;
++/// @brief Count one hlt iteration of the current park window (C5).
++void park_trace_hlt_iter() noexcept;
++/// @brief Fill WinResume bit1 from the existing acquire result (S1 cure:
++///        no second lock call in the instrumented path).
++void park_trace_note_resume_acquired(const TaskControlBlock &task,
++                                     bool acquired) noexcept;
++#else
++inline void park_trace_record(ParkTraceKind, const TaskControlBlock &,
++                              uint64_t, uint8_t) noexcept {}
++inline void park_trace_snapshot(ParkTraceSnapshot &out, uint64_t,
++                                uint32_t) noexcept {
++    out = ParkTraceSnapshot{};
 +}
++inline void park_trace_hlt_iter() noexcept {}
++inline void park_trace_note_resume_acquired(const TaskControlBlock &,
++                                            bool) noexcept {}
++#endif
 +
++} // namespace kernel
+diff --git a/src/kernel/task/scheduler_suspend.cpp b/src/kernel/task/scheduler_suspend.cpp
+index 414e4ab4c..15e99800a 100644
+--- a/src/kernel/task/scheduler_suspend.cpp
++++ b/src/kernel/task/scheduler_suspend.cpp
+@@ -27,6 +27,7 @@
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/scheduler_integrity.hpp>
+ #include <kernel/task/task.hpp>
++#include <kernel/task/park_trace.hpp>
+ #include <kernel/arch/hal/irq_guard.hpp>
+ #include <kernel/arch/timer.hpp>
+ #include <kernel/core/global_state.hpp>
+@@ -114,6 +115,263 @@ bool Scheduler::admin_absorb_wake(TaskControlBlock &task) noexcept {
+     return true;
+ }
+ 
++#if CONFIG_PARK_DIAG
++namespace {
 +
-+def resolve_tool(explicit, triplet_name):
-+    if explicit is not None:
-+        path = Path(explicit)
-+        if path.exists():
-+            return str(path)
-+        return None
-+    found = shutil.which(triplet_name)
-+    return found if found is not None else None
++// #647 Phase-2 PARK-TRACE ring (DEBUG-only). Best-effort evidence:
++// multi-writer index via fetch_add, relaxed per-slot stores, relaxed
++// reader with a drop counter. Read by no gate/service/escalation path.
++ParkTraceEvent g_park_trace[kParkTraceSlots] = {};
++uint64_t g_park_trace_idx = 0;
++uint64_t g_park_trace_dropped = 0;
++uint64_t g_trace_parker_id = 0;
++uint32_t g_trace_parker_gen = 0;
++uint64_t g_trace_resume_no_dispatch = 0;
++uint64_t g_trace_gen_mismatch = 0;
++uint64_t g_trace_absorbed_hits = 0;
++uint64_t g_trace_hlt_total = 0;
++uint64_t g_trace_hlt_window = 0;
++uint64_t g_trace_hlt_max = 0;
++uint64_t g_trace_last_dispatch_id = 0;
++uint64_t g_trace_arm_raw = 0;
++uint64_t g_trace_arm_tick = 0;
 +
++} // namespace
++#endif
 +
-+def main():
-+    parser = argparse.ArgumentParser(
-+        description="Fail closed if the linked kernel image uses FP/SIMD "
-+                    "outside the save/restore primitives.")
-+    parser.add_argument("--elf", default=None,
-+                        help="linked kernel ELF (else <objects-dir>/src/"
-+                             "kernel-debug.elf)")
-+    parser.add_argument("--objects-dir", default=None,
-+                        help="Meson builddir holding src/kernel-debug.elf")
-+    parser.add_argument("--arch", required=True,
-+                        choices=("aarch64", "x86_64", "riscv64"))
-+    parser.add_argument("--mode", default="fail", choices=("fail", "warn"))
-+    parser.add_argument("--allow-object", default="",
-+                        help="extra permitted TU path substring")
-+    parser.add_argument("--objdump", default=None)
-+    parser.add_argument("--addr2line", default=None)
-+    args = parser.parse_args()
++#if CONFIG_PARK_DIAG
++void park_trace_record(ParkTraceKind kind, const TaskControlBlock &task,
++                       uint64_t arg0, uint8_t flags) noexcept {
++    if (kind == ParkTraceKind::WinArm) {
++        __atomic_store_n(&g_trace_parker_id, task.id, __ATOMIC_RELAXED);
++        __atomic_store_n(&g_trace_parker_gen, task.generation,
++                         __ATOMIC_RELAXED);
++        g_trace_arm_raw = arch::Timer::raw_counter();
++        g_trace_arm_tick = arch::Timer::ticks();
++        __atomic_store_n(&g_trace_hlt_window, 0, __ATOMIC_RELAXED);
++    }
++    if (kind == ParkTraceKind::ReschedParkEnter) {
++        __atomic_store_n(&g_trace_hlt_window, 0, __ATOMIC_RELAXED);
++    }
++    // INV-P6 filter: sleep-armed targets plus the traced parker only
++    // (<= 2 candidates/tick in the suite, bounds the store rate).
++    const bool sleep_on =
++        __atomic_load_n(&task.sleep_armed, __ATOMIC_ACQUIRE);
++    const uint64_t parker =
++        __atomic_load_n(&g_trace_parker_id, __ATOMIC_RELAXED);
++    if (!sleep_on && task.id != parker) {
++        return;
++    }
++    if (kind == ParkTraceKind::WakeScanHit && (flags & 0x01) != 0) {
++        __atomic_fetch_add(&g_trace_absorbed_hits, 1, __ATOMIC_RELAXED);
++    }
++    if (kind == ParkTraceKind::WakeScanHit && (flags & 0x10) != 0) {
++        __atomic_fetch_add(&g_trace_gen_mismatch, 1, __ATOMIC_RELAXED);
++    }
++    if (kind == ParkTraceKind::SleepFire && flags == 2) {
++        __atomic_fetch_add(&g_trace_gen_mismatch, 1, __ATOMIC_RELAXED);
++    }
++    if (kind == ParkTraceKind::WinResume) {
++        const uint64_t last_disp = __atomic_load_n(
++            &g_trace_last_dispatch_id, __ATOMIC_RELAXED);
++        if (last_disp != task.id) {
++            __atomic_fetch_add(&g_trace_resume_no_dispatch, 1,
++                               __ATOMIC_RELAXED);
++        }
++        const uint64_t window =
++            __atomic_load_n(&g_trace_hlt_window, __ATOMIC_RELAXED);
++        const uint64_t folded_max =
++            __atomic_load_n(&g_trace_hlt_max, __ATOMIC_RELAXED);
++        if (window > folded_max) {
++            __atomic_store_n(&g_trace_hlt_max, window, __ATOMIC_RELAXED);
++        }
++    }
++    if (kind == ParkTraceKind::ReschedParkExit) {
++        const uint64_t window =
++            __atomic_load_n(&g_trace_hlt_window, __ATOMIC_RELAXED);
++        const uint64_t folded_max =
++            __atomic_load_n(&g_trace_hlt_max, __ATOMIC_RELAXED);
++        if (window > folded_max) {
++            __atomic_store_n(&g_trace_hlt_max, window, __ATOMIC_RELAXED);
++        }
++    }
++    if (kind == ParkTraceKind::Dispatch) {
++        __atomic_store_n(&g_trace_last_dispatch_id, task.id,
++                         __ATOMIC_RELAXED);
++    }
++    const uint64_t slot =
++        __atomic_fetch_add(&g_park_trace_idx, 1, __ATOMIC_RELAXED);
++    if (slot >= kParkTraceSlots) {
++        __atomic_fetch_add(&g_park_trace_dropped, 1, __ATOMIC_RELAXED);
++    }
++    ParkTraceEvent trace_event{};
++    trace_event.tick = arch::Timer::ticks();
++    trace_event.ns = arch::Timer::ns_monotonic();
++    trace_event.raw = arch::Timer::raw_counter();
++    trace_event.arg0 = arg0;
++    trace_event.task_id = static_cast<uint32_t>(task.id);
++    trace_event.generation = task.generation;
++    trace_event.kind = kind;
++    trace_event.flags = flags;
++    g_park_trace[slot % kParkTraceSlots] = trace_event;
++}
++#endif
 +
-+    cfg = PER_ARCH[args.arch]
-+    objdump = resolve_tool(args.objdump, cfg["objdump"])
-+    if objdump is None:
-+        print("check_no_kernel_fp: objdump %s not found" % cfg["objdump"])
-+        return 2
-+    addr2line = resolve_tool(
-+        args.addr2line, cfg["objdump"].replace("objdump", "addr2line"))
-+    if addr2line is None:
-+        print("check_no_kernel_fp: addr2line not found")
-+        return 2
-+    if args.elf is not None:
-+        elf = Path(args.elf)
-+    elif args.objects_dir is not None:
-+        elf = Path(args.objects_dir) / "src" / "kernel-debug.elf"
-+    else:
-+        print("check_no_kernel_fp: need --elf or --objects-dir")
-+        return 3
-+    if not elf.exists():
-+        print("check_no_kernel_fp: ELF missing: %s" % elf)
-+        return 3
++#if CONFIG_PARK_DIAG
++void park_trace_hlt_iter() noexcept {
++    __atomic_fetch_add(&g_trace_hlt_total, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&g_trace_hlt_window, 1, __ATOMIC_RELAXED);
++}
++#endif
 +
-+    try:
-+        proc = subprocess.run([objdump, "-d", "--no-show-raw-insn",
-+                               str(elf)], capture_output=True, text=True)
-+    except OSError:
-+        print("check_no_kernel_fp: objdump exec failed")
-+        return 4
-+    if proc.returncode != 0:
-+        print("check_no_kernel_fp: objdump exit %d" % proc.returncode)
-+        return 4
++#if CONFIG_PARK_DIAG
++void park_trace_note_resume_acquired(const TaskControlBlock &task,
++                                     bool acquired) noexcept {
++    // S1 cure: fill WinResume bit1 from the existing acquire result.
++    // Bounded backward scan for this task's latest WinResume.
++    if (!acquired) {
++        return;
++    }
++    const uint64_t total =
++        __atomic_load_n(&g_park_trace_idx, __ATOMIC_RELAXED);
++    const uint64_t want = static_cast<uint32_t>(task.id);
++    const uint64_t depth =
++        total < kParkTraceSlots ? total : kParkTraceSlots;
++    for (uint64_t back = 0; back < depth; ++back) {
++        const uint64_t slot = (total - 1 - back) % kParkTraceSlots;
++        ParkTraceEvent seen = g_park_trace[slot];
++        if (seen.kind == ParkTraceKind::WinResume &&
++            seen.task_id == want) {
++            seen.flags = static_cast<uint8_t>(seen.flags | 0x02);
++            g_park_trace[slot] = seen;
++            return;
++        }
++    }
++}
++#endif
 +
-+    try:
-+        syms = subprocess.run([objdump, "-t", str(elf)],
-+                              capture_output=True, text=True)
-+    except OSError:
-+        print("check_no_kernel_fp: objdump -t exec failed")
-+        return 4
-+    if syms.returncode != 0:
-+        print("check_no_kernel_fp: objdump -t exit %d" % syms.returncode)
-+        return 4
++#if CONFIG_PARK_DIAG
++void park_trace_snapshot(ParkTraceSnapshot &out, uint64_t holder_id,
++                         uint32_t holder_gen) noexcept {
++    out = ParkTraceSnapshot{};
++    out.dropped =
++        __atomic_load_n(&g_park_trace_dropped, __ATOMIC_RELAXED);
++    out.absorbed =
++        __atomic_load_n(&g_trace_absorbed_hits, __ATOMIC_RELAXED);
++    out.gen_mismatch =
++        __atomic_load_n(&g_trace_gen_mismatch, __ATOMIC_RELAXED);
++    out.resume_no_dispatch =
++        __atomic_load_n(&g_trace_resume_no_dispatch, __ATOMIC_RELAXED);
++    out.hlt_total =
++        __atomic_load_n(&g_trace_hlt_total, __ATOMIC_RELAXED);
++    out.hlt_max = __atomic_load_n(&g_trace_hlt_max, __ATOMIC_RELAXED);
++    const uint64_t parker =
++        __atomic_load_n(&g_trace_parker_id, __ATOMIC_RELAXED);
++    const uint64_t raw_now = arch::Timer::raw_counter();
++    const uint64_t tick_now = arch::Timer::ticks();
++    const uint64_t raw_span = raw_now >= g_trace_arm_raw
++                                  ? raw_now - g_trace_arm_raw
++                                  : 0;
++    const uint64_t tick_span = tick_now >= g_trace_arm_tick
++                                   ? tick_now - g_trace_arm_tick
++                                   : 0;
++    if (tick_span != 0) {
++        const uint64_t scaled = raw_span > 0xFFFFFFFFFFFFULL
++                                    ? 0xFFFFFFFFFFFFFFFFULL
++                                    : (raw_span * 1000ULL) / tick_span;
++        out.raw_per_tick_x1000 = scaled;
++    }
++    // Chronological scan of the live ring (bounded, relaxed reads).
++    const uint64_t total =
++        __atomic_load_n(&g_park_trace_idx, __ATOMIC_RELAXED);
++    const uint64_t depth =
++        total < kParkTraceSlots ? total : kParkTraceSlots;
++    const uint32_t holder_low = static_cast<uint32_t>(holder_id);
++    const uint32_t parker_low = static_cast<uint32_t>(parker);
++    uint64_t arm_tick = 0;
++    uint64_t fire_tick = 0;
++    uint64_t wake_tick = 0;
++    uint64_t disp_tick = 0;
++    uint64_t resume_tick = 0;
++    uint64_t kept = 0;
++    for (uint64_t fwd = 0; fwd < depth; ++fwd) {
++        const uint64_t slot = (total - depth + fwd) % kParkTraceSlots;
++        const ParkTraceEvent seen = g_park_trace[slot];
++        if (kept < 6) {
++            out.last[kept] = seen;
++            ++kept;
++        } else {
++            for (uint64_t mv = 0; mv < 5; ++mv) {
++                out.last[mv] = out.last[mv + 1];
++            }
++            out.last[5] = seen;
++        }
++        const bool holder_match = seen.task_id == holder_low &&
++                                  seen.generation == holder_gen;
++        const bool parker_match = seen.task_id == parker_low;
++        switch (seen.kind) {
++            case ParkTraceKind::SleepArm:
++                if (holder_match) {
++                    arm_tick = seen.tick;
++                }
++                break;
++            case ParkTraceKind::SleepFire:
++                if (holder_match) {
++                    fire_tick = seen.tick;
++                }
++                break;
++            case ParkTraceKind::WakeScanHit:
++                if (holder_match) {
++                    wake_tick = seen.tick;
++                }
++                break;
++            case ParkTraceKind::Dispatch:
++                if (parker_match &&
++                    (resume_tick == 0 || seen.tick <= resume_tick)) {
++                    disp_tick = seen.tick;
++                }
++                break;
++            case ParkTraceKind::WinResume:
++                if (parker_match) {
++                    resume_tick = seen.tick;
++                }
++                break;
++            default:
++                break;
++        }
++    }
++    // Latest-wins for arm/fire/wake; dispatch must causally precede the
++    // resume, so re-resolve it against the final resume tick.
++    if (resume_tick != 0) {
++        uint64_t causal_disp = 0;
++        for (uint64_t fwd = 0; fwd < depth; ++fwd) {
++            const uint64_t slot =
++                (total - depth + fwd) % kParkTraceSlots;
++            const ParkTraceEvent seen = g_park_trace[slot];
++            if (seen.kind == ParkTraceKind::Dispatch &&
++                seen.task_id == parker_low && seen.tick <= resume_tick) {
++                causal_disp = seen.tick;
++            }
++        }
++        disp_tick = causal_disp;
++    }
++    if (arm_tick != 0 && fire_tick >= arm_tick) {
++        out.phase_a = fire_tick - arm_tick;
++    }
++    if (fire_tick != 0 && wake_tick >= fire_tick) {
++        out.phase_b = wake_tick - fire_tick;
++    }
++    if (wake_tick != 0 && disp_tick >= wake_tick) {
++        out.phase_c = disp_tick - wake_tick;
++    }
++    if (disp_tick != 0 && resume_tick >= disp_tick) {
++        out.phase_d = resume_tick - disp_tick;
++    }
++    out.phase_sum =
++        out.phase_a + out.phase_b + out.phase_c + out.phase_d;
++}
++#endif
 +
-+    fn_hits = {}
-+    fn = "<unknown>"
-+    saw_code = False
-+    for line in proc.stdout.splitlines():
-+        match = FN_LINE.match(line)
-+        if match:
-+            fn = match.group(1)
-+            continue
-+        stripped = ADDR_STRIP.sub("", line, count=1)
-+        if not stripped.strip():
-+            continue
-+        saw_code = True
-+        if cfg["branch"] is not None and cfg["branch"].match(stripped):
-+            continue
-+        if cfg["fp"].search(stripped):
-+            toks = line.split()
-+            addr = toks[0].rstrip(":") if toks else ""
-+            fn_hits.setdefault(fn, []).append(addr)
-+    if not saw_code:
-+        print("check_no_kernel_fp: empty disassembly")
-+        return 4
-+
-+    # Dynamic hosts: functions containing the primitive sequence itself.
-+    # Full second pass (cheap, exact).
-+    state_hosts = set()
-+    fn = "<unknown>"
-+    for line in proc.stdout.splitlines():
-+        match = FN_LINE.match(line)
-+        if match:
-+            fn = match.group(1)
-+            continue
-+        stripped = ADDR_STRIP.sub("", line, count=1)
-+        if cfg["state"].search(stripped):
-+            state_hosts.add(fn)
-+    if cfg["need_symbols"]:
-+        for name in cfg["allow"]:
-+            if name == "fpu_switch_area":
-+                continue  # header-inline; presence not guaranteed
-+            present = any(name in known for known in fn_hits)
-+            if not present:
-+                present = re.search(r"\b%s\b" % re.escape(name),
-+                                    syms.stdout) is not None
-+            if not present:
-+                print("check_no_kernel_fp: allowlist symbol %s absent"
-+                      % name)
-+                return 5
-+    elif not state_hosts:
-+        print("check_no_kernel_fp: no fxsave/fxrstor host found")
-+        return 5
-+
-+    # TU attribution for the hit set only.
-+    need_at = sorted({a for addrs in fn_hits.values() for a in addrs
-+                      if HEX_ADDR.fullmatch(a)})
-+    tu_of = {}
-+    if need_at:
-+        try:
-+            addr_proc = subprocess.run(
-+                [addr2line, "-e", str(elf), "-f", "-C"] + need_at,
-+                capture_output=True, text=True)
-+        except OSError:
-+            print("check_no_kernel_fp: addr2line exec failed")
-+            return 4
-+        if addr_proc.returncode != 0:
-+            print("check_no_kernel_fp: addr2line exit %d"
-+                  % addr_proc.returncode)
-+            return 4
-+        out_lines = addr_proc.stdout.splitlines()
-+        for i, addr in enumerate(need_at):
-+            file_line = out_lines[2 * i + 1] if 2 * i + 1 < len(out_lines) \
-+                else "??:?"
-+            tu_of[addr] = file_line.split(":")[0]
-+
-+    bad = {}
-+    nongated = 0
-+    for fn_name, addrs in fn_hits.items():
-+        allowed = any(name in fn_name for name in cfg["allow"])
-+        if not allowed and fn_name in state_hosts:
-+            allowed = True  # hosts the primitive sequence itself
-+        kept = []
-+        all_test = True
-+        for addr in addrs:
-+            tu = tu_of.get(addr, "")
-+            if any(drop in tu for drop in DROP_TU):
-+                continue
-+            if tu in UNKNOWN_TU and TEST_FN.search(fn_name):
-+                continue
-+            if args.allow_object and args.allow_object in tu:
-+                continue
-+            all_test = False
-+            kept.append((addr, tu))
-+        if not all_test:
-+            nongated += 1
-+        if not allowed and kept:
-+            bad[fn_name] = kept
-+
-+    if bad:
-+        total = sum(len(h) for h in bad.values())
-+        print("check_no_kernel_fp: %d FP/SIMD hits in %d non-allowlisted "
-+              "functions:" % (total, len(bad)))
-+        for fn_name in sorted(bad):
-+            for addr, tu in bad[fn_name][:3]:
-+                print("  %s @%s (%s)" % (fn_name, addr, tu))
-+        return 0 if args.mode == "warn" else 1
-+    print("check_no_kernel_fp: PASS (%s, %d gated functions with FP, all "
-+          "allowlisted)" % (elf.name, nongated))
-+    return 0
-+
-+
-+if __name__ == "__main__":
-+    sys.exit(main())
-diff --git a/tools/meson/flag-manifest-aarch64.txt b/tools/meson/flag-manifest-aarch64.txt
-index 4793bd8e5..4550247d1 100644
---- a/tools/meson/flag-manifest-aarch64.txt
-+++ b/tools/meson/flag-manifest-aarch64.txt
-@@ -20,6 +20,7 @@
- -march=armv8-a
- -mno-outline-atomics
- -fno-pie
-+-mgeneral-regs-only
- -g
- -Og
- -DCONFIG_DEBUG
+ namespace {
+ 
+ // Saturating add (arm_watchdog precedent): a suspension reaching past
+diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
+index 008194bfd..5fce884ca 100644
+--- a/src/kernel/task/scheduler_switch.cpp
++++ b/src/kernel/task/scheduler_switch.cpp
+@@ -25,6 +25,7 @@
+ #include <kernel/task/scheduler_integrity.hpp>
+ #include <kernel/task/scheduler_debug_internal.hpp> // issue #323 g_diag_switch_count
+ #include <kernel/task/scheduler_path.hpp>
++#include <kernel/task/park_trace.hpp> // issue #647 Phase-2 Dispatch witness
+ #include <kernel/task/idle_monitor.hpp> // issue #323 idle_note_progress
+ #include <kernel/core/global_state.hpp>
+ #include <kernel/memory/vmm.hpp> // issue #323 VMM::get_kernel_pml4 (switch publish path)
+@@ -851,6 +852,11 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
+     __atomic_store_n(&next.running_on_cpu, Scheduler::sched_cpu(),
+                      __ATOMIC_RELEASE);
+     kernel::dispatch_step(kernel::SchedDispatchSteps::Publish); // issue #347
++    // #647 Phase-2: dispatch witness. Recorded after the
++    // preempted-current bookkeeping and before the asm transfer arm
++    // below; the INV-P6 filter inside keeps the per-tick cost to one
++    // atomic load for non-traced targets.
++    park_trace_record(ParkTraceKind::Dispatch, next, current->id, 0);
+ 
+     {
+         arch::IrqGuard ig{};
+diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
+index d30a7a333..9eb13a260 100644
+--- a/src/kernel/task/scheduler_tick.cpp
++++ b/src/kernel/task/scheduler_tick.cpp
+@@ -28,6 +28,7 @@
+ #include <kernel/task/scheduler_switch_internal.hpp>    // issue #323 current_sp/H2 engine consts
+ #include <kernel/task/scheduler_lifecycle_internal.hpp> // issue #323 deferred-kill count
+ #include <kernel/task/scheduler_path.hpp>               // issue #347 dispatch_step
++#include <kernel/task/park_trace.hpp>                   // issue #647 Phase-2
+ #include <kernel/task/sporadic_server.hpp>
+ #include <kernel/task/idle_monitor.hpp>                 // issue #323 idle_note_* hooks
+ #include <kernel/core/global_state.hpp>                 // issue #323 H2_REC
+@@ -568,7 +569,47 @@ void Scheduler::on_tick() noexcept {
+                 continue;
+             // F4 INV-ADM-1 layer a (issue #557): absorb before the
+             // READY write below — the parked task keeps its waiter.
+-            if (Scheduler::admin_absorb_wake(*task)) {
++            const bool scan_absorbed =
++                Scheduler::admin_absorb_wake(*task);
++            // #647 Phase-2: wake-scan witness. Recorded before the
++            // state branch; the enqueue prediction is computable here
++            // (BLOCKED always enqueues; READY enqueues iff not queued).
++            {
++                const uint64_t scan_pre =
++                    static_cast<uint64_t>(task->state);
++                const bool scan_was_ready =
++                    task->state == TaskState::READY;
++                const bool scan_enqueues =
++                    !scan_absorbed &&
++                    (task->state == TaskState::BLOCKED ||
++                     (scan_was_ready && !task->in_ready_queue_));
++                const bool scan_gen_mismatch =
++                    task->generation != task->sleep_gen;
++                uint8_t scan_flags = 0;
++                if (scan_absorbed) {
++                    scan_flags =
++                        static_cast<uint8_t>(scan_flags | 0x01);
++                }
++                if (scan_was_ready) {
++                    scan_flags =
++                        static_cast<uint8_t>(scan_flags | 0x02);
++                }
++                if (task->in_ready_queue_) {
++                    scan_flags =
++                        static_cast<uint8_t>(scan_flags | 0x04);
++                }
++                if (scan_enqueues) {
++                    scan_flags =
++                        static_cast<uint8_t>(scan_flags | 0x08);
++                }
++                if (scan_gen_mismatch) {
++                    scan_flags =
++                        static_cast<uint8_t>(scan_flags | 0x10);
++                }
++                park_trace_record(ParkTraceKind::WakeScanHit, *task,
++                                  scan_pre, scan_flags);
++            }
++            if (scan_absorbed) {
+                 continue;
+             }
+             if (task->state == TaskState::BLOCKED)
+@@ -1617,7 +1658,8 @@ bool resched_park_gate_task(TaskControlBlock *cur,
+ // below — which must have external linkage per its scheduler.hpp
+ // declaration — can park through it.
+ void resched_park_until_dispatched(TaskControlBlock &t,
+-                                   bool entry_if) noexcept {
++                                   bool entry_if,
++                                   uint8_t park_why = 0) noexcept {
+ #if defined(CONFIG_DEBUG_IPC_SCHED)
+     IPC_SCHED_TRACE("[RPARK]", "id=", t.id);
+ #endif
+@@ -1638,17 +1680,32 @@ void resched_park_until_dispatched(TaskControlBlock &t,
+     // scope (not loop scope): the dtor runs after the entry_if restore
+     // below, so the triple verifies against the restored state.
+     irq_contract::DeclaredWaitScope park_scope("tick:resched_park");
++    // #647 Phase-2: resched-park enter witness (arg0 = state, flags =
++    // caller-computed gate class; no recompute here).
++    park_trace_record(ParkTraceKind::ReschedParkEnter, t,
++                      static_cast<uint64_t>(t.state), park_why);
++    uint8_t park_exit_why = 0;
+     for (;;) {
+         if (t.state != TaskState::BLOCKED)
+             break; // Woken (possibly after dispatches): return to caller.
+-        if (Scheduler::current_task() != &t)
++        if (Scheduler::current_task() != &t) {
++            park_exit_why = 1;
+             break; // No longer the runner: someone else proceeds.
+-        if (t.magic != TaskControlBlock::TCB_MAGIC)
++        }
++        if (t.magic != TaskControlBlock::TCB_MAGIC) {
++            park_exit_why = 2;
+             break; // Fail-closed: TCB recycled under us.
++        }
+         arch::sti();
+         arch::hlt();
+         arch::cli();
++        // #647 Phase-2: hlt-iteration witness (after cli, never
++        // between sti and hlt — INV-P5).
++        park_trace_hlt_iter();
+     }
++    // #647 Phase-2: resched-park exit witness (flags = exit reason).
++    park_trace_record(ParkTraceKind::ReschedParkExit, t,
++                      static_cast<uint64_t>(t.state), park_exit_why);
+ #if defined(CONFIG_DEBUG)
+     __atomic_fetch_add(&g_resched_park_wakeups, 1, __ATOMIC_RELAXED);
+ #endif
+@@ -1671,7 +1728,7 @@ void scheduler_park_service_latch() noexcept {
+     auto *cur = Scheduler::current_task();
+     if (cur == nullptr || cur->magic != TaskControlBlock::TCB_MAGIC)
+         return;
+-    resched_park_until_dispatched(*cur, arch::interrupts_enabled());
++    resched_park_until_dispatched(*cur, arch::interrupts_enabled(), 0);
+ }
+ 
+ void Scheduler::note_block_transition(const char *site,
+@@ -1825,6 +1882,7 @@ void Scheduler::reschedule() noexcept {
+     // the service points under the lock with {id, generation, state}
+     // re-validated.  current_task() is stable here (no switch applied
+     // between the arm scope above and this check).
++    uint8_t park_gate_cls = 0;
+     if (resched_park_candidate == nullptr) {
+         auto *latch_cur = current_task();
+         if (latch_cur != nullptr &&
+@@ -1837,6 +1895,7 @@ void Scheduler::reschedule() noexcept {
+                                               gs::LockParkClass::ExternalDenial);
+             gs::lockpark_latch_arm(latch_cur->id, latch_cur->generation,
+                                    arm_cls);
++            park_gate_cls = arm_cls;
+         }
+     }
+     // INV-4a: a BLOCKED caller must not run on.  The park hlt-waits
+@@ -1844,7 +1903,7 @@ void Scheduler::reschedule() noexcept {
+     // gate-denied contexts skip it (candidate is null).
+     if (resched_park_candidate != nullptr)
+         resched_park_until_dispatched(*resched_park_candidate,
+-                                      resched_entry_if);
++                                      resched_entry_if, park_gate_cls);
+ }
+ 
+ uint64_t Scheduler::resched_park_denied_count() noexcept {
+diff --git a/src/kernel/time/posix_time.cpp b/src/kernel/time/posix_time.cpp
+index 040c6de23..e5614741e 100644
+--- a/src/kernel/time/posix_time.cpp
++++ b/src/kernel/time/posix_time.cpp
+@@ -25,6 +25,7 @@
+ #include <kernel/arch/hal/rtc.hpp>
+ #include <kernel/sync/irq_spinlock_guard.hpp>
+ #include <kernel/task/scheduler.hpp>
++#include <kernel/task/park_trace.hpp> // issue #647 Phase-2 arm/fire witness
+ #include <kernel/test/resource_tracker.hpp>
+ 
+ namespace kernel {
+@@ -532,6 +533,18 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
+         rec.budget_ns = budget_ns;
+         rec.fired = 0;
+         __atomic_fetch_add(&g_sleep_arm_total, 1, __ATOMIC_RELAXED);
++        // #647 Phase-2: arm witness. Ticks from the same integer
++        // formula as the PARK-DIAG budget_ticks (ceil-free).
++        {
++            const uint64_t arm_ticks =
++                CONFIG_TICK_HZ != 0
++                    ? (budget_ns *
++                       static_cast<uint64_t>(CONFIG_TICK_HZ)) /
++                          1000000000ULL
++                    : 0;
++            park_trace_record(ParkTraceKind::SleepArm, task, arm_ticks,
++                              0);
++        }
+     }
+ #endif
+     return true;
+@@ -640,18 +653,24 @@ void PosixTime::sleep_fire(void *context) noexcept {
+     if (!TaskControlBlock::is_valid(task)) {
+ #if CONFIG_PARK_DIAG
+         __atomic_fetch_add(&g_sleep_drop_invalid, 1, __ATOMIC_RELAXED);
++        // #647 Phase-2: fire witness, gate index 1 (invalid).
++        park_trace_record(ParkTraceKind::SleepFire, *task, 0, 1);
+ #endif
+         return;
+     }
+     if (task->generation != task->sleep_gen) {
+ #if CONFIG_PARK_DIAG
+         __atomic_fetch_add(&g_sleep_drop_generation, 1, __ATOMIC_RELAXED);
++        // #647 Phase-2: fire witness, gate index 2 (generation).
++        park_trace_record(ParkTraceKind::SleepFire, *task, 0, 2);
+ #endif
+         return;
+     }
+     if (!__atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE)) {
+ #if CONFIG_PARK_DIAG
+         __atomic_fetch_add(&g_sleep_drop_unarmed, 1, __ATOMIC_RELAXED);
++        // #647 Phase-2: fire witness, gate index 3 (unarmed).
++        park_trace_record(ParkTraceKind::SleepFire, *task, 0, 3);
+ #endif
+         return;
+     }
+@@ -674,6 +693,8 @@ void PosixTime::sleep_fire(void *context) noexcept {
+             }
+             __atomic_fetch_add(&g_sleep_lat_hist[bucket], 1,
+                                __ATOMIC_RELAXED);
++            // #647 Phase-2: fire witness, gate index 0 (passed).
++            park_trace_record(ParkTraceKind::SleepFire, *task, lat, 0);
+         }
+         __atomic_fetch_add(&g_sleep_fire_total, 1, __ATOMIC_RELAXED);
+         __atomic_fetch_add(&g_sleep_fire_total_wheel, 1, __ATOMIC_RELAXED);

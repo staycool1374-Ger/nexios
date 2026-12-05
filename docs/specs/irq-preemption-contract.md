@@ -73,6 +73,10 @@ dequeue (INV-L2). The wake-latency instrument is `[PARK-DIAG]`
 (`CONFIG_PARK_DIAG`, debug-only opt-in, one-shot at exhaustion): arm/fire/wake
 ticks are reported in the tick domain and ns spans in the `ns_monotonic`
 domain, and the line is diagnostic-only, read by no gate (#647).
+`[PARK-TRACE]` is the sanctioned phase-resolution instrument
+(`CONFIG_PARK_DIAG` + `CONFIG_DEBUG`, one-shot at exhaustion): A/B/C/D
+are tick-domain phase deltas that must sum to `elapsed_ticks`, and the
+line is read by no gate.
 
 INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
 trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail

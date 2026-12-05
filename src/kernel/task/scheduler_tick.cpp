@@ -28,6 +28,7 @@
 #include <kernel/task/scheduler_switch_internal.hpp>    // issue #323 current_sp/H2 engine consts
 #include <kernel/task/scheduler_lifecycle_internal.hpp> // issue #323 deferred-kill count
 #include <kernel/task/scheduler_path.hpp>               // issue #347 dispatch_step
+#include <kernel/task/park_trace.hpp>                   // issue #647 Phase-2
 #include <kernel/task/sporadic_server.hpp>
 #include <kernel/task/idle_monitor.hpp>                 // issue #323 idle_note_* hooks
 #include <kernel/core/global_state.hpp>                 // issue #323 H2_REC
@@ -568,7 +569,47 @@ void Scheduler::on_tick() noexcept {
                 continue;
             // F4 INV-ADM-1 layer a (issue #557): absorb before the
             // READY write below — the parked task keeps its waiter.
-            if (Scheduler::admin_absorb_wake(*task)) {
+            const bool scan_absorbed =
+                Scheduler::admin_absorb_wake(*task);
+            // #647 Phase-2: wake-scan witness. Recorded before the
+            // state branch; the enqueue prediction is computable here
+            // (BLOCKED always enqueues; READY enqueues iff not queued).
+            {
+                const uint64_t scan_pre =
+                    static_cast<uint64_t>(task->state);
+                const bool scan_was_ready =
+                    task->state == TaskState::READY;
+                const bool scan_enqueues =
+                    !scan_absorbed &&
+                    (task->state == TaskState::BLOCKED ||
+                     (scan_was_ready && !task->in_ready_queue_));
+                const bool scan_gen_mismatch =
+                    task->generation != task->sleep_gen;
+                uint8_t scan_flags = 0;
+                if (scan_absorbed) {
+                    scan_flags =
+                        static_cast<uint8_t>(scan_flags | 0x01);
+                }
+                if (scan_was_ready) {
+                    scan_flags =
+                        static_cast<uint8_t>(scan_flags | 0x02);
+                }
+                if (task->in_ready_queue_) {
+                    scan_flags =
+                        static_cast<uint8_t>(scan_flags | 0x04);
+                }
+                if (scan_enqueues) {
+                    scan_flags =
+                        static_cast<uint8_t>(scan_flags | 0x08);
+                }
+                if (scan_gen_mismatch) {
+                    scan_flags =
+                        static_cast<uint8_t>(scan_flags | 0x10);
+                }
+                park_trace_record(ParkTraceKind::WakeScanHit, *task,
+                                  scan_pre, scan_flags);
+            }
+            if (scan_absorbed) {
                 continue;
             }
             if (task->state == TaskState::BLOCKED)
@@ -1617,7 +1658,8 @@ bool resched_park_gate_task(TaskControlBlock *cur,
 // below — which must have external linkage per its scheduler.hpp
 // declaration — can park through it.
 void resched_park_until_dispatched(TaskControlBlock &t,
-                                   bool entry_if) noexcept {
+                                   bool entry_if,
+                                   uint8_t park_why = 0) noexcept {
 #if defined(CONFIG_DEBUG_IPC_SCHED)
     IPC_SCHED_TRACE("[RPARK]", "id=", t.id);
 #endif
@@ -1638,17 +1680,32 @@ void resched_park_until_dispatched(TaskControlBlock &t,
     // scope (not loop scope): the dtor runs after the entry_if restore
     // below, so the triple verifies against the restored state.
     irq_contract::DeclaredWaitScope park_scope("tick:resched_park");
+    // #647 Phase-2: resched-park enter witness (arg0 = state, flags =
+    // caller-computed gate class; no recompute here).
+    park_trace_record(ParkTraceKind::ReschedParkEnter, t,
+                      static_cast<uint64_t>(t.state), park_why);
+    uint8_t park_exit_why = 0;
     for (;;) {
         if (t.state != TaskState::BLOCKED)
             break; // Woken (possibly after dispatches): return to caller.
-        if (Scheduler::current_task() != &t)
+        if (Scheduler::current_task() != &t) {
+            park_exit_why = 1;
             break; // No longer the runner: someone else proceeds.
-        if (t.magic != TaskControlBlock::TCB_MAGIC)
+        }
+        if (t.magic != TaskControlBlock::TCB_MAGIC) {
+            park_exit_why = 2;
             break; // Fail-closed: TCB recycled under us.
+        }
         arch::sti();
         arch::hlt();
         arch::cli();
+        // #647 Phase-2: hlt-iteration witness (after cli, never
+        // between sti and hlt — INV-P5).
+        park_trace_hlt_iter();
     }
+    // #647 Phase-2: resched-park exit witness (flags = exit reason).
+    park_trace_record(ParkTraceKind::ReschedParkExit, t,
+                      static_cast<uint64_t>(t.state), park_exit_why);
 #if defined(CONFIG_DEBUG)
     __atomic_fetch_add(&g_resched_park_wakeups, 1, __ATOMIC_RELAXED);
 #endif
@@ -1671,7 +1728,7 @@ void scheduler_park_service_latch() noexcept {
     auto *cur = Scheduler::current_task();
     if (cur == nullptr || cur->magic != TaskControlBlock::TCB_MAGIC)
         return;
-    resched_park_until_dispatched(*cur, arch::interrupts_enabled());
+    resched_park_until_dispatched(*cur, arch::interrupts_enabled(), 0);
 }
 
 void Scheduler::note_block_transition(const char *site,
@@ -1825,6 +1882,7 @@ void Scheduler::reschedule() noexcept {
     // the service points under the lock with {id, generation, state}
     // re-validated.  current_task() is stable here (no switch applied
     // between the arm scope above and this check).
+    uint8_t park_gate_cls = 0;
     if (resched_park_candidate == nullptr) {
         auto *latch_cur = current_task();
         if (latch_cur != nullptr &&
@@ -1837,6 +1895,7 @@ void Scheduler::reschedule() noexcept {
                                               gs::LockParkClass::ExternalDenial);
             gs::lockpark_latch_arm(latch_cur->id, latch_cur->generation,
                                    arm_cls);
+            park_gate_cls = arm_cls;
         }
     }
     // INV-4a: a BLOCKED caller must not run on.  The park hlt-waits
@@ -1844,7 +1903,7 @@ void Scheduler::reschedule() noexcept {
     // gate-denied contexts skip it (candidate is null).
     if (resched_park_candidate != nullptr)
         resched_park_until_dispatched(*resched_park_candidate,
-                                      resched_entry_if);
+                                      resched_entry_if, park_gate_cls);
 }
 
 uint64_t Scheduler::resched_park_denied_count() noexcept {
