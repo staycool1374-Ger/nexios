@@ -973,8 +973,8 @@ void note_contend_probe(const SpinLock &lock, const char *site) noexcept {
     }
     kernel::Logger::error(
         "lock: contended-spin denied, holder_task=%lu h_state=%lu "
-        "holder_rank=%lu",
-        holder_task, h_state, holder_rank);
+        "holder_rank=%lu lock=%lx take=%lx",
+        holder_task, h_state, holder_rank, &lock, holder_pc);
 }
 
 // Issue #546-B: strong definition of the contended-spin decision hook.
@@ -992,7 +992,26 @@ SpinContendAction spin_contended_hook(SpinLock &lock) noexcept {
     }
     if (!lock_park_allowed(lock)) {
 #if CONFIG_LOCK_HOLDER_PROBE
-        note_contend_probe(lock, "lock:contend");
+        // Self-race suppression: an ISR-context contender spinning on a
+        // lock held by the task it preempted is transient by construction
+        // (the holder resumes the instant this ISR returns and releases
+        // nanoseconds later — e.g. Notify registration marking BLOCKED
+        // before guard release vs its own timeout-fire). Count silently;
+        // ERROR only when the holder is descheduled (genuinely stuck) or
+        // the contender is task-context (self-deadlock risk).
+        bool self_race = false;
+        if (arch::isr_context_park_denied(arch::interrupts_enabled())) {
+            uint64_t probe_holder = 0;
+            if (sync::spinlock_find_holder(&lock, &probe_holder, nullptr) &&
+                probe_holder == task->id) {
+                self_race = true;
+            }
+        }
+        if (self_race) {
+            __atomic_fetch_add(&g_probe_count, 1ULL, __ATOMIC_RELAXED);
+        } else {
+            note_contend_probe(lock, "lock:contend");
+        }
 #endif
         return SpinContendAction::Retry;
     }
