@@ -40,7 +40,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // synchronization
     {"synchronization_spinlock", 10, 0,      0      },  // spinlock + stress
-    {"synchronization_sync", 20,    0,       0      },  // semaphore, mutex, queue, event group, block pattern, latch
+    {"synchronization_sync", 21,    0,       0      },  // semaphore, mutex, queue, event group, block pattern, latch + #565 remove_waiter
     {"synchronization_locking", 19, 0,       0      },  // locking + stress
     {"synchronization_lock_order",  16, 0,    0      },  // nested spinlock acquisition order + M2 park x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
     {"synchronization_lock_validator",  6, 0, 0      },  // lock validator
@@ -304,13 +304,14 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"sched_admission_verify", 7,   0,       0      },  // admission journeys
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"srv_timer",             3,    0,       0      },  // timer-srv stubs for #194
+    {"srv_sync",              10,   0,       0      },  // sync-srv stubs
 
     // Structural/semantic aggregates. Values are filled from measured
     // `dump-counts` output; 0 disables validation.
     // core_* — split of the former `core` aggregate. Values filled from
     // measured `dump-counts` output; 0 disables validation.
     {"core_basic",          98,   0,       0      },  // basic + data_structures + stack_cookie + pointer_isolation
-    {"core_sync",           108,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3
+    {"core_sync",           109,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3 + #565 remove_waiter
     {"core_sched",          139,  0,       0      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 + #556 F4 direct_seam_waiver_requires_marked + #649 x3
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
     {"core_memory",         159,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain (measured)

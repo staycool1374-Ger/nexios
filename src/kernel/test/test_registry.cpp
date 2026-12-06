@@ -250,6 +250,8 @@ void register_fpu_inv_tests();
 void register_cap_shm_tests();
 void register_shm_mgr_tests();      // issue #567 F14 ring-epoch (QE)
 void register_shm_mgr_live_tests(); // issue #567 live PD contract (QE)
+void register_srv_sync_tests();     // issue #565 F12 sync-srv stubs (QE)
+void register_srv_sync_core_tests(); // issue #565 remove_waiter leg (QE)
 void register_cap_death_tests();
 void register_cap_pager_tests();
 void register_cap_broker_tests(); // issue #240 step-a stubs, #515 M5 pins
@@ -364,6 +366,7 @@ static void run_synchronization_spinlock_group() {
 static void run_synchronization_sync_group() {
     register_sync_tests();
     register_sync_block_pattern_tests();
+    register_srv_sync_core_tests(); // issue #565 remove_waiter leg (QE)
 }
 static void run_synchronization_locking_group() {
     register_locking_tests();
@@ -475,6 +478,7 @@ static void run_cap_iommu_group() { register_cap_iommu_tests(); }
 static void run_cap_shm_group() { register_cap_shm_tests(); }
 static void run_shm_mgr_group() { register_shm_mgr_tests(); }
 static void run_shm_mgr_live_group() { register_shm_mgr_live_tests(); }
+static void run_srv_sync_group() { register_srv_sync_tests(); }
 static void run_cap_death_group() { register_cap_death_tests(); }
 static void run_cap_pager_group() { register_cap_pager_tests(); }
 static void run_cap_broker_group() { register_cap_broker_tests(); }
@@ -869,6 +873,9 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
 
     // -- shm_mgr_live: live PD contract (issue #567, QE) --
     {"shm_mgr_live", []() { run_shm_mgr_live_group(); }},
+
+    // -- srv_sync: sync-srv PD stubs (issue #565 F12, QE) --
+    {"srv_sync", []() { run_srv_sync_group(); }},
 
     // -- cap_death: asynchronous task-death notifications (issue #105 Part B) --
     {"cap_death", []() { run_cap_death_group(); }},
