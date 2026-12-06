@@ -12,11 +12,10 @@ set remotetimeout 30
 
 target remote :1234
 
-break panic
+hbreak panic
 commands
   silent
   printf "\n========== 668 PANIC CAPTURED ==========\n"
-  printf "msg: %s\n", $arg0
   printf "--- (b) backtrace: supplier frame hands poisoned TCB to terminate_err ---\n"
   bt 28
   set $ct = kernel::Scheduler::current_task()
