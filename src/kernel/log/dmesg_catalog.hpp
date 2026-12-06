@@ -353,6 +353,8 @@ constexpr DmesgRecord kDmesgCatalog_SCHED[] = {
      "Sched: liveness relief dispatch (issue #546-D)"},
     {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 28, LogSeverity::WARN,
      "Sched: live-root tag mismatch (issue #564)"},
+    {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 29, LogSeverity::WARN,
+     "Sched: terminate refused (stale task ref)"},
 };
 
 /// @brief Sync-srv records (canonical base kDmesgBase_SYNC, issue #565
@@ -510,8 +512,8 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         }
     case ErrorSubsystem::SCHED:
         // Issues #582/#557/#590/#608: +16..+24 registered severities;
-        // +25 (#546-A), +26/+27 (#546-D) likewise (see
-        // kDmesgCatalog_SCHED); raw 12 keeps its historic WARN.
+        // +25 (#546-A), +26/+27 (#546-D), +28 (#564), +29 (#668) likewise
+        // (see kDmesgCatalog_SCHED); raw 12 keeps its historic WARN.
         // Issue #546-A: +25 IRQ-contract violation (WARN, one-shot latch).
         switch (raw) {
         case 12:
@@ -526,6 +528,7 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         case 25:
         case 26:
         case 27:
+        case 29:
             return LogSeverity::WARN;
         case 17:
             return LogSeverity::FATAL;

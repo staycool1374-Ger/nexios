@@ -399,6 +399,26 @@ and busy-wait on `ptr->state != TaskState::TERMINATED` are safe because:
 - The watchdog runs only every 100 ticks and only if `zombie_count_ > LIMIT`
   (which won't happen with 1-2 terminated tasks).
 
+> **CORRECTED by issue #668 — the safety argument above does not cover a
+> raw pointer held across a *drain*.** A test that terminates a task and
+> then drains (directly, or via `terminate_and_drain`) frees the block;
+> any pointer retained past that point — including a *sibling* task woken
+> by the drain (parent reaped after WAITPID resolves, then self-terminated
+> and flushed by a tick tail) — is dangling. Passing it back into
+> `terminate()`/`terminate_err()` used to halt the kernel (fail-stop
+> ENSURE); as of #668 the funnel is total and refuses fail-closed
+> (`SCHED_ERR_STALE_REF` / `SCHED_ERR_ZOMBIE`, WARN + SCHED+29 latch, zero
+> mutation — see `stale_task_ref_count()` for the deterministic QE seam).
+>
+> **Enforced property (replaces the argument above):** the funnel never
+> acts on a reference it cannot prove live. **Residual:** id+slot ABA
+> after `reboot_from_table()` id reset (same documented-residual class as
+> `wait_collect_spared`, `scheduler_lifecycle.cpp:179-185`).
+>
+> **Caller rule:** a direct pointer to a *terminated* TCB is safe only
+> while unreleased; after any synchronous drain it must be re-derived
+> (`Scheduler::find_task(id)`).
+
 ### 7.5 Race between idle cleanup_step and on_tick watchdog
 
 `cleanup_step()` pops a zombie with IRQs disabled, then calls `cleanup()` /

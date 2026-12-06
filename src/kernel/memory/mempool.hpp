@@ -251,6 +251,15 @@ class MemPool {
     /// @param ptr Pointer to query.
     static bool is_block_pinned(void *ptr);
 
+    /// @brief Lock-free probe: true when @p ptr is a block BASE inside an
+    ///        initialised pool class AND that block is currently on its
+    ///        class's free list (i.e. reclaimed by the pool).  Mirrors
+    ///        is_block_pinned()'s lock-free shape (no mempool_lock_, one
+    ///        bitmap read).  TRIAGE ONLY - never an accounting authority,
+    ///        never used to decide a free (INV-668-7).  Never dereferences
+    ///        @p ptr.
+    [[nodiscard]] static bool is_block_reclaimed(const void *ptr) noexcept;
+
   private:
     // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
     static Pool pools_[POOL_COUNT];
@@ -285,7 +294,7 @@ class MemPool {
     ///        Lock-agnostic: callers hold mempool_lock_ except the
     ///        lock-free contains() probe (unchanged from before).
     /// @return true on hit with pool/offset/block indices filled.
-    static bool find_owner_pool(void *block, size_t &pool_idx_out,
+    static bool find_owner_pool(const void *block, size_t &pool_idx_out,
                                 size_t &offset_out, size_t &block_idx_out);
 };
 

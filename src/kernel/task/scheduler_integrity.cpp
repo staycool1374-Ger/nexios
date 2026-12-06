@@ -21,6 +21,7 @@
 
 #include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/memory/mempool.hpp>
 #include <kernel/task/scheduler_switch_internal.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/debug/crash_dump.hpp>
@@ -181,6 +182,32 @@ bool validate_task_ptr(const TaskControlBlock *t,
         return false;
     }
     return true;
+}
+
+TaskRefClass pre_classify_task_ref(const TaskControlBlock *t) noexcept {
+    if (t == nullptr || !TaskControlBlock::is_kernel_pointer(t))
+        return TaskRefClass::kUnusable;
+    if (MemPool::is_block_reclaimed(t))
+        return TaskRefClass::kReclaimed;  // no deref
+    if (t->magic != TaskControlBlock::TCB_MAGIC)
+        return TaskRefClass::kNoMagic;
+    return TaskRefClass::kLive;  // plausible
+}
+
+TaskRefVerdict classify_task_ref(const TaskControlBlock *t) noexcept {
+    TaskRefVerdict v{pre_classify_task_ref(t), 0, 0, false};
+    if (v.cls != TaskRefClass::kLive)
+        return v;
+    v.dereferenced = true;
+    v.magic = t->magic;
+    v.id = t->id;
+    if (Scheduler::find_task(v.id) != t) {
+        v.cls = TaskRefClass::kForeign;
+        return v;
+    }
+    if (t->state == TaskState::TERMINATED || t->state == TaskState::REAPED)
+        v.cls = TaskRefClass::kDead;
+    return v;
 }
 
 bool is_boot_stack_rsp(uint64_t rsp) noexcept {
@@ -346,6 +373,10 @@ __attribute__((weak)) bool trap_owner_hook(uint64_t expected_id,
 namespace {
 // QE seam: live-root tag mismatch latch count (must read 0 on green runs).
 uint64_t g_live_root_tag_mismatch_count = 0;
+// QE seam (issue #668): stale-reference refusal latch count.  Beat on every
+// terminate_err refusal leg (including the no-deref kReclaimed/kUnusable
+// legs, which latch id 0); green lifecycle classes assert 0.
+uint64_t g_stale_task_ref_count = 0;
 } // namespace
 
 bool live_root_tagged_matches(const TaskControlBlock *t) noexcept {
@@ -371,6 +402,27 @@ void note_live_root_tag_mismatch(const char *site) noexcept {
 
 uint64_t live_root_tag_mismatch_count() noexcept {
     return __atomic_load_n(&g_live_root_tag_mismatch_count, __ATOMIC_RELAXED);
+}
+
+errors::SchedulerError
+task_ref_class_error(const TaskRefVerdict &v) noexcept {
+    if (v.cls == TaskRefClass::kDead)
+        return errors::SCHED_ERR_ZOMBIE;
+    return errors::SCHED_ERR_STALE_REF;
+}
+
+void note_stale_task_ref(const TaskRefVerdict &v, const char *site) noexcept {
+    __atomic_fetch_add(&g_stale_task_ref_count, 1ULL, __ATOMIC_RELAXED);
+    kernel::Logger::warn("sched: %s refused (stale ref cls=%u id=%lu)", site,
+                         static_cast<unsigned>(v.cls), v.id);
+    // Literal label, never task.name (the block may be unallocated).
+    log::dmesg_push_sev(log::ErrorSubsystem::SCHED,
+                        log::kDmesgBase_SCHED + 29, log::LogSeverity::WARN,
+                        "Sched: terminate refused (stale task ref)", v.id);
+}
+
+uint64_t stale_task_ref_count() noexcept {
+    return __atomic_load_n(&g_stale_task_ref_count, __ATOMIC_RELAXED);
 }
 
 TrapOwnerDisposition trap_owner_trip(const SchedTrapOwner &o, uint64_t sepc,

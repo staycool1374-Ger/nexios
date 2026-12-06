@@ -101,7 +101,18 @@ Scheduler::terminate_err(TaskControlBlock &task,
                          uint64_t exit_code,
                          ipc::DeathCause cause) noexcept {
 
-    ENSURE(validate_task_ptr(&task, "terminate_err"));
+    // Issue #668: the entry is TOTAL for caller-supplied references.  The
+    // old ENSURE assumed "a freed TCB reaching this funnel is impossible by
+    // design"; that is false for any caller holding a raw TCB pointer across
+    // a scheduling window (docs/specs/zombie-list.md 7.4 asserted otherwise
+    // and #668 falsified it).  A reclaimed/foreign reference is not
+    // corruption of scheduler state - refuse, mutate nothing.
+    const sched_verify::TaskRefVerdict pre{
+        sched_verify::pre_classify_task_ref(&task), 0, 0, false};
+    if (pre.cls != sched_verify::TaskRefClass::kLive) {
+        sched_verify::note_stale_task_ref(pre, "terminate_err");
+        return sched_verify::task_ref_class_error(pre);
+    }
     arch::IrqGuard irq_guard{};
     // Issue #197: refuse to terminate a task that is current on ANOTHER
     // CPU (evaluated before taking scheduler_lock_ — leaf-only reads, no
@@ -123,6 +134,14 @@ Scheduler::terminate_err(TaskControlBlock &task,
     // M1 scope A: termination mutations under the lock (unchanged order).
     {
         SchedulerLockGuard guard(scheduler_lock_);
+        // Issue #668 phase 2: authoritative re-classification under the
+        // global lock - closes the triage->mutate window (a cross-CPU
+        // terminate+flush can complete between phase 1 and this take).
+        const auto v = sched_verify::classify_task_ref(&task);
+        if (v.cls != sched_verify::TaskRefClass::kLive) [[unlikely]] {
+            sched_verify::note_stale_task_ref(v, "terminate_err/locked");
+            return sched_verify::task_ref_class_error(v);  // zero mutation
+        }
         charge_exec(task); // issue #21: bill the final partial quantum (no loss)
 #if defined(CONFIG_DEBUG_IPC_SCHED)
     if (task.id == 6) {
@@ -325,14 +344,19 @@ void Scheduler::terminate(TaskControlBlock &task, uint64_t exit_code,
     const errors::SchedulerError err = terminate_err(task, exit_code, cause);
     // Issue #324 Tick 14: refusal leg is cold (own-CPU callers never refuse).
     if (err != errors::SCHED_ERR_OK) [[unlikely]] {
-        kernel::Logger::warn("sched: terminate id=%u refused (err=%u)",
-                             static_cast<unsigned>(task.id),
+        // Issue #668: the REMOTE_CURRENT target is provably live — keep its
+        // row byte-identical.  On a stale/foreign/dead reference the funnel
+        // already latched WARN + SCHED+29 with a safe payload; emitting a
+        // second row here would re-read fields of a reclaimed block.
+        if (err == errors::SCHED_ERR_REMOTE_CURRENT) {
+            // Issue #234: refusal code enters the ring (canonical SCHED nr).
+            log::dmesg_push_sev(
+                log::ErrorSubsystem::SCHED,
+                log::kDmesgBase_SCHED + static_cast<uint64_t>(err),
+                log::LogSeverity::WARN, task.name, task.id);
+        }
+        kernel::Logger::warn("sched: terminate refused (err=%u)",
                              static_cast<unsigned>(err));
-        // Issue #234: refusal code enters the ring (canonical SCHED nr).
-        log::dmesg_push_sev(
-            log::ErrorSubsystem::SCHED,
-            log::kDmesgBase_SCHED + static_cast<uint64_t>(err),
-            log::LogSeverity::WARN, task.name, task.id);
     }
 }
 

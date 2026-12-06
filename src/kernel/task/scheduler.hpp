@@ -816,6 +816,10 @@ class Scheduler {
     /// @brief Transitions a task to TERMINATED state and removes it from the
     ///        ready queue.  Call this instead of directly setting
     ///        `task.state = TERMINATED` to keep the ready queue consistent.
+    ///        Total w.r.t. caller-supplied references (issue #668): a
+    ///        reclaimed/foreign/dead reference is refused fail-closed with a
+    ///        WARN + SCHED+29 latch and zero mutation (no leak, no double
+    ///        release — the refusal is the whole effect).
     static void terminate(TaskControlBlock &task, uint64_t exit_code,
                           ipc::DeathCause cause = ipc::DeathCause::Kill) noexcept;
     /// @brief Fallible terminate (issue #197): refuses with
@@ -823,6 +827,11 @@ class Scheduler {
     ///        current on ANOTHER CPU — freeing an AP-live stack poisons the
     ///        running task. Self-termination always succeeds. The void
     ///        terminate() above delegates and warns on refusal.
+    ///        Total w.r.t. caller-supplied references (issue #668):
+    ///        SCHED_ERR_STALE_REF (reclaimed/foreign) or SCHED_ERR_ZOMBIE
+    ///        (registered but TERMINATED/REAPED), zero mutation; callers
+    ///        treat a refusal as fail-closed.  Hold a live task (derived
+    ///        from the registry under a lock) where the funnel must act.
     [[nodiscard]] static errors::SchedulerError terminate_err(TaskControlBlock &task,
                                                 uint64_t exit_code,
                                                 ipc::DeathCause cause = ipc::DeathCause::Kill) noexcept;

@@ -41,7 +41,11 @@ namespace kernel::errors {
     X(INVALID_ARGS, 11, "Invalid arguments")                                   \
     X(ADMISSION_DENIED, 12, "Admission denied: Liu-Leyland bound exceeded")    \
     X(WCET_INVALID, 13, "Invalid WCET: exceeds period or period untracked") \
-    X(REMOTE_CURRENT, 14, "Task is current on another CPU")
+    X(REMOTE_CURRENT, 14, "Task is current on another CPU")                      \
+    X(STALE_REF, 29, "Stale task reference (block reclaimed by the pool)")
+// NOTE (issue #668): codes 15..28 are dmesg offsets for gate records
+// (kDmesgCatalog_SCHED) and must stay unassigned as error codes; 29 is the
+// next free SCHED dmesg slot and carries this code 1:1.
 
 /// @brief Error codes returned by scheduler operations.
 // NOLINTNEXTLINE(performance-enum-size)
