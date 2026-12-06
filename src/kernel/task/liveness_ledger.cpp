@@ -117,7 +117,7 @@ void note_breaker_fire() noexcept {
     __atomic_fetch_add(&s_breaker_fires, 1ULL, __ATOMIC_RELAXED);
 }
 
-bool note_wait_ceiling(uint64_t task_id) noexcept {
+bool note_wait_ceiling(uint64_t task_id, bool contended) noexcept {
 #if CONFIG_LIVENESS_ACTION == 0
     (void)task_id;
     return false;
@@ -140,6 +140,13 @@ bool note_wait_ceiling(uint64_t task_id) noexcept {
         return waited > ceiling;
     }
     __atomic_fetch_add(&s_wait_ceiling_count, 1ULL, __ATOMIC_RELAXED);
+    // Contention gate: a wait that outlasts available work is starvation
+    // and warns; a wait on a fully idle machine is healthy quiescence and
+    // stays silent (counted above, never warned). The halt arm is gated
+    // identically — halting an idle system would be absurd.
+    if (!contended) {
+        return true;
+    }
 #if CONFIG_LIVENESS_ACTION >= 1
     const uint32_t flags =
         __atomic_load_n(&slot.reserved, __ATOMIC_RELAXED);

@@ -981,7 +981,16 @@ void Scheduler::on_tick() noexcept {
                     task->in_ready_queue_, task->admin_parked,
                     task->sleep_armed, covered_wait);
                 if (covered_wait) {
-                    (void)kernel::liveness::note_wait_ceiling(task->id);
+                    // Contention gate for the wait-ceiling WARN: the waiter
+                    // itself is BLOCKED (never queued), so a non-empty own
+                    // ready queue means other runnable work exists — the
+                    // wait outlasted available work and the WARN is earned.
+                    // On a fully idle machine the crossing is counted
+                    // silently (see note_wait_ceiling).
+                    const bool contended =
+                        rq_own().peek_highest() != nullptr;
+                    (void)kernel::liveness::note_wait_ceiling(task->id,
+                                                             contended);
                 }
             }
 

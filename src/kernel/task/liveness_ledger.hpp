@@ -56,8 +56,13 @@ void note_breaker_fire() noexcept;
 void note_relief_deferred() noexcept;
 
 /// @brief Record a wait-ceiling hit for a task (count + one-shot WARN).
+/// @param contended True iff runnable work exists elsewhere (ready queue
+///        non-empty). The WARN/halt arms fire only when contended — a
+///        fully idle machine waits quietly (a healthy state must not warn).
+///        The crossing count increments regardless, so the telemetry stays
+///        truthful even when the WARN is suppressed.
 /// @return true if this hit crossed the ceiling (first crossing only).
-bool note_wait_ceiling(uint64_t task_id) noexcept;
+bool note_wait_ceiling(uint64_t task_id, bool contended) noexcept;
 
 /// @brief Read the current readout (test/diagnostic context only).
 LivenessReadout read_liveness() noexcept;
