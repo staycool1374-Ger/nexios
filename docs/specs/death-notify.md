@@ -202,6 +202,33 @@ test-only cleanup paths.
    on this funnel are non-contractual (see §Registry Semantics note,
    #650).
 
+## Test Isolation / Registry Premise (issue #662 fix2)
+
+The DeathNotify registry is *not* part of the harness snapshot and has
+exactly one reset seam (`DeathNotify::snapshot_reset()`), whose arch
+scope decides whether the "pristine registry at test entry" premise
+holds: where the seam runs, every test starts from 0 live watches;
+where it does not, supervisor-installed watches from boot persist for
+the whole suite (K ≥ 1) and capacity tests observe a pre-filled
+registry. Consequences:
+
+(a) `live_count()` is an observability accessor whose value may **drop**
+mid-test: when `watch()` finds zero FREE slots it reclaims stale ones,
+so a `base = live_count()` captured before a reclaiming `watch()` is
+violated by construction. Asserts must compare against post-reclaim
+values or run on a pristine registry.
+(b) Reclaim runs only at zero FREE slots and never fires while a FREE
+slot exists — a free slot is always preferred over reclaim.
+(c) **Pairing trap:** a registry wipe must NOT be paired with
+`daemon::supervisor::snapshot_reset()` (which has zero callers): the
+reset clears the supervisor's `watched` cache, so the supervisor
+re-installs K watches at its next pass and the pristine premise breaks
+on **all** arches. The wipe must stand alone.
+(d) The premise is probabilistic even when the seam runs: a daemon
+death+restart anywhere in the class re-installs watches. It is a
+QE-visible test-fidelity property, not a production invariant —
+production has no snapshot restore and no seam.
+
 ## Test Plan (landed — class `cap_death`, 9 TF_KERNEL)
 
 | Test | Asserts |
