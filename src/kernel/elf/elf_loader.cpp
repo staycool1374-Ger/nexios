@@ -1100,7 +1100,10 @@ void ElfLoader::destroy_completed_tcb(TaskControlBlock *tcb) {
         tcb->clear_page_table();
     }
     if (tcb->stack_phys_) {
-        size_t pages = (TaskControlBlock::STACK_SIZE + 4095) / arch::PAGE_SIZE;
+        // INV-BUD-1 (#659) + INV-BUD-9 (#659 fix2): single source is
+        // tcb->kstack_pages() — the same derivation cleanup() uses, so the
+        // credit always equals the birth reserve.
+        size_t pages = tcb->kstack_pages();
         for (size_t i = 0; i < pages; ++i)
             PMM::free_page(tcb->stack_phys_ + i * arch::PAGE_SIZE);
 #if CONFIG_MEMORY_BUDGET

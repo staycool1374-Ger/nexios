@@ -1420,6 +1420,9 @@ TaskControlBlock *TaskControlBlock::create(void (*entry)(), uint64_t priority,
     kernel::task_step(kernel::TaskCreateSteps::ZeroInit); // issue #347 Slice C
 
     uint64_t stack_size = stack_size_for_priority(priority);
+    // Tier-sized (INV-BUD-9): the teardown credit is derived from
+    // kernel_stack_top - kernel_stack, which equals THIS size; do not
+    // re-introduce a STACK_SIZE fallback.
     size_t stack_pages = (stack_size + 4095) / arch::PAGE_SIZE;
 #if CONFIG_MEMORY_BUDGET
     if (!Scheduler::reserve_memory_pages(stack_pages)) {
@@ -3246,9 +3249,24 @@ void TaskControlBlock::complete_teardown() noexcept {
     }
 
     if (stack_phys_) {
-        size_t pages = (kstack_slot_size_ && kstack_slot_va_)
-                           ? ((kstack_slot_size_ - 4096) / 4096)
-                           : ((STACK_SIZE + 4095) / arch::PAGE_SIZE);
+        // INV-BUD-9 (#659 fix2): the credit amount is a function of the
+        // TCB (live geometry = birth stack size), never a nominal
+        // STACK_SIZE. The pre-fix ternary over-credited 12 pages for the
+        // priority-1 tier under the harness fallback and simultaneously
+        // over-freed 12 PMM pages.
+        size_t pages = kstack_pages();
+#if defined(CONFIG_DEBUG)
+        // Tripwire for any future birth site that sets a slot of a
+        // different size than the stack geometry: slot layout is
+        // ceil(size/4096)*4096 + 4096 (stack + guard), so the slot
+        // derivation must equal kstack_pages() by construction.
+        // ENSURE (not ASSERT: ASSERT takes error codes, not conditions;
+        // the #if keeps this debug-only, and a mismatch is a broken
+        // invariant — halt, never silently credit).
+        if (kstack_slot_va_ != 0) {
+            ENSURE(((kstack_slot_size_ - 4096) / 4096) == pages);
+        }
+#endif
         if (kstack_slot_va_) {
             uint64_t slot_va = kstack_slot_va_;
             uint64_t stack_va = slot_va + 4096;
@@ -3264,11 +3282,13 @@ void TaskControlBlock::complete_teardown() noexcept {
         for (size_t i = 0; i < pages; ++i)
             PMM::free_page(stack_phys_ + i * arch::PAGE_SIZE);
 #if CONFIG_MEMORY_BUDGET
-        // INV-BUD-1 (#659): this is the single release for every
-        // cleanup()-routed teardown. `pages` equals the amount reserved
-        // at the corresponding birth site (create/create_user/clone/
-        // spawn_thread/ELF). Any new kernel-stack birth site must
-        // reserve, or the budget inflates without bound.
+        // INV-BUD-1 (#659) + INV-BUD-9 (#659 fix2): this is the single
+        // release for every cleanup()-routed teardown. `pages` comes from
+        // kstack_pages() (live geometry = birth stack size), never from a
+        // nominal STACK_SIZE; the pre-fix2 ternary over-credited 12 pages
+        // for the priority-1 tier under the harness fallback and
+        // simultaneously over-freed 12 PMM pages. Any new kernel-stack
+        // birth site must reserve, or the budget inflates without bound.
         Scheduler::release_memory_pages(pages);
 #endif
         stack_phys_ = 0;

@@ -1,1693 +1,196 @@
-diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
-index 6b7695fc0..26004bac8 100644
---- a/docs/specs/microkernel-transition.md
-+++ b/docs/specs/microkernel-transition.md
-@@ -341,6 +341,10 @@ message between servers SHALL fit 48 B (`BlockRpc` is `static_assert`ed
- - REQUIRED: the ring header gains an `epoch` field (header version bump). A
-   peer SHALL reject a ring whose epoch differs from the epoch it bound to,
-   and rebind (§10 D5).
-+- IMPLEMENTED (F14 #567, strangler step-a): `epoch` at offset 32
-+  (`SHM_RING_VERSION = 3`); kernel-only writer; `epoch == 0` sentinel =
-+  unmanaged ring (pre-F14 behaviour, byte-identical); `shm_ring_epoch_ok`
-+  at batch entry; mismatch ⇒ drop + one re-resolve (INV-SHM6/INV-SHM7).
- - Wake-ups for rings use Notify, never polling loops without a bound.
+diff --git a/docs/specs/memory.md b/docs/specs/memory.md
+index 20eab8b7c..b6eaf447c 100644
+--- a/docs/specs/memory.md
++++ b/docs/specs/memory.md
+@@ -84,7 +84,7 @@ data pages).  `page_table_shared_ = false`.  COW deferred to a later version.
+    [slot_base + PAGE_SIZE]  stack  (grows down)
+     #PF on cr2 ∈ window  →  find_task_by_kstack_slot → stack_overflow_hook → raw-dump + halt (issue #308)
+ ```
+-Size tiers `CONFIG_STACK_SIZE_TABLE { 4096, 4096, 16384, 16384, 32768, 32768, 65536, 65536 }`.
++Size tiers `CONFIG_STACK_SIZE_TABLE { 65536, 16384, 65536, 65536, 65536, 65536, 65536, 65536 }` (`nexios_config.h:1049`; the doubled table is CONFIG_COVERAGE-only).
+ The guard-page approach was adopted; software canaries are a secondary layer
+ (`CONFIG_TCB_WRITE_LOG` ring-buffer write tracker exists as prior art).
  
- ### 5.5 Donation (if Q1 selects donation)
-@@ -461,10 +465,10 @@ The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
- (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
- DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
- TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
--SUPERVISOR, SYNC_SRV (17; timer-srv #194, supervisor #191 and sync-srv
--#565 landed — sync-srv knob 0, flip at M15).
-+SUPERVISOR, SYNC_SRV, SHM_MGR (18; timer-srv #194, supervisor #191,
-+sync-srv #565 and shm-mgr #567 landed — knobs 0, flips at M15).
- REQUIRED additions: rows for mem-mgr, irq-mux,
--entropy-srv, SHM-manager, sched-policy; per row a
-+entropy-srv, sched-policy; per row a
- priority, a budget/period, an Untyped quota, its channels, and its restart
- class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
- any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
-@@ -1060,7 +1064,7 @@ R-MEM (owner, #512): memory exhaustion is unrecoverable — the manager MUST emi
- | D2 | in-flight DMA | quiesce the device (mask its IRQ, bounded wait) and detach its IOMMU domain before any of its frames are reclaimed; no domain ⇒ no DMA cap (INV-MK-9) |
- | D3 | IRQ slot | mask the line, drain `pending`, clear `waiter`, bump slot generation |
- | D4 | capability derivations | revoke the dead PD's derivations (not other holders, INV-MK-7) before `sdf_compose` re-derives |
--| D5 | SHM rings | epoch-tag; peers unmap and rebind on epoch mismatch |
-+| D5 | SHM rings | epoch-tagged (offset 32, single kernel writer); peers check at batch entry, drop the batch, re-resolve once, and rebind on mismatch; epoch 0 = unmanaged (pre-F14 behaviour, byte-identical); re-init resets to 0 (fail-closed ABA) |
- | D6 | timer tombstones | ring overflow is counted and reported; capacity from SDF |
- | D7 | BufferPool handles | released on owner death; no PMM fallback after M4 |
- | D8 | death-watch slots | 32 static slots fail closed (Q7); a supervisor with more watched PDs SHALL be split or the bound raised |
-@@ -1146,7 +1150,8 @@ Only these are valid:
- | `mk_retype_target_types` | §4.2 |
- | `mk_supervisor_stop` | N2 (100) / N3 (101); also exercises the N1 (99) authority gate (same TcbCap, same Q9 rule) |
- | `mk_vspace_map_*` (`cap_vspace`, F5 #558) | N4 (102): link at depth 1–3, occupied/aliased/kernel-half/path-bits refusals, ownership mismatch, delete-unlinks, vspace-delete zeroes tree, revoke cascade, dispatch end-to-end (13-test QE sketch, plan-558 TEST STRATEGY) |
--| `mk_ring_epoch_reject` | D5 |
-+| `mk_ring_epoch_reject` | D5: `shm_ring_epoch_ok` false on stale bound, true on rebind, false after re-init (header epoch 0); driver `shm_epoch_rejects` increments on a forced bump (QE-owned, `test_shm_mgr.cpp`) |
-+| `shm_mgr_live` | F14 #567: 8-test kernel↔PD contract — BIND/LOOPBACK echo, GRANT round-trip, ENFORCE deny, RPC bound, PD-restart FALLBACK-2 with ring epochs unchanged, owner-death bump, revoke bump, max-rings no-leak (QE-owned, `test_shm_mgr_live.cpp`). The grant cache + ring registry are kernel `.bss` and are not snapshot-restored — every test body SHALL `snapshot_reset()` at entry |
- | `mk_irq_slot_death_drain` | D3 |
- | `cap_schedctx`, `mm_usermgr`, `irq_mux`, `srv_supervisor`, `srv_timer` | §8.1–§8.4, §8.7 |
- | `srv_sync` | §8.10, T-1 29/30 (F12 #565; flips at M15) |
-@@ -1160,7 +1165,8 @@ Only these are valid:
- ### 13.4 Existing classes per step
+@@ -183,6 +183,37 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
+   the ELF never-scheduled free path, plus per-birth alloc-fail
+   releases. Only kernel-stack pages are budgeted.
  
- `core_sched`, `core_sync`, `ipc`, `capability`, `servers`, `cap_broker`,
--`cap_broker_live` (QE-owned, #515 contract above),
-+`cap_broker_live` (QE-owned, #515 contract above), `shm_mgr`,
-+`shm_mgr_live` (QE-owned, #567 contract above),
- `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
- `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
- only, per `tools/test-policy.tsv`).
-@@ -1189,7 +1195,7 @@ before every kernel deletion.
- | M12 | mem-mgr policy: retype-only creation; retire FRAME_CREATE; supervisor switches to the full §8.7 item 3 restart protocol | M4, M5, M11 | `core_memory`, `capability`, `servers` |
- | M13 | SchedContext donation or enforced priority rule (#190, Q1) | M3, M11 | `cap_schedctx`, `core_sched` |
- | M14 | proc-mgr | M11, M12 | `proc_elf`, `core_task` |
--| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv landed knob 0; rest TBD) |
-+| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv landed knob 0; rest TBD) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) |
- | M16 | Per-subsystem kernel deletion after its gate, then 2×3 matrix | each flip | 2×3 matrix |
- 
- Rationale: mem-mgr is bootstrap-early and policy-late because every server
-@@ -1213,7 +1219,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
- | F11 | #564 | proc-mgr PD | landed, Stages A–D + Stage E (Admin fault-drill + loopback surface; crash-restart on the `CONFIG_DAEMON_CRASH_RESTART=1` leg; docs truth); restart fidelity: respawn rejoins with the row priority (proc-mgr prio 4; `daemon_mgr` previously forced 20 on every restart — fixed #564 residuals); release default 0 until the 2x3 matrix; close pending QE C1/C2/C4 + #627 aarch64 leg |
- | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
- | F13 | #566 | entropy-srv PD | new |
--| F14 | #567 | SHM-manager PD + ring epoch | new |
-+| F14 | #567 | SHM-manager PD + ring epoch | landed step-a (knobs 0, flip at M15) |
- | F15 | #568 | Scheduler-policy server | new |
- | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |
- | F17 | #570 | IPC baseline and overhead harness | `bench` |
-diff --git a/docs/specs/shm.md b/docs/specs/shm.md
-index d0d17a34e..bd230632e 100644
---- a/docs/specs/shm.md
-+++ b/docs/specs/shm.md
-@@ -60,11 +60,16 @@ a privilege hole).  `MAX_SYSCALL` 63 → 66.
- ### Shared ring protocol (`ipc/shm_ring.hpp`)
- 
- - `SharedRingHeader` lives at the **start of page 0** of the `FrameCap`:
--  magic (`0x4E455852494E47`), version, `capacity`, `element_size`, plus
--  cache-line-aligned (`alignas(64)`) `head` (producer-write-only), `tail`
-+  magic (`0x4E455852494E47`), version, `capacity`, `element_size`, `epoch`
-+  (v3, issue #567 F14 — bind epoch at offset 32, cache line 0; single
-+  writer = the kernel `shm_mgr`; 0 = unmanaged ring; the v2
-+  `drain_hold` line layout is unchanged), plus cache-line-aligned
-+  (`alignas(64)`) `head` (producer-write-only), `tail`
-   (consumer-write-only), and `drain_hold` (v2; written only by the
-   kernel test quiesce hook, read only by the consumer before draining —
-   nonzero skips pops; zero = drain, the v1-compatible default).
-+  Offsets pinned by `static_assert`: epoch == 32, head == 64,
-+  tail == 128, drain_hold == 192, `sizeof == 256`.
- - Data lives in pages 1..N-1.  Ring capacity = `(frame_count - 1) * PAGE_SIZE`
-   rounded down to a power of two (so the wrap mask works).
- - `shm_ring_init` is called once by the producer before either side uses the
-@@ -75,6 +80,30 @@ a privilege hole).  `MAX_SYSCALL` 63 → 66.
- - Element size is a fixed multiple of 8.  Head/tail are in bytes; the element
-   index is `head / element_size`.
- 
-+### Epoch and rebind (D5, issue #567 F14)
++### 5.2 INV-BUD-9/10/11 — credit identity, scope contract, observability (#659 fix2)
 +
-+Byte offsets (pinned by `static_assert` in `shm_ring.hpp`):
++- **INV-BUD-9 (credit == reserve, by construction):** the teardown credit
++  amount is a **function of the TCB**, not of a nominal constant:
++  `TaskControlBlock::kstack_pages()` = `ceil((kernel_stack_top −
++  kernel_stack) / PAGE_SIZE)` when the geometry is live, else
++  `ceil(STACK_SIZE / PAGE_SIZE)`. `cleanup()` uses it for the unmap loop,
++  the PMM free loop **and** the budget credit — one number, no second
++  expression; the ELF never-scheduled free path uses the same function.
++  (Prior defect: `cleanup()` credited nominal `STACK_SIZE` (16 pages)
++  against a tier-sized reserve (4 pages, priority-1) under the harness
++  HHDM fallback ⇒ +12 unrepaid pages per churn cycle, plus a silent
++  12-page PMM over-free per teardown.)
++- **INV-BUD-10 (scope contract: budget = kernel stacks only):** user-stack
++  and page-table pages are outside the charge scope *and* outside the
++  credit scope (net-zero by construction, not by omission — extension
++  would need reserves at 5 user-alloc sites and credits at ~6 teardown
++  sites with no 1:1 owner: group-shared roots, carried `FrameCap`s,
++  retained golden pages, SDF reuse). Proof obligations: (1) inflation
++  requires a credit — with all 8 credit sites paired, user/table frames
++  *cannot* raise `remaining`; (2) unaccounted on both sides ⇒ identically
++  zero effect on the counter (an accuracy gap — the budget
++  under-counts live consumers — never an inflation source; pre-existing
++  #328/INV-BUD-8 contract); (3) out of scope for a v0.6.1 S2 fix given
++  the regression surface; (4) enforceable via INV-BUD-11, not asserted.
++- **INV-BUD-11 (observability):** in CONFIG_DEBUG,
++  `remaining_memory_budget() > PMM::window_capacity_pages()` is a
++  reportable invariant breach (one-shot WARN in `release_memory_pages`),
++  never silently accepted and never clamped (a clamp would mask the very
++  pairing defect the tripwire exists to measure).
 +
-+| Offset | Field | Writer |
-+|---|---|---|
-+| 0 | magic | `shm_ring_init` |
-+| 8 | version (= 3) | `shm_ring_init` |
-+| 16 | capacity | `shm_ring_init` |
-+| 24 | element_size | `shm_ring_init` |
-+| 32 | epoch | kernel `shm_mgr` only (INV-SHM6) |
-+| 64 | head | producer |
-+| 128 | tail | consumer |
-+| 192 | drain_hold | kernel test quiesce hook |
-+| 256 | end (`sizeof`) | — |
-+
-+Rebind rule: a peer caches the bound epoch at resolve; every drain/write
-+batch entry checks `shm_ring_epoch_ok` first. Mismatch ⇒ drop the batch,
-+force exactly one re-resolve, continue with the new epoch (or fail
-+closed when the ring is gone). `epoch == 0` means unmanaged: peers with
-+a zero bound accept unconditionally (pre-F14 behaviour, byte-identical).
-+A re-initialised header always resets to 0, so a stale bound can never
-+be re-accepted (INV-SHM7).
-+
- ### Revocation semantics
+ ## 6. Snapshot / Restore Isolation Contract
  
- - `SYS_CAP_REVOKE` → `FrameCap::revoke()` → `FrameUserMap::invalidate_cap`
-@@ -97,6 +126,16 @@ a privilege hole).  `MAX_SYSCALL` 63 → 66.
- - INV-SHM5: ResourceTracker zero-delta — `FrameCap` create/dispose balance
-   cap_objects; slot install/remove balance cap_slots; frame alloc/free
-   balance pmm_pages_used.
-+- INV-SHM6 (issue #567 F14): single epoch writer + bounded rebind — the
-+  kernel `shm_mgr` is the only `epoch` writer (teardown-safe, no lock,
-+  no IPC); a peer checks `shm_ring_epoch_ok` at a batch boundary and,
-+  on mismatch, re-resolves exactly once and drops the batch (never a
-+  polling loop; no unbounded rebind).
-+- INV-SHM7 (issue #567 F14): a peer never reads past a mismatch —
-+  `epoch_ok(hdr, 0)` always accepts (unmanaged rings keep today's
-+  behaviour byte-identical); a non-zero bound requires header epoch
-+  equality, so a re-initialised ring (epoch 0) rejects a previously
-+  bound peer (fail-closed ABA direction).
- 
- ## Test Plan (landed — class `cap_shm`, 5 TF_KERNEL)
- 
-diff --git a/src/kernel/cap/frame.cpp b/src/kernel/cap/frame.cpp
-index cc1377d4e..88eaae63c 100644
---- a/src/kernel/cap/frame.cpp
-+++ b/src/kernel/cap/frame.cpp
-@@ -23,6 +23,7 @@
- #include <kernel/cap/frame_map.hpp>
- #include <kernel/cap/frame_foreign_map.hpp>
- #include <kernel/ipc/pager_registry.hpp>
-+#include <kernel/ipc/shm_mgr.hpp>
- #include <kernel/memory/mempool.hpp>
- #include <kernel/memory/pmm.hpp>
- #include <kernel/test/resource_tracker.hpp>
-@@ -69,6 +70,12 @@ void FrameCap::dispose() noexcept {
-     // non-owning (equality-match only) in the map registry — never
-     // dereferenced after this point.
-     FrameUserMap::invalidate_cap(this);
-+#if CONFIG_SHM_MGR
-+    // Issue #567 F14: unregister a disposed ring and bump the epoch
-+    // (D5: live peers rebind). Address-keyed only, never dereferenced;
-+    // runs before the frames are freed below.
-+    kernel::shm::shm_mgr::note_ring_disposed(phys);
-+#endif
-     // Issue #564 audit (Stage C code r1, S2): same closure for the foreign
-     // registry — a frame mapped into a non-caller VSpace (103) must not
-     // outlive the capability either.  Normally empty here (teardown drains
-@@ -94,6 +101,12 @@ void FrameCap::revoke() noexcept {
-     // Issue #106 Part B: same closure as dispose — a revoked capability must
-     // not leave stale frame mappings behind (fail-closed, MMIO parity).
-     FrameUserMap::invalidate_cap(this);
-+#if CONFIG_SHM_MGR
-+    // Issue #567 F14: revoke closes the SHM epoch too (same rationale as
-+    // dispose — a revoked ring must not stay readable under a stale
-+    // epoch). Address-keyed only; the binding pin keeps the pages owned.
-+    kernel::shm::shm_mgr::note_ring_disposed(phys);
-+#endif
-     // Issue #564 audit (Stage C code r1, S2): the foreign-registry half of
-     // the revocation closure.  The binding pin keeps the pages owned (no
-     // UAF), but without this a revoked frame stays readable+writable in
-diff --git a/src/kernel/driver/driver_pds.cpp b/src/kernel/driver/driver_pds.cpp
-index 5dd17a93d..520015340 100644
---- a/src/kernel/driver/driver_pds.cpp
-+++ b/src/kernel/driver/driver_pds.cpp
-@@ -306,6 +306,11 @@ uint64_t g_tx_phys = 0;
- uint64_t g_tx_pages = 0;
- uint32_t g_tx_epoch = 0;
- uint64_t g_tx_dropped = 0;
-+// Issue #567 F14: bound ring epoch (D5 peer rebind). Set at resolve from
-+// the header the producer will write; checked at batch entry. Shared
-+// reject counter for the serial + console paths (diagnostics only).
-+uint64_t g_tx_bound_epoch = 0;
-+uint64_t g_epoch_rejects = 0;
- 
- bool serial_tx_resolve() {
-     if (g_tx_phys != 0 && g_tx_epoch == pd_epoch()) {
-@@ -319,6 +324,11 @@ bool serial_tx_resolve() {
+ **Semantics:** every kernel test runs from a clean rewindable baseline;
+diff --git a/src/kernel/elf/elf_loader.cpp b/src/kernel/elf/elf_loader.cpp
+index 0e011f5fc..6f798396d 100644
+--- a/src/kernel/elf/elf_loader.cpp
++++ b/src/kernel/elf/elf_loader.cpp
+@@ -1100,7 +1100,10 @@ void ElfLoader::destroy_completed_tcb(TaskControlBlock *tcb) {
+         tcb->clear_page_table();
      }
-     g_tx_phys = phys;
-     g_tx_pages = pages;
-+    // Bind the current header epoch (read-only; resolve changes no
-+    // header state). A later bump is observed at batch entry below.
-+    g_tx_bound_epoch = shm::shm_ring_epoch(
-+        reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-+                                                  phys));
-     g_tx_epoch = pd_epoch();
-     return true;
- }
-@@ -343,6 +353,14 @@ bool serial_tx_write(const char *data, uint64_t len) {
-     if (!shm::shm_ring_valid(hdr)) {
-         return false;
-     }
-+    // Issue #567 F14: D5 peer rebind. A bumped header epoch (owner death,
-+    // revoke/dispose) rejects this batch: count it, force one re-resolve
-+    // on the next call, and drop (never push into a re-epoch'd ring).
-+    if (!shm::shm_ring_epoch_ok(hdr, g_tx_bound_epoch)) {
-+        __atomic_fetch_add(&g_epoch_rejects, 1, __ATOMIC_RELAXED);
-+        g_tx_epoch = 0;
-+        return false;
-+    }
-     uint8_t *data_base = reinterpret_cast<uint8_t *>(kernel::HHDM_OFFSET +
-                                                      g_tx_phys +
-                                                      arch::PAGE_SIZE);
-@@ -387,6 +405,10 @@ uint64_t serial_tx_dropped() {
-     return __atomic_load_n(&g_tx_dropped, __ATOMIC_RELAXED);
- }
+     if (tcb->stack_phys_) {
+-        size_t pages = (TaskControlBlock::STACK_SIZE + 4095) / arch::PAGE_SIZE;
++        // INV-BUD-1 (#659) + INV-BUD-9 (#659 fix2): single source is
++        // tcb->kstack_pages() — the same derivation cleanup() uses, so the
++        // credit always equals the birth reserve.
++        size_t pages = tcb->kstack_pages();
+         for (size_t i = 0; i < pages; ++i)
+             PMM::free_page(tcb->stack_phys_ + i * arch::PAGE_SIZE);
+ #if CONFIG_MEMORY_BUDGET
+diff --git a/src/kernel/task/scheduler_budget.cpp b/src/kernel/task/scheduler_budget.cpp
+index 141c25afe..a3b38ed6f 100644
+--- a/src/kernel/task/scheduler_budget.cpp
++++ b/src/kernel/task/scheduler_budget.cpp
+@@ -22,6 +22,7 @@
  
-+uint64_t shm_epoch_rejects() {
-+    return __atomic_load_n(&g_epoch_rejects, __ATOMIC_RELAXED);
-+}
-+
- bool serial_tx_test_hold(bool hold) {
-     if (!serial_tx_resolve()) {
-         return false;
-@@ -426,6 +448,10 @@ uint64_t g_con_status_pages = 0;
- uint32_t g_con_epoch = 0;
- bool g_con_bound = false;
- uint64_t g_con_dropped = 0;
-+// Issue #567 F14: bound ring epoch for the console ring (D5 peer
-+// rebind). Set at resolve from the validated header; checked at batch
-+// entry on the drain path.
-+uint64_t g_con_bound_epoch = 0;
- 
- bool console_resolve() {
-     if (g_con_bound && g_con_epoch == pd_epoch()) {
-@@ -449,6 +475,9 @@ bool console_resolve() {
-         return false;
-     }
-     g_con_epoch = pd_epoch();
-+    // Issue #567 F14: bind the validated header epoch (D5). A later
-+    // bump is observed at the drain batch entry below.
-+    g_con_bound_epoch = shm::shm_ring_epoch(hdr);
-     g_con_bound = true;
-     return true;
- }
-@@ -631,6 +660,13 @@ uint64_t console_write(const char *data, uint64_t len) {
-     if (!shm::shm_ring_valid(hdr)) {
-         return 0;
-     }
-+    // Issue #567 F14: D5 peer rebind — same contract as the serial TX
-+    // path (reject the batch, force one re-resolve, drop counted).
-+    if (!shm::shm_ring_epoch_ok(hdr, g_con_bound_epoch)) {
-+        __atomic_fetch_add(&g_epoch_rejects, 1, __ATOMIC_RELAXED);
-+        g_con_bound = false;
-+        return 0;
-+    }
-     uint8_t *data_base = reinterpret_cast<uint8_t *>(kernel::HHDM_OFFSET +
-                                                      g_con_ring_phys +
-                                                      arch::PAGE_SIZE);
-diff --git a/src/kernel/driver/driver_pds.hpp b/src/kernel/driver/driver_pds.hpp
-index fcd60fdbc..a3a468aef 100644
---- a/src/kernel/driver/driver_pds.hpp
-+++ b/src/kernel/driver/driver_pds.hpp
-@@ -174,6 +174,11 @@ void pd_note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
- bool serial_tx_write(const char *data, uint64_t len);
- /// @brief Lifetime dropped-byte counter (backpressure evidence).
- uint64_t serial_tx_dropped();
-+/// @brief Lifetime ring-epoch reject counter (issue #567, F14 D5 peer
-+/// rebind): batches refused because the header epoch moved past the
-+/// bound epoch, forcing exactly one re-resolve. Shared serial + console
-+/// counter (diagnostics only, never an invariant input).
-+uint64_t shm_epoch_rejects();
- /// @brief Quiesce hook for exact producer tests (issue #51 QE finding):
- ///        sets/clears the live ring's drain_hold word so the PD skips
- ///        pops while held — drop accounting is then exact.  Fail-closed
-diff --git a/src/kernel/ipc/shm_mgr.cpp b/src/kernel/ipc/shm_mgr.cpp
-new file mode 100644
-index 000000000..21967c7e3
---- /dev/null
-+++ b/src/kernel/ipc/shm_mgr.cpp
-@@ -0,0 +1,431 @@
-+#include <kernel/ipc/shm_mgr.hpp>
-+
-+#if CONFIG_SHM_MGR
-+
-+/*
-+ * NexIOS RTOS — SHM-manager policy proxy (issue #567, F14 strangler a).
-+ * Whole TU is `#if CONFIG_SHM_MGR`-guarded: the OFF build (`0`, shipped
-+ * default) yields an empty TU (no symbols), so the link is byte-identical
-+ * to the pre-F14 tree. Manager-allows/kernel-enforces: the manager owns
-+ * SHM bind authority + ring epochs, the kernel enforces the cached grant
-+ * on the alloc/free/map/unmap path and performs the page-table/PMM work.
-+ */
-+
-+#include <kernel/ipc/ipc.hpp>
-+#include <kernel/ipc/shm_ring.hpp>
-+#include <kernel/task/scheduler.hpp>
-+#include <kernel/task/task.hpp>
-+#include <kernel/sync/spinlock.hpp>
-+#include <kernel/sync/spinlock_guard.hpp>
-+#include <kernel/memory/address.hpp>
-+#include <kernel/log/dmesg_catalog.hpp>
-+
-+namespace kernel {
-+namespace shm {
-+namespace shm_mgr {
-+namespace {
-+
-+uint64_t g_shm_mgr_pid = 0;
-+uint32_t g_shm_mgr_epoch = 1;
-+
-+// ---- Ring registry (D5 peer rebind) ----
-+// Written only by register_ring/note_ring_disposed/bump_epoch (all under
-+// no lock by construction: single-threaded compose/teardown paths plus
-+// teardown-safe lock-free readers). Readers use acquire loads.
-+struct RingRec {
-+    uint64_t phys = 0;
-+    uint64_t pages = 0;
-+    uint8_t occupied = 0;
-+};
-+
-+constexpr uint64_t kMaxRings = CONFIG_SHM_MGR_MAX_RINGS;
-+RingRec g_rings[kMaxRings] = {};
-+uint64_t g_ring_count = 0;
-+
-+// ---- Grant cache (INV-S6) ----
-+// Read-only for every consult (lock-free via the valid flag); filled only
-+// by gate() after a validated GRANT RPC under the fill lock. A torn read
-+// is impossible: fill publishes data before valid=1 (release), consult
-+// reads valid first (acquire).
-+struct Grant {
-+    uint32_t owner_id = 0;
-+    uint32_t owner_gen = 0;
-+    uint32_t mgr_epoch = 0;
-+    uint8_t mask = 0;
-+    uint8_t valid = 0;
-+};
-+
-+constexpr uint64_t kGrantCacheSlots = 16;
-+Grant g_grants[kGrantCacheSlots] = {};
-+sync::SpinLock g_grant_fill_lock{sync::LockRank::Leaf};
-+
-+// ---- Consult telemetry (diagnostics only) ----
-+uint64_t g_consult_count = 0;
-+uint64_t g_grant_rpc_count = 0;
-+uint64_t g_hit_count = 0;
-+uint64_t g_deny_count = 0;
-+uint64_t g_fallback_count = 0;
-+uint64_t g_self_skip_count = 0;
-+uint64_t g_epoch_bump_count = 0;
-+uint64_t g_epoch_reject_count = 0;
-+uint64_t g_ring_register_fail_count = 0;
-+
-+/// @brief One-in-64 rate limiter for consult WARN rows (shared counter).
-+bool rate_limit_hit(uint64_t &counter) noexcept {
-+    return (__atomic_fetch_add(&counter, 1ULL, __ATOMIC_RELAXED) % 64) == 0;
-+}
-+uint64_t g_consult_warn_count = 0;
-+
-+SharedRingHeader *ring_header_at(uint64_t phys) noexcept {
-+    return reinterpret_cast<SharedRingHeader *>(kernel::HHDM_OFFSET + phys);
-+}
-+
-+} // namespace
-+
-+void set_pid(uint64_t pid) {
-+    g_shm_mgr_pid = pid;
-+}
-+
-+uint64_t get_pid() {
-+    return __atomic_load_n(&g_shm_mgr_pid, __ATOMIC_RELAXED);
-+}
-+
-+bool alive() {
-+    const uint64_t pid = get_pid();
-+    if (pid == 0) {
-+        return false;
-+    }
-+    auto *srv = Scheduler::find_task(pid);
-+    if (srv == nullptr) {
-+        return false;
-+    }
-+    return srv->state != TaskState::TERMINATED &&
-+           srv->state != TaskState::REAPED;
-+}
-+
-+uint32_t epoch() {
-+    return __atomic_load_n(&g_shm_mgr_epoch, __ATOMIC_RELAXED);
-+}
-+
-+void bump_epoch() {
-+    const uint32_t next =
-+        __atomic_fetch_add(&g_shm_mgr_epoch, 1U, __ATOMIC_RELAXED) + 1;
-+    for (uint64_t idx = 0; idx < kMaxRings; ++idx) {
-+        if (__atomic_load_n(&g_rings[idx].occupied, __ATOMIC_ACQUIRE) == 0) {
-+            continue;
-+        }
-+        const uint64_t phys =
-+            __atomic_load_n(&g_rings[idx].phys, __ATOMIC_RELAXED);
-+        shm_ring_set_epoch(ring_header_at(phys), next);
-+    }
-+    __atomic_fetch_add(&g_epoch_bump_count, 1ULL, __ATOMIC_RELAXED);
-+}
-+
-+void on_restart(uint64_t pid) {
-+    // I14: the manager restart bumps the proxy epoch and clears the grant
-+    // cache; ring epochs are NOT bumped (rings are kernel resources and
-+    // live data must not be invalidated). The manager re-adopts the table
-+    // via EPOCH on BIND.
-+    set_pid(pid);
-+    __atomic_fetch_add(&g_shm_mgr_epoch, 1U, __ATOMIC_RELAXED);
-+    for (uint64_t idx = 0; idx < kGrantCacheSlots; ++idx) {
-+        __atomic_store_n(&g_grants[idx].valid, 0, __ATOMIC_RELEASE);
-+    }
-+}
-+
-+void note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
-+    // Lock-free (teardown context: no locks, no IPC). Purge cached grants
-+    // naming the dead owner so a recycled id with a new generation never
-+    // inherits a mask, then advance the ring epoch (D5).
-+    for (uint64_t idx = 0; idx < kGrantCacheSlots; ++idx) {
-+        if (__atomic_load_n(&g_grants[idx].valid, __ATOMIC_ACQUIRE) != 0 &&
-+            __atomic_load_n(&g_grants[idx].owner_id, __ATOMIC_RELAXED) ==
-+                owner_id &&
-+            __atomic_load_n(&g_grants[idx].owner_gen, __ATOMIC_RELAXED) ==
-+                owner_gen) {
-+            __atomic_store_n(&g_grants[idx].valid, 0, __ATOMIC_RELEASE);
-+        }
-+    }
-+    bump_epoch();
-+}
-+
-+bool register_ring(uint64_t phys, uint64_t pages) {
-+    if (phys == 0 || pages < 2) {
-+        return false;
-+    }
-+    for (uint64_t idx = 0; idx < kMaxRings; ++idx) {
-+        if (__atomic_load_n(&g_rings[idx].occupied, __ATOMIC_ACQUIRE) !=
-+                0 &&
-+            __atomic_load_n(&g_rings[idx].phys, __ATOMIC_RELAXED) == phys) {
-+            return true; // idempotent re-register of a live ring
-+        }
-+    }
-+    for (uint64_t idx = 0; idx < kMaxRings; ++idx) {
-+        if (__atomic_load_n(&g_rings[idx].occupied, __ATOMIC_ACQUIRE) !=
-+            0) {
-+            continue;
-+        }
-+        __atomic_store_n(&g_rings[idx].phys, phys, __ATOMIC_RELAXED);
-+        __atomic_store_n(&g_rings[idx].pages, pages, __ATOMIC_RELAXED);
-+        __atomic_store_n(&g_rings[idx].occupied, 1, __ATOMIC_RELEASE);
-+        __atomic_fetch_add(&g_ring_count, 1ULL, __ATOMIC_RELAXED);
-+        shm_ring_set_epoch(ring_header_at(phys), epoch());
-+        return true;
-+    }
-+    __atomic_fetch_add(&g_ring_register_fail_count, 1ULL,
-+                       __ATOMIC_RELAXED);
-+    if (rate_limit_hit(g_consult_warn_count)) {
-+        log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-+                            log::kDmesgBase_DAEMON + 27,
-+                            log::LogSeverity::ERROR,
-+                            "shm-manager: ring table full", phys);
-+    }
-+    return false;
-+}
-+
-+void note_ring_disposed(uint64_t phys) {
-+    for (uint64_t idx = 0; idx < kMaxRings; ++idx) {
-+        if (__atomic_load_n(&g_rings[idx].occupied, __ATOMIC_ACQUIRE) ==
-+                0 ||
-+            __atomic_load_n(&g_rings[idx].phys, __ATOMIC_RELAXED) != phys) {
-+            continue;
-+        }
-+        __atomic_store_n(&g_rings[idx].occupied, 0, __ATOMIC_RELEASE);
-+        __atomic_fetch_sub(&g_ring_count, 1ULL, __ATOMIC_RELAXED);
-+        break;
-+    }
-+    // Unregister first, then bump: a peer racing the dispose sees either
-+    // the old ring (still valid) or the new epoch (rebind), never a
-+    // half-removed entry with the old epoch.
-+    bump_epoch();
-+}
-+
-+uint64_t ring_count() {
-+    return __atomic_load_n(&g_ring_count, __ATOMIC_RELAXED);
-+}
-+
-+// File-local consult helper (INV-S6): read-only fast path over the
-+// grant cache. Only called from the ENFORCE leg of gate(); marked
-+// used to keep the SHM_MGR=1/ENFORCE=0 build warning-free.
-+[[maybe_unused]] static bool gate_allows(uint64_t target_id,
-+                                         uint32_t target_gen,
-+                         uint32_t bit) {
-+    // Read-only fast path (INV-S6): never IPC, never blocks.
-+    for (uint64_t idx = 0; idx < kGrantCacheSlots; ++idx) {
-+        if (__atomic_load_n(&g_grants[idx].valid, __ATOMIC_ACQUIRE) == 0) {
-+            continue;
-+        }
-+        if (__atomic_load_n(&g_grants[idx].owner_id, __ATOMIC_RELAXED) !=
-+                target_id ||
-+            __atomic_load_n(&g_grants[idx].owner_gen, __ATOMIC_RELAXED) !=
-+                target_gen) {
-+            continue;
-+        }
-+        if (__atomic_load_n(&g_grants[idx].mgr_epoch, __ATOMIC_RELAXED) !=
-+            epoch()) {
-+            continue;
-+        }
-+        return (__atomic_load_n(&g_grants[idx].mask, __ATOMIC_RELAXED) &
-+                bit) != 0;
-+    }
-+    return false;
-+}
-+
-+bool rpc(const ShmRpc &req, ShmRpc &reply) {
-+    const uint64_t pid = get_pid();
-+    if (pid == 0 || !alive()) {
-+        return false;
-+    }
-+    auto *cur = Scheduler::current_task();
-+    if (cur == nullptr) {
-+        return false;
-+    }
-+    Message msg{};
-+    msg.type = static_cast<uint64_t>(req.op);
-+    msg.priority = cur->priority;
-+    __builtin_memcpy(msg.data, &req, sizeof(req));
-+    msg.data_size = sizeof(req);
-+    Message raw{};
-+    if (!IPC::send_sync_bounded(
-+            pid, msg, raw,
-+            static_cast<uint64_t>(CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS))) {
-+        return false;
-+    }
-+    if (raw.data_size != sizeof(reply)) {
-+        return false;
-+    }
-+    __builtin_memcpy(&reply, raw.data, sizeof(reply));
-+    // Reply identity: server, epoch, owner (id+gen). A mismatch is
-+    // dropped by the caller, never consumed.
-+    if (raw.sender_id != pid || reply.epoch != epoch() ||
-+        reply.owner_id != req.owner_id ||
-+        reply.owner_gen != req.owner_gen) {
-+        return false;
-+    }
-+    return true;
-+}
-+
-+bool gate(uint32_t bit) {
-+#if CONFIG_SHM_MGR_ENFORCE
-+    __atomic_fetch_add(&g_consult_count, 1ULL, __ATOMIC_RELAXED);
-+    if (bit == 0 || (bit & ~kShmMaskKnown) != 0) {
-+        __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
-+        return false;
-+    }
-+    auto *cur = Scheduler::current_task();
-+    if (cur == nullptr) {
-+        __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
-+        return false;
-+    }
-+    const uint64_t mgr_pid = get_pid();
-+    if (mgr_pid != 0 && cur->id == mgr_pid) {
-+        // I4 self-skip: the manager never consults on its own path.
-+        // The pid != 0 conjunct keeps an unbound manager on FALLBACK-2
-+        // instead of misclassifying it as self.
-+        __atomic_fetch_add(&g_self_skip_count, 1ULL, __ATOMIC_RELAXED);
-+        return true;
-+    }
-+    if (gate_allows(cur->id, cur->generation, bit)) {
-+        __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
-+        return true;
-+    }
-+    if (!alive()) {
-+        // FALLBACK-2 (issue #567): manager unreachable → allow,
-+        // counted + rate-limited DAEMON+26. Deleted one milestone after
-+        // the M15 flip; acceptable only with this tracked removal.
-+        __atomic_fetch_add(&g_fallback_count, 1ULL, __ATOMIC_RELAXED);
-+        if (rate_limit_hit(g_consult_warn_count)) {
-+            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-+                                log::kDmesgBase_DAEMON + 26,
-+                                log::LogSeverity::WARN,
-+                                "shm-manager: gate fallback", cur->id);
-+        }
-+        return true;
-+    }
-+    ShmRpc req{};
-+    req.op = static_cast<uint8_t>(ShmMgrOp::GRANT);
-+    req.owner_id = static_cast<uint32_t>(cur->id);
-+    req.owner_gen = cur->generation;
-+    req.epoch = epoch();
-+    req.arg0 = cur->id;
-+    req.arg1 = cur->generation;
-+    req.bitmask = bit;
-+    ShmRpc reply{};
-+    __atomic_fetch_add(&g_grant_rpc_count, 1ULL, __ATOMIC_RELAXED);
-+    if (!rpc(req, reply)) {
-+        __atomic_fetch_add(&g_fallback_count, 1ULL, __ATOMIC_RELAXED);
-+        if (rate_limit_hit(g_consult_warn_count)) {
-+            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-+                                log::kDmesgBase_DAEMON + 26,
-+                                log::LogSeverity::WARN,
-+                                "shm-manager: gate fallback", cur->id);
-+        }
-+        return true;
-+    }
-+    const int64_t status =
-+        static_cast<int64_t>(static_cast<int16_t>(reply.status));
-+    if (status != 0) {
-+        // A valid cached word that denies is final (FALLBACK-3 analogue):
-+        // never publish an answer word for a refusal.
-+        __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
-+        return false;
-+    }
-+    {
-+        SpinLockGuard<sync::SpinLock> guard(g_grant_fill_lock);
-+        uint64_t slot = kGrantCacheSlots;
-+        for (uint64_t idx = 0; idx < kGrantCacheSlots; ++idx) {
-+            if (__atomic_load_n(&g_grants[idx].valid, __ATOMIC_ACQUIRE) ==
-+                0) {
-+                slot = idx;
-+                break;
-+            }
-+        }
-+        if (slot == kGrantCacheSlots) {
-+            slot = 0;
-+        }
-+        __atomic_store_n(&g_grants[slot].owner_id, req.owner_id,
-+                         __ATOMIC_RELAXED);
-+        __atomic_store_n(&g_grants[slot].owner_gen, req.owner_gen,
-+                         __ATOMIC_RELAXED);
-+        __atomic_store_n(&g_grants[slot].mask, reply.bitmask & kShmMaskKnown,
-+                         __ATOMIC_RELAXED);
-+        __atomic_store_n(&g_grants[slot].mgr_epoch, epoch(),
-+                         __ATOMIC_RELAXED);
-+        __atomic_store_n(&g_grants[slot].valid, 1, __ATOMIC_RELEASE);
-+    }
-+    __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
-+    const uint32_t granted = reply.bitmask & kShmMaskKnown;
-+    if ((granted & bit) == 0) {
-+        __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
-+        return false;
-+    }
-+    return true;
-+#else
-+    (void)bit;
-+    return true;
-+#endif
-+}
-+
-+bool enforce_available() {
-+#if CONFIG_SHM_MGR_ENFORCE
-+    return alive();
-+#else
-+    return false;
-+#endif
-+}
-+
-+void snapshot_reset() {
-+    set_pid(0);
-+    __atomic_store_n(&g_shm_mgr_epoch, 1U, __ATOMIC_RELAXED);
-+    for (uint64_t idx = 0; idx < kMaxRings; ++idx) {
-+        __atomic_store_n(&g_rings[idx].occupied, 0, __ATOMIC_RELAXED);
-+    }
-+    __atomic_store_n(&g_ring_count, 0, __ATOMIC_RELAXED);
-+    for (uint64_t idx = 0; idx < kGrantCacheSlots; ++idx) {
-+        __atomic_store_n(&g_grants[idx].valid, 0, __ATOMIC_RELEASE);
-+    }
-+    __atomic_store_n(&g_consult_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_grant_rpc_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_hit_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_deny_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_fallback_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_self_skip_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_epoch_bump_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_epoch_reject_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_ring_register_fail_count, 0ULL, __ATOMIC_RELAXED);
-+}
-+
-+ShmStats stats() noexcept {
-+    ShmStats out{};
-+    out.consult = __atomic_load_n(&g_consult_count, __ATOMIC_RELAXED);
-+    out.grant_rpc = __atomic_load_n(&g_grant_rpc_count, __ATOMIC_RELAXED);
-+    out.hit = __atomic_load_n(&g_hit_count, __ATOMIC_RELAXED);
-+    out.deny = __atomic_load_n(&g_deny_count, __ATOMIC_RELAXED);
-+    out.fallback = __atomic_load_n(&g_fallback_count, __ATOMIC_RELAXED);
-+    out.self_rpc_skip =
-+        __atomic_load_n(&g_self_skip_count, __ATOMIC_RELAXED);
-+    out.epoch_bumps = __atomic_load_n(&g_epoch_bump_count, __ATOMIC_RELAXED);
-+    out.epoch_rejects =
-+        __atomic_load_n(&g_epoch_reject_count, __ATOMIC_RELAXED);
-+    out.ring_register_fail =
-+        __atomic_load_n(&g_ring_register_fail_count, __ATOMIC_RELAXED);
-+    return out;
-+}
-+
-+void stats_reset() noexcept {
-+    __atomic_store_n(&g_consult_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_grant_rpc_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_hit_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_deny_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_fallback_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_self_skip_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_epoch_bump_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_epoch_reject_count, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_ring_register_fail_count, 0ULL, __ATOMIC_RELAXED);
-+}
-+
-+} // namespace shm_mgr
-+} // namespace shm
-+} // namespace kernel
-+
-+#endif // CONFIG_SHM_MGR
-diff --git a/src/kernel/ipc/shm_mgr.hpp b/src/kernel/ipc/shm_mgr.hpp
-new file mode 100644
-index 000000000..7e268e780
---- /dev/null
-+++ b/src/kernel/ipc/shm_mgr.hpp
-@@ -0,0 +1,157 @@
-+#pragma once
-+
-+/*
-+ * NexIOS RTOS — Development Roadmap / Kernel Core
-+ * Copyright (C) 2026 Arnold Hasshold
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
-+ */
-+
-+/// @file shm_mgr.hpp
-+/// @brief SHM-manager policy proxy (issue #567, F14 strangler step a).
-+///        Kernel-side contract for the userspace shm-mgr PD: 48 B wire
-+///        RPC, PID cell, epoch/liveness, ring registry, and the gate
-+///        consulted by the BUF_* syscall shims. Everything here is
-+///        declaration-only; definitions live in shm_mgr.cpp inside
-+///        `#if CONFIG_SHM_MGR`, so the OFF build (`CONFIG_SHM_MGR=0`,
-+///        shipped default) is byte-identical to the pre-F14 tree.
-+///        Manager-allows/kernel-enforces: the manager owns SHM bind
-+///        authority + ring epochs, the kernel enforces on the
-+///        alloc/free/map/unmap path and performs the page-table/PMM work.
-+
-+#include <types.hpp>
-+#include <kernel/nexios_config.h>
-+
-+namespace kernel::shm::shm_mgr {
-+
-+/// @brief BUF_ALLOC grant bit (syscall 37).
-+constexpr uint32_t kShmBitAlloc = 1u << 0;
-+/// @brief BUF_FREE grant bit (syscall 38).
-+constexpr uint32_t kShmBitFree = 1u << 1;
-+/// @brief BUF_MAP grant bit (syscall 39).
-+constexpr uint32_t kShmBitMap = 1u << 2;
-+/// @brief BUF_UNMAP grant bit (syscall 40).
-+constexpr uint32_t kShmBitUnmap = 1u << 3;
-+/// @brief Bits the kernel consults (ALLOC/FREE/MAP/UNMAP).
-+constexpr uint32_t kShmMaskKnown = 0x0Fu;
-+
-+#if CONFIG_SHM_MGR
-+
-+/// @brief Wire ops carried in ShmRpc::op (server dispatch switch).
-+enum class ShmMgrOp : uint8_t {
-+    BIND = 0,      ///< server announce / capability handshake
-+    GRANT = 1,     ///< grant a BUF_* bitmask to an owner (id + gen keyed)
-+    RELEASE = 2,   ///< release an owner's grant
-+    QUERY = 3,     ///< read back an owner's grant (gen-mismatch reads absent)
-+    EPOCH = 4,     ///< re-adopt the kernel ring table (restart path)
-+    OWNER_DEAD = 5,///< latch a dead owner's id+generation (lock-free)
-+    LOOPBACK = 6,  ///< echo probe (parity: kernel vs server path)
-+};
-+
-+/// @brief 48 B wire struct (fits CONFIG_IPC_FAST_PAYLOAD_BYTES).
-+struct ShmRpc {
-+    uint8_t op;        ///< ShmMgrOp
-+    uint8_t flags;     ///< reserved (zero)
-+    uint16_t rsvd;     ///< reserved (zero)
-+    uint32_t epoch;    ///< proxy epoch (server purges on increase)
-+    uint32_t owner_id; ///< requesting task id (never PID 1)
-+    uint32_t owner_gen;///< requesting task generation
-+    uint64_t arg0;     ///< GRANT/QUERY mask in, LOOPBACK echo payload
-+    uint64_t arg1;     ///< spare (zero)
-+    uint32_t ring_id;  ///< ring slot under discussion (EPOCH/QUERY)
-+    uint32_t bitmask;  ///< grant bits under discussion
-+    int16_t status;    ///< reply: negated errno in 16-bit two's complement
-+                       ///< (0 = ok). Every consumer SHALL sign-extend via
-+                       ///< static_cast<int64_t>(static_cast<int16_t>(reply.status)):
-+                       ///< a zero-extended read turns -2 into +65534
-+                       ///< (block_srv.cpp precedent, issue #515).
-+    uint16_t rsvd2;    ///< reserved (zero)
-+};
-+
-+static_assert(sizeof(ShmRpc) <= 48,
-+              "ShmRpc must fit the 48 B fast IPC payload");
-+
-+/// @brief Record the PID of the shm-mgr daemon task.
-+void set_pid(uint64_t pid);
-+/// @brief Get the recorded shm-mgr PID (0 when unset).
-+uint64_t get_pid();
-+/// @brief True when the server task is live (present, not TERMINATED/REAPED).
-+bool alive();
-+/// @brief Proxy epoch (bumped on restart / snapshot reset / boot table).
-+uint32_t epoch();
-+/// @brief Bump the epoch and purge the grant cache (server restart path).
-+void bump_epoch();
-+/// @brief Supervisor hook: record a restart (store pid, bump epoch,
-+///        clear the grant cache; ring epochs are NOT bumped — I14).
-+void on_restart(uint64_t pid);
-+/// @brief Teardown hook: latch a dead owner's id+generation (lock-free)
-+///        and advance the ring epoch (D5).
-+void note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
-+/// @brief Register a composed ring (phys + pages); true when tracked.
-+///        Same-phys re-register is idempotent; table full fails closed.
-+bool register_ring(uint64_t phys, uint64_t pages);
-+/// @brief Unregister a disposed/revoked ring by phys and bump the epoch.
-+void note_ring_disposed(uint64_t phys);
-+/// @brief Count of tracked rings (isolation + leak accounting).
-+uint64_t ring_count();
-+/// @brief Three-state gate (issue #567, INV-S6): grant cache hit → allow;
-+///        absent + ENFORCE=0 → allow (advisory); absent + ENFORCE=1 →
-+///        deny (manager authoritative); unreachable/self → kernel fallback
-+///        (FALLBACK-2, counted + rate-limited WARN). Valid epoch + gen
-+///        required; teardown runs no IPC and takes no lock (INV-S8).
-+/// @return true when @p bit is allowed.
-+bool gate(uint32_t bit);
-+/// @brief Generic RPC: validate server, bounded wait, validated reply.
-+/// @return true with *reply filled on validated reply, false fail-closed
-+///         (server down, timeout, or reply mismatch) with no block held.
-+[[nodiscard]] bool rpc(const ShmRpc &req, ShmRpc &reply);
-+/// @brief Zero the pid/epoch/registry/cache/counters (test isolation;
-+///        diagnostics only, never an invariant input). Every shm_mgr_live
-+///        body calls this at entry (registry/cache are .bss).
-+void snapshot_reset();
-+/// @brief True when enforcement is compiled in and the manager is live.
-+bool enforce_available();
-+/// @brief Consult telemetry (diagnostics only, never an invariant input).
-+struct ShmStats {
-+    uint64_t consult = 0;
-+    uint64_t grant_rpc = 0;
-+    uint64_t hit = 0;
-+    uint64_t deny = 0;
-+    uint64_t fallback = 0;
-+    uint64_t self_rpc_skip = 0;
-+    uint64_t epoch_bumps = 0;
-+    uint64_t epoch_rejects = 0;
-+    uint64_t ring_register_fail = 0;
-+};
-+/// @brief Snapshot the consult counters (all __atomic loads).
-+ShmStats stats() noexcept;
-+/// @brief Zero the consult counters (test-isolation hook, diagnostics
-+/// only, not an invariant input).
-+void stats_reset() noexcept;
-+
-+// FALLBACK-1..3 (issue #567, mirrored verbatim in docs/specs §8.9):
-+// - FALLBACK-1: CONFIG_SHM_MGR=0 → the consult code does not exist;
-+//   today's BufferPool semantics are the whole story.
-+// - FALLBACK-2: ENFORCE=1 and the manager unreachable (pid 0, TCB
-+//   missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch
-+//   mismatch) or caller == manager → kernel fallback = allow,
-+//   fallback++, rate-limited DAEMON+26. Deleted one milestone after
-+//   the flip (tracked: issue #656 pattern; filed for the M15 flip).
-+// - FALLBACK-3: ENFORCE=1 with the manager live — an absent grant
-+//   entry denies (the manager is authoritative, this is what makes
-+//   GRANT meaningful).
-+
-+#endif // CONFIG_SHM_MGR
-+
-+} // namespace kernel::shm::shm_mgr
-diff --git a/src/kernel/ipc/shm_ring.hpp b/src/kernel/ipc/shm_ring.hpp
-index ec09e51ae..ffbb6f62f 100644
---- a/src/kernel/ipc/shm_ring.hpp
-+++ b/src/kernel/ipc/shm_ring.hpp
-@@ -38,7 +38,9 @@ namespace kernel::shm {
- constexpr uint64_t SHM_RING_MAGIC = 0x4E455852494E47ULL;
- /// @brief Protocol version.  v2 adds drain_hold (issue #51 QE quiesce
- ///        hook); v1 readers ignore the trailing word (zero = drain).
--constexpr uint64_t SHM_RING_VERSION = 2;
-+///        v3 adds epoch at offset 32 (issue #567 F14 SHM-manager bind
-+///        epoch; cache line 0, v2 payload-line layout unchanged).
-+constexpr uint64_t SHM_RING_VERSION = 3;
- 
- /// @brief Shared ring header — lives at the start of page 0 of the frame cap.
- ///        The head (producer-write-only) and tail (consumer-write-only) are
-@@ -54,6 +56,15 @@ struct alignas(64) SharedRingHeader {
-     uint64_t capacity = 0;
-     /// @brief Element size in bytes (fixed-size elements).
-     uint64_t element_size = 0;
-+    /// @brief Bind epoch (issue #567 F14).  Single writer = the kernel
-+    ///        (`shm::shm_mgr`: compose/registration + every bump); peers
-+    ///        read it via `shm_ring_epoch_ok` at a batch boundary — never
-+    ///        inside `push`/`pop`.  0 = unmanaged ring (no epoch authority).
-+    ///        Written at compose/registration and on every bump; read by
-+    ///        peers to detect rebind.  Offset 32: shares cache line 0 with
-+    ///        the other read-mostly header words; `head`/`tail`/`drain_hold`
-+    ///        keep offsets 64/128/192 and `sizeof` stays 256.
-+    uint64_t epoch = 0;
-     /// @brief Producer index (bytes).  Written only by the producer.
-     alignas(64) uint64_t head = 0;
-     /// @brief Consumer index (bytes).  Written only by the consumer.
-@@ -91,6 +102,7 @@ inline void shm_ring_init(SharedRingHeader *header, uint64_t frame_count,
-     __atomic_store_n(&header->version, SHM_RING_VERSION, __ATOMIC_RELEASE);
-     __atomic_store_n(&header->capacity, cap, __ATOMIC_RELEASE);
-     __atomic_store_n(&header->element_size, element_size, __ATOMIC_RELEASE);
-+    __atomic_store_n(&header->epoch, 0, __ATOMIC_RELEASE);
-     __atomic_store_n(&header->head, 0, __ATOMIC_RELEASE);
-     __atomic_store_n(&header->tail, 0, __ATOMIC_RELEASE);
-     __atomic_store_n(&header->drain_hold, 0, __ATOMIC_RELEASE);
-@@ -104,6 +116,57 @@ inline bool shm_ring_valid(const SharedRingHeader *header) {
-                SHM_RING_VERSION;
- }
- 
-+/// @brief Read the bind epoch (issue #567 F14).  Null header reads 0
-+///        (unmanaged — never matches a nonzero bound per `shm_ring_epoch_ok`).
-+inline uint64_t shm_ring_epoch(const SharedRingHeader *header) {
-+    if (!header) {
-+        return 0;
-+    }
-+    return __atomic_load_n(&header->epoch, __ATOMIC_ACQUIRE);
-+}
-+
-+/// @brief Whether @p header may be used under bind epoch @p bound
-+///        (issue #567 F14, D5 peer rebind).  Fail-closed both directions:
-+///        null header never matches; `bound == 0` accepts (unmanaged peer,
-+///        today's behaviour, byte-identical); otherwise the header epoch
-+///        must equal the bound epoch — a re-initialised header (epoch reset
-+///        to 0 by `shm_ring_init`) rejects a previously bound peer, forcing
-+///        a rebind instead of a stale-header read.
-+inline bool shm_ring_epoch_ok(const SharedRingHeader *header,
-+                              uint64_t bound) {
-+    if (!header) {
-+        return false;
-+    }
-+    if (bound == 0) {
-+        return true;
-+    }
-+    return __atomic_load_n(&header->epoch, __ATOMIC_ACQUIRE) == bound;
-+}
-+
-+/// @brief Publish bind epoch @p epoch (issue #567 F14).  Single writer =
-+///        the kernel (`shm::shm_mgr`).  Refuses 0 (epochs are monotone and
-+///        never rewind to the unmanaged sentinel) and null headers.
-+inline bool shm_ring_set_epoch(SharedRingHeader *header, uint64_t epoch) {
-+    if (!header || epoch == 0) {
-+        return false;
-+    }
-+    __atomic_store_n(&header->epoch, epoch, __ATOMIC_RELEASE);
-+    return true;
-+}
-+
-+static_assert(sizeof(SharedRingHeader) == 256,
-+              "SharedRingHeader must stay 256 bytes (v3 wire)");
-+static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, epoch) ==
-+                  32,
-+              "epoch must sit at offset 32 (cache line 0)");
-+static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, head) ==
-+                      64 &&
-+                  __builtin_offsetof(kernel::shm::SharedRingHeader, tail) ==
-+                      128 &&
-+                  __builtin_offsetof(kernel::shm::SharedRingHeader,
-+                                     drain_hold) == 192,
-+              "head/tail/drain_hold must keep offsets 64/128/192");
-+
- /// @brief Whether the ring has room for one more element.
- inline bool shm_ring_has_space(const SharedRingHeader *header) {
-     if (!header)
-diff --git a/src/kernel/log/dmesg_catalog.hpp b/src/kernel/log/dmesg_catalog.hpp
-index 0b0a141da..1aae2c857 100644
---- a/src/kernel/log/dmesg_catalog.hpp
-+++ b/src/kernel/log/dmesg_catalog.hpp
-@@ -87,6 +87,12 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
-      "Cap-broker: policy consult fallback"},
-     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 24, LogSeverity::WARN,
-      "Cap-broker: policy consult deny/timeout"},
-+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 25, LogSeverity::WARN,
-+     "SHM-manager: ring epoch mismatch, peer rebind"},
-+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 26, LogSeverity::WARN,
-+     "SHM-manager: gate fallback"},
-+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 27, LogSeverity::ERROR,
-+     "SHM-manager: ring table full"},
- };
- 
- /// @brief ELF loader records (canonical base kDmesgBase_ELF).
-diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
-index 88f15b89f..415499353 100644
---- a/src/kernel/nexios_config.h
-+++ b/src/kernel/nexios_config.h
-@@ -700,6 +700,47 @@
- #define CONFIG_SYNC_SRV_FAULT_INJECT 0
- #endif
- 
-+/// SHM-manager externalization master switch (issue #567, F14 strangler a).
-+/// 0 = kernel BufferPool path (shipped default; bit-identical behavior).
-+/// 1 = shm-mgr PD owns SHM bind authority + ring epochs; kernel keeps
-+/// page-table/PMM mechanism only. All shm-mgr kernel code is
-+/// `#if CONFIG_SHM_MGR`-guarded (empty TUs when 0); no runtime `if` on
-+/// this knob. Default: 0.
-+/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
-+/// `meson setup build/meson-<arch>-shm --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_SHM_MGR=1"`
-+/// (ENFORCE leg adds `-DCONFIG_SHM_MGR_ENFORCE=1`).
-+#ifndef CONFIG_SHM_MGR
-+#define CONFIG_SHM_MGR 0
-+#endif
-+
-+/// SHM-manager enforcement switch (issue #567, F14). 1 = an absent grant
-+/// entry denies BUF_ALLOC/BUF_FREE/BUF_MAP/BUF_UNMAP (the manager is
-+/// authoritative); 0 = advisory consult only. Requires CONFIG_SHM_MGR.
-+/// Default: 0 (the M15 flip turns it on).
-+#ifndef CONFIG_SHM_MGR_ENFORCE
-+#define CONFIG_SHM_MGR_ENFORCE 0
-+#endif
-+
-+/// SHM-manager ring table bound (issue #567, F14): one registry entry per
-+/// composed SHM ring. Mirrors the frame-map bound (same backing objects).
-+#ifndef CONFIG_SHM_MGR_MAX_RINGS
-+#define CONFIG_SHM_MGR_MAX_RINGS CONFIG_CAP_MAX_FRAME_MAPS
-+#endif
-+
-+/// SHM-manager RPC bound (issue #567, F14; Q5 interim uniform guard):
-+/// every kernel→server call is bounded by this many ticks, fail-closed
-+/// past it.
-+#ifndef CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS
-+#define CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS 5000
-+#endif
-+
-+/// SHM-manager fault-injection surface (issue #567, F14).
-+/// 1 = compile the diagnostic `shmfault` shell command (terminate the
-+/// shm-mgr PD). Debug-only; never shipped. Default: 0.
-+#ifndef CONFIG_SHM_MGR_FAULT_INJECT
-+#define CONFIG_SHM_MGR_FAULT_INJECT 0
-+#endif
-+
- /// Driver PD externalization (issue #48, strangler step a). One knob per
- /// role so each PD flips independently; 0 = in-kernel driver (shipped
- /// default, bit-identical behavior). All driver-PD kernel code is
-@@ -1620,6 +1661,25 @@ extern "C" void panic(const char *msg);
- #if CONFIG_SYNC_SRV_FAULT_INJECT != 0 && CONFIG_SYNC_SRV_FAULT_INJECT != 1
- #error "CONFIG_SYNC_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
- #endif
-+#if CONFIG_SHM_MGR != 0 && CONFIG_SHM_MGR != 1
-+#error "CONFIG_SHM_MGR must be 0 or 1 (default 0)"
-+#endif
-+#if CONFIG_SHM_MGR_ENFORCE != 0 && CONFIG_SHM_MGR_ENFORCE != 1
-+#error "CONFIG_SHM_MGR_ENFORCE must be 0 or 1 (default 0)"
-+#endif
-+#if CONFIG_SHM_MGR_ENFORCE && !CONFIG_SHM_MGR
-+#error "CONFIG_SHM_MGR_ENFORCE requires CONFIG_SHM_MGR=1"
-+#endif
-+#if CONFIG_SHM_MGR_MAX_RINGS < 1 || \
-+    CONFIG_SHM_MGR_MAX_RINGS > CONFIG_CAP_MAX_FRAME_MAPS
-+#error "CONFIG_SHM_MGR_MAX_RINGS must be in [1, CONFIG_CAP_MAX_FRAME_MAPS]"
-+#endif
-+#if CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS < 1
-+#error "CONFIG_SHM_MGR_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
-+#endif
-+#if CONFIG_SHM_MGR_FAULT_INJECT != 0 && CONFIG_SHM_MGR_FAULT_INJECT != 1
-+#error "CONFIG_SHM_MGR_FAULT_INJECT must be 0 or 1 (default 0)"
-+#endif
- #if CONFIG_TIMER_SRV_MAX_TIMERS < 1
- #error "CONFIG_TIMER_SRV_MAX_TIMERS must be >= 1 (default 50)"
- #endif
-diff --git a/src/kernel/syscall/syscall_handlers_ipc.cpp b/src/kernel/syscall/syscall_handlers_ipc.cpp
-index a2b7d9648..c0154d503 100644
---- a/src/kernel/syscall/syscall_handlers_ipc.cpp
-+++ b/src/kernel/syscall/syscall_handlers_ipc.cpp
-@@ -29,6 +29,7 @@
- #include <kernel/arch/timer.hpp>
- #include <kernel/ipc/ipc.hpp>
- #include <kernel/ipc/buffer_pool.hpp>
-+#include <kernel/ipc/shm_mgr.hpp>
- #include <kernel/arch/hal/irq_guard.hpp>
- #include <kernel/sync/irq_contract.hpp> // issue #546-A DeclaredWaitScope (W-2)
- #include <kernel/memory/checked_ptr.hpp>
-@@ -36,6 +37,22 @@
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/scheduler_budget_internal.hpp>
++#include <kernel/memory/pmm.hpp>
  
  namespace kernel {
  
-+namespace {
-+// Issue #567 F14: SHM-manager consult for the BUF_* shims. Routing only:
-+// the ENFORCE leg consults the manager gate, everything else (including
-+// OFF) behaves exactly as today. The helper pair keeps the four call
-+// sites identical; the OFF token set compiles to a constant true.
-+#if CONFIG_SHM_MGR && CONFIG_SHM_MGR_ENFORCE
-+inline bool shm_allows(uint32_t bit) {
-+    return shm::shm_mgr::gate(bit);
-+}
-+#else
-+inline bool shm_allows(uint32_t) {
-+    return true;
-+}
-+#endif
-+} // namespace
-+
- uint64_t Syscall::sys_send(uint64_t arg0, uint64_t arg1, uint64_t arg2,
-                            uint64_t arg3, uint64_t *) {
-     uint64_t dest_id = arg0;
-@@ -613,6 +630,8 @@ uint64_t Syscall::sys_buf_alloc(uint64_t arg0, uint64_t, uint64_t, uint64_t,
-     auto *cur = syscall_task();
-     if (!cur)
-         return static_cast<uint64_t>(errors::SYS_ERR_OK);
-+    if (!shm_allows(shm::shm_mgr::kShmBitAlloc))
-+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     uint64_t va = arg0;
-     // M4 (#563): typed path underneath (exhaustion latches pressure
-     // inside alloc_err); the syscall ABI stays handle-or-0.
-@@ -627,6 +646,8 @@ uint64_t Syscall::sys_buf_free(uint64_t arg0, uint64_t, uint64_t, uint64_t,
-     auto *cur = syscall_task();
-     if (!cur)
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-+    if (!shm_allows(shm::shm_mgr::kShmBitFree))
-+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     if (!BufferPool::free(*cur, arg0))
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     return static_cast<uint64_t>(errors::SYS_ERR_OK);
-@@ -639,6 +660,8 @@ uint64_t Syscall::sys_buf_map(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     uint64_t handle = arg0;
-     uint64_t va = arg1;
-+    if (!shm_allows(shm::shm_mgr::kShmBitMap))
-+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     if (!BufferPool::map(*cur, handle, va))
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     return static_cast<uint64_t>(errors::SYS_ERR_OK);
-@@ -649,6 +672,8 @@ uint64_t Syscall::sys_buf_unmap(uint64_t arg0, uint64_t, uint64_t, uint64_t,
-     auto *cur = syscall_task();
-     if (!cur)
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-+    if (!shm_allows(shm::shm_mgr::kShmBitUnmap))
-+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     if (!BufferPool::unmap(*cur, arg0))
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-     return static_cast<uint64_t>(errors::SYS_ERR_OK);
-diff --git a/src/kernel/task/boot_sdf.cpp b/src/kernel/task/boot_sdf.cpp
-index fa3f8525c..88ae73587 100644
---- a/src/kernel/task/boot_sdf.cpp
-+++ b/src/kernel/task/boot_sdf.cpp
-@@ -9,13 +9,15 @@
-     CONFIG_DRIVER_PD_NET || CONFIG_VFS_SRV || CONFIG_BLOCK_SRV ||             \
-     CONFIG_TERM_SRV || CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                 \
-     CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
--    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV)
-+    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV ||            \
-+    CONFIG_SHM_MGR)
+@@ -52,6 +53,26 @@ bool Scheduler::reserve_memory_pages(uint64_t count) noexcept {
  
- // Row-metadata includes (unconditional: sdf_row and friends compile in
- // every build, issue #655).
- #include <constants.hpp>
- #include <kernel/task/task_fwd.hpp>
- #include <kernel/log/dmesg.hpp>
-+#include <kernel/ipc/shm_mgr.hpp>
- #include <kernel/arch/hal/device_regions.hpp>
- #include <kernel/arch/hal/irq_vectors.hpp>
- #include <services/terminal/framebuffer.hpp>
-@@ -237,6 +239,15 @@ int mint_one(TaskControlBlock &task, const CapSpec &spec, uint32_t *gen_out) {
-             cap->release();
-             return -1;
-         }
-+#if CONFIG_SHM_MGR
-+        // F14 (#567): register the ring with the SHM manager (bind epoch
-+        // authority). Roll back through the existing compose path on a
-+        // full table — the compose fails closed at the same gate.
-+        if (!shm::shm_mgr::register_ring(phys, pages)) {
-+            cap->release();
-+            return -1;
+ void Scheduler::release_memory_pages(uint64_t count) noexcept {
+     __atomic_fetch_add(&memory_budget_pages_, count, __ATOMIC_RELAXED);
++#if defined(CONFIG_DEBUG)
++    // INV-BUD-11 (#659 fix2): over-anchor tripwire. A credit that pushes
++    // remaining past the window capacity proves a pairing defect (credits
++    // must never exceed reserves). One-shot WARN, deliberately no clamp,
++    // no rollback, no new dmesg catalog row: a clamp would mask the very
++    // pairing defect this tripwire exists to measure. No behavior change
++    // in release builds (compiled out).
++    {
++        static bool over_anchor_warned = false;
++        const uint64_t remaining =
++            __atomic_load_n(&memory_budget_pages_, __ATOMIC_RELAXED);
++        const uint64_t cap = PMM::window_capacity_pages();
++        if (remaining > cap &&
++            !__atomic_exchange_n(&over_anchor_warned, true,
++                                __ATOMIC_RELAXED)) {
++            kernel::Logger::warn("budget over-anchor: remaining=%llu cap=%llu",
++                                 remaining, cap);
 +        }
++    }
 +#endif
-         g_last_shm_phys = phys;
-         g_last_shm_pages = pages;
-         obj = cap;
-@@ -718,6 +729,12 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
-         // No device caps ever; the row is the empty set by structural
-         // rule (see sdf_policy_only).
-         return 0;
-+    case PdRole::SHM_MGR:
-+        // Bind-authority policy only (issue #567, F14): SHM bind
-+        // decisions + ring epochs live in the PD's static table; the
-+        // kernel keeps page-table/PMM mechanism. No device caps ever;
-+        // the row is the empty set by structural rule.
-+        return 0;
-     }
-     return 0;
- }
-@@ -725,7 +742,7 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
- bool sdf_zero_caps_allowed(PdRole role) {
-     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
-     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
--    // (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
-+    // + SHM_MGR (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
-     // captured) may start capless. Every other zero-cap row is a compose
-     // failure.
-     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
-@@ -733,19 +750,20 @@ bool sdf_zero_caps_allowed(PdRole role) {
-            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
-            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
-            role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||
--           role == PdRole::SYNC_SRV;
-+           role == PdRole::SYNC_SRV || role == PdRole::SHM_MGR;
  }
  
- bool sdf_policy_only(PdRole role) {
-     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
--    // #54, #564, #194, #191, #565): policy-only roles must never hold
-+    // #54, #564, #194, #191, #565, #567): policy-only roles must never hold
-     // device caps. The #48 SDF boundary test consumes this predicate
-     // directly.
-     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
-            role == PdRole::LOG_SRV || role == PdRole::CAP_BROKER ||
-            role == PdRole::WDOG_MON || role == PdRole::PROCFS_SRV ||
-            role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV ||
--           role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV;
-+           role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV ||
-+           role == PdRole::SHM_MGR;
- }
- 
- bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
-@@ -953,6 +971,7 @@ bool pd_owns_device(PdRole role) {
-     case PdRole::TIMER_SRV:
-     case PdRole::SUPERVISOR:
-     case PdRole::SYNC_SRV:
-+    case PdRole::SHM_MGR:
-         // Policy-only PDs never own devices (structural rule).
-         return false;
-     }
-@@ -1058,6 +1077,10 @@ RestartClass sdf_role_restart_class(PdRole role) {
-         // Message-only sync PD (issue #565, F12): restartable — the Q12
-         // critical set is supervisor + mem-mgr only.
-         return RestartClass::Restartable;
-+    case PdRole::SHM_MGR:
-+        // Bind-authority PD (issue #567, F14): restartable — the Q12
-+        // critical set is supervisor + mem-mgr only.
-+        return RestartClass::Restartable;
-     }
-     return RestartClass::Critical;
- }
-@@ -1088,6 +1111,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
-     case PdRole::TIMER_SRV:
-     case PdRole::SUPERVISOR:
-     case PdRole::SYNC_SRV:
-+    case PdRole::SHM_MGR:
-         bit_out = 1;
-         return true;
-     }
-diff --git a/src/kernel/task/boot_sdf.hpp b/src/kernel/task/boot_sdf.hpp
-index 7afb31352..2f04916a8 100644
---- a/src/kernel/task/boot_sdf.hpp
-+++ b/src/kernel/task/boot_sdf.hpp
-@@ -94,6 +94,7 @@ enum class PdRole : uint8_t {
-     TIMER_SRV = 14, ///< Timer/Event externalization PD (issue #194).
-     SUPERVISOR = 15, ///< In-kernel M5 supervisor skeleton (issue #191).
-     SYNC_SRV = 16, ///< Sync-server PD (issue #565, F12; EVENT_SET/EVENT_WAIT).
-+    SHM_MGR = 17,  ///< SHM-manager PD (issue #567, F14; BUF_* authority).
- };
- 
- /// @brief Maximum CapSpecs per role row (== CONFIG_DRIVER_PD_MAX_CAPS).
-@@ -126,12 +127,13 @@ static_assert(kConsoleMaxScanoutChunks == 4,
- /// path but previously skipped slot persistence). F11 (#564) adds
- /// PROC_MGR as the 14th row; #194 appends TIMER_SRV as the 15th; #191
- /// appends SUPERVISOR as the 16th (M5 skeleton, in-kernel task); F12
--/// (#565) appends SYNC_SRV as the 17th (message-only sync PD).
--/// Appending last keeps kPdRoleCount = SYNC_SRV + 1 a truncation-safe
-+/// (#565) appends SYNC_SRV as the 17th (message-only sync PD); F14
-+/// (#567) appends SHM_MGR as the 18th (SHM-manager PD).
-+/// Appending last keeps kPdRoleCount = SHM_MGR + 1 a truncation-safe
- /// single point of change (S2-6: unknown roles fail closed downstream).
- inline constexpr uint64_t kPdRoleCount =
--    static_cast<uint64_t>(PdRole::SYNC_SRV) + 1;
--static_assert(kPdRoleCount == 17, "PdRole grew — revisit role tables");
-+    static_cast<uint64_t>(PdRole::SHM_MGR) + 1;
-+static_assert(kPdRoleCount == 18, "PdRole grew — revisit role tables");
- 
- /// @brief Restart class per SDF row (§9.3, issue #191): who restarts a
- /// dead member and how. Client is declared for completeness; applications
+ uint64_t Scheduler::remaining_memory_budget() noexcept {
 diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
-index 0bb1cce49..961729bde 100644
+index 961729bde..be7fbd2ea 100644
 --- a/src/kernel/task/task.cpp
 +++ b/src/kernel/task/task.cpp
-@@ -55,6 +55,7 @@
- #include <kernel/sync/notify.hpp>
- #include <kernel/sync/eventgroup.hpp>
- #include <kernel/sync/sync_srv.hpp>
-+#include <kernel/ipc/shm_mgr.hpp>
- #include <kernel/sync/semaphore.hpp>
- #include <kernel/sync/mutex.hpp>
- #include <kernel/sync/queue.hpp>
-@@ -3076,6 +3077,13 @@ void TaskControlBlock::complete_teardown() noexcept {
-     // ring (lock-free write, no IPC — same discipline as the timer-srv
-     // latch directly above).
-     sync::sync_srv::note_dead_owner(static_cast<uint32_t>(id), generation);
-+#endif
-+#if CONFIG_SHM_MGR
-+    // Issue #567 F14: latch the dead owner for the shm-mgr grant cache
-+    // and advance the ring epoch (D5: live peers rebind, never read a
-+    // dead owner's ring). Lock-free, no IPC — cleanup holds no
-+    // scheduler lock (same discipline as the latches above).
-+    shm::shm_mgr::note_dead_owner(static_cast<uint32_t>(id), generation);
- #endif
-     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
+@@ -1420,6 +1420,9 @@ TaskControlBlock *TaskControlBlock::create(void (*entry)(), uint64_t priority,
+     kernel::task_step(kernel::TaskCreateSteps::ZeroInit); // issue #347 Slice C
  
-diff --git a/src/kernel/task/taskdefs.cpp b/src/kernel/task/taskdefs.cpp
-index f614bc7de..a3626aaca 100644
---- a/src/kernel/task/taskdefs.cpp
-+++ b/src/kernel/task/taskdefs.cpp
-@@ -31,6 +31,7 @@
- #include <kernel/daemon/supervisor.hpp> // issue #191: supervisor::main row
- #include <kernel/time/timer_srv.hpp>
- #include <kernel/sync/sync_srv.hpp>
-+#include <kernel/ipc/shm_mgr.hpp>
- #include <kernel/vfs/vfs_srv.hpp>
- #include <kernel/driver/block_srv.hpp>
- #include <kernel/term/term_srv.hpp>
-@@ -157,6 +158,22 @@ void pd_restart_sync_srv(uint64_t pid) {
-     kernel::sync::sync_srv::on_restart(pid);
- }
- #endif
-+#if CONFIG_SHM_MGR
-+// shm-mgr: SHM-manager PD (issue #567, F14 strangler a).
-+// Restart rebinds the role row, then the proxy records the pid and
-+// bumps the proxy epoch (rings keep their epochs — I14). Cap-broker
-+// triple shape (no driver_pds dependency — SHM has no driver row).
-+void pd_restart_shm_mgr(uint64_t pid) {
-+    auto *t = kernel::Scheduler::find_task(pid);
-+    if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
-+        return;
-+    }
-+    if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::SHM_MGR)) {
-+        return;
-+    }
-+    kernel::shm::shm_mgr::on_restart(pid);
-+}
-+#endif
- #if CONFIG_DRIVER_PD_FB
- void pd_restart_fb(uint64_t pid) {
-     pd_rebind_role(kernel::sdf::PdRole::FB, pid);
-@@ -518,6 +535,21 @@ constexpr TaskDef g_task_defs[] = {
-      ServerMode::SPORADIC, pd_restart_sync_srv,
-      static_cast<uint64_t>(sdf::PdRole::SYNC_SRV)},
- #endif
-+#if CONFIG_SHM_MGR
-+    // shm-mgr: SHM-manager PD (issue #567, F14 strangler a).
-+    // Sporadic server SS(1,10,0); bind authority + ring epochs only, no
-+    // device caps (SDF row is the empty set by structural rule). Guarded
-+    // row: absent at OFF (shipped default), so the boot table is
-+    // unchanged when 0. Placed after sync-srv and before supervisor so
-+    // earlier PIDs stay stable and the daemon set is complete when the
-+    // supervisor first reconciles.
-+    {"shm-mgr", TaskType::SPORADIC_SERVER, true, nullptr,
-+     "bin/shm-mgr.c.elf", 20, 10, 0, 1, 10, 0, "shm-mgr",
-+     kernel::shm::shm_mgr::set_pid,
-+     kernel::shm::shm_mgr::get_pid, 1, 0, false,
-+     ServerMode::SPORADIC, pd_restart_shm_mgr,
-+     static_cast<uint64_t>(sdf::PdRole::SHM_MGR)},
-+#endif
- #if CONFIG_SUPERVISOR
-     // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
-     // after every SPORADIC_SERVER row so the daemon set is complete when
-@@ -593,7 +625,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
-         if (d.on_restart_fn == nullptr)
-             return false;
-         if (d.sdf_role >
--            static_cast<uint64_t>(sdf::PdRole::SYNC_SRV))
-+            static_cast<uint64_t>(sdf::PdRole::SHM_MGR))
-             return false;
+     uint64_t stack_size = stack_size_for_priority(priority);
++    // Tier-sized (INV-BUD-9): the teardown credit is derived from
++    // kernel_stack_top - kernel_stack, which equals THIS size; do not
++    // re-introduce a STACK_SIZE fallback.
+     size_t stack_pages = (stack_size + 4095) / arch::PAGE_SIZE;
+ #if CONFIG_MEMORY_BUDGET
+     if (!Scheduler::reserve_memory_pages(stack_pages)) {
+@@ -3246,9 +3249,24 @@ void TaskControlBlock::complete_teardown() noexcept {
      }
-     return true;
-@@ -954,7 +986,7 @@ void reboot_from_table() {
-     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
-     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
-     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
--    CONFIG_SYNC_SRV
-+    CONFIG_SYNC_SRV || CONFIG_SHM_MGR
-             if (def.sdf_role != 0xFF) {
-                 // SDF compose (issues #47/#48/#51/#240/#390/#54): mint the
-                 // role caps into the fresh task. Fail-closed: compose failure
-diff --git a/src/kernel/task/tcb_control.cpp b/src/kernel/task/tcb_control.cpp
-index c5ef9d7a3..786b12ce8 100644
---- a/src/kernel/task/tcb_control.cpp
-+++ b/src/kernel/task/tcb_control.cpp
-@@ -49,13 +49,16 @@ namespace kernel::tcb_control {
- // row, no Untyped possession, no SUPERVISOR scope) and adds no exclusion
- // either — the gate stays property-based (pid cell + Untyped
- // possession), never a role list.
-+// #567 revisit, recorded here: shm-mgr is bind-authority-only (zero-cap
-+// SDF row, no Untyped possession, no SUPERVISOR scope) and adds no
-+// exclusion either — the gate stays property-based, never a role list.
- static_assert(
--    static_cast<uint64_t>(sdf::PdRole::SYNC_SRV) + 1 == sdf::kPdRoleCount,
-+    static_cast<uint64_t>(sdf::PdRole::SHM_MGR) + 1 == sdf::kPdRoleCount,
-     "INV-ADM-15(c): PdRole grew — revisit tcb_control_role_protected");
  
--// INV-ADM-15(c), second anchor: the count literal itself (17 today).
-+// INV-ADM-15(c), second anchor: the count literal itself (18 today).
- // A row addition moves this number and breaks the build here too.
--static_assert(sdf::kPdRoleCount == 17,
-+static_assert(sdf::kPdRoleCount == 18,
-               "INV-ADM-15(c): kPdRoleCount moved — revisit the gate");
- 
- // File-static mem-mgr pid cell (M4/F10 hook).  0 today: no user-space
-diff --git a/userspace/driver_pd.h b/userspace/driver_pd.h
-index 5430febe2..2c1d39188 100644
---- a/userspace/driver_pd.h
-+++ b/userspace/driver_pd.h
-@@ -65,12 +65,12 @@ static inline int drv_recv(void *buf, unsigned long max_size,
- 
- /* Serial TX SHM ring (issue #51 step-c-prime, mirrors the kernel
-  * SharedRingHeader layout byte-for-byte — see src/kernel/ipc/shm_ring.hpp;
-- * keep in sync: magic/version/capacity/element_size + 64 B-aligned
-- * head/tail + 64 B-aligned drain_hold (v2 quiesce hook). Element:
-- * {uint8 len, char data[7]}. */
-+ * keep in sync: magic/version/capacity/element_size/epoch + 64 B-aligned
-+ * head/tail + 64 B-aligned drain_hold (v2 quiesce hook, v3 epoch at
-+ * offset 32). Element: {uint8 len, char data[7]}. */
- #define SERIAL_TX_RING_ESZ 8
- #define SERIAL_TX_RING_MAGIC 0x4E455852494E47UL
--#define SERIAL_TX_RING_VERSION 2
-+#define SERIAL_TX_RING_VERSION 3
- #define SERIAL_TX_NOTIFY 0x5458
- 
- /* Console PD bounded-render contract (issue #51). The text ring reuses the
-diff --git a/userspace/shm-mgr.c b/userspace/shm-mgr.c
-new file mode 100644
-index 000000000..4d50a87bc
---- /dev/null
-+++ b/userspace/shm-mgr.c
-@@ -0,0 +1,248 @@
-+/* SHM-manager PD (issue #567, F14 strangler step a).
-+ *
-+ * Single-threaded grant server: one static mask per owner task (id + gen
-+ * keyed), static table (INV: no allocation on RT paths). No locks (single
-+ * loop). No deadlines, so the main loop blocks forever (timeout 0) and is
-+ * purely message-woken.
-+ *
-+ * Protocol (issue #567, mirrors docs/specs/microkernel-transition.md §8.9):
-+ * - BIND: adopt newer epochs (purge all grants). No version field on the
-+ *   wire: the 48 B ShmRpc shape IS the contract (compile-time asserts on
-+ *   both sides; the kernel static_asserts <= 48, this file == 44).
-+ * - GRANT: store mask bits for (owner_id, owner_gen). Unknown bits:
-+ *   -EINVAL; table full: -ENOSPC; no silent eviction (fail closed).
-+ * - RELEASE: forget the owner's grant (idempotent; unknown owner is a
-+ *   no-op, never an error).
-+ * - QUERY: echo the owner's mask; -ENOENT when absent or gen-mismatched.
-+ * - EPOCH: adopt a newer epoch (purge all grants); answers the epoch.
-+ *   The PD keeps no ring table and no per-ring state (I15) — rings are
-+ *   kernel objects; only the epoch travels on this path.
-+ * - OWNER_DEAD: one-way (no reply expected), purge the owner's grant.
-+ * - LOOPBACK: echo arg0 (parity probe).
-+ * - Unknown op on a reply path: typed -ENOSYS, never silence (the kernel
-+ *   burns its RPC guard waiting).
-+ *
-+ * The PD never maps a ring and never writes a SharedRingHeader (I15):
-+ * its only input is the 48 B request; its only output the 48 B reply.
-+ */
-+
-+#include <stdint.h>
-+#include <stdio.h>
-+#include <unistd.h>
-+#include <string.h>
-+#include <stdlib.h>
-+#include <syscall.h>
-+#include <ipc.h>
-+
-+#define MSG_DAEMON_READY 0xF0000001
-+#define MSG_TYPE_REPLY 0xF0000002
-+
-+/* Grant table bound (mirrors kernel kGrantCacheSlots). */
-+#define SHM_MAX_GRANTS 16
-+
-+/* Negative errno values used on the wire. */
-+#define SHM_EAGAIN 11
-+#define SHM_ENOENT 2
-+#define SHM_EINVAL 22
-+#define SHM_ENOSPC 28
-+#define SHM_ENOSYS 38
-+
-+typedef enum {
-+    SHM_OP_BIND = 0,
-+    SHM_OP_GRANT = 1,
-+    SHM_OP_RELEASE = 2,
-+    SHM_OP_QUERY = 3,
-+    SHM_OP_EPOCH = 4,
-+    SHM_OP_OWNER_DEAD = 5,
-+    SHM_OP_LOOPBACK = 6,
-+} shm_mgr_op_t;
-+
-+/* Byte-identical to kernel::shm::shm_mgr::ShmRpc (48 B incl. tail pad
-+ * to 8-byte alignment; rides the 48 B fast payload). Both sides
-+ * static_assert the size. */
-+struct ShmRpc {
-+    uint8_t op;
-+    uint8_t flags;
-+    uint16_t rsvd;
-+    uint32_t epoch;
-+    uint32_t owner_id;
-+    uint32_t owner_gen;
-+    uint64_t arg0;
-+    uint64_t arg1;
-+    uint32_t ring_id;
-+    uint32_t bitmask;
-+    int16_t status;
-+    uint16_t rsvd2;
-+};
-+
-+static void shm_assert_shape(void) {
-+    char check_wire[sizeof(struct ShmRpc) == 48 ? 1 : -1];
-+    (void)check_wire;
-+}
-+
-+struct ShmGrant {
-+    uint8_t used;
-+    uint8_t pad;
-+    uint16_t rsvd;
-+    uint32_t owner_id;
-+    uint32_t owner_gen;
-+    uint32_t mask;
-+};
-+
-+static struct ShmGrant g_grants[SHM_MAX_GRANTS];
-+static uint32_t g_epoch = 1;
-+
-+static int shm_grant_index(uint32_t owner_id, uint32_t owner_gen) {
-+    int i;
-+    for (i = 0; i < SHM_MAX_GRANTS; ++i) {
-+        if (g_grants[i].used && g_grants[i].owner_id == owner_id &&
-+            g_grants[i].owner_gen == owner_gen)
-+            return i;
-+    }
-+    return -1;
-+}
-+
-+static int shm_grant_acquire(uint32_t owner_id, uint32_t owner_gen) {
-+    int idx = shm_grant_index(owner_id, owner_gen);
-+    int i;
-+    if (idx >= 0)
-+        return idx;
-+    for (i = 0; i < SHM_MAX_GRANTS; ++i) {
-+        if (!g_grants[i].used) {
-+            g_grants[i].used = 1;
-+            g_grants[i].owner_id = owner_id;
-+            g_grants[i].owner_gen = owner_gen;
-+            g_grants[i].mask = 0;
-+            return i;
+     if (stack_phys_) {
+-        size_t pages = (kstack_slot_size_ && kstack_slot_va_)
+-                           ? ((kstack_slot_size_ - 4096) / 4096)
+-                           : ((STACK_SIZE + 4095) / arch::PAGE_SIZE);
++        // INV-BUD-9 (#659 fix2): the credit amount is a function of the
++        // TCB (live geometry = birth stack size), never a nominal
++        // STACK_SIZE. The pre-fix ternary over-credited 12 pages for the
++        // priority-1 tier under the harness fallback and simultaneously
++        // over-freed 12 PMM pages.
++        size_t pages = kstack_pages();
++#if defined(CONFIG_DEBUG)
++        // Tripwire for any future birth site that sets a slot of a
++        // different size than the stack geometry: slot layout is
++        // ceil(size/4096)*4096 + 4096 (stack + guard), so the slot
++        // derivation must equal kstack_pages() by construction.
++        // ENSURE (not ASSERT: ASSERT takes error codes, not conditions;
++        // the #if keeps this debug-only, and a mismatch is a broken
++        // invariant — halt, never silently credit).
++        if (kstack_slot_va_ != 0) {
++            ENSURE(((kstack_slot_size_ - 4096) / 4096) == pages);
 +        }
-+    }
-+    return -1;
-+}
-+
-+/* Purge every grant owned by (owner_id, owner_gen). */
-+static void shm_grant_drop(uint32_t owner_id, uint32_t owner_gen) {
-+    int i;
-+    for (i = 0; i < SHM_MAX_GRANTS; ++i) {
-+        if (g_grants[i].used && g_grants[i].owner_id == owner_id &&
-+            g_grants[i].owner_gen == owner_gen) {
-+            g_grants[i].used = 0;
++#endif
+         if (kstack_slot_va_) {
+             uint64_t slot_va = kstack_slot_va_;
+             uint64_t stack_va = slot_va + 4096;
+@@ -3264,11 +3282,13 @@ void TaskControlBlock::complete_teardown() noexcept {
+         for (size_t i = 0; i < pages; ++i)
+             PMM::free_page(stack_phys_ + i * arch::PAGE_SIZE);
+ #if CONFIG_MEMORY_BUDGET
+-        // INV-BUD-1 (#659): this is the single release for every
+-        // cleanup()-routed teardown. `pages` equals the amount reserved
+-        // at the corresponding birth site (create/create_user/clone/
+-        // spawn_thread/ELF). Any new kernel-stack birth site must
+-        // reserve, or the budget inflates without bound.
++        // INV-BUD-1 (#659) + INV-BUD-9 (#659 fix2): this is the single
++        // release for every cleanup()-routed teardown. `pages` comes from
++        // kstack_pages() (live geometry = birth stack size), never from a
++        // nominal STACK_SIZE; the pre-fix2 ternary over-credited 12 pages
++        // for the priority-1 tier under the harness fallback and
++        // simultaneously over-freed 12 PMM pages. Any new kernel-stack
++        // birth site must reserve, or the budget inflates without bound.
+         Scheduler::release_memory_pages(pages);
+ #endif
+         stack_phys_ = 0;
+diff --git a/src/kernel/task/task.hpp b/src/kernel/task/task.hpp
+index c2580de47..a2008ba51 100644
+--- a/src/kernel/task/task.hpp
++++ b/src/kernel/task/task.hpp
+@@ -549,6 +549,24 @@ struct TaskControlBlock {
+     /// @brief Total slot size (stack + guard page).  0 if HHDM.
+     uint64_t kstack_slot_size_;
+ 
++    /// @brief Authoritative charged kernel-stack page count (INV-BUD-9).
++    ///        Derived from live geometry (kernel_stack_top - kernel_stack),
++    ///        which equals the birth reserve size; falls back to
++    ///        ceil(STACK_SIZE / PAGE_SIZE) when the geometry is absent.
++    ///        This is the INV-BUD-9 single source for the teardown credit
++    ///        AND the PMM free count: it must equal the birth reserve, and
++    ///        the birth reserve is ceil(birth stack_size / PAGE_SIZE).
++    [[nodiscard]] size_t kstack_pages() const noexcept {
++        if (kernel_stack != nullptr &&
++            kernel_stack_top >
++                reinterpret_cast<uint64_t>(kernel_stack)) {
++            return (kernel_stack_top - reinterpret_cast<uint64_t>(kernel_stack) +
++                    arch::PAGE_SIZE - 1) /
++                   arch::PAGE_SIZE;
 +        }
++        return (STACK_SIZE + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
 +    }
-+}
 +
-+/* Purge every grant (epoch adoption). */
-+static void shm_purge_all(void) {
-+    int i;
-+    for (i = 0; i < SHM_MAX_GRANTS; ++i) {
-+        g_grants[i].used = 0;
-+    }
-+}
-+
-+static void shm_reply(uint32_t dest, struct ShmRpc *rep) {
-+    ipc_send(dest, MSG_TYPE_REPLY, rep, sizeof(*rep), 0);
-+}
-+
-+int main(void) {
-+    int i;
-+    shm_assert_shape();
-+    for (i = 0; i < SHM_MAX_GRANTS; ++i) {
-+        g_grants[i].used = 0;
-+    }
-+    ipc_send(1, MSG_DAEMON_READY, NULL, 0, 0);
-+
-+    static unsigned char rbuf[64];
-+    for (;;) {
-+        int rc = ipc_recv_timeout(rbuf, sizeof(rbuf), 0);
-+        if (rc < 0)
-+            continue; /* fail-closed: no reply on transport error */
-+        {
-+            struct ShmRpc req;
-+            struct ShmRpc rep;
-+            memset(&req, 0, sizeof(req));
-+            {
-+                unsigned long copy =
-+                    sizeof(req) < 48 ? sizeof(req) : 48;
-+                memcpy(&req, rbuf, copy);
-+            }
-+            if ((unsigned long)rc != req.op)
-+                continue; /* torn/stale payload: type must match body op */
-+            if (req.epoch > g_epoch) {
-+                /* Epoch increase: purge every grant. */
-+                shm_purge_all();
-+                g_epoch = req.epoch;
-+            }
-+            memset(&rep, 0, sizeof(rep));
-+            rep.op = req.op;
-+            rep.epoch = g_epoch;
-+            rep.owner_id = req.owner_id;
-+            rep.owner_gen = req.owner_gen;
-+            rep.ring_id = req.ring_id;
-+            rep.status = 0;
-+            switch (req.op) {
-+            case SHM_OP_BIND:
-+                /* Adopted above; the 48 B shape is the contract. */
-+                shm_reply(req.owner_id, &rep);
-+                break;
-+            case SHM_OP_GRANT: {
-+                if ((req.bitmask & ~0x0Fu) != 0) {
-+                    rep.status = -(int16_t)SHM_EINVAL;
-+                    shm_reply(req.owner_id, &rep);
-+                    break;
-+                }
-+                {
-+                    int idx = shm_grant_acquire(req.owner_id,
-+                                                req.owner_gen);
-+                    if (idx < 0) {
-+                        rep.status = -(int16_t)SHM_ENOSPC;
-+                        shm_reply(req.owner_id, &rep);
-+                        break;
-+                    }
-+                    g_grants[idx].mask = req.bitmask & 0x0Fu;
-+                    rep.bitmask = g_grants[idx].mask;
-+                    shm_reply(req.owner_id, &rep);
-+                }
-+                break;
-+            }
-+            case SHM_OP_RELEASE: {
-+                int idx = shm_grant_index(req.owner_id, req.owner_gen);
-+                if (idx >= 0) {
-+                    g_grants[idx].used = 0;
-+                }
-+                shm_reply(req.owner_id, &rep);
-+                break;
-+            }
-+            case SHM_OP_QUERY: {
-+                int idx = shm_grant_index(req.owner_id, req.owner_gen);
-+                if (idx < 0) {
-+                    rep.status = -(int16_t)SHM_ENOENT;
-+                    shm_reply(req.owner_id, &rep);
-+                    break;
-+                }
-+                rep.bitmask = g_grants[idx].mask;
-+                shm_reply(req.owner_id, &rep);
-+                break;
-+            }
-+            case SHM_OP_EPOCH:
-+                /* Adopted above; answer the epoch. */
-+                shm_reply(req.owner_id, &rep);
-+                break;
-+            case SHM_OP_OWNER_DEAD:
-+                /* One-way tombstone: purge, no reply. Unknown owner is a
-+                 * no-op (already purged by epoch or a prior drain). */
-+                shm_grant_drop(req.owner_id, req.owner_gen);
-+                break;
-+            case SHM_OP_LOOPBACK:
-+                rep.arg0 = req.arg0;
-+                shm_reply(req.owner_id, &rep);
-+                break;
-+            default:
-+                /* Unknown op on a reply path: typed error, never
-+                 * silence (the kernel burns its RPC guard waiting). */
-+                rep.status = -(int16_t)SHM_ENOSYS;
-+                shm_reply(req.owner_id, &rep);
-+                break;
-+            }
-+        }
-+    }
-+    return 0;
-+}
+   private:
+     /// @brief Root physical address of the task's private PML4 (issue #377).
+     ///        Privatized: the factory installs exactly once (MP-1.2), exec

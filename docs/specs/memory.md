@@ -84,7 +84,7 @@ data pages).  `page_table_shared_ = false`.  COW deferred to a later version.
    [slot_base + PAGE_SIZE]  stack  (grows down)
     #PF on cr2 ∈ window  →  find_task_by_kstack_slot → stack_overflow_hook → raw-dump + halt (issue #308)
 ```
-Size tiers `CONFIG_STACK_SIZE_TABLE { 4096, 4096, 16384, 16384, 32768, 32768, 65536, 65536 }`.
+Size tiers `CONFIG_STACK_SIZE_TABLE { 65536, 16384, 65536, 65536, 65536, 65536, 65536, 65536 }` (`nexios_config.h:1049`; the doubled table is CONFIG_COVERAGE-only).
 The guard-page approach was adopted; software canaries are a secondary layer
 (`CONFIG_TCB_WRITE_LOG` ring-buffer write tracker exists as prior art).
 
@@ -182,6 +182,37 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
   sites are exactly `cleanup()` (all `cleanup()`-routed teardowns) and
   the ELF never-scheduled free path, plus per-birth alloc-fail
   releases. Only kernel-stack pages are budgeted.
+
+### 5.2 INV-BUD-9/10/11 — credit identity, scope contract, observability (#659 fix2)
+
+- **INV-BUD-9 (credit == reserve, by construction):** the teardown credit
+  amount is a **function of the TCB**, not of a nominal constant:
+  `TaskControlBlock::kstack_pages()` = `ceil((kernel_stack_top −
+  kernel_stack) / PAGE_SIZE)` when the geometry is live, else
+  `ceil(STACK_SIZE / PAGE_SIZE)`. `cleanup()` uses it for the unmap loop,
+  the PMM free loop **and** the budget credit — one number, no second
+  expression; the ELF never-scheduled free path uses the same function.
+  (Prior defect: `cleanup()` credited nominal `STACK_SIZE` (16 pages)
+  against a tier-sized reserve (4 pages, priority-1) under the harness
+  HHDM fallback ⇒ +12 unrepaid pages per churn cycle, plus a silent
+  12-page PMM over-free per teardown.)
+- **INV-BUD-10 (scope contract: budget = kernel stacks only):** user-stack
+  and page-table pages are outside the charge scope *and* outside the
+  credit scope (net-zero by construction, not by omission — extension
+  would need reserves at 5 user-alloc sites and credits at ~6 teardown
+  sites with no 1:1 owner: group-shared roots, carried `FrameCap`s,
+  retained golden pages, SDF reuse). Proof obligations: (1) inflation
+  requires a credit — with all 8 credit sites paired, user/table frames
+  *cannot* raise `remaining`; (2) unaccounted on both sides ⇒ identically
+  zero effect on the counter (an accuracy gap — the budget
+  under-counts live consumers — never an inflation source; pre-existing
+  #328/INV-BUD-8 contract); (3) out of scope for a v0.6.1 S2 fix given
+  the regression surface; (4) enforceable via INV-BUD-11, not asserted.
+- **INV-BUD-11 (observability):** in CONFIG_DEBUG,
+  `remaining_memory_budget() > PMM::window_capacity_pages()` is a
+  reportable invariant breach (one-shot WARN in `release_memory_pages`),
+  never silently accepted and never clamped (a clamp would mask the very
+  pairing defect the tripwire exists to measure).
 
 ## 6. Snapshot / Restore Isolation Contract
 
