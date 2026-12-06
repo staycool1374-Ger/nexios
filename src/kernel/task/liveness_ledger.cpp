@@ -25,6 +25,7 @@ uint64_t s_wait_ceiling_count = 0;
 uint64_t s_relief_fires = 0;
 uint64_t s_relief_deferred = 0;
 uint64_t s_breaker_fires = 0;
+uint64_t s_edf_relief_fires = 0;
 
 // WARNed task ids are tracked in-slot (rsvd bit 0), so the one-shot
 // WARN is exact per task with no auxiliary table.
@@ -117,6 +118,10 @@ void note_breaker_fire() noexcept {
     __atomic_fetch_add(&s_breaker_fires, 1ULL, __ATOMIC_RELAXED);
 }
 
+void note_edf_relief_fire() noexcept {
+    __atomic_fetch_add(&s_edf_relief_fires, 1ULL, __ATOMIC_RELAXED);
+}
+
 bool note_wait_ceiling(uint64_t task_id, bool contended) noexcept {
 #if CONFIG_LIVENESS_ACTION == 0
     (void)task_id;
@@ -175,6 +180,8 @@ LivenessReadout read_liveness() noexcept {
         __atomic_load_n(&s_relief_deferred, __ATOMIC_RELAXED);
     out.breaker_fires =
         __atomic_load_n(&s_breaker_fires, __ATOMIC_RELAXED);
+    out.edf_relief_fires =
+        __atomic_load_n(&s_edf_relief_fires, __ATOMIC_RELAXED);
     uint64_t worst_age = 0;
     uint64_t worst_wait = 0;
     for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu) {
@@ -218,6 +225,7 @@ void reset_liveness_counters_for_test() noexcept {
     s_relief_fires = 0;
     s_relief_deferred = 0;
     s_breaker_fires = 0;
+    s_edf_relief_fires = 0;
 }
 
 } // namespace liveness

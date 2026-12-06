@@ -1,196 +1,428 @@
-diff --git a/docs/specs/memory.md b/docs/specs/memory.md
-index 20eab8b7c..b6eaf447c 100644
---- a/docs/specs/memory.md
-+++ b/docs/specs/memory.md
-@@ -84,7 +84,7 @@ data pages).  `page_table_shared_ = false`.  COW deferred to a later version.
-    [slot_base + PAGE_SIZE]  stack  (grows down)
-     #PF on cr2 ∈ window  →  find_task_by_kstack_slot → stack_overflow_hook → raw-dump + halt (issue #308)
+diff --git a/docs/specs/ipc-baseline.md b/docs/specs/ipc-baseline.md
+index f8988659c..477393dce 100644
+--- a/docs/specs/ipc-baseline.md
++++ b/docs/specs/ipc-baseline.md
+@@ -162,3 +162,10 @@ R-HW record on one agreed machine stays owner-gated per §3.4.
+ - Daemon interference is excluded by construction (client/relays above
+   daemon prio 20); a loaded host can still stretch TCG wall time —
+   tick counts, not wall, are the stable comparator.
++- Completion counts are gates on every platform (issue #667): the
++  peer-rendezvous legs (`ipc_throughput_peer_crossing`,
++  `cs_bench_task_pingpong_p99`) must reach `k_trips` completions on TCG
++  and KVM alike — a missed rendezvous is a dispatch defect, never a
++  sensor. Dispatch relief (scheduler.md R7/INV-EDF-4) adds ≤ N ticks per
++  hop only under denial, so per-hop magnitudes remain sensors while
++  completion counts stay gates.
+diff --git a/docs/specs/liveness.md b/docs/specs/liveness.md
+index c0bef9895..f8ef684e3 100644
+--- a/docs/specs/liveness.md
++++ b/docs/specs/liveness.md
+@@ -11,8 +11,9 @@ enforcement points, `docs/lock-rank-ledger.md` owns rank truth.
+ |---|---|---|
+ | Bitmap starvation window | `kStarvationBreakerTicks` = 20 denied ticks | exactly one forced dispatch per window (R4) |
+ | EDF relief | same shared 20-tick window (R-RELIEF) | one forced victim-band dispatch per window max, even with EDF pending (R5) |
+-| Covered wait | `kWaitCeilingTicks` = 1000 consecutive ticks | count + one dmesg WARN per task per boot (`kDmesgBase_SCHED + 26`); wait never mutated (R6) |
++| Covered wait | `kWaitCeilingTicks` = 1000 consecutive ticks | count + one dmesg WARN per task per boot (`kDmesgBase_SCHED + 26`), only when runnable work exists elsewhere — a fully idle machine waits quietly (issue #667); wait never mutated (R6) |
+ | Relief accounting | per-window `relief_fires` / `relief_deferred` | `relief_fires + breaker_fires ≤ ticks/20`, always |
++| EDF denial relief | same shared 20-tick window (`kEdfReliefDenyTicks`, issue #667 R7) | one forced EDF-head dispatch per window max when no bitmap victim exists (INV-EDF-4); counted as `edf_relief_fires` |
+ 
+ Nobody is killed, no priority is mutated, no queue is reordered by the
+ liveness machinery. The only dispatch-affecting state is the pre-existing
+@@ -43,16 +44,16 @@ every level that continues.
+   `restore_state()` (same block as the #242 breaker reset). Never
+   inherited across tests or boots.
+ - **Monotone** (`wait_ceiling_count`, `relief_fires`, `relief_deferred`,
+-  `breaker_fires`, per-class escalation counts): never rewound by snapshot
+-  restore (oracles precedent, INV-ORA-5); reset only by the
+-  `reset_liveness_counters_for_test()` seam, called where
++  `breaker_fires`, `edf_relief_fires`, per-class escalation counts): never
++  rewound by snapshot restore (oracles precedent, INV-ORA-5); reset only by
++  the `reset_liveness_counters_for_test()` seam, called where
+   `reset_sched_oracles_for_test()` is called.
+ 
+ ## 5. Readout
+ 
+ `kernel::liveness::LivenessReadout` (schedoracles shape): `wait_ceiling_count`,
+-`relief_fires`, `relief_deferred`, `breaker_fires`, `max_ready_age`,
+-`wait_windows_max`, `holder_blocked_observed` (B probe). Plus
++`relief_fires`, `relief_deferred`, `breaker_fires`, `edf_relief_fires`,
++`max_ready_age`, `wait_windows_max`, `holder_blocked_observed` (B probe). Plus
+ `grace_cycles`/`grace_source` from the tick-watchdog readout (Increment C
+ owns the numbers; D consumes them as the soak signal).
+ 
+diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
+index 082627b84..4dedf2c06 100644
+--- a/docs/specs/scheduler.md
++++ b/docs/specs/scheduler.md
+@@ -81,8 +81,19 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
+   (closed list: IPC receive/reply waits, join, lock park, sync-object
+   waits; §4) for `kWaitCeilingTicks` (= 1000) consecutive ticks trips a
+   counted escalation (`wait_ceiling_count` + one dmesg WARN per task per
+-  boot, `kDmesgBase_SCHED + 26`); the wait itself is never mutated. Full
+-  semantics live in `docs/specs/liveness.md`.
++  boot, `kDmesgBase_SCHED + 26`, only when runnable work exists elsewhere
++  — a fully idle machine waits quietly, issue #667); the wait itself is
++  never mutated. Full semantics live in `docs/specs/liveness.md`.
++- **R7 — EDF yield-release (issue #667).**  A voluntary yield never leaves
++  the CPU idle while a dispatchable EDF head is READY: `reschedule()`
++  arms a per-CPU latch when the EDF head is releasable (no strict
++  preemption, task context, RUNNING caller), and the next `next_task()`
++  dispatches the head once instead of the bitmap pick (INV-EDF-1..3).
++  A shared-budget backstop covers a lost release: with no bitmap victim
++  and no strict preemption, a still-releasable head denied for
++  `kEdfReliefDenyTicks` (= 20, shared 1-in-20 budget with R4/R5) ticks
++  is force-dispatched once (INV-EDF-4, counted as `edf_relief_fires`).
++  Worst-case interference stays one forced tick per 20 denied ticks.
+ 
+ ## 2. Invariants
+ 
+@@ -104,6 +115,7 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
+ | INV-RQ-4 | Every READY task owned by this CPU and member of neither the bitmap level for its effective priority nor the EDF chain is rescued within one tick, irrespective of `edf_eligible` (#600: tick sweep + restore rebuild route through `enqueue_ready`) | [IMPLEMENTED] |
+ | INV-RQ-5 | `edf_peek_valid_own` terminates in ≤ `STRANDED_RESCUE_SCAN_MAX` iterations; a non-membership-marked head is force-dropped, a magic-bad head fails closed (head nulled, links never adopted), a bound hit nukes the chain fail-closed (#600) | [IMPLEMENTED] |
+ | INV-RQ-6 | Every TCB with `in_edf_queue_ == true` is reachable from `edf_ready_[queue_target(t)].head_` at every ISR boundary; a twice-confirmed violation is counted in `edf_unreachable_count_` (detection-only, never mutates; amortized once per 64 ticks, ~O(flagged × chain) ≤ 1 µs) (#601) | [IMPLEMENTED] |
++| INV-EDF-1 | A voluntary yield never idles the CPU while a dispatchable EDF head is READY: one consume-once latch per yield releases exactly one EDF-head dispatch; the incumbent is re-enqueued and may re-win next tick; arming is task-context-only (never the adopted on_tick guard path) (issue #667) | [IMPLEMENTED] |
+ | INV-5 | State-transition coherence: leaving runnable states ⇒ dequeue. `send_sync` is the historical exception (BLOCKED-in-runq, healed by the peek loop) | [PARTIALLY CHANGED] — see §5 |
+ | INV-6 | Every priority change must re-index the ready queue via `move_priority()` | [IMPLEMENTED] |
+ | INV-7 | Reaper/termination invariants (a-f): full unlink from RQ / AllTasks / DeadlineList / id_table / blocked_senders / current before free | binding |
+@@ -376,6 +388,38 @@ non-membership-marked head (`edf_remove` is flag-gated) and is now bounded
+ counted by `edf_chain_drop_count_`). `RQM::move_priority`'s
+ remove→enqueue composite is one `IrqGuard` unit (INV-RQ-1 extension).
+ 
++### 3.5 EDF yield-release (issue #667) [IMPLEMENTED]
++
++AUTO-policy dispatch starves a never-blocking spinner's READY EDF peer:
++the spinner's voluntary `reschedule()` arms nothing (INV-4 defers the
++decision to the tick) and the tick's strict pick cannot see the EDF
++queue, so `edf_preempt_candidate()` stays null (later deadline) while a
++runnable EDF task waits unboundedly (convicted on KVM: the 500-poll
++rendezvous never meets; FIXED strict priority completes it). Two
++coupled mechanisms, both deadline-order preserving except where noted:
++
++- Yield path (INV-EDF-1..3): `reschedule()` sets `edf_yield_release_[cpu]`
++  when the head is releasable (`edf_release_candidate()` — same guards
++  as the preempt pick minus the `edf_earlier` conjunct; never armed from
++  the adopted on_tick guard path, INV-EDF-6). The next `next_task()`
++  consumes the latch (cleared on read) and dispatches the head once via
++  the same Select/Dequeue steps as the bitmap path. No deferred-switch
++  arm is published by the yield (INV-4 unchanged); the tick still owns
++  the pick, and the RMS tail clears any un-consumed latch unconditionally.
++- Denial backstop (INV-EDF-4): with no bitmap victim (`STARVABLE_NONE`)
++  and no strict preemption, a still-releasable head increments
++  `edf_deny_ticks_[cpu]`; at `kEdfReliefDenyTicks` (= 20) the head is
++  force-dispatched once and the counter resets, sharing the single
++  1-in-20 budget with the R4/R5 bitmap relief (one forced dispatch per
++  window total, never both). Any other outcome resets the counter
++  (fail-closed: no stale accumulation).
++- Interference bound: at most one forced tick per 20 denied ticks, same
++  as R4; the yield path adds zero ticks (it redirects one dispatch the
++  tick would have made anyway). Counters: `edf_relief_fires` (monotone,
++  must-read-0 outside the dedicated negative test), `edf_deny_ticks()`
++  accessor, latch state reset by `reset_starvation_breaker()` on init
++  and snapshot restore (INV-EDF-8).
++
+ ## 4. Sporadic Server Interaction
+ 
  ```
--Size tiers `CONFIG_STACK_SIZE_TABLE { 4096, 4096, 16384, 16384, 32768, 32768, 65536, 65536 }`.
-+Size tiers `CONFIG_STACK_SIZE_TABLE { 65536, 16384, 65536, 65536, 65536, 65536, 65536, 65536 }` (`nexios_config.h:1049`; the doubled table is CONFIG_COVERAGE-only).
- The guard-page approach was adopted; software canaries are a secondary layer
- (`CONFIG_TCB_WRITE_LOG` ring-buffer write tracker exists as prior art).
+diff --git a/src/kernel/task/liveness_ledger.cpp b/src/kernel/task/liveness_ledger.cpp
+index cdea173d8..016aa256d 100644
+--- a/src/kernel/task/liveness_ledger.cpp
++++ b/src/kernel/task/liveness_ledger.cpp
+@@ -25,6 +25,7 @@ uint64_t s_wait_ceiling_count = 0;
+ uint64_t s_relief_fires = 0;
+ uint64_t s_relief_deferred = 0;
+ uint64_t s_breaker_fires = 0;
++uint64_t s_edf_relief_fires = 0;
  
-@@ -183,6 +183,37 @@ bytes (`sp = stack_top - 8`) or the canary clobbers the highest slot — the
-   the ELF never-scheduled free path, plus per-birth alloc-fail
-   releases. Only kernel-stack pages are budgeted.
- 
-+### 5.2 INV-BUD-9/10/11 — credit identity, scope contract, observability (#659 fix2)
-+
-+- **INV-BUD-9 (credit == reserve, by construction):** the teardown credit
-+  amount is a **function of the TCB**, not of a nominal constant:
-+  `TaskControlBlock::kstack_pages()` = `ceil((kernel_stack_top −
-+  kernel_stack) / PAGE_SIZE)` when the geometry is live, else
-+  `ceil(STACK_SIZE / PAGE_SIZE)`. `cleanup()` uses it for the unmap loop,
-+  the PMM free loop **and** the budget credit — one number, no second
-+  expression; the ELF never-scheduled free path uses the same function.
-+  (Prior defect: `cleanup()` credited nominal `STACK_SIZE` (16 pages)
-+  against a tier-sized reserve (4 pages, priority-1) under the harness
-+  HHDM fallback ⇒ +12 unrepaid pages per churn cycle, plus a silent
-+  12-page PMM over-free per teardown.)
-+- **INV-BUD-10 (scope contract: budget = kernel stacks only):** user-stack
-+  and page-table pages are outside the charge scope *and* outside the
-+  credit scope (net-zero by construction, not by omission — extension
-+  would need reserves at 5 user-alloc sites and credits at ~6 teardown
-+  sites with no 1:1 owner: group-shared roots, carried `FrameCap`s,
-+  retained golden pages, SDF reuse). Proof obligations: (1) inflation
-+  requires a credit — with all 8 credit sites paired, user/table frames
-+  *cannot* raise `remaining`; (2) unaccounted on both sides ⇒ identically
-+  zero effect on the counter (an accuracy gap — the budget
-+  under-counts live consumers — never an inflation source; pre-existing
-+  #328/INV-BUD-8 contract); (3) out of scope for a v0.6.1 S2 fix given
-+  the regression surface; (4) enforceable via INV-BUD-11, not asserted.
-+- **INV-BUD-11 (observability):** in CONFIG_DEBUG,
-+  `remaining_memory_budget() > PMM::window_capacity_pages()` is a
-+  reportable invariant breach (one-shot WARN in `release_memory_pages`),
-+  never silently accepted and never clamped (a clamp would mask the very
-+  pairing defect the tripwire exists to measure).
-+
- ## 6. Snapshot / Restore Isolation Contract
- 
- **Semantics:** every kernel test runs from a clean rewindable baseline;
-diff --git a/src/kernel/elf/elf_loader.cpp b/src/kernel/elf/elf_loader.cpp
-index 0e011f5fc..6f798396d 100644
---- a/src/kernel/elf/elf_loader.cpp
-+++ b/src/kernel/elf/elf_loader.cpp
-@@ -1100,7 +1100,10 @@ void ElfLoader::destroy_completed_tcb(TaskControlBlock *tcb) {
-         tcb->clear_page_table();
-     }
-     if (tcb->stack_phys_) {
--        size_t pages = (TaskControlBlock::STACK_SIZE + 4095) / arch::PAGE_SIZE;
-+        // INV-BUD-1 (#659) + INV-BUD-9 (#659 fix2): single source is
-+        // tcb->kstack_pages() — the same derivation cleanup() uses, so the
-+        // credit always equals the birth reserve.
-+        size_t pages = tcb->kstack_pages();
-         for (size_t i = 0; i < pages; ++i)
-             PMM::free_page(tcb->stack_phys_ + i * arch::PAGE_SIZE);
- #if CONFIG_MEMORY_BUDGET
-diff --git a/src/kernel/task/scheduler_budget.cpp b/src/kernel/task/scheduler_budget.cpp
-index 141c25afe..a3b38ed6f 100644
---- a/src/kernel/task/scheduler_budget.cpp
-+++ b/src/kernel/task/scheduler_budget.cpp
-@@ -22,6 +22,7 @@
- 
- #include <kernel/task/scheduler.hpp>
- #include <kernel/task/scheduler_budget_internal.hpp>
-+#include <kernel/memory/pmm.hpp>
- 
- namespace kernel {
- 
-@@ -52,6 +53,26 @@ bool Scheduler::reserve_memory_pages(uint64_t count) noexcept {
- 
- void Scheduler::release_memory_pages(uint64_t count) noexcept {
-     __atomic_fetch_add(&memory_budget_pages_, count, __ATOMIC_RELAXED);
-+#if defined(CONFIG_DEBUG)
-+    // INV-BUD-11 (#659 fix2): over-anchor tripwire. A credit that pushes
-+    // remaining past the window capacity proves a pairing defect (credits
-+    // must never exceed reserves). One-shot WARN, deliberately no clamp,
-+    // no rollback, no new dmesg catalog row: a clamp would mask the very
-+    // pairing defect this tripwire exists to measure. No behavior change
-+    // in release builds (compiled out).
-+    {
-+        static bool over_anchor_warned = false;
-+        const uint64_t remaining =
-+            __atomic_load_n(&memory_budget_pages_, __ATOMIC_RELAXED);
-+        const uint64_t cap = PMM::window_capacity_pages();
-+        if (remaining > cap &&
-+            !__atomic_exchange_n(&over_anchor_warned, true,
-+                                __ATOMIC_RELAXED)) {
-+            kernel::Logger::warn("budget over-anchor: remaining=%llu cap=%llu",
-+                                 remaining, cap);
-+        }
-+    }
-+#endif
+ // WARNed task ids are tracked in-slot (rsvd bit 0), so the one-shot
+ // WARN is exact per task with no auxiliary table.
+@@ -117,6 +118,10 @@ void note_breaker_fire() noexcept {
+     __atomic_fetch_add(&s_breaker_fires, 1ULL, __ATOMIC_RELAXED);
  }
  
- uint64_t Scheduler::remaining_memory_budget() noexcept {
-diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
-index 961729bde..be7fbd2ea 100644
---- a/src/kernel/task/task.cpp
-+++ b/src/kernel/task/task.cpp
-@@ -1420,6 +1420,9 @@ TaskControlBlock *TaskControlBlock::create(void (*entry)(), uint64_t priority,
-     kernel::task_step(kernel::TaskCreateSteps::ZeroInit); // issue #347 Slice C
++void note_edf_relief_fire() noexcept {
++    __atomic_fetch_add(&s_edf_relief_fires, 1ULL, __ATOMIC_RELAXED);
++}
++
+ bool note_wait_ceiling(uint64_t task_id, bool contended) noexcept {
+ #if CONFIG_LIVENESS_ACTION == 0
+     (void)task_id;
+@@ -175,6 +180,8 @@ LivenessReadout read_liveness() noexcept {
+         __atomic_load_n(&s_relief_deferred, __ATOMIC_RELAXED);
+     out.breaker_fires =
+         __atomic_load_n(&s_breaker_fires, __ATOMIC_RELAXED);
++    out.edf_relief_fires =
++        __atomic_load_n(&s_edf_relief_fires, __ATOMIC_RELAXED);
+     uint64_t worst_age = 0;
+     uint64_t worst_wait = 0;
+     for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu) {
+@@ -218,6 +225,7 @@ void reset_liveness_counters_for_test() noexcept {
+     s_relief_fires = 0;
+     s_relief_deferred = 0;
+     s_breaker_fires = 0;
++    s_edf_relief_fires = 0;
+ }
  
-     uint64_t stack_size = stack_size_for_priority(priority);
-+    // Tier-sized (INV-BUD-9): the teardown credit is derived from
-+    // kernel_stack_top - kernel_stack, which equals THIS size; do not
-+    // re-introduce a STACK_SIZE fallback.
-     size_t stack_pages = (stack_size + 4095) / arch::PAGE_SIZE;
- #if CONFIG_MEMORY_BUDGET
-     if (!Scheduler::reserve_memory_pages(stack_pages)) {
-@@ -3246,9 +3249,24 @@ void TaskControlBlock::complete_teardown() noexcept {
+ } // namespace liveness
+diff --git a/src/kernel/task/liveness_ledger.hpp b/src/kernel/task/liveness_ledger.hpp
+index 887a52aab..5e7ba25ff 100644
+--- a/src/kernel/task/liveness_ledger.hpp
++++ b/src/kernel/task/liveness_ledger.hpp
+@@ -27,6 +27,7 @@ struct LivenessReadout {
+     uint64_t relief_fires = 0;
+     uint64_t relief_deferred = 0;
+     uint64_t breaker_fires = 0;
++    uint64_t edf_relief_fires = 0;
+     uint64_t max_ready_age = 0;
+     uint64_t wait_windows_max = 0;
+     uint64_t holder_blocked_observed = 0;
+@@ -54,6 +55,9 @@ void note_breaker_fire() noexcept;
+ 
+ /// @brief Record a deferred relief tick (status quo EDF served instead).
+ void note_relief_deferred() noexcept;
++/// @brief Record an EDF-denial relief dispatch (issue #667 INV-EDF-4 —
++///        shares the single 1-in-20 budget with the bitmap relief above).
++void note_edf_relief_fire() noexcept;
+ 
+ /// @brief Record a wait-ceiling hit for a task (count + one-shot WARN).
+ /// @param contended True iff runnable work exists elsewhere (ready queue
+diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
+index 3023ac89f..64594c444 100644
+--- a/src/kernel/task/scheduler.hpp
++++ b/src/kernel/task/scheduler.hpp
+@@ -1769,6 +1769,27 @@ struct SwSlots {
+     ///        priorities are never mutated (PI/admission untouched).
+     static uint64_t starve_level_[CONFIG_MAX_CPUS];
+     static uint32_t starve_ticks_[CONFIG_MAX_CPUS];
++    /// @brief EDF yield-release trigger (issue #667, INV-EDF-4): shares the
++    ///        kStarvationBreakerTicks window and the single 1-in-20 budget
++    ///        with the bitmap breaker — one window's forced dispatch is spent
++    ///        either on the bitmap victim or on the EDF head, never both.
++    static constexpr uint32_t kEdfReliefDenyTicks = kStarvationBreakerTicks;
++    /// @brief Yield-release latch + EDF denial counter, per CPU (issue #667).
++    ///        Tick-owned writes under scheduler_lock_; policy-runtime only —
++    ///        reset by reset_starvation_breaker() on init and snapshot
++    ///        restore (INV-EDF-8), never preserved across tests. Set by
++    ///        reschedule() on a voluntary yield with a releasable EDF head;
++    ///        consumed once by next_task(); cleared at every RMS tail.
++    static uint8_t edf_yield_release_[CONFIG_MAX_CPUS];
++    static uint32_t edf_deny_ticks_[CONFIG_MAX_CPUS];
++    /// @brief Read the yield-release latch (test/diagnostic context only).
++    static bool edf_yield_release_armed() noexcept;
++    /// @brief Read the EDF denial counter (test/diagnostic context only).
++    static uint64_t edf_deny_ticks() noexcept;
++    /// @brief Consume the yield-release latch (dispatch only): returns the
++    ///        latched value and clears it unconditionally (INV-EDF-3 —
++    ///        one dispatch max, never two ticks).
++    static bool edf_yield_release_take(uint64_t cpu) noexcept;
+     /// @brief Forced pick below @p top for the breaker: lowest eligible
+     ///        non-idle READY level under top (the maximally-waiting victim),
+     ///        eligibility-filtered exactly like next_task() (READY/RUNNING,
+diff --git a/src/kernel/task/scheduler_dispatch.cpp b/src/kernel/task/scheduler_dispatch.cpp
+index 22a9dfe6d..3a2b49a72 100644
+--- a/src/kernel/task/scheduler_dispatch.cpp
++++ b/src/kernel/task/scheduler_dispatch.cpp
+@@ -70,6 +70,18 @@ TaskControlBlock *Scheduler::next_task() noexcept {
+         edf_remove(*edf_next, sched_cpu());
+         return edf_next;
+     }
++    // Issue #667 INV-EDF-1/INV-EDF-3: consume a voluntary-yield release
++    // exactly once — the EDF head runs instead of the bitmap pick for one
++    // dispatch. The latch is cleared on read (consume-once); a null head
++    // falls through to the bitmap unchanged.
++    if (edf_yield_release_take(sched_cpu())) {
++        if (auto *rel = sched_queue::edf_release_candidate()) {
++            edf_remove(*rel, sched_cpu());
++            kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
++            kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
++            return rel;
++        }
++    }
+ 
+     {
+         // Issue #25 C1: dequeue from the OWN queue only (no stealing);
+diff --git a/src/kernel/task/scheduler_queue.cpp b/src/kernel/task/scheduler_queue.cpp
+index 6a36507f3..df9abe65b 100644
+--- a/src/kernel/task/scheduler_queue.cpp
++++ b/src/kernel/task/scheduler_queue.cpp
+@@ -291,7 +291,11 @@ TaskControlBlock *edf_peek_valid_own() noexcept {
+ /// @brief The EDF task that should preempt the current task, or nullptr.
+ ///        Shared by needs_switch(), next_task() and reschedule() so the
+ ///        arm and the dispatch decision can never disagree.
+-TaskControlBlock *edf_preempt_candidate() noexcept {
++///        require_earlier == true keeps the edf_earlier(*e, *cur) conjunct
++///        (strict preemption); false skips only that conjunct (yield
++///        release, issue #667 INV-EDF-1 — every other guard is verbatim,
++///        including the #345 self-pick guard).
++static TaskControlBlock *edf_candidate(bool require_earlier) noexcept {
+     TaskControlBlock *e = edf_peek_valid_own();
+     if (e == nullptr)
+         return nullptr;
+@@ -309,11 +313,21 @@ TaskControlBlock *edf_preempt_candidate() noexcept {
+         return e;
+     if (!edf_eligible(*cur))
+         return e;
++    if (!require_earlier)
++        return e;
+     if (e != cur && edf_earlier(*e, *cur))
+         return e;
+     return nullptr;
+ }
+ 
++TaskControlBlock *edf_preempt_candidate() noexcept {
++    return edf_candidate(true);
++}
++
++TaskControlBlock *edf_release_candidate() noexcept {
++    return edf_candidate(false);
++}
++
+ /// @brief Invalidate a pending deferred-switch arm that targets @p task_id.
+ ///        The deferred-switch pair (save_rsp_to / load_rsp_from / load_cr3_from
+ ///        / next_task_id / load_kstack_base-top) is published by
+diff --git a/src/kernel/task/scheduler_queue_internal.hpp b/src/kernel/task/scheduler_queue_internal.hpp
+index 60fef824d..916c32ccc 100644
+--- a/src/kernel/task/scheduler_queue_internal.hpp
++++ b/src/kernel/task/scheduler_queue_internal.hpp
+@@ -31,6 +31,12 @@ void edf_detach(TaskControlBlock &t) noexcept;
+ void migrate_dispatch_queue(TaskControlBlock &t) noexcept;
+ TaskControlBlock *edf_peek_valid_own() noexcept;
+ TaskControlBlock *edf_preempt_candidate() noexcept;
++/// @brief Yield-release EDF pick (issue #667, INV-EDF-1): same as
++///        edf_preempt_candidate() but without the edf_earlier(*e, *cur)
++///        conjunct — returns the EDF head whenever it is dispatchable,
++///        regardless of deadline order. All other guards (e == cur,
++///        magic, state, edf_eligible, lazy drop, walk bound) are verbatim.
++TaskControlBlock *edf_release_candidate() noexcept;
+ 
+ /// @brief Invalidate any pending deferred-switch arm targeting task_id.
+ void invalidate_pending_switch_to(uint64_t task_id) noexcept;
+diff --git a/src/kernel/task/scheduler_registry.cpp b/src/kernel/task/scheduler_registry.cpp
+index 046e38f6e..6bbf14caa 100644
+--- a/src/kernel/task/scheduler_registry.cpp
++++ b/src/kernel/task/scheduler_registry.cpp
+@@ -79,6 +79,11 @@ constinit bool Scheduler::suppress_terminated_log_ = false;
+ // restore (policy-runtime, never preserved across tests).
+ uint64_t Scheduler::starve_level_[CONFIG_MAX_CPUS];
+ uint32_t Scheduler::starve_ticks_[CONFIG_MAX_CPUS];
++// Issue #667: yield-release latch + EDF denial counter (INV-EDF-8 — same
++// reset discipline as the bitmap breaker above: init + snapshot restore,
++// never preserved across tests).
++uint8_t Scheduler::edf_yield_release_[CONFIG_MAX_CPUS];
++uint32_t Scheduler::edf_deny_ticks_[CONFIG_MAX_CPUS];
+     constinit TaskControlBlock *Scheduler::idle_task_ = nullptr;
+ TaskControlBlock *Scheduler::idle_tasks_[CONFIG_MAX_CPUS] = {};
+ 
+@@ -357,12 +362,31 @@ void Scheduler::reset_starvation_breaker() noexcept {
+     // Issue #242: unwatched (NONE) with zero count on every CPU.
+     // Zero-init would fake-watch level 0 (the idle band); like
+     // scheduler_next_task_id above, the explicit reset is the owner.
++    // Issue #667 INV-EDF-8: the yield-release latch and denial counter
++    // ride the same single reset point.
+     for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+         starve_level_[c] = PriorityMap::STARVABLE_NONE;
+         starve_ticks_[c] = 0;
++        edf_yield_release_[c] = 0;
++        edf_deny_ticks_[c] = 0;
+     }
+ }
+ 
++bool Scheduler::edf_yield_release_armed() noexcept {
++    return edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] != 0;
++}
++
++bool Scheduler::edf_yield_release_take(uint64_t cpu) noexcept {
++    const uint64_t c = cpu % CONFIG_MAX_CPUS;
++    const bool latched = edf_yield_release_[c] != 0;
++    edf_yield_release_[c] = 0;
++    return latched;
++}
++
++uint64_t Scheduler::edf_deny_ticks() noexcept {
++    return edf_deny_ticks_[sched_cpu() % CONFIG_MAX_CPUS];
++}
++
+ void Scheduler::note_rqm_enqueue_refused_already() noexcept {
+     __atomic_fetch_add(&rqm_enqueue_refused_already_, 1ULL, __ATOMIC_RELAXED);
+ }
+diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
+index fe6cd363a..ff47da32c 100644
+--- a/src/kernel/task/scheduler_tick.cpp
++++ b/src/kernel/task/scheduler_tick.cpp
+@@ -1414,7 +1414,8 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+     // once need_resched is clear (bitmap is blind to the EDF queue).
+     if (harness_nonpreempt &&
+         !__atomic_load_n(&Scheduler::SwSlots::need_resched(), __ATOMIC_ACQUIRE) &&
+-        edf_preempt_candidate() == nullptr) {
++        edf_preempt_candidate() == nullptr &&
++        !Scheduler::edf_yield_release_armed()) {
+         uint64_t cur_prio = effective_priority(current);
+         uint64_t highest_ready = rq_own().highest_ready_priority();
+         if (highest_ready < cur_prio)
+@@ -1478,9 +1479,30 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+         uint64_t cpu = sched_cpu() % CONFIG_MAX_CPUS;
+         uint64_t top = rq_own().highest_ready_priority();
+         uint64_t victim = rq_own().bitmap().lowest_starvable_below(top);
++        // Issue #667 INV-EDF-4: EDF denial relief shares the single 1-in-20
++        // budget with the bitmap breaker. No bitmap victim + no strict
++        // preemption + a releasable EDF head means an EDF task is denied by
++        // deadline order, not by contention: count the denial; at the shared
++        // bound force one dispatch of the head. Any other outcome resets the
++        // denial count (fail-closed: no stale accumulation across windows).
++        TaskControlBlock *edf_relief = nullptr;
++        if (victim == PriorityMap::STARVABLE_NONE &&
++            edf_preempt_candidate() == nullptr) {
++            edf_relief = sched_queue::edf_release_candidate();
++        }
++        if (edf_relief == nullptr) {
++            edf_deny_ticks_[cpu] = 0;
++        }
+         if (victim == PriorityMap::STARVABLE_NONE) {
+             starve_level_[cpu] = PriorityMap::STARVABLE_NONE;
+             starve_ticks_[cpu] = 0;
++            if (edf_relief != nullptr &&
++                ++edf_deny_ticks_[cpu] >= kEdfReliefDenyTicks) {
++                sched_queue::edf_remove(*edf_relief, sched_cpu());
++                breaker_next = edf_relief;
++                kernel::liveness::note_edf_relief_fire();
++                edf_deny_ticks_[cpu] = 0;
++            }
+         } else {
+             starve_level_[cpu] = victim;
+             ++starve_ticks_[cpu];
+@@ -1544,6 +1566,10 @@ void Scheduler::rate_monotonic_schedule() noexcept {
      }
  
-     if (stack_phys_) {
--        size_t pages = (kstack_slot_size_ && kstack_slot_va_)
--                           ? ((kstack_slot_size_ - 4096) / 4096)
--                           : ((STACK_SIZE + 4095) / arch::PAGE_SIZE);
-+        // INV-BUD-9 (#659 fix2): the credit amount is a function of the
-+        // TCB (live geometry = birth stack size), never a nominal
-+        // STACK_SIZE. The pre-fix ternary over-credited 12 pages for the
-+        // priority-1 tier under the harness fallback and simultaneously
-+        // over-freed 12 PMM pages.
-+        size_t pages = kstack_pages();
-+#if defined(CONFIG_DEBUG)
-+        // Tripwire for any future birth site that sets a slot of a
-+        // different size than the stack geometry: slot layout is
-+        // ceil(size/4096)*4096 + 4096 (stack + guard), so the slot
-+        // derivation must equal kstack_pages() by construction.
-+        // ENSURE (not ASSERT: ASSERT takes error codes, not conditions;
-+        // the #if keeps this debug-only, and a mismatch is a broken
-+        // invariant — halt, never silently credit).
-+        if (kstack_slot_va_ != 0) {
-+            ENSURE(((kstack_slot_size_ - 4096) / 4096) == pages);
-+        }
-+#endif
-         if (kstack_slot_va_) {
-             uint64_t slot_va = kstack_slot_va_;
-             uint64_t stack_va = slot_va + 4096;
-@@ -3264,11 +3282,13 @@ void TaskControlBlock::complete_teardown() noexcept {
-         for (size_t i = 0; i < pages; ++i)
-             PMM::free_page(stack_phys_ + i * arch::PAGE_SIZE);
- #if CONFIG_MEMORY_BUDGET
--        // INV-BUD-1 (#659): this is the single release for every
--        // cleanup()-routed teardown. `pages` equals the amount reserved
--        // at the corresponding birth site (create/create_user/clone/
--        // spawn_thread/ELF). Any new kernel-stack birth site must
--        // reserve, or the budget inflates without bound.
-+        // INV-BUD-1 (#659) + INV-BUD-9 (#659 fix2): this is the single
-+        // release for every cleanup()-routed teardown. `pages` comes from
-+        // kstack_pages() (live geometry = birth stack size), never from a
-+        // nominal STACK_SIZE; the pre-fix2 ternary over-credited 12 pages
-+        // for the priority-1 tier under the harness fallback and
-+        // simultaneously over-freed 12 PMM pages. Any new kernel-stack
-+        // birth site must reserve, or the budget inflates without bound.
-         Scheduler::release_memory_pages(pages);
- #endif
-         stack_phys_ = 0;
-diff --git a/src/kernel/task/task.hpp b/src/kernel/task/task.hpp
-index c2580de47..a2008ba51 100644
---- a/src/kernel/task/task.hpp
-+++ b/src/kernel/task/task.hpp
-@@ -549,6 +549,24 @@ struct TaskControlBlock {
-     /// @brief Total slot size (stack + guard page).  0 if HHDM.
-     uint64_t kstack_slot_size_;
+     __atomic_store_n(&Scheduler::SwSlots::need_resched(), false, __ATOMIC_RELEASE);
++    // Issue #667 INV-EDF-3: the yield-release latch never survives the tick
++    // that armed it — consume-or-clear unconditionally (a lost wake keeps
++    // no stale arm for the next tick).
++    edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 0;
+ }
  
-+    /// @brief Authoritative charged kernel-stack page count (INV-BUD-9).
-+    ///        Derived from live geometry (kernel_stack_top - kernel_stack),
-+    ///        which equals the birth reserve size; falls back to
-+    ///        ceil(STACK_SIZE / PAGE_SIZE) when the geometry is absent.
-+    ///        This is the INV-BUD-9 single source for the teardown credit
-+    ///        AND the PMM free count: it must equal the birth reserve, and
-+    ///        the birth reserve is ceil(birth stack_size / PAGE_SIZE).
-+    [[nodiscard]] size_t kstack_pages() const noexcept {
-+        if (kernel_stack != nullptr &&
-+            kernel_stack_top >
-+                reinterpret_cast<uint64_t>(kernel_stack)) {
-+            return (kernel_stack_top - reinterpret_cast<uint64_t>(kernel_stack) +
-+                    arch::PAGE_SIZE - 1) /
-+                   arch::PAGE_SIZE;
+ namespace {
+@@ -1866,6 +1892,25 @@ void Scheduler::reschedule() noexcept {
+                          __ATOMIC_RELEASE);
+         break;
+     }
++    // Issue #667 INV-EDF-1: a voluntary yield releases exactly one EDF
++    // dispatch when the EDF head is dispatchable but does not preempt
++    // (deadline inversion). Set only in task context (no scheduler_lock_
++    // take — the adopted on_tick guard path must not arm; INV-EDF-6) for
++    // a RUNNING caller. The tick still owns the pick (no deferred arm
++    // published here — INV-4 unchanged); the latch is consumed once by
++    // next_task() and cleared at the RMS tail.
++    {
++        const bool edf_release =
++            !edf_preempt && current->state == TaskState::RUNNING &&
++            scheduler_lock_depth_own() == 0 &&
++            sched_queue::edf_release_candidate() != nullptr;
++        if (edf_release) {
++            edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 1;
++            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
++                             __ATOMIC_RELEASE);
++            break;
 +        }
-+        return (STACK_SIZE + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
 +    }
-+
-   private:
-     /// @brief Root physical address of the task's private PML4 (issue #377).
-     ///        Privatized: the factory installs exactly once (MP-1.2), exec
+ 
+     if ((!next || next == current))
+         break;

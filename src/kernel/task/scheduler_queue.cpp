@@ -291,7 +291,11 @@ TaskControlBlock *edf_peek_valid_own() noexcept {
 /// @brief The EDF task that should preempt the current task, or nullptr.
 ///        Shared by needs_switch(), next_task() and reschedule() so the
 ///        arm and the dispatch decision can never disagree.
-TaskControlBlock *edf_preempt_candidate() noexcept {
+///        require_earlier == true keeps the edf_earlier(*e, *cur) conjunct
+///        (strict preemption); false skips only that conjunct (yield
+///        release, issue #667 INV-EDF-1 — every other guard is verbatim,
+///        including the #345 self-pick guard).
+static TaskControlBlock *edf_candidate(bool require_earlier) noexcept {
     TaskControlBlock *e = edf_peek_valid_own();
     if (e == nullptr)
         return nullptr;
@@ -309,9 +313,19 @@ TaskControlBlock *edf_preempt_candidate() noexcept {
         return e;
     if (!edf_eligible(*cur))
         return e;
+    if (!require_earlier)
+        return e;
     if (e != cur && edf_earlier(*e, *cur))
         return e;
     return nullptr;
+}
+
+TaskControlBlock *edf_preempt_candidate() noexcept {
+    return edf_candidate(true);
+}
+
+TaskControlBlock *edf_release_candidate() noexcept {
+    return edf_candidate(false);
 }
 
 /// @brief Invalidate a pending deferred-switch arm that targets @p task_id.

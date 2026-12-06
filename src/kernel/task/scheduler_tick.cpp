@@ -1414,7 +1414,8 @@ void Scheduler::rate_monotonic_schedule() noexcept {
     // once need_resched is clear (bitmap is blind to the EDF queue).
     if (harness_nonpreempt &&
         !__atomic_load_n(&Scheduler::SwSlots::need_resched(), __ATOMIC_ACQUIRE) &&
-        edf_preempt_candidate() == nullptr) {
+        edf_preempt_candidate() == nullptr &&
+        !Scheduler::edf_yield_release_armed()) {
         uint64_t cur_prio = effective_priority(current);
         uint64_t highest_ready = rq_own().highest_ready_priority();
         if (highest_ready < cur_prio)
@@ -1478,9 +1479,30 @@ void Scheduler::rate_monotonic_schedule() noexcept {
         uint64_t cpu = sched_cpu() % CONFIG_MAX_CPUS;
         uint64_t top = rq_own().highest_ready_priority();
         uint64_t victim = rq_own().bitmap().lowest_starvable_below(top);
+        // Issue #667 INV-EDF-4: EDF denial relief shares the single 1-in-20
+        // budget with the bitmap breaker. No bitmap victim + no strict
+        // preemption + a releasable EDF head means an EDF task is denied by
+        // deadline order, not by contention: count the denial; at the shared
+        // bound force one dispatch of the head. Any other outcome resets the
+        // denial count (fail-closed: no stale accumulation across windows).
+        TaskControlBlock *edf_relief = nullptr;
+        if (victim == PriorityMap::STARVABLE_NONE &&
+            edf_preempt_candidate() == nullptr) {
+            edf_relief = sched_queue::edf_release_candidate();
+        }
+        if (edf_relief == nullptr) {
+            edf_deny_ticks_[cpu] = 0;
+        }
         if (victim == PriorityMap::STARVABLE_NONE) {
             starve_level_[cpu] = PriorityMap::STARVABLE_NONE;
             starve_ticks_[cpu] = 0;
+            if (edf_relief != nullptr &&
+                ++edf_deny_ticks_[cpu] >= kEdfReliefDenyTicks) {
+                sched_queue::edf_remove(*edf_relief, sched_cpu());
+                breaker_next = edf_relief;
+                kernel::liveness::note_edf_relief_fire();
+                edf_deny_ticks_[cpu] = 0;
+            }
         } else {
             starve_level_[cpu] = victim;
             ++starve_ticks_[cpu];
@@ -1544,6 +1566,10 @@ void Scheduler::rate_monotonic_schedule() noexcept {
     }
 
     __atomic_store_n(&Scheduler::SwSlots::need_resched(), false, __ATOMIC_RELEASE);
+    // Issue #667 INV-EDF-3: the yield-release latch never survives the tick
+    // that armed it — consume-or-clear unconditionally (a lost wake keeps
+    // no stale arm for the next tick).
+    edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 0;
 }
 
 namespace {
@@ -1865,6 +1891,25 @@ void Scheduler::reschedule() noexcept {
         __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
                          __ATOMIC_RELEASE);
         break;
+    }
+    // Issue #667 INV-EDF-1: a voluntary yield releases exactly one EDF
+    // dispatch when the EDF head is dispatchable but does not preempt
+    // (deadline inversion). Set only in task context (no scheduler_lock_
+    // take — the adopted on_tick guard path must not arm; INV-EDF-6) for
+    // a RUNNING caller. The tick still owns the pick (no deferred arm
+    // published here — INV-4 unchanged); the latch is consumed once by
+    // next_task() and cleared at the RMS tail.
+    {
+        const bool edf_release =
+            !edf_preempt && current->state == TaskState::RUNNING &&
+            scheduler_lock_depth_own() == 0 &&
+            sched_queue::edf_release_candidate() != nullptr;
+        if (edf_release) {
+            edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 1;
+            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+                             __ATOMIC_RELEASE);
+            break;
+        }
     }
 
     if ((!next || next == current))

@@ -27,6 +27,7 @@ struct LivenessReadout {
     uint64_t relief_fires = 0;
     uint64_t relief_deferred = 0;
     uint64_t breaker_fires = 0;
+    uint64_t edf_relief_fires = 0;
     uint64_t max_ready_age = 0;
     uint64_t wait_windows_max = 0;
     uint64_t holder_blocked_observed = 0;
@@ -54,6 +55,9 @@ void note_breaker_fire() noexcept;
 
 /// @brief Record a deferred relief tick (status quo EDF served instead).
 void note_relief_deferred() noexcept;
+/// @brief Record an EDF-denial relief dispatch (issue #667 INV-EDF-4 —
+///        shares the single 1-in-20 budget with the bitmap relief above).
+void note_edf_relief_fire() noexcept;
 
 /// @brief Record a wait-ceiling hit for a task (count + one-shot WARN).
 /// @param contended True iff runnable work exists elsewhere (ready queue
