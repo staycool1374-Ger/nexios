@@ -174,40 +174,54 @@ JARVIS_TEST(admission_verify_defer_retry_after_reap,
 // Runmode: kernel
 // Testidea: SPORADIC/DEFERRABLE/BACKGROUND with identical C contribute
 // identically to the admission numerator (mode-agnostic math).
-// Input: three unregistered server TCBs (C=60), probe helper per mode.
+// Input: one unregistered server TCB at a time (C=60), probed per mode.
 // Expect: all OK with EQUAL util outputs (bg cancels out of the delta).
 // Depends: server_budget_for_admission (issues #20/#22)
+// Why sequential: the SporadicServer pool is finite and shared with boot
+// daemons; with CONFIG_SYNC_SRV=1 (issue #565) only two of three servers
+// fit, and init_sporadic_server() is void-silent on failure, so the
+// no-server task fell back to remaining_ticks (u=1e6) and the parity
+// assert compared incomparable tasks. One live server at a time keeps
+// the math identical (candidates are unregistered, so the other-task set
+// never changes) without depending on pool headroom.
 JARVIS_TEST(admission_verify_cross_mode_budget_parity,
             "PRE: none | POST: none") {
     sync::Semaphore gate;
     gate.init(0, 1);
-    auto *ss = verify_make_task(0, 100, &gate);
-    auto *ds = verify_make_task(0, 100, &gate);
-    auto *bs = verify_make_task(0, 100, &gate);
-    JARVIS_ASSERT(ss != nullptr);
-    JARVIS_ASSERT(ds != nullptr);
-    JARVIS_ASSERT(bs != nullptr);
-    ss->init_sporadic_server(60, 100, 0);
-    ds->init_sporadic_server(60, 100, 0, 1, ServerMode::DEFERRABLE);
-    bs->init_sporadic_server(60, 100, 0, 1, ServerMode::BACKGROUND);
+    // Probe one mode at a time: create -> init -> check -> destroy.
+    auto probe_mode = [&gate](ServerMode mode, uint64_t *out_util) {
+        auto *probe = verify_make_task(0, 100, &gate);
+        JARVIS_ASSERT(probe != nullptr);
+        if (mode == ServerMode::SPORADIC) {
+            probe->init_sporadic_server(60, 100, 0);
+        } else {
+            probe->init_sporadic_server(60, 100, 0, 1, mode);
+        }
+        // init_sporadic_server is void and silently drops the server when
+        // the pool or the per-task object budget is exhausted: a probe
+        // without its server would measure remaining_ticks, not C.
+        JARVIS_ASSERT(probe->get_sporadic_server() != nullptr);
+        errors::SchedulerError err = errors::SCHED_ERR_WCET_INVALID;
+        {
+            arch::IrqGuard irq;
+            err = Scheduler::admission_check_cpu_locked(*probe, 0, out_util,
+                                                        nullptr);
+        }
+        TaskControlBlock::destroy(probe);
+        Scheduler::drain_zombie_list();
+        return err;
+    };
     uint64_t u_ss = 0;
     uint64_t u_ds = 0;
     uint64_t u_bs = 0;
-    {
-        arch::IrqGuard irq;
-        JARVIS_ASSERT(Scheduler::admission_check_cpu_locked(
-                          *ss, 0, &u_ss, nullptr) == errors::SCHED_ERR_OK);
-        JARVIS_ASSERT(Scheduler::admission_check_cpu_locked(
-                          *ds, 0, &u_ds, nullptr) == errors::SCHED_ERR_OK);
-        JARVIS_ASSERT(Scheduler::admission_check_cpu_locked(
-                          *bs, 0, &u_bs, nullptr) == errors::SCHED_ERR_OK);
-    }
+    JARVIS_ASSERT(probe_mode(ServerMode::SPORADIC, &u_ss) ==
+                  errors::SCHED_ERR_OK);
+    JARVIS_ASSERT(probe_mode(ServerMode::DEFERRABLE, &u_ds) ==
+                  errors::SCHED_ERR_OK);
+    JARVIS_ASSERT(probe_mode(ServerMode::BACKGROUND, &u_bs) ==
+                  errors::SCHED_ERR_OK);
     JARVIS_ASSERT(u_ss == u_ds);
     JARVIS_ASSERT(u_ds == u_bs);
-    TaskControlBlock::destroy(ss);
-    TaskControlBlock::destroy(ds);
-    TaskControlBlock::destroy(bs);
-    Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
 
