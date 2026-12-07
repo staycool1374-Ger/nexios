@@ -21,6 +21,7 @@
 
 #include <test.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler_errors.hpp>
 #include <kernel/arch/timer.hpp>
@@ -29,6 +30,8 @@
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/ipc/death_notify.hpp>
 #include <logger.hpp>
+
+#include "test_sched_helpers.hpp"
 
 using namespace kernel;
 using namespace kernel::test;
@@ -227,6 +230,94 @@ JARVIS_TEST(terminate_err_refusal_leaves_target_untouched, "PRE: none | POST: no
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: A TERMINATED-but-unreleased corpse (sys_exit marked it, never
+//           ran release_zombie) handed to terminate_err is released exactly
+//           once by the #672 late-corpse leg, with no refusal WARN.
+// Input: create_forever_task; force state = TERMINATED (models sys_exit's
+//        mark); record late_corpse_release_count / stale_task_ref_count bases.
+// Expect: terminate_err == OK; late latch +1; stale latch UNCHANGED
+//         (INV-672-7); snapshot_zombies == 1; a second terminate_err ==
+//         STALE_REF and zombies STILL 1 (no double push); after
+//         drain_zombie_list the TCB block is invalid (reaped) and the
+//         ResourceTracker delta is 0 (snapshot/restore).
+// Depends: terminate_err late-corpse leg (#672), release_zombie idempotency
+//          (#614), zombie list, MemPool
+// Pseudocode: t = create_forever_task; base = latches();
+//             t->state = TERMINATED;   // sys_exit shape, no release
+//             assert terminate_err(t, 7) == OK;
+//             assert late == base + 1; assert stale == stale_base;
+//             assert snapshot_zombies(buf, 4) == 1;
+//             assert terminate_err(t, 7) == STALE_REF;
+//             assert snapshot_zombies(buf, 4) == 1;  // no double push
+//             drain_zombie_list();
+//             assert !is_valid(t);  // freed + poisoned
+JARVIS_TEST(terminate_late_corpse_releases, "PRE: none | POST: none") {
+    TaskControlBlock *corpse = create_forever_task(20, 10);
+    JARVIS_ASSERT(corpse != nullptr);
+    TaskControlBlock *zombies[4]{};
+    const uint64_t late_base = late_corpse_release_count();
+    const uint64_t stale_base = stale_task_ref_count();
+    // Model sys_exit: the TERMINATED mark WITHOUT release_zombie.
+    corpse->state = TaskState::TERMINATED;
+
+    const errors::SchedulerError first_err =
+        Scheduler::terminate_err(*corpse, 7);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SCHED_ERR_OK),
+                     static_cast<uint64_t>(first_err));
+    JARVIS_ASSERT_EQ(late_base + 1, late_corpse_release_count());
+    // INV-672-7: a legal late release is INFO, never a refusal.
+    JARVIS_ASSERT_EQ(stale_base, stale_task_ref_count());
+    JARVIS_ASSERT_EQ(1ULL, Scheduler::snapshot_zombies(zombies, 4));
+
+    // Idempotent re-entry: the corpse is unregistered now, so the funnel
+    // refuses and never re-appends to the zombie list.
+    const errors::SchedulerError second_err =
+        Scheduler::terminate_err(*corpse, 7);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SCHED_ERR_STALE_REF),
+                     static_cast<uint64_t>(second_err));
+    JARVIS_ASSERT_EQ(1ULL, Scheduler::snapshot_zombies(zombies, 4));
+
+    Scheduler::drain_zombie_list();
+    JARVIS_ASSERT(!TaskControlBlock::is_valid(corpse));
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: A REAPED corpse reference is refused fail-closed with zero
+//           mutation (cleanup owns that block) and never counts as a
+//           late-corpse release.
+// Input: create_forever_task; force state = REAPED; record latch bases.
+// Expect: terminate_err == ZOMBIE; late latch unchanged; stale latch +1;
+//         snapshot_zombies == 0 (nothing appended).  Fixture then restored
+//         to READY and terminated + drained so it cannot leak.
+// Depends: terminate_err #668/#672 classification, note_stale_task_ref
+// Pseudocode: t = create_forever_task; t->state = REAPED;
+//             assert terminate_err(t, 0) == ZOMBIE;
+//             assert late unchanged; assert stale + 1;
+//             assert snapshot_zombies(buf, 4) == 0;
+//             t->state = READY; terminate_and_drain(t);
+JARVIS_TEST(terminate_reaped_corpse_refused, "PRE: none | POST: none") {
+    TaskControlBlock *reaped = create_forever_task(20, 10);
+    JARVIS_ASSERT(reaped != nullptr);
+    TaskControlBlock *zombies[4]{};
+    const uint64_t late_base = late_corpse_release_count();
+    const uint64_t stale_base = stale_task_ref_count();
+    reaped->state = TaskState::REAPED;
+
+    const errors::SchedulerError err = Scheduler::terminate_err(*reaped, 0);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SCHED_ERR_ZOMBIE),
+                     static_cast<uint64_t>(err));
+    JARVIS_ASSERT_EQ(late_base, late_corpse_release_count());
+    JARVIS_ASSERT_EQ(stale_base + 1, stale_task_ref_count());
+    JARVIS_ASSERT_EQ(0ULL, Scheduler::snapshot_zombies(zombies, 4));
+
+    // Fixture cleanup: restore to a live state, then terminate + drain.
+    reaped->state = TaskState::READY;
+    terminate_and_drain(*reaped);
+    JARVIS_TEST_PASS();
+}
+
 void register_zombie_cleanup_tests() {
     Logger::info("Registering zombie cleanup tests");
     JARVIS_REGISTER_TEST(zombie_cleanup_step_frees_resources);
@@ -234,4 +325,6 @@ void register_zombie_cleanup_tests() {
     JARVIS_REGISTER_TEST(test_release_zombie_self);
     JARVIS_REGISTER_TEST(test_zombie_starvation_watchdog);
     JARVIS_REGISTER_TEST(terminate_err_refusal_leaves_target_untouched);
+    JARVIS_REGISTER_TEST(terminate_late_corpse_releases);
+    JARVIS_REGISTER_TEST(terminate_reaped_corpse_refused);
 }

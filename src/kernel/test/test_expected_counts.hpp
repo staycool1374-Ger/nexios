@@ -55,7 +55,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"scheduler_atomic",      6,    0,       0      },  // atomic context-switch invariants
     {"scheduler_sporadic",   25,    0,       0      },  // sporadic server policy
     {"scheduler_idle",       40,    0,       0      },  // idle task, cleanup, monitor, mem accounting
-    {"scheduler_zombie",      6,    6,       6      },  // zombie cleanup + wcet cleanup + #593 refusal guard (stubs)
+    {"scheduler_zombie",      8,    8,       8      },  // zombie cleanup + wcet cleanup + #593 refusal guard + #672 late/reaped legs
     {"scheduler_preemption", 13,    0,       0      },  // preemption, under-syscall, block-arm
     {"scheduler_budget",      9,    0,       0      },  // task budget accounting + #649 window-capacity x3
     {"scheduler_cpu_load",    5,    0,       0      },  // idle/CPU load metrics
