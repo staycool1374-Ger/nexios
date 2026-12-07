@@ -4656,6 +4656,13 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
     Terminal::set_fb_enabled(false);
     kernel::log::DmesgService::instance().for_each(
         [&](const kernel::log::LogEntry& e) {
+        // Keep the UART FIFO drained while the dump owns the CPU.
+        // Nobody else pumps during the bulk render, so bytes typed
+        // mid-dump would otherwise overrun the 16-byte FIFO and be
+        // lost silently (partial line + lost Enter = readline hangs
+        // forever on the next prompt).  Pumped bytes wait in the RX
+        // ring for readline after the dump returns.
+        (void)kernel::input::serial::pump();
         char buf[256];
         char* p = buf;
         char* end = buf + sizeof(buf) - 1;
