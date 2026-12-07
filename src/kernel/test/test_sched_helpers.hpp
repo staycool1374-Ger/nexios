@@ -163,10 +163,14 @@ inline void terminate_and_drain(TaskControlBlock &task) {
         task.state != TaskState::TERMINATED) {
         // Issue #197: refusal (AP-live target) is fail-closed — the task
         // stays alive and the drain below simply finds no new zombie.
+        // Issue #668: STALE_REF/ZOMBIE refusals are benign here — the task
+        // is already gone, which is the teardown outcome the caller wanted.
         const errors::SchedulerError term_err =
             Scheduler::terminate_err(task, 0);
         JARVIS_ASSERT(term_err == errors::SCHED_ERR_OK ||
-                      term_err == errors::SCHED_ERR_REMOTE_CURRENT);
+                      term_err == errors::SCHED_ERR_REMOTE_CURRENT ||
+                      term_err == errors::SCHED_ERR_STALE_REF ||
+                      term_err == errors::SCHED_ERR_ZOMBIE);
     }
     Scheduler::drain_zombie_list();
 }
@@ -182,10 +186,14 @@ inline void terminate_if_live(TaskControlBlock *task) {
         task->state != TaskState::TERMINATED) {
         // Issue #197: refusal (AP-live target) is fail-closed — never
         // ENSURE or loop on it; the owner CPU reaps via its own path.
+        // Issue #668: STALE_REF/ZOMBIE refusals are benign here — the task
+        // is already gone, which is the teardown outcome the caller wanted.
         const errors::SchedulerError term_err =
             Scheduler::terminate_err(*task, 0);
         JARVIS_ASSERT(term_err == errors::SCHED_ERR_OK ||
-                      term_err == errors::SCHED_ERR_REMOTE_CURRENT);
+                      term_err == errors::SCHED_ERR_REMOTE_CURRENT ||
+                      term_err == errors::SCHED_ERR_STALE_REF ||
+                      term_err == errors::SCHED_ERR_ZOMBIE);
     }
 }
 
