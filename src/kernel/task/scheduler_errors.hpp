@@ -46,6 +46,9 @@ namespace kernel::errors {
 // NOTE (issue #668): codes 15..28 are dmesg offsets for gate records
 // (kDmesgCatalog_SCHED) and must stay unassigned as error codes; 29 is the
 // next free SCHED dmesg slot and carries this code 1:1.
+// NOTE (issue #672): SCHED_ERR_ZOMBIE now means "registered but
+// teardown-owned (REAPED)" — the TERMINATED sub-case is consumed by the
+// late-corpse release leg before this mapping runs.
 
 /// @brief Error codes returned by scheduler operations.
 // NOLINTNEXTLINE(performance-enum-size)

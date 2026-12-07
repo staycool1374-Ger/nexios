@@ -820,6 +820,11 @@ class Scheduler {
     ///        reclaimed/foreign/dead reference is refused fail-closed with a
     ///        WARN + SCHED+29 latch and zero mutation (no leak, no double
     ///        release — the refusal is the whole effect).
+    ///        Third outcome (issue #672): a registered TERMINATED corpse
+    ///        (sys_exit marked it but never released it) is released by the
+    ///        idempotent late-corpse leg — dequeue + release + parent wake +
+    ///        death-publish re-entry — returning SCHED_ERR_OK.  REAPED-
+    ///        while-registered stays refused (teardown owns that block).
     static void terminate(TaskControlBlock &task, uint64_t exit_code,
                           ipc::DeathCause cause = ipc::DeathCause::Kill) noexcept;
     /// @brief Fallible terminate (issue #197): refuses with
@@ -829,9 +834,12 @@ class Scheduler {
     ///        terminate() above delegates and warns on refusal.
     ///        Total w.r.t. caller-supplied references (issue #668):
     ///        SCHED_ERR_STALE_REF (reclaimed/foreign) or SCHED_ERR_ZOMBIE
-    ///        (registered but TERMINATED/REAPED), zero mutation; callers
-    ///        treat a refusal as fail-closed.  Hold a live task (derived
-    ///        from the registry under a lock) where the funnel must act.
+    ///        (registered but teardown-owned — REAPED, issue #672), zero
+    ///        mutation; callers treat a refusal as fail-closed.  Hold a
+    ///        live task (derived from the registry under a lock) where the
+    ///        funnel must act.  A registered TERMINATED corpse is NOT a
+    ///        refusal — the issue-#672 late-corpse leg releases it and
+    ///        returns SCHED_ERR_OK.
     [[nodiscard]] static errors::SchedulerError terminate_err(TaskControlBlock &task,
                                                 uint64_t exit_code,
                                                 ipc::DeathCause cause = ipc::DeathCause::Kill) noexcept;

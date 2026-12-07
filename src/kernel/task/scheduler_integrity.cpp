@@ -376,7 +376,11 @@ uint64_t g_live_root_tag_mismatch_count = 0;
 // QE seam (issue #668): stale-reference refusal latch count.  Beat on every
 // terminate_err refusal leg (including the no-deref kReclaimed/kUnusable
 // legs, which latch id 0); green lifecycle classes assert 0.
+// QE seam (issue #672): late-corpse release latch count.  Beat only by the
+// idempotent release-only leg for a registered TERMINATED corpse; the late
+// path never touches g_stale_task_ref_count (INFO, not a fault).
 uint64_t g_stale_task_ref_count = 0;
+uint64_t g_late_corpse_release_count = 0;
 } // namespace
 
 bool live_root_tagged_matches(const TaskControlBlock *t) noexcept {
@@ -423,6 +427,22 @@ void note_stale_task_ref(const TaskRefVerdict &v, const char *site) noexcept {
 
 uint64_t stale_task_ref_count() noexcept {
     return __atomic_load_n(&g_stale_task_ref_count, __ATOMIC_RELAXED);
+}
+
+void note_late_corpse_release(uint64_t id, const char *site) noexcept {
+    (void)site;
+    __atomic_fetch_add(&g_late_corpse_release_count, 1ULL,
+                       __ATOMIC_RELAXED);
+    // INFO+latch only: a legal teardown, never a fault (mirror of the
+    // note_live_root_tag_mismatch shape, but INFO severity and no warn).
+    log::dmesg_push_sev(log::ErrorSubsystem::SCHED,
+                        log::kDmesgBase_SCHED + 30, log::LogSeverity::INFO,
+                        "Sched: late corpse released (issue #672)", id);
+}
+
+uint64_t late_corpse_release_count() noexcept {
+    return __atomic_load_n(&g_late_corpse_release_count,
+                           __ATOMIC_RELAXED);
 }
 
 TrapOwnerDisposition trap_owner_trip(const SchedTrapOwner &o, uint64_t sepc,

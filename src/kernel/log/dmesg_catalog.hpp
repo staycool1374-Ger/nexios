@@ -321,7 +321,8 @@ constexpr DmesgRecord kDmesgCatalog_TEST[] = {
 ///        +16..+24 are taken (see below; +21/+22 are the F4 #557
 ///        supervision pause/resume records, +23 is the #590 waitpid
 ///        re-verify record, +24 is the #608 free-lock non-delivery
-///        record).  #546-A +25 and #546-D +26/+27 are registered below.  NOTE: no static_assert below — the
+///        record).  #546-A +25 and #546-D +26/+27 are registered below, +28
+///        (#564), +29 (#668) and +30 (#672) likewise (see below).  NOTE: no static_assert below — the
 ///        catalog_table_valid() requires error_nr in [7000, 19000), which
 ///        excludes the whole 4000-window SCHED base, so a SCHED table can
 ///        never satisfy it.  Registration here feeds catalog_text(); the
@@ -355,6 +356,8 @@ constexpr DmesgRecord kDmesgCatalog_SCHED[] = {
      "Sched: live-root tag mismatch (issue #564)"},
     {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 29, LogSeverity::WARN,
      "Sched: terminate refused (stale task ref)"},
+    {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 30, LogSeverity::INFO,
+     "Sched: late corpse released (issue #672)"},
 };
 
 /// @brief Sync-srv records (canonical base kDmesgBase_SYNC, issue #565
@@ -512,7 +515,7 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         }
     case ErrorSubsystem::SCHED:
         // Issues #582/#557/#590/#608: +16..+24 registered severities;
-        // +25 (#546-A), +26/+27 (#546-D), +28 (#564), +29 (#668) likewise
+        // +25 (#546-A), +26/+27 (#546-D), +28 (#564), +29 (#668), +30 (#672)
         // (see kDmesgCatalog_SCHED); raw 12 keeps its historic WARN.
         // Issue #546-A: +25 IRQ-contract violation (WARN, one-shot latch).
         switch (raw) {
@@ -530,6 +533,8 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         case 27:
         case 29:
             return LogSeverity::WARN;
+        case 30:
+            return LogSeverity::INFO;
         case 17:
             return LogSeverity::FATAL;
         default:

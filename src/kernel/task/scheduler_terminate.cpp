@@ -107,6 +107,11 @@ Scheduler::terminate_err(TaskControlBlock &task,
     // a scheduling window (docs/specs/zombie-list.md 7.4 asserted otherwise
     // and #668 falsified it).  A reclaimed/foreign reference is not
     // corruption of scheduler state - refuse, mutate nothing.
+    // Issue #672: a third outcome exists for one proven-live shape — a
+    // registered TERMINATED corpse (sys_exit marks + publishes + switches
+    // away but never releases).  The locked phase-2 leg below releases it
+    // idempotently (release + wake + publish re-entry), returning OK;
+    // REAPED-while-registered stays refused (cleanup owns that block).
     const sched_verify::TaskRefVerdict pre{
         sched_verify::pre_classify_task_ref(&task), 0, 0, false};
     if (pre.cls != sched_verify::TaskRefClass::kLive) {
@@ -131,6 +136,10 @@ Scheduler::terminate_err(TaskControlBlock &task,
         return errors::SCHED_ERR_REMOTE_CURRENT;
     }
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
+    // Issue #672: late-corpse flag — set ONLY inside the locked phase-2
+    // gate below (phase-1 pre_classify never returns kDead, so triage above
+    // is byte-identical and can never take this branch).
+    bool late_corpse = false;
     // M1 scope A: termination mutations under the lock (unchanged order).
     {
         SchedulerLockGuard guard(scheduler_lock_);
@@ -138,10 +147,45 @@ Scheduler::terminate_err(TaskControlBlock &task,
         // global lock - closes the triage->mutate window (a cross-CPU
         // terminate+flush can complete between phase 1 and this take).
         const auto v = sched_verify::classify_task_ref(&task);
-        if (v.cls != sched_verify::TaskRefClass::kLive) [[unlikely]] {
+        // Issue #672 INV-672-1 (locked phase-2 only): a kDead verdict with
+        // state == TERMINATED is a registered corpse sys_exit left behind
+        // (magic ok + find_task(id) == t already proved by kDead). REAPED
+        // is excluded by the state test — cleanup owns that block.
+        late_corpse =
+            (v.cls == sched_verify::TaskRefClass::kDead) &&
+            (task.state == TaskState::TERMINATED);
+        if (v.cls != sched_verify::TaskRefClass::kLive &&
+            !late_corpse) [[unlikely]] {
             sched_verify::note_stale_task_ref(v, "terminate_err/locked");
             return sched_verify::task_ref_class_error(v);  // zero mutation
         }
+        if (late_corpse) [[unlikely]] {
+            // Issue #672 INV-672-2 (idempotent re-entry, no origin
+            // assumption): sys_exit already owns state/exit_code/admin
+            // latches and the first death-cause write, so this leg writes
+            // none of those. wake_waiting_parent + publish_task_death run
+            // below (wake inline, publish after scope close) — both are
+            // idempotent (no-waiter wake -> NO_WAITER; publish ACTIVE->
+            // PENDING exactly-once), closing the parent-waitpid-after-scan
+            // race the sys_exit inline wake can miss. INV-672-7: no
+            // note_stale_task_ref here — INFO latch only.
+            sched_verify::note_late_corpse_release(v.id, "terminate_err");
+            dequeue_ready(task);
+            // Release-before-wake (INV-593-2): the corpse leaves the live
+            // tables before any parent is readied, so a woken parent can
+            // never free a live stack via sys_waitpid's in-table branch.
+            release_zombie(task);
+            // Wake a waitpid-blocked parent (closes the #672 late-waiter
+            // race; harmless if sys_exit already woke — NO_WAITER).
+            wake_waiting_parent(task);
+            // Issue #155: prompt the PID 1 reaper after the list push
+            // (same placement as the live path — wake-then-miss is
+            // impossible).
+            if (task.id != 1) {
+                if (auto *reaper = Scheduler::find_task(1))
+                    reaper->notify.notify(1);
+            }
+        } else {
         charge_exec(task); // issue #21: bill the final partial quantum (no loss)
 #if defined(CONFIG_DEBUG_IPC_SCHED)
     if (task.id == 6) {
@@ -205,11 +249,15 @@ Scheduler::terminate_err(TaskControlBlock &task,
         if (auto *reaper = Scheduler::find_task(1))
             reaper->notify.notify(1);
     }
+        } // end else (live path): late-corpse leg above runs instead.
     } // M1 scope A ends: lock released before the death publish.
 
     // M1/F6/F7: latch the death record + drain IPC waiters with NO
     // scheduler lock held (publish_task_death ENSUREs this — the wake
     // path retakes the lock on the not-own-CPU branch).
+    // Issue #672: unconditional for both legs — the late corpse re-enters
+    // publish harmlessly (ACTIVE->PENDING is the exactly-once mechanism,
+    // syscall_handlers_misc.cpp:108-109); must stay outside the lock.
     publish_task_death(task, cause);
 
     // M1 scope B: successor selection + deferred-switch arm under a fresh
@@ -275,6 +323,9 @@ Scheduler::terminate_err(TaskControlBlock &task,
 ///        switch_away_from_terminating[_discard] AFTER this returns, so the
 ///        zombie-before-arm ordering holds (release_zombie's
 ///        invalidate_pending_switch_to runs before the arm is published).
+///        Issue #672: this funnel is deliberately NOT widened with the
+///        terminate_err late-corpse leg — trap callers prove liveness by
+///        construction, and release_zombie is idempotent since #614.
 errors::SchedulerError Scheduler::terminate_err_from_trap(
     TaskControlBlock &task, uint64_t exit_code,
     ipc::DeathCause cause) noexcept {
