@@ -9,6 +9,7 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/log/dmesg.hpp>      // report-only inversion goes to dmesg
 #include <lib/logger.hpp>
 
 namespace kernel {
@@ -158,9 +159,16 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
             __atomic_fetch_add(&g_violations[outer][rank], 1, __ATOMIC_RELAXED);
             if (!g_violation_reported[outer][rank]) {
                 g_violation_reported[outer][rank] = true;
-                kernel::Logger::warn(
-                    "lockorder: rank inversion outer=%u inner=%u (report-only)",
-                    static_cast<unsigned>(outer), static_cast<unsigned>(rank));
+                // Report-only diagnostic: dmesg only, never the shell
+                // prompt (no user action exists for a rank inversion).
+                // Ranks packed into ctx (outer << 8 | inner).
+                kernel::log::dmesg_push_sev(
+                    kernel::log::ErrorSubsystem::SYNC,
+                    kernel::log::kDmesgBase_SYNC + 23,
+                    kernel::log::LogSeverity::INFO,
+                    "Sync: lock rank inversion (report-only)",
+                    (static_cast<uintptr_t>(outer) << 8) |
+                        static_cast<uintptr_t>(rank));
             }
         }
     }

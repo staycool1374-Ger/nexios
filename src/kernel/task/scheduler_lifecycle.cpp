@@ -880,14 +880,12 @@ void Scheduler::note_termination_and_free(TaskControlBlock *t) noexcept {
     if (!TaskControlBlock::try_claim_teardown(t))
         return;
     if (!suppress_terminated_log_) {
-        // Issue #407 item 2: the console line is a deferred URC, drained
-        // at the next prompt redraw.  The dmesg record (TASK+17) preserves
-        // the machine-readable notice; on queue overflow the legacy
-        // immediate pair keeps the line visible.  Lock order:
-        // scheduler_lock_ -> urc lock (leaf: bounded copy, no calls out).
-        // A voluntary exit is announced as an exit, never a kill: the
-        // tag ([EXIT] vs [KILL]) and verb ("exited" vs "terminated")
-        // follow the latched death cause.
+        // Death/exit notices live in dmesg only — nothing is printed to
+        // the shell prompt or framebuffer (an interactive user cannot
+        // act on a reap notice; `dmesg` shows the machine-readable
+        // record).  The URC emit + Logger fallback + fb line were
+        // removed for exactly this reason.  The verb ("exited" vs
+        // "terminated") still follows the latched death cause.
         const bool exited = (t->death_cause ==
                              static_cast<uint64_t>(ipc::DeathCause::Exit));
         char line[160] = {};
@@ -895,18 +893,6 @@ void Scheduler::note_termination_and_free(TaskControlBlock *t) noexcept {
         log::dmesg_push_sev(log::ErrorSubsystem::TASK,
                             log::kDmesgBase_TASK + 17,
                             log::LogSeverity::INFO, line, 0);
-        using kernel::console::urc::Tag;
-        if (!kernel::console::urc::emit(exited ? Tag::Exit : Tag::Kill,
-                                        line)) {
-            if (exited) {
-                Logger::info("Scheduler: task '%s' (ID=%u) exited", t->name,
-                             t->id);
-            } else {
-                Logger::info("Scheduler: task '%s' (ID=%u) terminated", t->name,
-                             t->id);
-            }
-            fb_terminated_line(t->name, t->id, exited); // issue #269
-        }
     }
     t->cleanup();
     // Baseline-owned (pinned) blocks are never freed (see can_reap gate

@@ -322,7 +322,8 @@ constexpr DmesgRecord kDmesgCatalog_TEST[] = {
 ///        supervision pause/resume records, +23 is the #590 waitpid
 ///        re-verify record, +24 is the #608 free-lock non-delivery
 ///        record).  #546-A +25 and #546-D +26/+27 are registered below, +28
-///        (#564), +29 (#668) and +30 (#672) likewise (see below).  NOTE: no static_assert below — the
+///        (#564), +29 (#668), +30 (#672) and +31/+32 (S582 defer/stuck
+///        notices, dmesg only, never the shell) likewise (see below).  NOTE: no static_assert below — the
 ///        catalog_table_valid() requires error_nr in [7000, 19000), which
 ///        excludes the whole 4000-window SCHED base, so a SCHED table can
 ///        never satisfy it.  Registration here feeds catalog_text(); the
@@ -358,13 +359,18 @@ constexpr DmesgRecord kDmesgCatalog_SCHED[] = {
      "Sched: terminate refused (stale task ref)"},
     {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 30, LogSeverity::INFO,
      "Sched: late corpse released (issue #672)"},
+    {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 31, LogSeverity::INFO,
+     "Sched: deferred switch apply denied (lock held)"},
+    {ErrorSubsystem::SCHED, kDmesgBase_SCHED + 32, LogSeverity::WARN,
+     "Sched: deferred switch apply stuck (latch-pending streak)"},
 };
 
 /// @brief Sync-srv records (canonical base kDmesgBase_SYNC, issue #565
 ///        F12): the externalized EVENT_SET/EVENT_WAIT path.  Offsets start
 ///        at +20 — the low offsets alias SyncError enum raws (3/7/9/12/13/14
 ///        are WARN in lookup_severity below) and must never be pushed as
-///        dmesg rows.  NOTE: same shape as the SCHED table (registered for
+///        dmesg rows.  +23 is the lock-order report-only inversion row
+///        (dmesg only, never the shell).  NOTE: same shape as the SCHED table (registered for
 ///        catalog_text(); severities mirrored in lookup_severity's SYNC
 ///        arm — the shared validator excludes the 1000 window, so no
 ///        static_assert here).
@@ -375,6 +381,8 @@ constexpr DmesgRecord kDmesgCatalog_SYNC[] = {
      "Sync: stale sync-srv wake rejected"},
     {ErrorSubsystem::SYNC, kDmesgBase_SYNC + 22, LogSeverity::WARN,
      "Sync: sync-srv tombstone dropped (ring full)"},
+    {ErrorSubsystem::SYNC, kDmesgBase_SYNC + 23, LogSeverity::INFO,
+     "Sync: lock rank inversion (report-only)"},
 };
 
 /// @brief Resolve a canonical (subsystem, error-nr) pair to its record.
@@ -499,6 +507,9 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         case 22:
             // Issue #565 F12: sync-srv rows (mirror kDmesgCatalog_SYNC).
             return LogSeverity::WARN;
+        case 23:
+            // Lock-order report-only inversion (dmesg only, never shell).
+            return LogSeverity::INFO;
         default:
             return LogSeverity::ERROR;
         }
@@ -515,7 +526,8 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         }
     case ErrorSubsystem::SCHED:
         // Issues #582/#557/#590/#608: +16..+24 registered severities;
-        // +25 (#546-A), +26/+27 (#546-D), +28 (#564), +29 (#668), +30 (#672)
+        // +25 (#546-A), +26/+27 (#546-D), +28 (#564), +29 (#668), +30 (#672),
+        // +31/+32 (S582 defer/stuck notices, dmesg only)
         // (see kDmesgCatalog_SCHED); raw 12 keeps its historic WARN.
         // Issue #546-A: +25 IRQ-contract violation (WARN, one-shot latch).
         switch (raw) {
@@ -534,7 +546,10 @@ inline LogSeverity lookup_severity(ErrorSubsystem subsys,
         case 29:
             return LogSeverity::WARN;
         case 30:
+        case 31:
             return LogSeverity::INFO;
+        case 32:
+            return LogSeverity::WARN;
         case 17:
             return LogSeverity::FATAL;
         default:

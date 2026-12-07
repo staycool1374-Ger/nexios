@@ -975,10 +975,9 @@ class Scheduler {
     static void diag_ready_probe() noexcept;
 #endif
     /// @brief Framebuffer mirror of the reap `terminated` line (issue #269).
-    ///        Public for the framebuffer render test; production callers
-    ///        are the two reap_orphans log sites.  `exited` selects the
-    ///        voluntary-exit verb ("exited" vs "terminated"); the render
-    ///        test uses the default.
+    ///        Production reap paths no longer draw it (death/exit notices
+    ///        live in dmesg only); the render test is its only caller.
+    ///        `exited` selects the verb ("exited" vs "terminated").
     static void fb_terminated_line(const char *name, uint64_t id,
                                    bool exited = false) noexcept;
 
