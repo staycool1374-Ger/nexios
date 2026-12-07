@@ -23,6 +23,10 @@ Fail-closed inputs (hard errors in BOTH modes):
 
 Modes: fail (default) exits 1 on any non-allowlisted hit; warn prints the
 hit list and exits 0 (riscv64 contingency until its premise is proven).
+
+Tool lookup is first-hit-wins per arch (canonical <triplet>-elf- name,
+then distro-cross <triplet>-linux-gnu-, then native for x86_64 only);
+--objdump/--addr2line overrides bypass the list.
 """
 
 import argparse
@@ -69,26 +73,44 @@ TEST_FN = re.compile(r"test|TEST")
 UNKNOWN_TU = ("", "??", "??:0")
 
 PER_ARCH = {
-    "aarch64": {"objdump": "aarch64-elf-objdump", "fp": AA64_FP,
+    "aarch64": {"objdump": ("aarch64-elf-objdump",),
+                "addr2line": ("aarch64-elf-addr2line",
+                              "aarch64-linux-gnu-addr2line"),
+                "fp": AA64_FP,
                 "branch": AA64_BRANCH, "state": AA64_STATE,
                 "allow": AA64_ALLOW, "need_symbols": True},
-    "x86_64": {"objdump": "x86_64-elf-objdump", "fp": X86_FP,
+    "x86_64": {"objdump": ("x86_64-elf-objdump",),
+               "addr2line": ("x86_64-elf-addr2line",
+                             "x86_64-linux-gnu-addr2line",
+                             "addr2line"),
+               "fp": X86_FP,
                "branch": None, "state": X86_STATE,
                "allow": (), "need_symbols": False},
-    "riscv64": {"objdump": "riscv64-elf-objdump", "fp": RV64_FP,
-               "branch": None, "state": RV64_STATE,
-               "allow": RV64_ALLOW, "need_symbols": True},
+    "riscv64": {"objdump": ("riscv64-elf-objdump",),
+                "addr2line": ("riscv64-elf-addr2line",
+                              "riscv64-linux-gnu-addr2line"),
+                "fp": RV64_FP,
+                "branch": None, "state": RV64_STATE,
+                "allow": RV64_ALLOW, "need_symbols": True},
 }
 
 
-def resolve_tool(explicit, triplet_name):
+def resolve_tool(explicit, candidates):
+    # First hit wins: the canonical <triplet>-elf- name leads so
+    # proper toolchains resolve exactly as before; distro-cross
+    # (<triplet>-linux-gnu-) and (x86_64 only) native names are
+    # last-resort fallbacks for images that ship cross binutils
+    # without the -elf alias (e.g. nexios-env v0.6.0).
     if explicit is not None:
         path = Path(explicit)
         if path.exists():
             return str(path)
         return None
-    found = shutil.which(triplet_name)
-    return found if found is not None else None
+    for name in candidates:
+        found = shutil.which(name)
+        if found is not None:
+            return found
+    return None
 
 
 def main():
@@ -112,12 +134,13 @@ def main():
     cfg = PER_ARCH[args.arch]
     objdump = resolve_tool(args.objdump, cfg["objdump"])
     if objdump is None:
-        print("check_no_kernel_fp: objdump %s not found" % cfg["objdump"])
+        print("check_no_kernel_fp: objdump %s not found"
+              % " ".join(cfg["objdump"]))
         return 2
-    addr2line = resolve_tool(
-        args.addr2line, cfg["objdump"].replace("objdump", "addr2line"))
+    addr2line = resolve_tool(args.addr2line, cfg["addr2line"])
     if addr2line is None:
-        print("check_no_kernel_fp: addr2line not found")
+        print("check_no_kernel_fp: addr2line %s not found"
+              % " ".join(cfg["addr2line"]))
         return 2
     if args.elf is not None:
         elf = Path(args.elf)
