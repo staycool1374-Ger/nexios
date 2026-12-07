@@ -4647,6 +4647,13 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         }
     }
     size_t total = 0;
+    // Disable framebuffer for the bulk dump: every newline triggers a
+    // full-screen UC scroll plus a present() flush, which stalls an
+    // interactive shell for minutes on TCG/emulated UC memory while the
+    // serial stream (already emitted per char above) waits behind it.
+    // Serial output is unaffected (gated separately); the framebuffer
+    // simply misses the dumped lines.  Mirrors cmd_selftest's gate.
+    Terminal::set_fb_enabled(false);
     kernel::log::DmesgService::instance().for_each(
         [&](const kernel::log::LogEntry& e) {
         char buf[256];
@@ -4708,6 +4715,7 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         Terminal::write(buf);
         total += rendered;
     });
+    Terminal::set_fb_enabled(true);
     if (total == 0) {
         Terminal::write("Kernel log buffer is empty.\n");
     }
