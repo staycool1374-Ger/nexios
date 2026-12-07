@@ -8,9 +8,6 @@
 2026-09-17 12:41:32 sched_edf PASSED: 7 FAILED: 0 TIME: 618ms
 2026-09-17 15:25:14 sched_affinity PASSED: 7 FAILED: 0 TIME: 172ms
 2026-10-17 21:02:51 sched_affinity PASSED: 7 FAILED: 0 TIME: 465ms
-2026-10-17 22:41:13 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 451ms
-2026-10-18 15:58:40 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 475ms
-2026-10-23 00:24:05 sched_admission PASSED: 10 FAILED: 0 TIME: 4s STATUS: #400-guard-plus-fixture-port
 2026-10-23 08:54:21 sched_admission PASSED: 11 FAILED: 0 TIME: 4s STATUS: #400-QE-hardening-plus-negative-test
 2026-11-29 09:28:38 sched_admission PASSED: 11 FAILED: 0 TIME: 833ms
 2026-11-29 09:29:41 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 596ms
@@ -19,3 +16,5 @@
 2026-12-01 18:58:36 sched_admission PASSED: 12 FAILED: 0 TIME: 2085ms
 2026-12-02 15:17:40 sched_admission PASSED: 12 FAILED: 0 TIME: 1107ms
 2026-12-02 15:17:56 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 594ms
+2026-12-07 18:21:32 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 1230ms
+2026-12-07 18:24:19 sched_admission_verify PASSED: 7 FAILED: 0 TIME: 1090ms
