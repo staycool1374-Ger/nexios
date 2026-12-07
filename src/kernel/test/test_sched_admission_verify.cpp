@@ -189,7 +189,9 @@ JARVIS_TEST(admission_verify_cross_mode_budget_parity,
     sync::Semaphore gate;
     gate.init(0, 1);
     // Probe one mode at a time: create -> init -> check -> destroy.
-    auto probe_mode = [&gate](ServerMode mode, uint64_t *out_util) {
+    // Void lambda: JARVIS_ASSERT expands to a bare `return;`.
+    auto probe_mode = [&gate](ServerMode mode, uint64_t *out_util,
+                              errors::SchedulerError *out_err) {
         auto *probe = verify_make_task(0, 100, &gate);
         JARVIS_ASSERT(probe != nullptr);
         if (mode == ServerMode::SPORADIC) {
@@ -201,25 +203,26 @@ JARVIS_TEST(admission_verify_cross_mode_budget_parity,
         // the pool or the per-task object budget is exhausted: a probe
         // without its server would measure remaining_ticks, not C.
         JARVIS_ASSERT(probe->get_sporadic_server() != nullptr);
-        errors::SchedulerError err = errors::SCHED_ERR_WCET_INVALID;
         {
             arch::IrqGuard irq;
-            err = Scheduler::admission_check_cpu_locked(*probe, 0, out_util,
-                                                        nullptr);
+            *out_err = Scheduler::admission_check_cpu_locked(*probe, 0,
+                                                             out_util, nullptr);
         }
         TaskControlBlock::destroy(probe);
         Scheduler::drain_zombie_list();
-        return err;
     };
     uint64_t u_ss = 0;
     uint64_t u_ds = 0;
     uint64_t u_bs = 0;
-    JARVIS_ASSERT(probe_mode(ServerMode::SPORADIC, &u_ss) ==
-                  errors::SCHED_ERR_OK);
-    JARVIS_ASSERT(probe_mode(ServerMode::DEFERRABLE, &u_ds) ==
-                  errors::SCHED_ERR_OK);
-    JARVIS_ASSERT(probe_mode(ServerMode::BACKGROUND, &u_bs) ==
-                  errors::SCHED_ERR_OK);
+    errors::SchedulerError e_ss = errors::SCHED_ERR_WCET_INVALID;
+    errors::SchedulerError e_ds = errors::SCHED_ERR_WCET_INVALID;
+    errors::SchedulerError e_bs = errors::SCHED_ERR_WCET_INVALID;
+    probe_mode(ServerMode::SPORADIC, &u_ss, &e_ss);
+    probe_mode(ServerMode::DEFERRABLE, &u_ds, &e_ds);
+    probe_mode(ServerMode::BACKGROUND, &u_bs, &e_bs);
+    JARVIS_ASSERT(e_ss == errors::SCHED_ERR_OK);
+    JARVIS_ASSERT(e_ds == errors::SCHED_ERR_OK);
+    JARVIS_ASSERT(e_bs == errors::SCHED_ERR_OK);
     JARVIS_ASSERT(u_ss == u_ds);
     JARVIS_ASSERT(u_ds == u_bs);
     JARVIS_TEST_PASS();
