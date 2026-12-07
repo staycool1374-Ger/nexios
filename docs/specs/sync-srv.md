@@ -2,9 +2,9 @@
 
 Kernel proxy: `src/kernel/sync/sync_srv.{hpp,cpp}` (whole TU
 `#if CONFIG_SYNC_SRV`). PD: `userspace/sync-srv.c`. Knob
-`CONFIG_SYNC_SRV` (default 0 both builds; OFF leg is the current
-in-kernel `EventGroup` path verbatim). Flip at M15 (needs `srv_sync`
-green + the Q6 closed list, spec §12).
+`CONFIG_SYNC_SRV` (default debug 1 / release 0; OFF leg is the current
+in-kernel `EventGroup` path verbatim). Debug flip at M15 (needs `srv_sync`
+green + the Q6 closed list, spec §12); release leg stays 0 pending Q6.
 
 ## Wire
 

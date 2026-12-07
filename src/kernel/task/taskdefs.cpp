@@ -525,7 +525,8 @@ constexpr TaskDef g_task_defs[] = {
     // sync-srv: Sync externalization PD (issue #565, F12 strangler a).
     // Sporadic server SS(1,10,0); policy only, no device caps (SDF row is
     // the empty set by structural rule). Guarded row: absent at OFF
-    // (shipped default), so the boot table is unchanged when 0. Placed
+    // (release default), so the release boot table is unchanged when 0
+    // (debug default is 1). Placed
     // before supervisor so the daemon set is complete when it first
     // reconciles (same append discipline as every PD row: earlier PIDs
     // stay stable).

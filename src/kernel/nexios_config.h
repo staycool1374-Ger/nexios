@@ -676,9 +676,14 @@
 /// 1 = sync-srv PD serves EVENT_SET/EVENT_WAIT; kernel keeps Notify wake
 /// + death/restart machinery only. All sync-srv kernel code is
 /// `#if CONFIG_SYNC_SRV`-guarded (empty TU when 0); no runtime `if` on
-/// this knob. Default: 0.
+/// this knob. Default: debug 1 / release 0 (commit 4; release leg
+/// pending Q6).
 #ifndef CONFIG_SYNC_SRV
+#if defined(CONFIG_DEBUG)
+#define CONFIG_SYNC_SRV 1
+#else
 #define CONFIG_SYNC_SRV 0
+#endif
 #endif
 
 /// Sync-srv group table bound (issue #565, F12): one group per owner task.
