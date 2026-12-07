@@ -53,6 +53,15 @@ class Notify {
     /// @brief Signal a waiter with a value, waking it.
     /// @param value The value to deliver to the waiter.
     void notify(uint64_t value);
+    /// @brief Best-effort signal with a non-blocking take.  For tick/ISR
+    ///        wake sources that must never spin: the lock holder cannot
+    ///        run until the ISR returns, so the contended-spin hook's
+    ///        Retry would loop forever and wedge the tick.  Returns true
+    ///        when the value was latched (waiter readied as usual),
+    ///        false when the lock was busy — the caller must retry or
+    ///        re-arm later; the wake is NOT delivered on false.
+    /// @param value The value to deliver to the waiter.
+    [[nodiscard]] bool try_notify(uint64_t value) noexcept;
     /// @brief Signal a waiter with a value, waking it (error-returning
     /// overload).
     /// @param value The value to deliver to the waiter.

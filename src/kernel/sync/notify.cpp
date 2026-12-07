@@ -79,6 +79,22 @@ void Notify::notify(uint64_t value) {
     }
 }
 
+bool Notify::try_notify(uint64_t value) noexcept {
+    if (!lock_.try_lock()) {
+        return false;
+    }
+    notify_value_ = value;
+    if (waiter_) {
+        if (waiter_awakeable(waiter_, waiter_gen_)) {
+            Scheduler::set_task_ready(*waiter_);
+        }
+        waiter_ = nullptr;
+        waiter_gen_ = 0;
+    }
+    lock_.unlock();
+    return true;
+}
+
 /// @brief Signal a waiter with a value (error-returning overload).
 errors::SyncError Notify::notify_err(uint64_t value) {
     SpinLockGuard<SpinLock> guard(lock_);

@@ -139,9 +139,24 @@ bool shell_nap_armed = false;
 // Tick-context wake only: notify, never block/allocate/take foreign
 // locks (IrqDelivery NOTIFY-mode precedent: slot lock -> Notify leaf,
 // acyclic — notify() is already invoked from ISR context today).
+// The take is best-effort: the tick may preempt the waiter mid-guard
+// (wait() marks BLOCKED just before releasing), in which case a blocking
+// take would spin until the hook denies and then Retry forever — the
+// holder cannot run until this ISR returns, so that wedges the tick
+// with zero further output.  On contention re-arm for the next tick;
+// the wake is delayed, never lost (TimerWheel callbacks fire outside
+// the wheel lock, so re-arming from here is safe).
 void shell_input_timeout_fire(void *context) {
     (void)context;
-    shell_input_notify().notify(1);
+    if (shell_input_notify().try_notify(1)) {
+        return;
+    }
+    kernel::time::TimerWheel::Handle retry{};
+    const uint64_t ns_per_tick = 1000000000ULL / CONFIG_TICK_HZ;
+    (void)kernel::time::TimerWheel::arm(0, arch::Timer::ns_monotonic() +
+                                               ns_per_tick,
+                                        shell_input_timeout_fire, nullptr,
+                                        &retry);
 }
 
 // Issue #340 P2 central input poll (issue #407: ring-first). Order: RX
