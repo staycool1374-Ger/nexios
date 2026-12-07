@@ -64,6 +64,7 @@
 #include <constants.hpp>
 #include <kernel/arch/hal/cpuid.hpp>
 #include <kernel/sync/notify.hpp>
+#include <kernel/sync/sync_srv.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
@@ -372,6 +373,9 @@ void Shell::init() {
     register_command("dmesg",   "Print kernel log buffer",           cmd_dmesg);
 #if CONFIG_TIMER_SRV_FAULT_INJECT && CONFIG_TIMER_SRV
     register_command("timerfault", "Terminate timer-srv PD (fault drill)", cmd_timerfault);
+#endif
+#if CONFIG_SYNC_SRV_FAULT_INJECT && CONFIG_SYNC_SRV
+    register_command("syncfault", "Terminate sync-srv PD (fault drill)", cmd_syncfault);
 #endif
 #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                           \
     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
@@ -2598,6 +2602,22 @@ void Shell::cmd_timerfault(int, const char**) {
     }
     kernel::daemon::terminate("timer-srv");
     Terminal::write("S TMR fault kill issued\n");
+}
+#endif
+
+#if CONFIG_SYNC_SRV_FAULT_INJECT && CONFIG_SYNC_SRV
+/// @brief Diagnostic fault drill (issue #565, strangler step c).
+/// Terminates the sync-srv PD so the supervisor path (death-notify →
+/// restart → cap re-derive → rebind) can be demonstrated. Diagnostic
+/// only; compiled out by default (never shipped).
+void Shell::cmd_syncfault(int, const char**) {
+    const uint64_t pid = kernel::sync::sync_srv::get_sync_srv_pid();
+    if (pid == 0) {
+        Terminal::write("syncfault: sync-srv not running\n");
+        return;
+    }
+    kernel::daemon::terminate("sync-srv");
+    Terminal::write("S SYNC fault kill issued\n");
 }
 #endif
 

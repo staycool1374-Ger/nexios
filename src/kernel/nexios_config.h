@@ -696,6 +696,10 @@
 /// Sync-srv fault-injection surface (issue #565, F12).
 /// 1 = compile the diagnostic `syncfault` shell command (terminate the
 /// sync-srv PD). Debug-only; never shipped. Default: 0.
+/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
+/// `meson setup build/meson-<arch>-syncfault --cross-file cross/<arch>-elf.txt -Darch=<arch> -Dconfig_defs=-DCONFIG_SYNC_SRV=1,-DCONFIG_SYNC_SRV_FAULT_INJECT=1`
+/// (meson array syntax: comma-separated; a space-separated single string
+/// becomes one broken -D flag).
 #ifndef CONFIG_SYNC_SRV_FAULT_INJECT
 #define CONFIG_SYNC_SRV_FAULT_INJECT 0
 #endif
