@@ -65,6 +65,7 @@
 #include <kernel/arch/hal/cpuid.hpp>
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/sync_srv.hpp>
+#include <kernel/entropy/entropy_srv.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
@@ -391,6 +392,9 @@ void Shell::init() {
 #endif
 #if CONFIG_SYNC_SRV_FAULT_INJECT && CONFIG_SYNC_SRV
     register_command("syncfault", "Terminate sync-srv PD (fault drill)", cmd_syncfault);
+#endif
+#if CONFIG_ENTROPY_SRV_FAULT_INJECT && CONFIG_ENTROPY_SRV
+    register_command("entropyfault", "Terminate entropy-srv PD (fault drill)", cmd_entropyfault);
 #endif
 #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                           \
     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
@@ -2670,6 +2674,22 @@ void Shell::cmd_syncfault(int, const char**) {
     }
     kernel::daemon::terminate("sync-srv");
     Terminal::write("S SYNC fault kill issued\n");
+}
+#endif
+
+#if CONFIG_ENTROPY_SRV_FAULT_INJECT && CONFIG_ENTROPY_SRV
+/// @brief Diagnostic fault drill (issue #566, strangler step c).
+/// Terminates the entropy-srv PD so the supervisor path (death-notify →
+/// restart → cap re-derive → rebind) can be demonstrated. Diagnostic
+/// only; compiled out by default (never shipped).
+void Shell::cmd_entropyfault(int, const char**) {
+    const uint64_t pid = kernel::entropy::entropy_srv::get_pid();
+    if (pid == 0) {
+        Terminal::write("entropyfault: entropy-srv not running\n");
+        return;
+    }
+    kernel::daemon::terminate("entropy-srv");
+    Terminal::write("S ENTROPY fault kill issued\n");
 }
 #endif
 

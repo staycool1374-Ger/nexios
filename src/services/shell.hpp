@@ -131,6 +131,10 @@ private:
     /// @brief Diagnostic: terminate sync-srv PD (issue #565 fault drill).
     static void cmd_syncfault(int argc, const char** argv);
 #endif
+#if CONFIG_ENTROPY_SRV_FAULT_INJECT && CONFIG_ENTROPY_SRV
+    /// @brief Diagnostic: terminate entropy-srv PD (issue #566 fault drill).
+    static void cmd_entropyfault(int argc, const char** argv);
+#endif
 #if CONFIG_TERM_SRV
     /// @brief Probe term-srv PD liveness (issue #51 parity harness).
     static void cmd_termprobe(int argc, const char** argv);

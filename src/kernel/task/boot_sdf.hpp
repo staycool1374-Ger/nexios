@@ -95,6 +95,7 @@ enum class PdRole : uint8_t {
     SUPERVISOR = 15, ///< In-kernel M5 supervisor skeleton (issue #191).
     SYNC_SRV = 16, ///< Sync-server PD (issue #565, F12; EVENT_SET/EVENT_WAIT).
     SHM_MGR = 17,  ///< SHM-manager PD (issue #567, F14; BUF_* authority).
+    ENTROPY_SRV = 18, ///< Entropy-server PD (issue #566, F13; GETRANDOM).
 };
 
 /// @brief Maximum CapSpecs per role row (== CONFIG_DRIVER_PD_MAX_CAPS).
@@ -128,12 +129,13 @@ static_assert(kConsoleMaxScanoutChunks == 4,
 /// PROC_MGR as the 14th row; #194 appends TIMER_SRV as the 15th; #191
 /// appends SUPERVISOR as the 16th (M5 skeleton, in-kernel task); F12
 /// (#565) appends SYNC_SRV as the 17th (message-only sync PD); F14
-/// (#567) appends SHM_MGR as the 18th (SHM-manager PD).
-/// Appending last keeps kPdRoleCount = SHM_MGR + 1 a truncation-safe
+/// (#567) appends SHM_MGR as the 18th (SHM-manager PD); F13 (#566)
+/// appends ENTROPY_SRV as the 19th (entropy PD).
+/// Appending last keeps kPdRoleCount = ENTROPY_SRV + 1 a truncation-safe
 /// single point of change (S2-6: unknown roles fail closed downstream).
 inline constexpr uint64_t kPdRoleCount =
-    static_cast<uint64_t>(PdRole::SHM_MGR) + 1;
-static_assert(kPdRoleCount == 18, "PdRole grew — revisit role tables");
+    static_cast<uint64_t>(PdRole::ENTROPY_SRV) + 1;
+static_assert(kPdRoleCount == 19, "PdRole grew — revisit role tables");
 
 /// @brief Restart class per SDF row (§9.3, issue #191): who restarts a
 /// dead member and how. Client is declared for completeness; applications

@@ -151,7 +151,7 @@ number retired · **RETIRE** number retired without replacement ·
 | 37–40 | BUF_ALLOC, BUF_FREE, BUF_MAP, BUF_UNMAP | live | MOVE → SHM-manager |
 | 41–43 | MKDIR, UNLINK, RMDIR | live | MOVE → vfs-srv |
 | 44–46 | BRK, GETRLIMIT, SETRLIMIT | live | MOVE → mem-mgr |
-| 47 | GETRANDOM | live | MOVE → entropy-srv |
+| 47 | GETRANDOM | live | MOVE → entropy-srv (proxy landed, knob 0; flip at M15) |
 | 48 | KLOG | live | MOVE → log-srv |
 | 49 | REBOOT | live | KEEP, supervisor-cap-gated |
 | 50 | HALT | live | KEEP, supervisor-cap-gated |
@@ -465,10 +465,10 @@ The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
 (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
 DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
 TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
-SUPERVISOR, SYNC_SRV, SHM_MGR (18; timer-srv #194, supervisor #191,
-sync-srv #565 and shm-mgr #567 landed — knobs 0, flips at M15).
+SUPERVISOR, SYNC_SRV, SHM_MGR, ENTROPY_SRV (19; timer-srv #194, supervisor #191,
+sync-srv #565, shm-mgr #567 and entropy-srv #566 landed — knobs 0, flips at M15).
 REQUIRED additions: rows for mem-mgr, irq-mux,
-entropy-srv, sched-policy; per row a
+sched-policy; per row a
 priority, a budget/period, an Untyped quota, its channels, and its restart
 class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
 any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
@@ -1200,7 +1200,7 @@ before every kernel deletion.
 | M12 | mem-mgr policy: retype-only creation; retire FRAME_CREATE; supervisor switches to the full §8.7 item 3 restart protocol | M4, M5, M11 | `core_memory`, `capability`, `servers` |
 | M13 | SchedContext donation or enforced priority rule (#190, Q1) | M3, M11 | `cap_schedctx`, `core_sched` |
 | M14 | proc-mgr | M11, M12 | `proc_elf`, `core_task` |
-| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv landed knob 0; rest TBD) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) |
+| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv flipped, debug 1) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) + `entropy_srv`/`entropy_live` (entropy-srv landed knob 0; flip at M15) |
 | M16 | Per-subsystem kernel deletion after its gate, then 2×3 matrix | each flip | 2×3 matrix |
 
 Rationale: mem-mgr is bootstrap-early and policy-late because every server
@@ -1223,7 +1223,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F10 | #563 | mem-mgr bootstrap handover | #193 part a |
 | F11 | #564 | proc-mgr PD | landed, Stages A–D + Stage E (Admin fault-drill + loopback surface; crash-restart on the `CONFIG_DAEMON_CRASH_RESTART=1` leg; docs truth); restart fidelity: respawn rejoins with the row priority (proc-mgr prio 4; `daemon_mgr` previously forced 20 on every restart — fixed #564 residuals); release default 0 until the 2x3 matrix; close pending QE C1/C2/C4 + #627 aarch64 leg |
 | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
-| F13 | #566 | entropy-srv PD | new |
+| F13 | #566 | entropy-srv PD | landed, knob 0 (flip at M15) |
 | F14 | #567 | SHM-manager PD + ring epoch | landed step-a (knobs 0, flip at M15) |
 | F15 | #568 | Scheduler-policy server | new |
 | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |

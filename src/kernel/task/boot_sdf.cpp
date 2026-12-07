@@ -10,7 +10,7 @@
     CONFIG_TERM_SRV || CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                 \
     CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
     CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV ||            \
-    CONFIG_SHM_MGR)
+    CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV)
 
 // Row-metadata includes (unconditional: sdf_row and friends compile in
 // every build, issue #655).
@@ -735,6 +735,12 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // kernel keeps page-table/PMM mechanism. No device caps ever;
         // the row is the empty set by structural rule.
         return 0;
+    case PdRole::ENTROPY_SRV:
+        // Draw-authority policy only (issue #566, F13): draw authority +
+        // seed material live in the PD static tables; the CSPRNG and the
+        // user copy are kernel mechanism. No device caps ever; the row
+        // is the empty set by structural rule.
+        return 0;
     }
     return 0;
 }
@@ -742,7 +748,7 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
-    // + SHM_MGR (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
+    // + SHM_MGR + ENTROPY_SRV (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
     // captured) may start capless. Every other zero-cap row is a compose
     // failure.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
@@ -750,12 +756,13 @@ bool sdf_zero_caps_allowed(PdRole role) {
            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
            role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||
-           role == PdRole::SYNC_SRV || role == PdRole::SHM_MGR;
+           role == PdRole::SYNC_SRV || role == PdRole::SHM_MGR ||
+           role == PdRole::ENTROPY_SRV;
 }
 
 bool sdf_policy_only(PdRole role) {
     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
-    // #54, #564, #194, #191, #565, #567): policy-only roles must never hold
+    // #54, #564, #194, #191, #565, #567, #566): policy-only roles must never hold
     // device caps. The #48 SDF boundary test consumes this predicate
     // directly.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
@@ -763,7 +770,7 @@ bool sdf_policy_only(PdRole role) {
            role == PdRole::WDOG_MON || role == PdRole::PROCFS_SRV ||
            role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV ||
            role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV ||
-           role == PdRole::SHM_MGR;
+           role == PdRole::SHM_MGR || role == PdRole::ENTROPY_SRV;
 }
 
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
@@ -972,6 +979,7 @@ bool pd_owns_device(PdRole role) {
     case PdRole::SUPERVISOR:
     case PdRole::SYNC_SRV:
     case PdRole::SHM_MGR:
+    case PdRole::ENTROPY_SRV:
         // Policy-only PDs never own devices (structural rule).
         return false;
     }
@@ -1081,6 +1089,10 @@ RestartClass sdf_role_restart_class(PdRole role) {
         // Bind-authority PD (issue #567, F14): restartable — the Q12
         // critical set is supervisor + mem-mgr only.
         return RestartClass::Restartable;
+    case PdRole::ENTROPY_SRV:
+        // Draw-authority PD (issue #566, F13): restartable — the Q12
+        // critical set is supervisor + mem-mgr only.
+        return RestartClass::Restartable;
     }
     return RestartClass::Critical;
 }
@@ -1112,6 +1124,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     case PdRole::SUPERVISOR:
     case PdRole::SYNC_SRV:
     case PdRole::SHM_MGR:
+    case PdRole::ENTROPY_SRV:
         bit_out = 1;
         return true;
     }

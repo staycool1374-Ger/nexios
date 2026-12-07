@@ -750,6 +750,51 @@
 #define CONFIG_SHM_MGR_FAULT_INJECT 0
 #endif
 
+/// Entropy-srv PD externalization (issue #566, F13, strangler step a).
+/// 0 = kernel GETRANDOM path (shipped default; bit-identical behavior).
+/// 1 = entropy-srv PD serves GETRANDOM draw authority + per-request seed
+/// material; the kernel keeps the CSPRNG and the SMAP-guarded user copy.
+/// All entropy-srv kernel code is `#if CONFIG_ENTROPY_SRV`-guarded
+/// (empty TUs when 0); no runtime `if` on this knob.
+/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
+/// `meson setup build/meson-<arch>-entropy --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_ENTROPY_SRV=1"`
+/// (ENFORCE leg adds `-DCONFIG_ENTROPY_SRV_ENFORCE=1`).
+#ifndef CONFIG_ENTROPY_SRV
+#define CONFIG_ENTROPY_SRV 0
+#endif
+
+/// Entropy-srv enforcement (issue #566): 0 = advisory (a PD deny or
+/// timeout still serves from the kernel CSPRNG, counted); 1 = a
+/// non-grant denies with the frozen SYS_ERR_GENERIC_FAIL. Requires
+/// CONFIG_ENTROPY_SRV.
+#ifndef CONFIG_ENTROPY_SRV_ENFORCE
+#define CONFIG_ENTROPY_SRV_ENFORCE 0
+#endif
+
+/// Entropy-srv RPC bound (issue #566; Q5 interim uniform guard): every
+/// kernel→server call is bounded by this many ticks, fail-closed past it.
+#ifndef CONFIG_ENTROPY_SRV_RPC_TIMEOUT_TICKS
+#define CONFIG_ENTROPY_SRV_RPC_TIMEOUT_TICKS 5000
+#endif
+
+/// Entropy-srv owner-table bound (issue #566): one budget row per task,
+/// so a kill burst can never overflow the tombstone ring.
+#ifndef CONFIG_ENTROPY_SRV_MAX_OWNERS
+#define CONFIG_ENTROPY_SRV_MAX_OWNERS CONFIG_MAX_TASKS
+#endif
+
+/// Entropy-srv per-owner budget per epoch (issue #566), in bytes.
+#ifndef CONFIG_ENTROPY_SRV_OWNER_BUDGET_BYTES
+#define CONFIG_ENTROPY_SRV_OWNER_BUDGET_BYTES (1ULL << 20)
+#endif
+
+/// Entropy-srv fault-injection surface (issue #566).
+/// 1 = compile the diagnostic `entropyfault` shell command (terminate the
+/// entropy-srv PD). Debug-only; never shipped. Default: 0.
+#ifndef CONFIG_ENTROPY_SRV_FAULT_INJECT
+#define CONFIG_ENTROPY_SRV_FAULT_INJECT 0
+#endif
+
 /// Driver PD externalization (issue #48, strangler step a). One knob per
 /// role so each PD flips independently; 0 = in-kernel driver (shipped
 /// default, bit-identical behavior). All driver-PD kernel code is
@@ -1688,6 +1733,30 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_SHM_MGR_FAULT_INJECT != 0 && CONFIG_SHM_MGR_FAULT_INJECT != 1
 #error "CONFIG_SHM_MGR_FAULT_INJECT must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_ENTROPY_SRV != 0 && CONFIG_ENTROPY_SRV != 1
+#error "CONFIG_ENTROPY_SRV must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_ENTROPY_SRV_ENFORCE != 0 && CONFIG_ENTROPY_SRV_ENFORCE != 1
+#error "CONFIG_ENTROPY_SRV_ENFORCE must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_ENTROPY_SRV_ENFORCE && !CONFIG_ENTROPY_SRV
+#error "CONFIG_ENTROPY_SRV_ENFORCE requires CONFIG_ENTROPY_SRV=1"
+#endif
+#if CONFIG_ENTROPY_SRV_RPC_TIMEOUT_TICKS < 1
+#error "CONFIG_ENTROPY_SRV_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
+#endif
+#if CONFIG_ENTROPY_SRV_MAX_OWNERS < CONFIG_MAX_TASKS
+#error "CONFIG_ENTROPY_SRV_MAX_OWNERS must be >= CONFIG_MAX_TASKS"
+#endif
+#if CONFIG_ENTROPY_SRV_OWNER_BUDGET_BYTES < 32
+#error "CONFIG_ENTROPY_SRV_OWNER_BUDGET_BYTES must be >= 32"
+#endif
+#if CONFIG_ENTROPY_SRV_FAULT_INJECT != 0 && CONFIG_ENTROPY_SRV_FAULT_INJECT != 1
+#error "CONFIG_ENTROPY_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_ENTROPY_SRV_FAULT_INJECT && !CONFIG_ENTROPY_SRV
+#error "CONFIG_ENTROPY_SRV_FAULT_INJECT requires CONFIG_ENTROPY_SRV=1"
 #endif
 #if CONFIG_TIMER_SRV_MAX_TIMERS < 1
 #error "CONFIG_TIMER_SRV_MAX_TIMERS must be >= 1 (default 50)"

@@ -56,6 +56,7 @@
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/sync/sync_srv.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
+#include <kernel/entropy/entropy_srv.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/mutex.hpp>
 #include <kernel/sync/queue.hpp>
@@ -3094,6 +3095,15 @@ void TaskControlBlock::complete_teardown() noexcept {
     // dead owner's ring). Lock-free, no IPC — cleanup holds no
     // scheduler lock (same discipline as the latches above).
     shm::shm_mgr::note_dead_owner(static_cast<uint32_t>(id), generation);
+#endif
+#if CONFIG_ENTROPY_SRV
+    // Issue #566 F13: latch the dead owner for the entropy-srv budget
+    // tombstone ring.  A dead owner's budget row returns to the pool, so
+    // the next draw for a recycled id starts from a clean budget.
+    // Lock-free, no IPC, no dmesg — cleanup holds no scheduler lock
+    // (same discipline as the latches above).
+    entropy::entropy_srv::note_dead_owner(static_cast<uint32_t>(id),
+                                         generation);
 #endif
     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
 

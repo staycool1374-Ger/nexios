@@ -33,6 +33,7 @@
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/sync/sync_srv.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
+#include <kernel/entropy/entropy_srv.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/driver/block_srv.hpp>
 #include <kernel/term/term_srv.hpp>
@@ -89,7 +90,7 @@ namespace {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
     CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||     \
-    CONFIG_SYNC_SRV
+    CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV
 void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
     auto *t = kernel::Scheduler::find_task(pid);
     if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
@@ -173,6 +174,15 @@ void pd_restart_shm_mgr(uint64_t pid) {
         return;
     }
     kernel::shm::shm_mgr::on_restart(pid);
+}
+#endif
+#if CONFIG_ENTROPY_SRV
+// entropy-srv: Entropy-server PD (issue #566, F13 strangler a).
+// Restart rebinds the role row, then the proxy records the pid and
+// bumps the epoch (a restart voids every outstanding budget row).
+void pd_restart_entropy_srv(uint64_t pid) {
+    pd_rebind_role(kernel::sdf::PdRole::ENTROPY_SRV, pid);
+    kernel::entropy::entropy_srv::on_restart(pid);
 }
 #endif
 #if CONFIG_DRIVER_PD_FB
@@ -552,6 +562,21 @@ constexpr TaskDef g_task_defs[] = {
      ServerMode::SPORADIC, pd_restart_shm_mgr,
      static_cast<uint64_t>(sdf::PdRole::SHM_MGR)},
 #endif
+#if CONFIG_ENTROPY_SRV
+    // entropy-srv: Entropy-server PD (issue #566, F13 strangler a).
+    // Sporadic server SS(1,10,0); draw authority + seed material only, no
+    // device caps (SDF row is the empty set by structural rule). Guarded
+    // row: absent at OFF (shipped default), so the boot table is
+    // unchanged when 0. Appended after shm-mgr and before supervisor so
+    // earlier PIDs stay stable and the daemon set is complete when the
+    // supervisor first reconciles.
+    {"entropy-srv", TaskType::SPORADIC_SERVER, true, nullptr,
+     "bin/entropy-srv.c.elf", 20, 10, 0, 1, 10, 0, "entropy-srv",
+     kernel::entropy::entropy_srv::set_pid,
+     kernel::entropy::entropy_srv::get_pid, 1, 0, false,
+     ServerMode::SPORADIC, pd_restart_entropy_srv,
+     static_cast<uint64_t>(sdf::PdRole::ENTROPY_SRV)},
+#endif
 #if CONFIG_SUPERVISOR
     // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
     // after every SPORADIC_SERVER row so the daemon set is complete when
@@ -627,7 +652,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
         if (d.on_restart_fn == nullptr)
             return false;
         if (d.sdf_role >
-            static_cast<uint64_t>(sdf::PdRole::SHM_MGR))
+            static_cast<uint64_t>(sdf::PdRole::ENTROPY_SRV))
             return false;
     }
     return true;
@@ -999,7 +1024,7 @@ void reboot_from_table() {
     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
-    CONFIG_SYNC_SRV || CONFIG_SHM_MGR
+    CONFIG_SYNC_SRV || CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV
             if (def.sdf_role != 0xFF) {
                 // SDF compose (issues #47/#48/#51/#240/#390/#54): mint the
                 // role caps into the fresh task. Fail-closed: compose failure

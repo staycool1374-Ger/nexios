@@ -31,6 +31,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/arch/timer.hpp>
+#include <kernel/entropy/entropy_srv.hpp>
 #include <string.hpp>
 
 // (The saved-stack accessor that fed the waitpid RAX override is gone:
@@ -451,13 +452,38 @@ uint64_t Syscall::sys_getrandom(uint64_t arg0, uint64_t arg1, uint64_t arg2,
         auto buf = checked(reinterpret_cast<uint8_t *>(arg0), arg1);
         if (!buf.valid())
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_ENTROPY_SRV
+        // Entropy-srv routing (issue #566, F13): strictly before the SMAP
+        // window and before g_user_access_recover_ip is armed. The PD's
+        // own seed draw (is_self) stays on the kernel leg.
+        kernel::entropy::entropy_srv::EntropyKey ekey{};
+        bool keyed = false;
+        if (!kernel::entropy::entropy_srv::is_self()) {
+            const auto verdict =
+                kernel::entropy::entropy_srv::draw(arg1, ekey);
+            if (verdict ==
+                kernel::entropy::entropy_srv::EntropyVerdict::DENY)
+                return static_cast<uint64_t>(
+                    errors::SYS_ERR_GENERIC_FAIL);
+            keyed = (verdict ==
+                     kernel::entropy::entropy_srv::EntropyVerdict::KEYED);
+        }
+#endif
         // MP-4 (SMAP): random_fill is generic (kernel buffers elsewhere); the
         // user write is stac-wrapped with fault recovery.
         g_user_access_recover_ip =
             reinterpret_cast<uint64_t>(&&recover_rand);
         NEXIOS_FAULT_RECOVERY_KEEP(recover_rand);
         arch::stac();
-        random_fill(buf.unsafe_ptr(), static_cast<size_t>(arg1));
+#if CONFIG_ENTROPY_SRV
+        if (keyed) {
+            kernel::entropy::entropy_srv::expand(
+                ekey, buf.unsafe_ptr(), static_cast<size_t>(arg1));
+        } else
+#endif
+        {
+            random_fill(buf.unsafe_ptr(), static_cast<size_t>(arg1));
+        }
         arch::clac();
         g_user_access_recover_ip = 0;
     } else {

@@ -93,6 +93,12 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
      "SHM-manager: gate fallback"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 27, LogSeverity::ERROR,
      "SHM-manager: ring table full"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 28, LogSeverity::WARN,
+     "Entropy-srv: draw RPC bound expired"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 29, LogSeverity::WARN,
+     "Entropy-srv: draw fallback (kernel CSPRNG)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 30, LogSeverity::WARN,
+     "Entropy-srv: draw denied (budget)"},
 };
 
 /// @brief ELF loader records (canonical base kDmesgBase_ELF).
