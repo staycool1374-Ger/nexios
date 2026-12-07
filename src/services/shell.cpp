@@ -455,7 +455,7 @@ static int str_cmp(const char* a, const char* b) {
 #pragma GCC diagnostic ignored "-Wanalyzer-use-of-uninitialized-value"
 #endif
 int Shell::parse_and_exec(const char* line) {
-    while (*line == ' ') ++line;
+    while (*line == ' ' || *line == '\t') ++line;
     if (!*line) return 0;
 
     size_t len = 0;
@@ -471,10 +471,10 @@ int Shell::parse_and_exec(const char* line) {
     char* ptr = buf;
 
     while (*ptr && static_cast<size_t>(argc) < MAX_ARGS) {
-        while (*ptr == ' ') ++ptr;
+        while (*ptr == ' ' || *ptr == '\t') ++ptr;
         if (!*ptr) break;
         argv[argc++] = ptr;
-        while (*ptr && *ptr != ' ') ++ptr;
+        while (*ptr && *ptr != ' ' && *ptr != '\t') ++ptr;
         if (*ptr) { *ptr++ = '\0'; }
     }
 
@@ -697,6 +697,11 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
     size_t pos = 0;
     static uint64_t last_blink = 0;
     static bool cursor_on = false;
+    // Escape-sequence swallow state (arrow keys et al.): persists across
+    // naps because sequence bytes can arrive split over wakeups.  While
+    // nonzero the slice fast path stays off so every byte passes the
+    // filter below; invisible bytes must never reach the line buffer.
+    static int esc_state = 0; // 0=normal 1=saw ESC 2=in CSI 3=saw ESC O
 
     auto redraw_cursor = [&](bool on) {
         cursor_on = on;
@@ -726,11 +731,11 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
         bool got_char = false;
         const char *slice = nullptr;
         size_t slice_len = 0;
-        if (shell_peek_input(slice, slice_len)) {
+        if (esc_state == 0 && shell_peek_input(slice, slice_len)) {
             size_t run = 0;
             while (run < slice_len && slice[run] != '\n' &&
                    slice[run] != '\r' && slice[run] != '\b' &&
-                   slice[run] != 0x7F)
+                   slice[run] != '\033' && slice[run] != 0x7F)
                 ++run;
             if (run > 0) {
                 redraw_cursor(true);
@@ -779,6 +784,38 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
         }
 
         redraw_cursor(true);
+
+        // Swallow escape sequences (arrow keys et al.): without this,
+        // invisible bytes land in the line buffer glued to the command
+        // name, so valid commands are intermittently rejected as
+        // unknown (esc_state declared with the other readline statics).
+        if (esc_state == 2) {
+            // Inside CSI params: drop until the final byte (@..~).
+            if (c >= '@' && c <= '~') esc_state = 0;
+            continue;
+        }
+        if (esc_state == 3) {
+            // SS3 final byte (e.g. ESC O A): drop it too.
+            esc_state = 0;
+            continue;
+        }
+        if (esc_state == 1) {
+            if (c == '[') {
+                esc_state = 2;
+                continue;
+            }
+            if (c == 'O') {
+                esc_state = 3;
+                continue;
+            }
+            // Lone ESC followed by a normal char: ESC was meaningless,
+            // fall through and process this char normally.
+            esc_state = 0;
+        }
+        if (c == 0x1B) {
+            esc_state = 1;
+            continue;
+        }
 
         if (c == '\r') c = '\n';
 
