@@ -1,4 +1,3 @@
-2026-09-04 15:01:14 cap_death PASSED: 9 FAILED: 0 TIME: 1489ms (issue #107 regression)
 2026-09-04 15:55:57 cap_death PASSED: 9 FAILED: 0 TIME: 1512ms (issue #107 S3 re-verify)
 2026-09-04 18:01:45 cap_death PASSED: 9 FAILED: 0 TIME: 1615ms (issue #11 regression)
 2026-09-26 11:23:38 cap_death PASSED: 9 FAILED: 0 TIME: 1155ms
@@ -85,3 +84,4 @@
 2026-12-03 16:29:29 cap_broker PASSED: 3 FAILED: 3 TIME: 500ms
 2026-12-05 19:52:10 cap_shm PASSED: 7 FAILED: 0 TIME: 690ms
 2026-12-05 19:58:36 cap_shm PASSED: 7 FAILED: 0 TIME: 252ms
+2026-12-07 10:23:22 cap_death PASSED: 9 FAILED: 0 TIME: 755ms

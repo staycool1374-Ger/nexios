@@ -381,6 +381,10 @@ uint64_t g_live_root_tag_mismatch_count = 0;
 // path never touches g_stale_task_ref_count (INFO, not a fault).
 uint64_t g_stale_task_ref_count = 0;
 uint64_t g_late_corpse_release_count = 0;
+// QE seam (issue #665): INV-665-1 witness — id_table_remove with a live
+// ACTIVE watch.  Beat only by a genuine latch-after-removal ordering
+// defect; green runs assert 0.
+uint64_t g_death_order_violations = 0;
 } // namespace
 
 bool live_root_tagged_matches(const TaskControlBlock *t) noexcept {
@@ -443,6 +447,22 @@ void note_late_corpse_release(uint64_t id, const char *site) noexcept {
 uint64_t late_corpse_release_count() noexcept {
     return __atomic_load_n(&g_late_corpse_release_count,
                            __ATOMIC_RELAXED);
+}
+
+void note_death_order_violation(uint64_t id, const char *site) noexcept {
+    (void)id;
+    (void)site;
+    // Counter-only by design (issue #665 Q2): reachable paths must never
+    // ENSURE (§5.1), and no logging under scheduler_lock_/s_lock_.
+    __atomic_fetch_add(&g_death_order_violations, 1ULL, __ATOMIC_RELAXED);
+}
+
+uint64_t death_order_violations() noexcept {
+    return __atomic_load_n(&g_death_order_violations, __ATOMIC_RELAXED);
+}
+
+void reset_death_order_violations_for_test() noexcept {
+    __atomic_store_n(&g_death_order_violations, 0ULL, __ATOMIC_RELAXED);
 }
 
 TrapOwnerDisposition trap_owner_trip(const SchedTrapOwner &o, uint64_t sepc,

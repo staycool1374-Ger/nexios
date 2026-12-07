@@ -55,7 +55,7 @@ semantics.
 - Slot lifecycle: `ACTIVE` (watch installed) → `PENDING` (watched task died,
   record latched) → `FREE` (supervisor consumed via recv, or drain freed it).
 - **Exactly-once:** records latch at the terminate funnel
-  (`Scheduler::publish_task_death`, first writer wins via the ACTIVE→PENDING
+  (`Scheduler::latch_task_death`, first writer wins via the ACTIVE→PENDING
   slot transition) with `complete_teardown` as the backstop for
   destroy-driven and reaper-driven deaths.  A task that dies through
   self-exit, signal-death, fault kill, watchdog, or daemon teardown
@@ -68,6 +68,13 @@ semantics.
   `Timer::ticks()` delta. TCG wall accuracy gates nothing (#384/#319);
   the serial death-notice cost inside the window differs by arch (rv64 =
   one SBI ecall per char), so a wall bound is structurally unhittable
+- **Latch-before-removal (issue #665, INV-665-1):** the latch is globally
+  visible BEFORE the dying TCB becomes unresolvable via `find_task` (i.e.
+  before `id_table_remove`).  Latch runs under `scheduler_lock_`
+  (leaf-only, no readiness change); delivery (supervisor pokes + waiter
+  wake) runs after the id-table removal with no scheduler lock held.
+  The fused `publish_task_death` survives only for paths with no removal
+  between latch and deliver; all removal paths use the split form.
   off-x86 (see #650).
 - **Asynchronous, non-blocking:** `on_task_death` never blocks the dying task's
   cleanup; `SYS_DEATH_RECV` never blocks the supervisor.  A crashed or stalled
@@ -94,11 +101,13 @@ semantics.
 `DeathNotify::s_lock_` is a leaf SpinLock.  Supervisors are collected under the
 lock and poked **outside** it (a poke can reach the scheduler).  `s_lock_` is
 never held while acquiring `scheduler_lock_` or a `Notify` lock, so the single
-direction `scheduler_lock_ → s_lock_` (on_tick → flush_zombies → cleanup →
-on_task_death) forms no cycle.  As with the other per-object locks taken in
-`cleanup()`, `s_lock_` is acquired in that ISR-reachable path; a preempted
-holder could in theory make a zombie-watchdog ISR spin on it, but no deadlock
-by ordering is possible.
+direction `scheduler_lock_ → s_lock_` (funnels → latch_task_death, on_tick →
+flush_zombies → cleanup → latch) forms no cycle.  The latch is an
+in-`scheduler_lock_` consumer of the leaf (leaf-only work: no poke, no
+readiness change, no lock beyond `s_lock_`).  As with the other per-object
+locks taken in `cleanup()`, `s_lock_` is acquired in that ISR-reachable path;
+a preempted holder could in theory make a zombie-watchdog ISR spin on it, but
+no deadlock by ordering is possible.
 
 ## Supervisor Protocol
 
@@ -156,8 +165,13 @@ cleared the dead task's PTEs.  The ring itself is untouched by the death path.
 - **Unwatch before death:** the watch is removed; the eventual death produces no
   record.
 - **Exactly-once:** guaranteed by the terminate-funnel single latch
-  (`publish_task_death`, funnel-first + teardown backstop) + the atomic
+  (`latch_task_death`, funnel-first + teardown backstop) + the atomic
   ACTIVE→PENDING transition under the lock.
+- **Pre-latch exclusion is second defence (issue #665):** the
+  TERMINATED/REAPED-with-matching-generation keep and the unreadable-side
+  conservative default remain, but the primary guarantee is ordering — the
+  latch precedes the id-table removal, so a latch-pending pair can never
+  present as a null resolve while ACTIVE.
 
 ## Kill-Site Coverage Matrix (issue #516)
 
@@ -201,6 +215,12 @@ test-only cleanup paths.
    scheduler yield, no park); it is not tick-bounded. Wall-clock bounds
    on this funnel are non-contractual (see §Registry Semantics note,
    #650).
+7. Latch precedes removal (issue #665, INV-665-1): at any instant,
+   `find_task(id) == nullptr` for a TCB that ever had an ACTIVE watch
+   implies that watch's slot is already PENDING. Witnessed by
+   `sched_verify::death_order_violations()` (asserted 0); `reap_orphans`
+   removes without a same-path latch and relies on the mark-time latch
+   plus this witness.
 
 ## Test Isolation / Registry Premise (issue #662 fix2)
 

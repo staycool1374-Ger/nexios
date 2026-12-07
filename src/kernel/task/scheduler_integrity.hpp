@@ -132,6 +132,18 @@ void note_late_corpse_release(uint64_t id, const char *site) noexcept;
 /// @brief Late-corpse release latch count (QE seam: drives the #672 tests).
 uint64_t late_corpse_release_count() noexcept;
 
+/// @brief INV-665-1 witness (issue #665): id_table_remove ran while an
+///        ACTIVE death watch on (id, generation) existed — the death-record
+///        latch did not precede the removal.  A non-zero value is a real
+///        ordering defect, never expected.  Counter-only: no logging (the
+///        call sites hold scheduler_lock_ and/or s_lock_), no ENSURE, no
+///        panic — observation, never fail-stop.
+void note_death_order_violation(uint64_t id, const char *site) noexcept;
+/// @brief INV-665-1 violation count (QE seam: drives the #665 tests).
+uint64_t death_order_violations() noexcept;
+/// @brief Reset the INV-665-1 witness (QE seam: test setup).
+void reset_death_order_violations_for_test() noexcept;
+
 /// @brief Bump @c scheduler_corruption_count and (in DEBUG) fail loudly.
 ///        Called by the scheduler when a validator above returns false.
 void report_corruption(const char *label);

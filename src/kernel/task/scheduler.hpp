@@ -1286,6 +1286,10 @@ class Scheduler {
     ///        resources — that happens in cleanup_step().
     ///        Caller must hold scheduler_lock_.
     ///        Precondition: task.state == TERMINATED, task NOT in ready queue.
+    ///        Issue #665 (INV-665-1): callers must have latched the death
+    ///        record first (Scheduler::latch_task_death) — release_zombie
+    ///        is the step that makes a watched TCB unresolvable, so the
+    ///        latch must already be visible.
     static void release_zombie(TaskControlBlock &task) noexcept;
 
     /// @brief First-writer-wins death-cause store (issue #516 INV-K3).
@@ -1295,11 +1299,12 @@ class Scheduler {
                                  ipc::DeathCause cause) noexcept;
     /// @brief Latch a death record + wake the dead task's IPC waiters
     ///        (M1/F6/F7, issues #559/#560, INV-MK-6/INV-MK-11).
-    ///        The single record-latch choke point (INV-K1): the only
-    ///        production driver of the DeathNotify record latch other
-    ///        than the complete_teardown backstop (which funnels here).  Runs
-    ///        the DeathNotify record latch (exactly-once via the ACTIVE→
-    ///        PENDING slot transition) and IPC::wake_reply_waiters_of.
+    ///        Record-latch contract (INV-K1, two-entry form per issue #665):
+    ///        Scheduler::latch_task_death is the sole latch door (called
+    ///        before every id-table removal); Scheduler::deliver_task_death
+    ///        is wake-only and cannot latch.  Runs the DeathNotify record
+    ///        latch (exactly-once via the ACTIVE→PENDING slot transition)
+    ///        and IPC::wake_reply_waiters_of.
     ///        Wake-only: never arms a deferred
     ///        switch, never calls reschedule(), never changes a BLOCKED
     ///        state — bounded visibility comes from the synchronous latch
@@ -1309,8 +1314,30 @@ class Scheduler {
     ///        funnel site; repeat calls are idempotent no-ops.
     ///        The cause is recorded once (first writer wins); pass the
     ///        funnel's cause explicitly — no default (every site auditable).
+    ///        Fused-vs-split rule (issue #665): this fused form is for paths
+    ///        with NO id-table removal between latch and deliver (self-exit
+    ///        family, deferred-kill decision, complete_teardown backstop).
+    ///        Removal paths (terminate funnels, cleanup(), destroy(),
+    ///        reboot_from_table) use the split form below and must never
+    ///        call the fused form.
     static void publish_task_death(TaskControlBlock &dead,
                                    ipc::DeathCause cause) noexcept;
+    /// @brief Latch the death record for @p dead (phase 1 of 2, issue #665).
+    ///        note_death_cause first, then the registry latch under this
+    ///        helper's own IrqGuard.  Leaf-only (no poke, no readiness
+    ///        change) — callable while holding scheduler_lock_.  Must run
+    ///        BEFORE the id-table removal (INV-665-1).  Fills @p out with
+    ///        the supervisor poke list for the post-removal delivery.
+    static void latch_task_death(TaskControlBlock &dead,
+                                 ipc::DeathCause cause,
+                                 ipc::DeathNotify::DeathPokes &out) noexcept;
+    /// @brief Deliver the death waiters for @p dead (phase 2 of 2).
+    ///        Daemon reset, supervisor pokes, reply-waiter wake, proc-cap
+    ///        release.  Wake-only (never latches).  Must run AFTER the
+    ///        id-table removal (INV-593-2) with NO scheduler lock held.
+    static void deliver_task_death(TaskControlBlock &dead,
+                                   ipc::DeathCause cause,
+                                   const ipc::DeathNotify::DeathPokes &pokes) noexcept;
 
     /// @brief Invalidate the pending deferred-switch arm (clear all switch
     ///        atoms + bump the switch generation).  Used by the apply-side

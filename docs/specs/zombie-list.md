@@ -432,6 +432,15 @@ and busy-wait on `ptr->state != TaskState::TERMINATED` are safe because:
 > (idempotent release-only leg, issue #672, which also re-enters the
 > parent wake and the death publish); after a synchronous drain it is
 > gone and must be re-derived.
+>
+> **Latch-before-removal (issue #665, INV-665-1):** the "table removal may
+> precede the latch" shape no longer exists.  Every death path latches the
+> death record before the step that makes the TCB unresolvable
+> (`release_zombie` in the funnels, `unregister_task`/`remove_task` in
+> `cleanup()`/`destroy()`, the reboot kill loop); delivery runs after the
+> removal.  `reap_orphans` removes without a same-path latch and relies on
+> the mark-time latch plus the `death_order_violations()` witness
+> (asserted 0 — a trip is a real defect, never expected).
 
 ### 7.5 Race between idle cleanup_step and on_tick watchdog
 

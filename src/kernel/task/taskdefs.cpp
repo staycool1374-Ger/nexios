@@ -22,6 +22,7 @@
 #include <kernel/task/taskdefs.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/ipc/death_notify.hpp> // issue #665 reboot-loop latch
 #include <kernel/task/sporadic_server.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/vfs/vfsd.hpp>
@@ -783,12 +784,23 @@ void reboot_from_table() {
     // Release each into the zombie list.  IRQs are disabled (IrqGuard at
     // function entry), so no ISR concurrency — the scheduler lock is not
     // needed here.
+    // Issue #665 (INV-665-1): latch the death record BEFORE release_zombie
+    // makes each TCB unresolvable.  No delivery — every supervisor is being
+    // killed on this path (their slots are freed by drain_task in their own
+    // cleanup()); waking dying tasks here would ready corpses inside the
+    // IF=0 teardown.  Entry point is latch_task_death (never bare
+    // latch_death) so note_death_cause cannot be bypassed.
+    ipc::DeathNotify::DeathPokes reboot_pokes{};
     for (uint64_t i = 0; i < num_to_kill; ++i) {
         Scheduler::dequeue_ready(*to_kill[i]);
         to_kill[i]->state = TaskState::TERMINATED;
         to_kill[i]->exit_code = 0;
+        Scheduler::latch_task_death(*to_kill[i],
+                                    kernel::ipc::DeathCause::Teardown,
+                                    reboot_pokes);
         Scheduler::release_zombie(*to_kill[i]);
     }
+    (void)reboot_pokes;
     Scheduler::drain_zombie_list();
     Scheduler::reset_ready_queue();
 
