@@ -35,6 +35,8 @@
 
 using namespace kernel;
 using namespace kernel::test;
+using kernel::sched_verify::late_corpse_release_count;
+using kernel::sched_verify::stale_task_ref_count;
 
 // --- self-terminating entry ---
 static void self_term_entry() {
