@@ -19,15 +19,18 @@ bits 16
 ap_entry16:
     cli
     xor ax, ax
-    mov ds, ax
     mov es, ax
     mov ss, ax
     mov sp, 0x7000              ; temp real-mode stack (free low RAM)
-    ; NOTE: 32-bit address-size override (0x67) is MANDATORY here: the
-    ; GDT lives at org-absolute 0x707xx, which does not fit the default
-    ; 16-bit displacement (it would truncate to 0x07xx and load a garbage
-    ; GDT -> #GP -> triple fault).  With a32, DS:disp32 = 0:0x707xx.
-    lgdt [dword gdt_ptr]        ; absolute (org-locked) address
+    ; DS must reach the GDT (org-absolute 0x707xx).  Real-mode DS has a
+    ; 64 KiB limit, so a 32-bit offset (0x70720) from DS=0 is out of
+    ; range: hardware raises #GP -> triple fault (KVM/hardware enforce
+    ; the limit; TCG does not, which hid this).  Base DS at the
+    ; trampoline page instead (0x7000 -> linear 0x70000) and use the
+    ; 16-bit-relative offset (0x720), which fits the limit.
+    mov ax, 0x7000
+    mov ds, ax
+    lgdt [gdt_ptr - 0x70000]    ; DS:0x720 -> linear 0x70720
     mov eax, cr0
     or eax, 1                   ; PE: enter protected mode
     mov cr0, eax
