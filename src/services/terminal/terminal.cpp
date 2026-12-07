@@ -423,6 +423,17 @@ void Terminal::set_bg(uint32_t color) {
 }
 
 void Terminal::clear() {
+    if (instance_) {
+        // Serial consoles (interactive shell on -serial stdio) have no
+        // visible framebuffer: emit ANSI clear + home so `clear` (and
+        // `top` frame refresh, same function) work there too.  Serial
+        // only — never through putchar/write, which would draw the
+        // escape glyphs into the framebuffer text grid.
+        const char seq[] = {'\033', '[', '2', 'J', '\033', '[', 'H'};
+        for (char c : seq) {
+            serial_putchar(c);
+        }
+    }
     if (!instance_) {
         Framebuffer::clear(0);
         return;

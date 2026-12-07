@@ -23,6 +23,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_id_table_internal.hpp>
 #include <kernel/task/scheduler_integrity.hpp>   // issue #369 T1b validate_task_ptr
+#include <kernel/ipc/death_notify.hpp>           // issue #665 INV-665-1 witness
 #include <assert.hpp>                              // issue #369 T1b ENSURE
 
 namespace kernel {
@@ -99,6 +100,13 @@ void Scheduler::reset_next_task_id(uint64_t id) noexcept {
 
 void Scheduler::id_table_remove(TaskControlBlock *task) {
     ENSURE(validate_task_ptr(task, "id_table_remove"));
+    // Issue #665 (INV-665-1 witness): a removal while an ACTIVE watch on
+    // (id, generation) exists means the death-record latch did not precede
+    // this removal — a real ordering defect.  Counter-only observation
+    // (one relaxed atomic add inside the helper, no logging under any
+    // lock, no ENSURE, no panic — never fail-stop, never divergent).
+    if (ipc::DeathNotify::active_watch_on(task->id, task->generation))
+        sched_verify::note_death_order_violation(task->id, "id_table_remove");
     uint64_t idx = id_table_probe(task->id);
     for (uint64_t probe = 0; probe < ID_TABLE_SIZE; ++probe) {
         if (id_table_[idx] == nullptr)

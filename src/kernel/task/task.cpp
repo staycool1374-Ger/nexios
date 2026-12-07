@@ -3030,6 +3030,13 @@ void TaskControlBlock::complete_teardown() noexcept {
     // manually after cleanup() — so unregister_task's try_lock cleanly
     // distinguishes "skip" from "do it", and the timer ISR (on_tick) cannot
     // transiently hold the lock and cause a skip.
+    // Issue #665 (INV-665-1): latch the death record BEFORE the unregister
+    // below — this is the step that makes a watched TCB unresolvable, so
+    // the latch must already be visible.  Delivery runs at the old publish
+    // site further below (after removal — never fused-before-removal).
+    ipc::DeathNotify::DeathPokes teardown_pokes{};
+    Scheduler::latch_task_death(*this, kernel::ipc::DeathCause::Teardown,
+                                teardown_pokes);
     {
         arch::IrqGuard irq_guard{};
         Scheduler::unregister_task(*this);
@@ -3163,13 +3170,14 @@ void TaskControlBlock::complete_teardown() noexcept {
     // instead of blocking on a zombie destination.
     kernel::daemon::notify_death(this->id);
 
-    // Issue #105 Part B + M1/F6 (issue #559): death publish BEFORE any
-    // resource teardown.  The prompt funnels (terminate/exit/kill)
-    // latch first; this is the backstop for destroy()-driven and
-    // reaper-driven deaths.  Exactly-once is guaranteed by the
-    // ACTIVE→PENDING slot transition in DeathNotify::on_task_death.
-    Scheduler::publish_task_death(*this,
-                                  kernel::ipc::DeathCause::Teardown);
+    // Issue #105 Part B + M1/F6 (issue #559): death delivery for the
+    // backstop path.  The latch ran before the Unregister block above
+    // (INV-665-1 — never fused-before-removal, #593 class); this delivers
+    // the collected pokes after the removal.  Exactly-once is guaranteed
+    // by the ACTIVE→PENDING slot transition in DeathNotify::latch_death
+    // (a repeat delivery finds an empty poke list and emits nothing).
+    Scheduler::deliver_task_death(*this, kernel::ipc::DeathCause::Teardown,
+                                  teardown_pokes);
 
     // Issue #226: debugger stop routing — publish the task-death stop
     // event (reserved slot, never dropped) while bindings, Notify, and
@@ -3558,7 +3566,16 @@ void TaskControlBlock::destroy(TaskControlBlock *tcb) noexcept {
                 // so a remove after cleanup would touch freed storage.
                 // Unregister is idempotent (complete_teardown re-runs
                 // the same path); an unpublished child no-ops here.
+                // Issue #665: latch BEFORE the removal (INV-665-1),
+                // deliver AFTER (never fused-before-removal, #593 class).
+                // The cleanup() backstop below re-enters both harmlessly
+                // (no ACTIVE slot remains — empty poke list, no-op).
+                ipc::DeathNotify::DeathPokes destroy_pokes{};
+                Scheduler::latch_task_death(
+                    *tcb, kernel::ipc::DeathCause::Teardown, destroy_pokes);
                 Scheduler::remove_task(*tcb);
+                Scheduler::deliver_task_death(
+                    *tcb, kernel::ipc::DeathCause::Teardown, destroy_pokes);
             }
             tcb->cleanup();
             if (!carved)

@@ -56,7 +56,10 @@ uint64_t g_sync_srv_pid = 0;
 uint32_t g_sync_srv_epoch = 1;
 /// @brief BIND completed this epoch (version gate passed).
 bool g_bound = false;
-/// @brief Cached BIND failure (surfaced, never retried past the epoch).
+/// @brief Cached BIND failure (surfaced; the BIND RPC itself is
+///        re-attempted on every call while unbound, so a transient server
+///        error self-heals — success requires `status == 0` AND the
+///        version echo).
 int64_t g_bind_status = 0;
 
 /// @brief Dead-owner record for the piggyback tombstone drain.
@@ -109,6 +112,12 @@ bool rpc_once(const SyncRpc &req, SyncRpc &reply) {
     }
     auto *cur = Scheduler::current_task();
     if (cur == nullptr) {
+        return false;
+    }
+    // Issue #565 (audit S3-R3 a): the server must never call its own proxy
+    // — it would spend the full CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS guard
+    // waiting on itself. Fail fast with a typed refusal instead.
+    if (cur->id == pid) {
         return false;
     }
     Message msg{};
@@ -187,8 +196,9 @@ void drain_tombstones() {
 }
 
 /// @brief Lazy BIND (version gate): the first proxy RPC per epoch stamps
-///        kSyncSrvWireVersion; a mismatched server answers a typed error
-///        and the proxy refuses the epoch (fail-closed, never guesses).
+///        kSyncSrvWireVersion; the proxy stays unbound and every call in
+///        the epoch re-attempts the BIND; a mismatched version answers
+///        -EPROTO and the epoch is refused (fail-closed, never guesses).
 bool ensure_bound() {
     if (__atomic_load_n(&g_bound, __ATOMIC_ACQUIRE)) {
         return __atomic_load_n(&g_bind_status, __ATOMIC_ACQUIRE) == 0;

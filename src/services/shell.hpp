@@ -127,6 +127,10 @@ private:
     /// @brief Diagnostic: terminate timer-srv PD (issue #241 fault drill).
     static void cmd_timerfault(int argc, const char** argv);
 #endif
+#if CONFIG_SYNC_SRV_FAULT_INJECT && CONFIG_SYNC_SRV
+    /// @brief Diagnostic: terminate sync-srv PD (issue #565 fault drill).
+    static void cmd_syncfault(int argc, const char** argv);
+#endif
 #if CONFIG_TERM_SRV
     /// @brief Probe term-srv PD liveness (issue #51 parity harness).
     static void cmd_termprobe(int argc, const char** argv);

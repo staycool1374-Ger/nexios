@@ -1,0 +1,80 @@
+# PLAN: #665 — publish the death record ahead of the id-table removal (structural close of the latch-pending/orphan ambiguity)
+
+## AFFECTED FILES
+- `src/kernel/ipc/death_notify.hpp` — split the fused `on_task_death` into a leaf-only `latch_death(dead, out_pokes)` + lock-free `deliver_death(pokes)`; add `DeathPoke`/`DeathPokes` value types, a diag accessor `active_watch_on(id, gen)`, and restate INV-K1's "single latch choke point" against the new entry pair (L112-118, L138-160).
+- `src/kernel/ipc/death_notify.cpp` — implement the split (current `on_task_death` L208-255 becomes latch = slot loop + `drain_task`, deliver = poke loop); keep `classify_side`/`slot_reclaimable` (L57-91) behaviour byte-identical, comment-only change to cite INV-665-1; implement `active_watch_on`.
+- `src/kernel/task/scheduler.hpp` — declare `Scheduler::latch_task_death(...)` / `deliver_task_death(...)`; extend the `release_zombie` doc (L1272) and `publish_task_death` doc (L1295) with INV-665-1/2/3 and the "latch precedes removal" rule.
+- `src/kernel/task/scheduler_terminate.cpp` — `publish_task_death` (L58-97) becomes latch+deliver; restructure both funnels so `release_zombie` (late-corpse, live, trap) is preceded by the latch inside the lock scope, and delivery stays after scope close.
+- `src/kernel/task/task.cpp` — `cleanup()`: `latch_task_death(Teardown)` before the `Unregister` block (L3033-3037), `deliver_task_death(Teardown)` at the old publish site (L3166-3172); `destroy()`: `latch_task_death(Teardown)` before `Scheduler::remove_task(*tcb)` and `deliver_task_death(Teardown)` after, on the carved live leg (L3561).
+- `src/kernel/task/scheduler_id_table.cpp` — `id_table_remove` (L100-112): add the cold, counter-only INV-665-1 check before the tombstone write.
+- `src/kernel/task/scheduler_integrity.hpp/.cpp` — new violation counter + `note_death_order_violation()` (beside `report_corruption`) + `death_order_violations()` / `reset_death_order_violations_for_test()` accessors.
+- `src/kernel/task/taskdefs.cpp` — `reboot_from_table` kill loop (L786-791): latch before `release_zombie` (no delivery — every supervisor is dying on this path).
+- `docs/specs/death-notify.md` — §Registry Semantics, §Edge Cases, §Invariants (new #7), §Lock ordering naming the latch as an in-`scheduler_lock_` consumer.
+- `docs/specs/zombie-list.md` — §6/§7.4: replace the "table removal may precede the latch" prose with INV-665-1.
+- QE lane (`testbed` only, NOT this diff): `test_cap_death.cpp`, `test_expected_counts.hpp` (`cap_death` 9→12, `capability` 203→206), `capability-testhistory.txt`.
+
+## INVARIANTS & CONCURRENCY BOUNDARIES
+- **INV-665-1 (new, the fix):** for every TCB, its death record latch is globally visible BEFORE the TCB becomes unresolvable via `Scheduler::find_task` (before `id_table_remove`). At any instant, `find_task(id) == nullptr` for a TCB that ever had an ACTIVE death watch ⇒ that watch's slot is already PENDING. Enforced by ordering (all paths), observed by the `id_table_remove` counter.
+- **INV-665-2 (preserved, funnel-scoped):** the latch emits NO task-readiness change, no `Notify::notify`, no `wake_*`, no `reschedule()`. On funnel paths delivery (pokes + IPC reply-waiter wake) runs strictly AFTER `release_zombie`, preserving INV-593-2; backstop paths (cleanup/destroy, Steps 8/9) split identically — latch before Unregister/remove, delivery at/after the old publish site — never fused-before-removal.
+- **INV-665-3:** the poke list is derived inside the same `s_lock_` critical section that performs ACTIVE→PENDING, so a repeat publish yields an empty list ⇒ no double pulse, exactly-once preserved (bounded 32-entry POD, no allocation).
+- **Lock order:** `scheduler_lock_ → DeathNotify::s_lock_` (unchanged direction, new participant). Latch takes only the leaf, callable under `scheduler_lock_`; `deliver_death` takes no registry lock, stays outside the global lock (`publish_task_death` keeps `ENSURE(scheduler_lock_depth_own() == 0)`).
+- **IRQ-off window:** `latch_task_death` and `deliver_task_death` each hold their own `arch::IrqGuard` (funnels keep their function-scope guard as well), so latch AND delivery remain IF=0 on every path including cleanup/destroy (#516 causality contract survives).
+- **No dynamic allocation / no blocking** on any changed path. `DeathPokes` fixed 32-entry POD with static_assert.
+- **ResourceTracker:** no new counters; add/remove pairs unchanged.
+- **Single-writer arm rule (H2):** unchanged — no new `reschedule()`, no `switch_to_task`.
+- **Cross-lock visibility argument:** observer `watch()` reclaim pass holding `s_lock_`: (i) overlapping latch section impossible (mutual exclusion), earlier section ⇒ removal not yet happened ⇒ `TERMINATED` ⇒ Ambiguous ⇒ kept; (ii) after latch release ⇒ PENDING ⇒ not reclaimable; (iii) before latch ⇒ same as (i).
+
+## STEP-BY-STEP CHANGES
+1. `death_notify.hpp`: add `DeathPoke`/`DeathPokes` (static_assert ≤ 640 B); replace `on_task_death` decl with `latch_death` + `deliver_death` + `active_watch_on`; rewrite class docs (latch leaf-only/callable under `scheduler_lock_`; deliver registry-lock-free/must run after removal; `active_watch_on` diagnostics only).
+2. `death_notify.cpp`: `latch_death` = current body through `s_lock_` scope, copying (supervisor_id, gen) pairs into `out` instead of poking, then `drain_task(dead)`; `deliver_death` = existing poke loop verbatim; `active_watch_on` = bounded ACTIVE scan under `s_lock_`. Delete `on_task_death`. Comment-only updates to `classify_side`/`slot_reclaimable` (Ambiguous keep is now second line of defence; primary is INV-665-1).
+3. `publish_task_death` (scheduler_terminate.cpp L58-97): keep entry ENSUREs; body becomes latch+deliver — the remaining fused callers are the self-exit family (`sys_exit` syscall_handlers_misc.cpp:110, `sys_thread_exit`, shell background wrapper) and the deferred-kill decision publish (scheduler_lifecycle.cpp), all of which latch with no id-table removal in between; `cleanup()`/`destroy()` use the split form (Steps 8/9) and must never call the fused form.
+4. New `latch_task_death(dead, cause, out)`: `note_death_cause` FIRST (first-writer-wins CAS, record never `None`), then `DeathNotify::latch_death` under its own `arch::IrqGuard` (same as `publish_task_death` today; no reliance on caller IF=0 — Steps 8/9 have no function-scope guard). New `deliver_task_death(dead, cause, pokes)`: `daemon::notify_death` + IrqGuard + `deliver_death` + `IPC::wake_reply_waiters_of` + `release_on_death`; carry over L61-96 WHY comments.
+5. `terminate_err`: hoist `DeathPokes pokes{}` beside `late_corpse`; live leg: `latch_task_death` immediately before `release_zombie`; late-corpse leg (#672): dequeue → latch → release → wake → reaper poke (latch no-op there: sys_exit already flipped the slot). After scope A: `deliver_task_death` replacing `publish_task_death` (stays outside lock; unconditional for both legs).
+6. `terminate_err_from_trap`: `latch_task_death` before `release_zombie`, `deliver_task_death` at old publish site; release→wake order untouched; extend funnel doc with INV-665-1.
+7. `scheduler.hpp`: declarations + docs; `release_zombie` doc: callers must latch first (INV-665-1); `publish_task_death` doc: fused-vs-split rule.
+8. `task.cpp cleanup()`: split the publish block (L3166-3172) — `latch_task_death(*this, ipc::DeathCause::Teardown, pokes)` immediately before the Unregister block (L3033-3037), the same cause the fused call carried, and `deliver_task_death(*this, ipc::DeathCause::Teardown, pokes)` at the old publish site (after Unregister, before the debugger publish); keep `daemon::notify_death` at L3164 in place with the new latch/deliver order stated in a code comment (fused-before-removal would wake before removal, #593 class).
+9. `task.cpp destroy()`: carved live leg — `latch_task_death(Teardown)` before `remove_task`, `deliver_task_death(Teardown)` after `remove_task` (same wake-after-removal rule as the funnels); later `cleanup()` backstop re-entry is ACTIVE-slot no-op.
+10. `scheduler_id_table.cpp id_table_remove`: before tombstone, if `active_watch_on(id, gen)` then `note_death_order_violation` — counter-only, no logging under lock, no ENSURE/panic.
+11. `scheduler_integrity.{hpp,cpp}`: `death_order_violations()` + `reset_death_order_violations_for_test()` + internal `note_death_order_violation`; document as INV-665-1 witness.
+12. `taskdefs.cpp reboot_from_table` kill loop: `latch_task_death(Teardown)` before `release_zombie`, no delivery (all supervisors dying; slots freed by own `cleanup()`); the entry point is `latch_task_death` (never bare `latch_death`) so `note_death_cause` cannot be bypassed.
+13. Docs: `death-notify.md` + `zombie-list.md` edits; INV-665-1/2/3 in invariants table + ordering subsection (latch under `scheduler_lock_`, delivery after).
+14. Hygiene: clang-format touched files; check-style Errors 0; rebuild; per-class test_history rows; `graphify update .` after production edits.
+
+## TEST STRATEGY
+QE lane (testbed only): `death_latch_before_removal`, `death_order_counter_zero_across_funnels` (pre-fix discriminating leg — no DEBUG seam needed), `death_reclaim_after_removal_keeps_record` (class `cap_death`); `test_expected_counts.hpp` (`cap_death` 9→12, `capability` 203→206); DeathNotify snapshot_reset premise (NOT paired with daemon supervisor reset). No new test-policy.tsv rows (`cap_death` 120 s default; `capability` keeps 400/900 rows).
+Dev acceptance (no test-tree edits): x86_64 debug `cap_death`, `servers_daemon_restart`, `servers`, `scheduler_zombie`, `scheduler_core`, `core_task`, `task_lifecycle`, `process_waitpid`, `ipc`, `capability`, `supervisor`, `scheduler_idle`, `proc_elf`, `deadline_recovery`; x86_64 `-smp 2` `smp`, `smp_multicpu`, `smp_sched`, `smp_waitpid`; aa64/rv64 `supervisor`, `scheduler_zombie`, `task_core`, `process_lifecycle` + `arch_aarch64`/`arch_riscv64`; release: `run_all_classes.sh x86_64 release` (no `#if` in new helpers — same code path both builds).
+
+## SIL 3 / SAFETY RISKS
+- [S1] Step 8 (`cleanup()` reorder, most-exercised teardown path) — move ONLY the publish block; land as own commit; run core_task/scheduler_idle/process_lifecycle/proc_elf first; revert-on-red; publish legs are id/index-only.
+- [S1] Latch as new `s_lock_` consumer under `scheduler_lock_` (future reverse nesting = cycle) — latch is leaf-only, contract in header + call-site comments + spec lock-ordering sentence.
+- [S1] Latch before `note_death_cause` would publish `None` — `note_death_cause` is first statement of `latch_task_death`, unbypassable single point.
+- [S1] Delivery after removal: `release_on_death`/`notify_death` can't re-resolve the dying task — both index/id-only, idempotent, log nothing; ENSURE/IrqGuard unchanged.
+- [S2] `DeathPokes` ~384-512 B added to funnel frames — fixed POD + static_assert; verify with stack watermarks on gate binary.
+- [S2] `id_table_remove` check takes `s_lock_` on death paths — counter-only, one relaxed add, `[[unlikely]]`, bounded 32-slot scan; observation, never fail-stop.
+- [S2] Ambiguous-keep + ordering could mask a never-latching removal — counter makes it observable; QE asserts 0; documented as witness.
+- [S3] Residual: Ambiguous TERMINATED/REAPED-matching-gen slots occupy registry until supervisor death — unchanged, bounded by #662 contract.
+- [S3] Residual (#614): `wait_collect_spared` id-only owner resolve — out of scope, no new coupling.
+- [S3] `reboot_from_table` non-SMP-safe teardown — added latch is single-CPU/lock-free, cannot worsen.
+
+## OPEN QUESTIONS
+1. INV-K1 re-wording sign-off (blocks Step 1): DECIDED — two-entry contract (latch = sole latch door via `latch_task_death`; deliver = wake-only); `on_task_death` is deleted with no thin fused wrapper (a wrapper invites under-`scheduler_lock_` pokes, violating the Notify-outside-lock contract and the `scheduler_lock_depth_own() == 0` rationale).
+2. INV-665-1 enforcement default: DECIDED — counter-only witness, no ENSURE/panic and no CONFIG_DEBUG-only fail-stop (a missed path would be reachable, so ENSURE violates §5.1; a debug-only fail-stop violates §6 no-diverge); production follow-up (S3): expose the counter to diagnostics so a latent miss is observable outside QE.
+
+## ROOT CAUSE
+`terminate_err` live path: dequeue + TERMINATED (L206-207) → wake (L224) → `release_zombie` → `id_table_remove` tombstone (L237) → lock release → `publish_task_death` → ACTIVE→PENDING (L261). Trap funnel identical (L366/L386). `cleanup()` same shape (unregister L3035 before publish L3171); `destroy()` carved leg removes before `cleanup()`. Window `[id_table_remove, latch)`: `find_task(id) == nullptr` while registry holds ACTIVE slot. `slot_reclaimable` resolves watched side via `find_task`; `classify_side` returns Stale for null before state check. Armed reclaim (zero FREE slots) classifies latch-pending pair Stale → ground (b) frees slot → later latch finds no ACTIVE slot → no PENDING → silently lost death notification. No live failure today: span is single-CPU IF=0 straight-line; only task-context `watch()` arms reclaim (#662 plan audit accepted as [S1] residual, filed #665). Second CPU `watch()` (`-smp 2`) or any window widening makes it real. #662 Ambiguous-keep only covers resolvable TERMINATED/REAPED marks, not the null case — ordering is the only fix.
+
+## OPTIONS
+A (CHOSEN): split publish; latch under lock before removal, deliver after. Removes the state; keeps #593 release-before-wake; keeps exactly-once (poke list from same critical section); keeps fused `publish_task_death` for the self-exit / deferred-decision callers (no removal between latch and deliver); yields CI-checkable witness counter. Cost: +2 Scheduler +2 DeathNotify entry points, ~512 B stack POD, one `cleanup()` reorder, two small additions.
+B (RULED OUT): move `id_table_remove` out of `release_zombie` to after publish — corpse back in id table across wake legs re-opens #593; six callers affected; zombie-list contract re-derivation. Higher blast radius.
+C (RULED OUT): wrap `id_table_remove` in registry lock — new nesting requirement on every removal path; strictly more coupling, no extra guarantee.
+D (RULED OUT): null-watched+live-supervisor ⇒ Ambiguous — kills #662 ground (b), registry exhaustion returns.
+E (RULED OUT): epoch/grace barrier — time-based, unprovable under TCG, wrong fail direction.
+F (RULED OUT): latch at kill-request time — exit_code/cause/state not final; `watch()` could install on a corpse.
+
+## CROSS-ARCH
+Arch-neutral TUs only; no arch headers/asm/`#if CONFIG_ARCH_*`/trap-frame interaction. Arch kill funnels covered: x86_64 `terminate_err` paths; aa64 EL0 + rv64 U-mode via `terminate_err_from_trap` (unchanged signatures). Parity evidence same cycle: 3 builds green; `supervisor`/`scheduler_zombie`/`task_core`/`process_lifecycle` + `arch_aarch64`/`arch_riscv64`; `cap_death` x86_64-only documented hole (production invariant enforced arch-neutrally by the compiled-everywhere counter); SMP window x86_64-only classes (`smp*`) + argument-based parity off-x86 per test-policy hole convention. S3 parity note: the INV-665-1 witness counter is asserted 0 by QE only in x86 `cap_death`; off-x86 exercise is a tracked QE follow-up (same hole convention) — the counter ships compiled on all three arches, so a latent miss is observable in any arch's serial/diagnostic capture once the follow-up lands. Tooling arch-independent; `graphify update .` once after edits.
+
+## RETRIEVAL (check-7 — real dispositions)
+- `graphify query "publish_task_death release_zombie id-table removal death record reclaim window"` (BFS d2, 39 nodes: find_task, DeathNotify, DeathRecord, on_task_death, publish_task_death, release_zombie, task_live, slot_reclaimable, zombie-list §6) — USED for the publish/removal/reclaim neighbourhood.
+- `graphify path "publish_task_death" "collect_zombie_child"` (2 hops via Scheduler) — USED (both funnel-owned, same lock domain).
+- Obsidian vault `jarvis`: "publish death record id-table reclaim" → 0 matches — disposition: no prior vault precautions; repo specs + #662 audit reports are the written precautions.

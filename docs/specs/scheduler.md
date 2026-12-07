@@ -487,6 +487,15 @@ See `zombie-list-spec.md` for the zombie/reaper lifecycle detail.
   latching blocks any later `VERIFIED` transition even if the kill is
   refused/deferred.
 
+- **Late-corpse edge (issue #672):** a registered `TERMINATED` corpse
+  (`sys_exit` marked it but never released it) is released by the
+  idempotent late-corpse leg in `terminate_err` (dequeue → `release_zombie`
+  → `wake_waiting_parent` → `publish_task_death` re-entry → `SCHED_ERR_OK`).
+  Totality of `terminate_err` outcomes: `SCHED_ERR_OK` (live termination or
+  late-corpse release), `SCHED_ERR_STALE_REF` (reclaimed/foreign),
+  `SCHED_ERR_ZOMBIE` (REAPED-while-registered — teardown owns that block),
+  `SCHED_ERR_REMOTE_CURRENT` (target live on another CPU).
+
 ## 7. Snapshot/Restore Ready-Queue Handling
 
 1. `snapshot_create()` captures `ReadyQueuePOD` (heads/tails/counts/bitmap).

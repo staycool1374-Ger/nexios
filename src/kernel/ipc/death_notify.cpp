@@ -54,6 +54,9 @@ inline bool task_live(const TaskControlBlock *t) {
 
 // Issue #662: three-way staleness classification for the reclaim pass
 // (see death_notify.hpp for the Stale/Live/Ambiguous contract).
+// Issue #665: the Ambiguous keep is the SECOND line of defence — the
+// primary is INV-665-1 (latch precedes id-table removal, so a latch-pending
+// pair can never resolve null while ACTIVE).
 DeathNotify::SideClass DeathNotify::classify_side(
     const TaskControlBlock *t, uint32_t slot_gen) noexcept {
     if (t == nullptr)
@@ -205,18 +208,16 @@ int DeathNotify::recv(kernel::TaskControlBlock &supervisor, DeathRecord &out) {
     return 0; // none pending — never blocks
 }
 
-void DeathNotify::on_task_death(kernel::TaskControlBlock &dead) {
+void DeathNotify::latch_death(kernel::TaskControlBlock &dead,
+                              DeathPokes &out) noexcept {
     // Collect the supervisor (id, generation) pairs to poke OUTSIDE the lock.
     // Bounded by kMaxWatches (one slot per watch; a task can be watched by
-    // many).  The generation is captured alongside the id so the poke-time
+    // many).  The generation is captured alongside the id so the deliver-time
     // re-resolution revalidates BOTH — a recycled TCB with the same id but a
     // fresh generation is never poked (docs/specs/death-notify.md invariant #4).
-    struct Poke {
-        uint64_t id;
-        uint32_t gen;
-    };
-    Poke pokes[kMaxWatches];
-    size_t n_pokes = 0;
+    // Issue #665: this is phase 1 of 2 — latch only.  No poke, no readiness
+    // change, no reschedule; safe under scheduler_lock_ (leaf-only work).
+    out.n = 0;
     {
         SpinLockGuard<sync::SpinLock> guard(s_lock_);
         for (size_t i = 0; i < kMaxWatches; ++i) {
@@ -233,25 +234,43 @@ void DeathNotify::on_task_death(kernel::TaskControlBlock &dead) {
                 sl.record.cause = dead.death_cause;
                 sl.record.die_tick = arch::Timer::ticks();
                 if (sl.supervisor_id != dead.id) {
-                    pokes[n_pokes].id = sl.supervisor_id;
-                    pokes[n_pokes].gen = sl.supervisor_gen;
-                    ++n_pokes;
+                    out.v[out.n].id = sl.supervisor_id;
+                    out.v[out.n].gen = sl.supervisor_gen;
+                    ++out.n;
                 }
             }
         }
     }
-    // Poke each supervisor outside the lock.  Re-resolve by id + generation
-    // and go through Notify::notify(), which guards TERMINATED/REAPED plus the
-    // captured generation — a poke to a just-died supervisor is a safe no-op.
-    for (size_t i = 0; i < n_pokes; ++i) {
-        TaskControlBlock *sup = Scheduler::find_task(pokes[i].id);
-        if (!task_live(sup) || sup->generation != pokes[i].gen)
-            continue;
-        sup->notify.notify(static_cast<uint64_t>(DEATH_WAKE_PULSE));
-    }
     // Free the dead task's own slots (incl. any ACTIVE self-watch it held as a
     // supervisor for others) before its Notify is destroyed in cleanup().
     drain_task(dead);
+}
+
+void DeathNotify::deliver_death(const DeathPokes &pokes) noexcept {
+    // Poke each supervisor outside the lock.  Re-resolve by id + generation
+    // and go through Notify::notify(), which guards TERMINATED/REAPED plus the
+    // captured generation — a poke to a just-died supervisor is a safe no-op.
+    // Issue #665: phase 2 of 2 — wake-only, never latches.  Must run AFTER
+    // the id-table removal (INV-593-2) with no scheduler lock held.
+    for (uint32_t i = 0; i < pokes.n; ++i) {
+        TaskControlBlock *sup = Scheduler::find_task(pokes.v[i].id);
+        if (!task_live(sup) || sup->generation != pokes.v[i].gen)
+            continue;
+        sup->notify.notify(static_cast<uint64_t>(DEATH_WAKE_PULSE));
+    }
+}
+
+bool DeathNotify::active_watch_on(uint64_t watched_id,
+                                   uint32_t watched_gen) noexcept {
+    // Diagnostics only (INV-665-1 witness): bounded ACTIVE scan, no mutation.
+    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    for (size_t i = 0; i < kMaxWatches; ++i) {
+        const auto &sl = s_slots_[i];
+        if (sl.state == SlotState::ACTIVE &&
+            sl.watched_id == watched_id && sl.watched_gen == watched_gen)
+            return true;
+    }
+    return false;
 }
 
 void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {

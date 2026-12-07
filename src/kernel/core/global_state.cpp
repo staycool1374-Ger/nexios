@@ -1281,32 +1281,17 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
                 __atomic_fetch_add(&s_apply_force_denied_count, 1ULL,
                                    __ATOMIC_RELAXED);
             }
-            // One-shot first-defer line: reason 1 = own depth,
-            // 2 = lock word.  No logging on the allow path.
+            // One-shot first-defer record: reason 1 = own depth,
+            // 2 = lock word.  dmesg only, never the shell prompt (an
+            // interactive user cannot act on a deferral notice).
+            // No logging on the allow path.
             if (!__atomic_exchange_n(&s_apply_defer_announced, true,
                                      __ATOMIC_RELAXED)) {
-                auto *cur = kernel::Scheduler::current_task();
-                const bool cur_ok =
-                    (cur != nullptr &&
-                     cur->magic == kernel::TaskControlBlock::TCB_MAGIC);
-                kernel::Logger::raw_write("[S582-APPLY-DEFER] id=");
-                kernel::Logger::print_dec(id);
-                kernel::Logger::raw_write(" reason=");
-                kernel::Logger::print_dec(own_held ? 1u : 2u);
-                kernel::Logger::raw_write(" cur=");
-                kernel::Logger::print_dec(cur_ok ? cur->id : 0u);
-                kernel::Logger::raw_write(" st=");
-                kernel::Logger::print_dec(
-                    cur_ok ? static_cast<uint64_t>(cur->state) : 99u);
-                kernel::Logger::raw_write(" inrq=");
-                kernel::Logger::print_dec(
-                    (cur_ok && cur->in_ready_queue_) ? 1u : 0u);
-                kernel::Logger::raw_write(" depth=");
-                kernel::Logger::print_dec(
-                    kernel::scheduler_lock_depth_own());
-                kernel::Logger::raw_write(" tick=");
-                kernel::Logger::print_dec(now);
-                kernel::Logger::raw_write("\n");
+                kernel::log::dmesg_push_sev(
+                    kernel::log::ErrorSubsystem::SCHED,
+                    kernel::log::kDmesgBase_SCHED + 31,
+                    kernel::log::LogSeverity::INFO,
+                    "Sched: deferred switch apply denied (lock held)", id);
             }
             uint64_t since = __atomic_load_n(&s_apply_defer_since_tick[cpu],
                                              __ATOMIC_ACQUIRE);
@@ -1329,13 +1314,13 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
                                  __ATOMIC_RELEASE);
                 __atomic_fetch_add(&s_apply_defer_warn_count, 1ULL,
                                    __ATOMIC_RELAXED);
-                kernel::Logger::raw_write("[S582-APPLY-DEFER-STUCK] id=");
-                kernel::Logger::print_dec(id);
-                kernel::Logger::raw_write(" streak=");
-                kernel::Logger::print_dec(streak);
-                kernel::Logger::raw_write(" tick=");
-                kernel::Logger::print_dec(now);
-                kernel::Logger::raw_write("\n");
+                // Warn-once stuck notice: dmesg only, never the shell
+                // prompt (same rationale as the first-defer record).
+                kernel::log::dmesg_push_sev(
+                    kernel::log::ErrorSubsystem::SCHED,
+                    kernel::log::kDmesgBase_SCHED + 32,
+                    kernel::log::LogSeverity::WARN,
+                    "Sched: deferred switch apply stuck (streak)", id);
             }
             return 2;
         }

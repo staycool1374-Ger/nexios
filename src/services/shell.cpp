@@ -64,6 +64,7 @@
 #include <constants.hpp>
 #include <kernel/arch/hal/cpuid.hpp>
 #include <kernel/sync/notify.hpp>
+#include <kernel/sync/sync_srv.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/vfs/vfs_srv.hpp>
@@ -138,9 +139,24 @@ bool shell_nap_armed = false;
 // Tick-context wake only: notify, never block/allocate/take foreign
 // locks (IrqDelivery NOTIFY-mode precedent: slot lock -> Notify leaf,
 // acyclic — notify() is already invoked from ISR context today).
+// The take is best-effort: the tick may preempt the waiter mid-guard
+// (wait() marks BLOCKED just before releasing), in which case a blocking
+// take would spin until the hook denies and then Retry forever — the
+// holder cannot run until this ISR returns, so that wedges the tick
+// with zero further output.  On contention re-arm for the next tick;
+// the wake is delayed, never lost (TimerWheel callbacks fire outside
+// the wheel lock, so re-arming from here is safe).
 void shell_input_timeout_fire(void *context) {
     (void)context;
-    shell_input_notify().notify(1);
+    if (shell_input_notify().try_notify(1)) {
+        return;
+    }
+    kernel::time::TimerWheel::Handle retry{};
+    const uint64_t ns_per_tick = 1000000000ULL / CONFIG_TICK_HZ;
+    (void)kernel::time::TimerWheel::arm(0, arch::Timer::ns_monotonic() +
+                                               ns_per_tick,
+                                        shell_input_timeout_fire, nullptr,
+                                        &retry);
 }
 
 // Issue #340 P2 central input poll (issue #407: ring-first). Order: RX
@@ -373,6 +389,9 @@ void Shell::init() {
 #if CONFIG_TIMER_SRV_FAULT_INJECT && CONFIG_TIMER_SRV
     register_command("timerfault", "Terminate timer-srv PD (fault drill)", cmd_timerfault);
 #endif
+#if CONFIG_SYNC_SRV_FAULT_INJECT && CONFIG_SYNC_SRV
+    register_command("syncfault", "Terminate sync-srv PD (fault drill)", cmd_syncfault);
+#endif
 #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                           \
     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
      CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                           \
@@ -436,7 +455,7 @@ static int str_cmp(const char* a, const char* b) {
 #pragma GCC diagnostic ignored "-Wanalyzer-use-of-uninitialized-value"
 #endif
 int Shell::parse_and_exec(const char* line) {
-    while (*line == ' ') ++line;
+    while (*line == ' ' || *line == '\t') ++line;
     if (!*line) return 0;
 
     size_t len = 0;
@@ -452,10 +471,10 @@ int Shell::parse_and_exec(const char* line) {
     char* ptr = buf;
 
     while (*ptr && static_cast<size_t>(argc) < MAX_ARGS) {
-        while (*ptr == ' ') ++ptr;
+        while (*ptr == ' ' || *ptr == '\t') ++ptr;
         if (!*ptr) break;
         argv[argc++] = ptr;
-        while (*ptr && *ptr != ' ') ++ptr;
+        while (*ptr && *ptr != ' ' && *ptr != '\t') ++ptr;
         if (*ptr) { *ptr++ = '\0'; }
     }
 
@@ -678,6 +697,11 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
     size_t pos = 0;
     static uint64_t last_blink = 0;
     static bool cursor_on = false;
+    // Escape-sequence swallow state (arrow keys et al.): persists across
+    // naps because sequence bytes can arrive split over wakeups.  While
+    // nonzero the slice fast path stays off so every byte passes the
+    // filter below; invisible bytes must never reach the line buffer.
+    static int esc_state = 0; // 0=normal 1=saw ESC 2=in CSI 3=saw ESC O
 
     auto redraw_cursor = [&](bool on) {
         cursor_on = on;
@@ -707,11 +731,11 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
         bool got_char = false;
         const char *slice = nullptr;
         size_t slice_len = 0;
-        if (shell_peek_input(slice, slice_len)) {
+        if (esc_state == 0 && shell_peek_input(slice, slice_len)) {
             size_t run = 0;
             while (run < slice_len && slice[run] != '\n' &&
                    slice[run] != '\r' && slice[run] != '\b' &&
-                   slice[run] != 0x7F)
+                   slice[run] != '\033' && slice[run] != 0x7F)
                 ++run;
             if (run > 0) {
                 redraw_cursor(true);
@@ -760,6 +784,38 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
         }
 
         redraw_cursor(true);
+
+        // Swallow escape sequences (arrow keys et al.): without this,
+        // invisible bytes land in the line buffer glued to the command
+        // name, so valid commands are intermittently rejected as
+        // unknown (esc_state declared with the other readline statics).
+        if (esc_state == 2) {
+            // Inside CSI params: drop until the final byte (@..~).
+            if (c >= '@' && c <= '~') esc_state = 0;
+            continue;
+        }
+        if (esc_state == 3) {
+            // SS3 final byte (e.g. ESC O A): drop it too.
+            esc_state = 0;
+            continue;
+        }
+        if (esc_state == 1) {
+            if (c == '[') {
+                esc_state = 2;
+                continue;
+            }
+            if (c == 'O') {
+                esc_state = 3;
+                continue;
+            }
+            // Lone ESC followed by a normal char: ESC was meaningless,
+            // fall through and process this char normally.
+            esc_state = 0;
+        }
+        if (c == 0x1B) {
+            esc_state = 1;
+            continue;
+        }
 
         if (c == '\r') c = '\n';
 
@@ -2598,6 +2654,22 @@ void Shell::cmd_timerfault(int, const char**) {
     }
     kernel::daemon::terminate("timer-srv");
     Terminal::write("S TMR fault kill issued\n");
+}
+#endif
+
+#if CONFIG_SYNC_SRV_FAULT_INJECT && CONFIG_SYNC_SRV
+/// @brief Diagnostic fault drill (issue #565, strangler step c).
+/// Terminates the sync-srv PD so the supervisor path (death-notify →
+/// restart → cap re-derive → rebind) can be demonstrated. Diagnostic
+/// only; compiled out by default (never shipped).
+void Shell::cmd_syncfault(int, const char**) {
+    const uint64_t pid = kernel::sync::sync_srv::get_sync_srv_pid();
+    if (pid == 0) {
+        Terminal::write("syncfault: sync-srv not running\n");
+        return;
+    }
+    kernel::daemon::terminate("sync-srv");
+    Terminal::write("S SYNC fault kill issued\n");
 }
 #endif
 
@@ -4612,8 +4684,22 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         }
     }
     size_t total = 0;
+    // Disable framebuffer for the bulk dump: every newline triggers a
+    // full-screen UC scroll plus a present() flush, which stalls an
+    // interactive shell for minutes on TCG/emulated UC memory while the
+    // serial stream (already emitted per char above) waits behind it.
+    // Serial output is unaffected (gated separately); the framebuffer
+    // simply misses the dumped lines.  Mirrors cmd_selftest's gate.
+    Terminal::set_fb_enabled(false);
     kernel::log::DmesgService::instance().for_each(
         [&](const kernel::log::LogEntry& e) {
+        // Keep the UART FIFO drained while the dump owns the CPU.
+        // Nobody else pumps during the bulk render, so bytes typed
+        // mid-dump would otherwise overrun the 16-byte FIFO and be
+        // lost silently (partial line + lost Enter = readline hangs
+        // forever on the next prompt).  Pumped bytes wait in the RX
+        // ring for readline after the dump returns.
+        (void)kernel::input::serial::pump();
         char buf[256];
         char* p = buf;
         char* end = buf + sizeof(buf) - 1;
@@ -4673,6 +4759,7 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         Terminal::write(buf);
         total += rendered;
     });
+    Terminal::set_fb_enabled(true);
     if (total == 0) {
         Terminal::write("Kernel log buffer is empty.\n");
     }

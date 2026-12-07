@@ -20,7 +20,6 @@
  */
 
 #include <stdint.h>
-#include <stdio.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
@@ -30,7 +29,10 @@
 #define MSG_DAEMON_READY 0xF0000001
 #define MSG_TYPE_REPLY 0xF0000002
 
-/* Group table bound (mirrors kernel CONFIG_SYNC_SRV_MAX_GROUPS). */
+/* Group table bound (mirrors kernel CONFIG_SYNC_SRV_MAX_GROUPS, itself
+ * derived from CONFIG_MAX_TASKS (64); the kernel `#error`s if the two
+ * diverge, so this pin must move in lockstep — the check_groups assert
+ * below traps a silent edit). */
 #define SYNC_MAX_GROUPS 64
 
 /* Wire version (mirrors kernel kSyncSrvWireVersion). */
@@ -95,11 +97,12 @@ struct SyncGroup {
 
 static struct SyncGroup g_groups[SYNC_MAX_GROUPS];
 static uint32_t g_epoch = 1;
-static uint64_t g_my_id;
-static unsigned long g_set_count;
-static unsigned long g_wake_count;
-static unsigned long g_table_full_drops;
-static unsigned long g_purge_drops;
+/* NOTE (issue #565 audit S3-R3 g): former write-only counters (set/wake
+ * counts, table-full/purge drops) were removed — table-full already
+ * surfaces typed (-EAGAIN → kernel SYS_ERR_GENERIC_FAIL), purge is
+ * implied by the epoch rule, and the kernel SYNC+21/+22 dmesg rows stay
+ * the durable evidence channel. A QUERY_COUNTERS op was rejected (wire
+ * bump for a debug-only need). */
 
 static int sync_group_index(uint32_t owner_id, uint32_t owner_gen) {
     int i;
@@ -160,7 +163,6 @@ static void sync_reply(uint32_t dest, struct SyncRpc *rep) {
 int main(void) {
     int i;
     sync_assert_shape();
-    g_my_id = (uint64_t)getpid();
     for (i = 0; i < SYNC_MAX_GROUPS; ++i) {
         g_groups[i].used = 0;
         g_groups[i].armed = 0;
@@ -209,13 +211,11 @@ int main(void) {
                 uint32_t target_gen = (uint32_t)(req.arg1 & 0xFFFFFFFFULL);
                 int idx = sync_group_acquire(target_id, target_gen);
                 if (idx < 0) {
-                    ++g_table_full_drops;
                     rep.status = -(int16_t)SYNC_EAGAIN;
                     sync_reply(req.owner_id, &rep);
                     break;
                 }
                 g_groups[idx].bits |= req.bits;
-                ++g_set_count;
                 /* Wake an armed waiter whose wanted bits are present. */
                 if (g_groups[idx].armed &&
                     (g_groups[idx].bits & g_groups[idx].wanted) != 0) {
@@ -223,7 +223,6 @@ int main(void) {
                         g_groups[idx].bits &= ~g_groups[idx].wanted;
                     }
                     g_groups[idx].armed = 0;
-                    ++g_wake_count;
                     ipc_notify(g_groups[idx].owner_id,
                                (unsigned long)(SYNC_WAKE_TAG |
                                                g_groups[idx].token));
@@ -234,7 +233,6 @@ int main(void) {
             case SYNC_OP_WAIT_ARM: {
                 int idx = sync_group_acquire(req.owner_id, req.owner_gen);
                 if (idx < 0) {
-                    ++g_table_full_drops;
                     rep.status = -(int16_t)SYNC_EAGAIN;
                     sync_reply(req.owner_id, &rep);
                     break;
@@ -260,12 +258,17 @@ int main(void) {
                 break;
             }
             case SYNC_OP_WAIT_CANCEL:
-                /* One-way: no reply expected (proxy sent NONBLOCK). */
+                /* One-way: no reply expected (proxy sent NONBLOCK).
+                 * CANCEL is token-checked (issue #565 audit S3-R3 b) — a
+                 * late cancel must never disarm a newer wait of the same
+                 * owner. The kernel stamps the ARM token in arg0 low32. */
                 {
-                    int idx =
+                    int cancel_idx =
                         sync_group_index(req.owner_id, req.owner_gen);
-                    if (idx >= 0) {
-                        g_groups[idx].armed = 0;
+                    if (cancel_idx >= 0 && g_groups[cancel_idx].armed &&
+                        g_groups[cancel_idx].token ==
+                            (uint32_t)(req.arg0 & 0xFFFFFFFFULL)) {
+                        g_groups[cancel_idx].armed = 0;
                     }
                 }
                 break;
@@ -273,7 +276,6 @@ int main(void) {
                 /* One-way tombstone: purge, no reply. Unknown-group is a
                  * no-op (already purged by epoch or a prior drain). */
                 sync_purge_owner(req.owner_id, req.owner_gen);
-                ++g_purge_drops;
                 break;
             default:
                 /* Unknown op on a reply path: typed error, never

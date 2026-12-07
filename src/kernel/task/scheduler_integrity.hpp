@@ -90,7 +90,11 @@ enum class TaskRefClass : uint8_t {
     kReclaimed = 2,   ///< block base sits on its pool free list (never touched)
     kNoMagic = 3,     ///< magic != TCB_MAGIC on an allocated block
     kForeign = 4,     ///< magic ok, but not the registry occupant for its own id
-    kDead = 5,        ///< TERMINATED / REAPED while still registered
+    kDead = 5,        ///< TERMINATED / REAPED while still registered.
+                     ///< TERMINATED-but-registered is releasable by the
+                     ///< idempotent late-corpse leg (issue #672); REAPED-
+                     ///< while-registered is never releasable (cleanup owns
+                     ///< that block — release_zombie is teardown-owned).
 };
 struct TaskRefVerdict {
     TaskRefClass cls;
@@ -108,13 +112,37 @@ pre_classify_task_ref(const TaskControlBlock *t) noexcept;
 classify_task_ref(const TaskControlBlock *t) noexcept;
 /// @brief Map a non-live class to the scheduler error the funnel returns
 ///        (kDead -> SCHED_ERR_ZOMBIE, everything else -> SCHED_ERR_STALE_REF).
+///        NOTE (issue #672): the TERMINATED sub-case of kDead is consumed by
+///        the late-corpse leg before this mapping runs, so this mapping is
+///        reached for it only via genuinely refused paths (REAPED).
 [[nodiscard]] errors::SchedulerError
 task_ref_class_error(const TaskRefVerdict &v) noexcept;
 /// @brief WARN + dmesg SCHED+29 + latch.  Prints NO field of a block that
 ///        was not dereferenced (id 0 on the kReclaimed / kUnusable legs).
+///        Never fires on the issue-#672 late-corpse path (that leg latches
+///        INFO SCHED+30 only, never the refusal counter).
 void note_stale_task_ref(const TaskRefVerdict &v, const char *site) noexcept;
 /// @brief Refusal latch count (QE seam: drives the deterministic test).
 uint64_t stale_task_ref_count() noexcept;
+/// @brief INFO + dmesg SCHED+30 + latch for a legal late-corpse teardown
+///        (issue #672): a registered TERMINATED TCB released by
+///        terminate_err after sys_exit already marked it.  This is not a
+///        fault — never a WARN, never counted by stale_task_ref_count().
+void note_late_corpse_release(uint64_t id, const char *site) noexcept;
+/// @brief Late-corpse release latch count (QE seam: drives the #672 tests).
+uint64_t late_corpse_release_count() noexcept;
+
+/// @brief INV-665-1 witness (issue #665): id_table_remove ran while an
+///        ACTIVE death watch on (id, generation) existed — the death-record
+///        latch did not precede the removal.  A non-zero value is a real
+///        ordering defect, never expected.  Counter-only: no logging (the
+///        call sites hold scheduler_lock_ and/or s_lock_), no ENSURE, no
+///        panic — observation, never fail-stop.
+void note_death_order_violation(uint64_t id, const char *site) noexcept;
+/// @brief INV-665-1 violation count (QE seam: drives the #665 tests).
+uint64_t death_order_violations() noexcept;
+/// @brief Reset the INV-665-1 witness (QE seam: test setup).
+void reset_death_order_violations_for_test() noexcept;
 
 /// @brief Bump @c scheduler_corruption_count and (in DEBUG) fail loudly.
 ///        Called by the scheduler when a validator above returns false.

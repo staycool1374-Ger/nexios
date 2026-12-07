@@ -71,9 +71,18 @@ counted (`stale_wake_drops_total`), never re-injected.
 
 WAIT_CANCEL is one-way NONBLOCK (best-effort; the server may be dying —
 a bounded wait would burn the guard on the exact path that must stay
-fast). A stale armed registration whose waiter is gone is harmless: the
-wake carries the dead wait's token and the kernel rejects it, and the
-next SET re-keys the group. Table-full answers `-EAGAIN`, counted.
+fast). CANCEL carries the ARM token in `arg0` low32 and the server
+disarms only on a token match (issue #565 audit S3-R3 b) — a late cancel
+must never disarm a newer wait of the same owner. A stale armed
+registration whose waiter is gone is harmless: the wake carries the dead
+wait's token and the kernel rejects it, and the next SET re-keys the
+group. Table-full answers `-EAGAIN` (typed end-to-end; no PD-side
+counter — the kernel `SYNC+21`/`+22` rows are the evidence channel).
+Forged-wire note (audit S3-R3 e): any task able to address the server PID
+can forge `OWNER_DEAD`/`CANCEL` with a victim `(id, gen)` (raw IPC
+bypasses the kernel proxy stamp) — same exposure as the timer PD's forged
+`CANCEL_OWNERS`, no worse than the OFF leg where any task may
+`sys_event_set` any target; out of the non-malicious-task threat model.
 
 ## Bounded wait (INV-MK-3)
 
@@ -100,6 +109,17 @@ issuing 29/30) is refused typed.
 Notify wake, death funnel latch, restart/rebind, epoch, tombstones, PID
 cell, RPC bound, reply validation, park discipline. Only the bit state +
 matching policy move to the PD.
+
+## Fault drill (diagnostic)
+
+`syncfault` shell command (double-guarded `CONFIG_SYNC_SRV_FAULT_INJECT
+&& CONFIG_SYNC_SRV`, verbatim `timerfault` shape): terminates the sync-srv
+PD so the supervisor path (death-notify → restart → cap re-derive →
+rebind, epoch +1) can be demonstrated. Debug-only; compiled out by
+default (never shipped). ON-leg builddir recipe: `meson setup
+build/meson-<arch>-syncfault --cross-file cross/<arch>-elf.txt
+-Darch=<arch> -Dconfig_defs=-DCONFIG_SYNC_SRV=1,-DCONFIG_SYNC_SRV_FAULT_INJECT=1`
+(meson array syntax — comma-separated; never reconfigure `build/meson-<arch>`).
 
 ## Pre-flip status
 

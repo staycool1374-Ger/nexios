@@ -997,6 +997,11 @@ a test class before its MOVE rows in T-1 take effect.
   `Scheduler::reap_orphans` → `note_termination_and_free` (every 100 ticks
   from `on_tick`, when `parent_id == 0`, when the parent is a RUNNING PID 1,
   or when the parent is TERMINATED or absent from the id table).
+  Issue #672: the self-exit corpse is also releasable by the next
+  `terminate_err` on that reference (idempotent late-corpse leg — release +
+  parent-wake + death-publish re-entry, both re-entries harmless), which is
+  the path the harness teardown (`terminate_and_drain`, `cleanup_test_tasks`)
+  takes inside test mode where `reap_orphans` is suppressed.
 - `TaskControlBlock::destroy` covers creation and compose failures.
 REQUIRED (F6): the death record is latched at the terminate funnel (state
 transition to zombie) for every death cause including fault kills (#516);

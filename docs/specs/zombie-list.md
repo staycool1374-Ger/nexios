@@ -77,7 +77,10 @@ Config constant (in `jarvis_config.h` or a new config header):
 ### 3.1 `Scheduler::release_zombie(TaskControlBlock &task)` — new
 
 Called from `terminate()` for any task that is NOT the current task, and from
-the self-termination path just before switching away.
+the self-termination path just before switching away.  Also called from the
+issue-#672 late-corpse leg in `terminate_err` for a registered TERMINATED
+corpse `sys_exit` left behind (idempotent release — the #614 membership
+guard under `zombie_lock_` makes re-release a no-op, never a tail sever).
 
 **Preconditions:**
 - `scheduler_lock_` is held (caller context).
@@ -383,6 +386,13 @@ The context switch away is safe because the stack is still mapped.  After
 the switch, the zombie is in the list, and idle will eventually call
 `cleanup()` + `MemPool::free()`.  This is safe.
 
+Self-exit path (issue #672): `sys_exit` marks TERMINATED, latches the
+death record and switches away but never calls `release_zombie` — the
+corpse stays registered until the next `terminate()`/`terminate_err()` on
+that reference releases it via the idempotent late-corpse leg (release +
+parent wake + death-publish re-entry), or until the parent collects /
+`reap_orphans` frees it in production.
+
 Kill-self shape (issue #593): `sys_kill` on the current task runs
 `terminate_err_from_trap` (dequeue → TERMINATED → admin-latch clear →
 `release_zombie` → `wake_waiting_parent`, cause Fault-or-Kill by signal
@@ -417,7 +427,20 @@ and busy-wait on `ptr->state != TaskState::TERMINATED` are safe because:
 >
 > **Caller rule:** a direct pointer to a *terminated* TCB is safe only
 > while unreleased; after any synchronous drain it must be re-derived
-> (`Scheduler::find_task(id)`).
+> (`Scheduler::find_task(id)`).  A direct pointer to a TERMINATED,
+> still-registered TCB is releasable by `terminate()`/`terminate_err()`
+> (idempotent release-only leg, issue #672, which also re-enters the
+> parent wake and the death publish); after a synchronous drain it is
+> gone and must be re-derived.
+>
+> **Latch-before-removal (issue #665, INV-665-1):** the "table removal may
+> precede the latch" shape no longer exists.  Every death path latches the
+> death record before the step that makes the TCB unresolvable
+> (`release_zombie` in the funnels, `unregister_task`/`remove_task` in
+> `cleanup()`/`destroy()`, the reboot kill loop); delivery runs after the
+> removal.  `reap_orphans` removes without a same-path latch and relies on
+> the mark-time latch plus the `death_order_violations()` witness
+> (asserted 0 — a trip is a real defect, never expected).
 
 ### 7.5 Race between idle cleanup_step and on_tick watchdog
 

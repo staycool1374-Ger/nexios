@@ -24,6 +24,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
+#include <kernel/arch/hal/irq_guard.hpp> // IF=0-atomic BLOCKED flip+release
 #include <kernel/arch/io.hpp>
 
 namespace kernel {
@@ -79,6 +80,22 @@ void Notify::notify(uint64_t value) {
     }
 }
 
+bool Notify::try_notify(uint64_t value) noexcept {
+    if (!lock_.try_lock()) {
+        return false;
+    }
+    notify_value_ = value;
+    if (waiter_) {
+        if (waiter_awakeable(waiter_, waiter_gen_)) {
+            Scheduler::set_task_ready(*waiter_);
+        }
+        waiter_ = nullptr;
+        waiter_gen_ = 0;
+    }
+    lock_.unlock();
+    return true;
+}
+
 /// @brief Signal a waiter with a value (error-returning overload).
 errors::SyncError Notify::notify_err(uint64_t value) {
     SpinLockGuard<SpinLock> guard(lock_);
@@ -123,6 +140,14 @@ uint64_t Notify::wait() {
         return NOTIFY_INVALID;
 
     for (;;) {
+        // The BLOCKED flip and the guard release below form one IF=0-atomic
+        // unit: a tick preempting between them would observe a BLOCKED
+        // holder, and the tick-side notify would spin/deny forever waiting
+        // for a task that cannot run until the ISR returns (wedged tick,
+        // silent hang — the holder must always be RUNNING or the lock
+        // free).  ParkLockGuard alone cannot close this (it only owns the
+        // lock, not preemption); the outer IrqGuard does.
+        arch::IrqGuard irq_guard{};
         {
             ParkLockGuard guard(lock_, "notify:wait");
             if (waiter_ == nullptr) {
@@ -191,6 +216,11 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
         return errors::SYNC_ERR_NO_TASK;
 
     {
+        // Same IF=0-atomic flip+release discipline as wait(): a tick
+        // preempting between the BLOCKED store and the guard release
+        // would strand the holder (unwakeable, lock held) and wedge
+        // every later tick-side notify.  See wait() above.
+        arch::IrqGuard irq_guard{};
         ParkLockGuard guard(lock_, "notify:wait_err");
         if (waiter_ != nullptr)
             return errors::SYNC_ERR_ALREADY_WAITING;
