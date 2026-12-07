@@ -31,6 +31,12 @@ void edf_detach(TaskControlBlock &t) noexcept;
 void migrate_dispatch_queue(TaskControlBlock &t) noexcept;
 TaskControlBlock *edf_peek_valid_own() noexcept;
 TaskControlBlock *edf_preempt_candidate() noexcept;
+/// @brief Yield-release EDF pick (issue #667, INV-EDF-1): same as
+///        edf_preempt_candidate() but without the edf_earlier(*e, *cur)
+///        conjunct — returns the EDF head whenever it is dispatchable,
+///        regardless of deadline order. All other guards (e == cur,
+///        magic, state, edf_eligible, lazy drop, walk bound) are verbatim.
+TaskControlBlock *edf_release_candidate() noexcept;
 
 /// @brief Invalidate any pending deferred-switch arm targeting task_id.
 void invalidate_pending_switch_to(uint64_t task_id) noexcept;

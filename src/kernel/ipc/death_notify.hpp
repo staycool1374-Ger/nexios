@@ -88,6 +88,9 @@ class DeathNotify {
     ///        provably dead pairs (three-way staleness; TERMINATED/REAPED
     ///        with matching generation and unreadable sides keep the slot —
     ///        pre-latch exclusion, INV-K4) before a single retry scan.
+    ///        Reclaim runs only at zero FREE slots; the count it frees may
+    ///        make a pre-reclaim live_count() snapshot stale by construction
+    ///        (issue #662 fix2 — observability discontinuity, not a defect).
     /// @param actor         The calling task.
     /// @param watched_pid   Task to watch.
     /// @param supervisor_pid Task to notify on death; 0 = actor.
@@ -123,6 +126,8 @@ class DeathNotify {
     static void snapshot_reset();
 
     /// @brief Number of live (ACTIVE + PENDING) slots (test accessor).
+    ///        Observability only: the value may decrease when a later
+    ///        watch() reclaims foreign stale slots (issue #662 fix2).
     static size_t live_count();
 
     /// @brief Whether @p supervisor currently holds a watch on @p watched_pid

@@ -70,6 +70,18 @@ TaskControlBlock *Scheduler::next_task() noexcept {
         edf_remove(*edf_next, sched_cpu());
         return edf_next;
     }
+    // Issue #667 INV-EDF-1/INV-EDF-3: consume a voluntary-yield release
+    // exactly once — the EDF head runs instead of the bitmap pick for one
+    // dispatch. The latch is cleared on read (consume-once); a null head
+    // falls through to the bitmap unchanged.
+    if (edf_yield_release_take(sched_cpu())) {
+        if (auto *rel = sched_queue::edf_release_candidate()) {
+            edf_remove(*rel, sched_cpu());
+            kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
+            kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
+            return rel;
+        }
+    }
 
     {
         // Issue #25 C1: dequeue from the OWN queue only (no stealing);

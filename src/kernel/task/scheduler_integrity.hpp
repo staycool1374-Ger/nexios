@@ -26,6 +26,7 @@
 
 #include <types.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/scheduler_errors.hpp>
 
 namespace kernel {
 
@@ -79,6 +80,41 @@ inline uint64_t &task_stack_ptr(TaskControlBlock *t) noexcept {
 ///        remove_task/unregister_task).
 [[nodiscard]] bool validate_task_ptr(const TaskControlBlock *t,
                        const char *label) noexcept;
+
+/// @brief Classification of a caller-supplied TCB reference (issue #668).
+///        The order is load-bearing and bounded: address range, pool-
+///        reclaimed, magic, registry identity, state.
+enum class TaskRefClass : uint8_t {
+    kLive = 0,        ///< registry occupant, non-terminal - safe to terminate
+    kUnusable = 1,    ///< null / non-kernel address (block never touched)
+    kReclaimed = 2,   ///< block base sits on its pool free list (never touched)
+    kNoMagic = 3,     ///< magic != TCB_MAGIC on an allocated block
+    kForeign = 4,     ///< magic ok, but not the registry occupant for its own id
+    kDead = 5,        ///< TERMINATED / REAPED while still registered
+};
+struct TaskRefVerdict {
+    TaskRefClass cls;
+    uint64_t id;
+    uint64_t magic;
+    bool dereferenced;
+};
+/// @brief Phase-1 triage (no registry read, no lock, no logging).
+///        kLive here means "plausible", never a liveness proof.
+[[nodiscard]] TaskRefClass
+pre_classify_task_ref(const TaskControlBlock *t) noexcept;
+/// @brief Phase-2 authoritative classification.  MUST be called with
+///        scheduler_lock_ held; never locks, allocates or logs.
+[[nodiscard]] TaskRefVerdict
+classify_task_ref(const TaskControlBlock *t) noexcept;
+/// @brief Map a non-live class to the scheduler error the funnel returns
+///        (kDead -> SCHED_ERR_ZOMBIE, everything else -> SCHED_ERR_STALE_REF).
+[[nodiscard]] errors::SchedulerError
+task_ref_class_error(const TaskRefVerdict &v) noexcept;
+/// @brief WARN + dmesg SCHED+29 + latch.  Prints NO field of a block that
+///        was not dereferenced (id 0 on the kReclaimed / kUnusable legs).
+void note_stale_task_ref(const TaskRefVerdict &v, const char *site) noexcept;
+/// @brief Refusal latch count (QE seam: drives the deterministic test).
+uint64_t stale_task_ref_count() noexcept;
 
 /// @brief Bump @c scheduler_corruption_count and (in DEBUG) fail loudly.
 ///        Called by the scheduler when a validator above returns false.

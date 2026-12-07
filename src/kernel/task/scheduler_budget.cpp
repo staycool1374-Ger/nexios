@@ -22,6 +22,7 @@
 
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_budget_internal.hpp>
+#include <kernel/memory/pmm.hpp>
 
 namespace kernel {
 
@@ -52,6 +53,26 @@ bool Scheduler::reserve_memory_pages(uint64_t count) noexcept {
 
 void Scheduler::release_memory_pages(uint64_t count) noexcept {
     __atomic_fetch_add(&memory_budget_pages_, count, __ATOMIC_RELAXED);
+#if defined(CONFIG_DEBUG)
+    // INV-BUD-11 (#659 fix2): over-anchor tripwire. A credit that pushes
+    // remaining past the window capacity proves a pairing defect (credits
+    // must never exceed reserves). One-shot WARN, deliberately no clamp,
+    // no rollback, no new dmesg catalog row: a clamp would mask the very
+    // pairing defect this tripwire exists to measure. No behavior change
+    // in release builds (compiled out).
+    {
+        static bool over_anchor_warned = false;
+        const uint64_t remaining =
+            __atomic_load_n(&memory_budget_pages_, __ATOMIC_RELAXED);
+        const uint64_t cap = PMM::window_capacity_pages();
+        if (remaining > cap &&
+            !__atomic_exchange_n(&over_anchor_warned, true,
+                                __ATOMIC_RELAXED)) {
+            kernel::Logger::warn("budget over-anchor: remaining=%llu cap=%llu",
+                                 remaining, cap);
+        }
+    }
+#endif
 }
 
 uint64_t Scheduler::remaining_memory_budget() noexcept {

@@ -162,3 +162,10 @@ R-HW record on one agreed machine stays owner-gated per §3.4.
 - Daemon interference is excluded by construction (client/relays above
   daemon prio 20); a loaded host can still stretch TCG wall time —
   tick counts, not wall, are the stable comparator.
+- Completion counts are gates on every platform (issue #667): the
+  peer-rendezvous legs (`ipc_throughput_peer_crossing`,
+  `cs_bench_task_pingpong_p99`) must reach `k_trips` completions on TCG
+  and KVM alike — a missed rendezvous is a dispatch defect, never a
+  sensor. Dispatch relief (scheduler.md R7/INV-EDF-4) adds ≤ N ticks per
+  hop only under denial, so per-hop magnitudes remain sensors while
+  completion counts stay gates.

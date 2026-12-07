@@ -2,6 +2,7 @@
 
 #if CONFIG_THREADED_IRQS
 
+#include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/interrupt_controller.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/apic.hpp>
@@ -71,6 +72,15 @@ bool IrqThread::create(uint8_t vector, uint64_t priority,
     // denied task leaves no live-looking slot (ISR notifies would go to
     // an unscheduled TCB). create() uses period 0, so LUB denial is
     // unreachable — only table-full/duplicate-id can deny.
+    // The admitted task is dispatchable the instant add_task_err enqueues
+    // it, but task_entry() only recognises an instances_ slot committed
+    // with valid_ below. Mask the local tick across admit+commit so no
+    // dispatch can observe the half-published slot (a tick landing in this
+    // window previously ran task_entry as "orphan" and terminated a live
+    // task). add_task_err takes scheduler_lock_ itself (non-recursive),
+    // so the tick is masked with IrqGuard, not the scheduler lock.
+    // UP closure: another CPU could still win the window on SMP.
+    arch::IrqGuard irq_guard{};
     const errors::SchedulerError adm = Scheduler::add_task_err(*tcb);
     if (adm != errors::SchedulerError::SCHED_ERR_OK) {
         Logger::error("IrqThread: admission failed for vector %u (err=%s)",
@@ -244,7 +254,13 @@ void IrqThread::task_entry() {
     if (!irqt) {
         Logger::error("IrqThread::task_entry: orphan task %x", self->id);
         Scheduler::terminate(*self, 1);
-        __builtin_unreachable();
+        // terminate() returns (deferred switch): the TCB is dead from here
+        // on. Never fall through — the physically adjacent function would
+        // execute with call-clobbered registers (observed #PF on a wild
+        // pointer). Park until the armed switch applies.
+        for (;;) {
+            arch::pause();
+        }
     }
 
     Logger::debug("IrqThread: task %x running handler for vector %u",

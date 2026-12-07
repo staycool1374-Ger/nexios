@@ -81,8 +81,19 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
   (closed list: IPC receive/reply waits, join, lock park, sync-object
   waits; §4) for `kWaitCeilingTicks` (= 1000) consecutive ticks trips a
   counted escalation (`wait_ceiling_count` + one dmesg WARN per task per
-  boot, `kDmesgBase_SCHED + 26`); the wait itself is never mutated. Full
-  semantics live in `docs/specs/liveness.md`.
+  boot, `kDmesgBase_SCHED + 26`, only when runnable work exists elsewhere
+  — a fully idle machine waits quietly, issue #667); the wait itself is
+  never mutated. Full semantics live in `docs/specs/liveness.md`.
+- **R7 — EDF yield-release (issue #667).**  A voluntary yield never leaves
+  the CPU idle while a dispatchable EDF head is READY: `reschedule()`
+  arms a per-CPU latch when the EDF head is releasable (no strict
+  preemption, task context, RUNNING caller), and the next `next_task()`
+  dispatches the head once instead of the bitmap pick (INV-EDF-1..3).
+  A shared-budget backstop covers a lost release: with no bitmap victim
+  and no strict preemption, a still-releasable head denied for
+  `kEdfReliefDenyTicks` (= 20, shared 1-in-20 budget with R4/R5) ticks
+  is force-dispatched once (INV-EDF-4, counted as `edf_relief_fires`).
+  Worst-case interference stays one forced tick per 20 denied ticks.
 
 ## 2. Invariants
 
@@ -104,6 +115,7 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
 | INV-RQ-4 | Every READY task owned by this CPU and member of neither the bitmap level for its effective priority nor the EDF chain is rescued within one tick, irrespective of `edf_eligible` (#600: tick sweep + restore rebuild route through `enqueue_ready`) | [IMPLEMENTED] |
 | INV-RQ-5 | `edf_peek_valid_own` terminates in ≤ `STRANDED_RESCUE_SCAN_MAX` iterations; a non-membership-marked head is force-dropped, a magic-bad head fails closed (head nulled, links never adopted), a bound hit nukes the chain fail-closed (#600) | [IMPLEMENTED] |
 | INV-RQ-6 | Every TCB with `in_edf_queue_ == true` is reachable from `edf_ready_[queue_target(t)].head_` at every ISR boundary; a twice-confirmed violation is counted in `edf_unreachable_count_` (detection-only, never mutates; amortized once per 64 ticks, ~O(flagged × chain) ≤ 1 µs) (#601) | [IMPLEMENTED] |
+| INV-EDF-1 | A voluntary yield never idles the CPU while a dispatchable EDF head is READY: one consume-once latch per yield releases exactly one EDF-head dispatch; the incumbent is re-enqueued and may re-win next tick; arming is task-context-only (never the adopted on_tick guard path) (issue #667) | [IMPLEMENTED] |
 | INV-5 | State-transition coherence: leaving runnable states ⇒ dequeue. `send_sync` is the historical exception (BLOCKED-in-runq, healed by the peek loop) | [PARTIALLY CHANGED] — see §5 |
 | INV-6 | Every priority change must re-index the ready queue via `move_priority()` | [IMPLEMENTED] |
 | INV-7 | Reaper/termination invariants (a-f): full unlink from RQ / AllTasks / DeadlineList / id_table / blocked_senders / current before free | binding |
@@ -375,6 +387,38 @@ non-membership-marked head (`edf_remove` is flag-gated) and is now bounded
 (force head advance, magic-bad fails closed, cycle nuked fail-closed,
 counted by `edf_chain_drop_count_`). `RQM::move_priority`'s
 remove→enqueue composite is one `IrqGuard` unit (INV-RQ-1 extension).
+
+### 3.5 EDF yield-release (issue #667) [IMPLEMENTED]
+
+AUTO-policy dispatch starves a never-blocking spinner's READY EDF peer:
+the spinner's voluntary `reschedule()` arms nothing (INV-4 defers the
+decision to the tick) and the tick's strict pick cannot see the EDF
+queue, so `edf_preempt_candidate()` stays null (later deadline) while a
+runnable EDF task waits unboundedly (convicted on KVM: the 500-poll
+rendezvous never meets; FIXED strict priority completes it). Two
+coupled mechanisms, both deadline-order preserving except where noted:
+
+- Yield path (INV-EDF-1..3): `reschedule()` sets `edf_yield_release_[cpu]`
+  when the head is releasable (`edf_release_candidate()` — same guards
+  as the preempt pick minus the `edf_earlier` conjunct; never armed from
+  the adopted on_tick guard path, INV-EDF-6). The next `next_task()`
+  consumes the latch (cleared on read) and dispatches the head once via
+  the same Select/Dequeue steps as the bitmap path. No deferred-switch
+  arm is published by the yield (INV-4 unchanged); the tick still owns
+  the pick, and the RMS tail clears any un-consumed latch unconditionally.
+- Denial backstop (INV-EDF-4): with no bitmap victim (`STARVABLE_NONE`)
+  and no strict preemption, a still-releasable head increments
+  `edf_deny_ticks_[cpu]`; at `kEdfReliefDenyTicks` (= 20) the head is
+  force-dispatched once and the counter resets, sharing the single
+  1-in-20 budget with the R4/R5 bitmap relief (one forced dispatch per
+  window total, never both). Any other outcome resets the counter
+  (fail-closed: no stale accumulation).
+- Interference bound: at most one forced tick per 20 denied ticks, same
+  as R4; the yield path adds zero ticks (it redirects one dispatch the
+  tick would have made anyway). Counters: `edf_relief_fires` (monotone,
+  must-read-0 outside the dedicated negative test), `edf_deny_ticks()`
+  accessor, latch state reset by `reset_starvation_breaker()` on init
+  and snapshot restore (INV-EDF-8).
 
 ## 4. Sporadic Server Interaction
 

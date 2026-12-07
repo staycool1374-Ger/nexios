@@ -816,6 +816,10 @@ class Scheduler {
     /// @brief Transitions a task to TERMINATED state and removes it from the
     ///        ready queue.  Call this instead of directly setting
     ///        `task.state = TERMINATED` to keep the ready queue consistent.
+    ///        Total w.r.t. caller-supplied references (issue #668): a
+    ///        reclaimed/foreign/dead reference is refused fail-closed with a
+    ///        WARN + SCHED+29 latch and zero mutation (no leak, no double
+    ///        release — the refusal is the whole effect).
     static void terminate(TaskControlBlock &task, uint64_t exit_code,
                           ipc::DeathCause cause = ipc::DeathCause::Kill) noexcept;
     /// @brief Fallible terminate (issue #197): refuses with
@@ -823,6 +827,11 @@ class Scheduler {
     ///        current on ANOTHER CPU — freeing an AP-live stack poisons the
     ///        running task. Self-termination always succeeds. The void
     ///        terminate() above delegates and warns on refusal.
+    ///        Total w.r.t. caller-supplied references (issue #668):
+    ///        SCHED_ERR_STALE_REF (reclaimed/foreign) or SCHED_ERR_ZOMBIE
+    ///        (registered but TERMINATED/REAPED), zero mutation; callers
+    ///        treat a refusal as fail-closed.  Hold a live task (derived
+    ///        from the registry under a lock) where the funnel must act.
     [[nodiscard]] static errors::SchedulerError terminate_err(TaskControlBlock &task,
                                                 uint64_t exit_code,
                                                 ipc::DeathCause cause = ipc::DeathCause::Kill) noexcept;
@@ -1769,6 +1778,27 @@ struct SwSlots {
     ///        priorities are never mutated (PI/admission untouched).
     static uint64_t starve_level_[CONFIG_MAX_CPUS];
     static uint32_t starve_ticks_[CONFIG_MAX_CPUS];
+    /// @brief EDF yield-release trigger (issue #667, INV-EDF-4): shares the
+    ///        kStarvationBreakerTicks window and the single 1-in-20 budget
+    ///        with the bitmap breaker — one window's forced dispatch is spent
+    ///        either on the bitmap victim or on the EDF head, never both.
+    static constexpr uint32_t kEdfReliefDenyTicks = kStarvationBreakerTicks;
+    /// @brief Yield-release latch + EDF denial counter, per CPU (issue #667).
+    ///        Tick-owned writes under scheduler_lock_; policy-runtime only —
+    ///        reset by reset_starvation_breaker() on init and snapshot
+    ///        restore (INV-EDF-8), never preserved across tests. Set by
+    ///        reschedule() on a voluntary yield with a releasable EDF head;
+    ///        consumed once by next_task(); cleared at every RMS tail.
+    static uint8_t edf_yield_release_[CONFIG_MAX_CPUS];
+    static uint32_t edf_deny_ticks_[CONFIG_MAX_CPUS];
+    /// @brief Read the yield-release latch (test/diagnostic context only).
+    static bool edf_yield_release_armed() noexcept;
+    /// @brief Read the EDF denial counter (test/diagnostic context only).
+    static uint64_t edf_deny_ticks() noexcept;
+    /// @brief Consume the yield-release latch (dispatch only): returns the
+    ///        latched value and clears it unconditionally (INV-EDF-3 —
+    ///        one dispatch max, never two ticks).
+    static bool edf_yield_release_take(uint64_t cpu) noexcept;
     /// @brief Forced pick below @p top for the breaker: lowest eligible
     ///        non-idle READY level under top (the maximally-waiting victim),
     ///        eligibility-filtered exactly like next_task() (READY/RUNNING,

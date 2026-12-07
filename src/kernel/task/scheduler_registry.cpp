@@ -79,6 +79,11 @@ constinit bool Scheduler::suppress_terminated_log_ = false;
 // restore (policy-runtime, never preserved across tests).
 uint64_t Scheduler::starve_level_[CONFIG_MAX_CPUS];
 uint32_t Scheduler::starve_ticks_[CONFIG_MAX_CPUS];
+// Issue #667: yield-release latch + EDF denial counter (INV-EDF-8 — same
+// reset discipline as the bitmap breaker above: init + snapshot restore,
+// never preserved across tests).
+uint8_t Scheduler::edf_yield_release_[CONFIG_MAX_CPUS];
+uint32_t Scheduler::edf_deny_ticks_[CONFIG_MAX_CPUS];
     constinit TaskControlBlock *Scheduler::idle_task_ = nullptr;
 TaskControlBlock *Scheduler::idle_tasks_[CONFIG_MAX_CPUS] = {};
 
@@ -357,10 +362,29 @@ void Scheduler::reset_starvation_breaker() noexcept {
     // Issue #242: unwatched (NONE) with zero count on every CPU.
     // Zero-init would fake-watch level 0 (the idle band); like
     // scheduler_next_task_id above, the explicit reset is the owner.
+    // Issue #667 INV-EDF-8: the yield-release latch and denial counter
+    // ride the same single reset point.
     for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
         starve_level_[c] = PriorityMap::STARVABLE_NONE;
         starve_ticks_[c] = 0;
+        edf_yield_release_[c] = 0;
+        edf_deny_ticks_[c] = 0;
     }
+}
+
+bool Scheduler::edf_yield_release_armed() noexcept {
+    return edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] != 0;
+}
+
+bool Scheduler::edf_yield_release_take(uint64_t cpu) noexcept {
+    const uint64_t c = cpu % CONFIG_MAX_CPUS;
+    const bool latched = edf_yield_release_[c] != 0;
+    edf_yield_release_[c] = 0;
+    return latched;
+}
+
+uint64_t Scheduler::edf_deny_ticks() noexcept {
+    return edf_deny_ticks_[sched_cpu() % CONFIG_MAX_CPUS];
 }
 
 void Scheduler::note_rqm_enqueue_refused_already() noexcept {

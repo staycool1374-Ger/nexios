@@ -11,8 +11,9 @@ enforcement points, `docs/lock-rank-ledger.md` owns rank truth.
 |---|---|---|
 | Bitmap starvation window | `kStarvationBreakerTicks` = 20 denied ticks | exactly one forced dispatch per window (R4) |
 | EDF relief | same shared 20-tick window (R-RELIEF) | one forced victim-band dispatch per window max, even with EDF pending (R5) |
-| Covered wait | `kWaitCeilingTicks` = 1000 consecutive ticks | count + one dmesg WARN per task per boot (`kDmesgBase_SCHED + 26`); wait never mutated (R6) |
+| Covered wait | `kWaitCeilingTicks` = 1000 consecutive ticks | count + one dmesg WARN per task per boot (`kDmesgBase_SCHED + 26`), only when runnable work exists elsewhere — a fully idle machine waits quietly (issue #667); wait never mutated (R6) |
 | Relief accounting | per-window `relief_fires` / `relief_deferred` | `relief_fires + breaker_fires ≤ ticks/20`, always |
+| EDF denial relief | same shared 20-tick window (`kEdfReliefDenyTicks`, issue #667 R7) | one forced EDF-head dispatch per window max when no bitmap victim exists (INV-EDF-4); counted as `edf_relief_fires` |
 
 Nobody is killed, no priority is mutated, no queue is reordered by the
 liveness machinery. The only dispatch-affecting state is the pre-existing
@@ -43,16 +44,16 @@ every level that continues.
   `restore_state()` (same block as the #242 breaker reset). Never
   inherited across tests or boots.
 - **Monotone** (`wait_ceiling_count`, `relief_fires`, `relief_deferred`,
-  `breaker_fires`, per-class escalation counts): never rewound by snapshot
-  restore (oracles precedent, INV-ORA-5); reset only by the
-  `reset_liveness_counters_for_test()` seam, called where
+  `breaker_fires`, `edf_relief_fires`, per-class escalation counts): never
+  rewound by snapshot restore (oracles precedent, INV-ORA-5); reset only by
+  the `reset_liveness_counters_for_test()` seam, called where
   `reset_sched_oracles_for_test()` is called.
 
 ## 5. Readout
 
 `kernel::liveness::LivenessReadout` (schedoracles shape): `wait_ceiling_count`,
-`relief_fires`, `relief_deferred`, `breaker_fires`, `max_ready_age`,
-`wait_windows_max`, `holder_blocked_observed` (B probe). Plus
+`relief_fires`, `relief_deferred`, `breaker_fires`, `edf_relief_fires`,
+`max_ready_age`, `wait_windows_max`, `holder_blocked_observed` (B probe). Plus
 `grace_cycles`/`grace_source` from the tick-watchdog readout (Increment C
 owns the numbers; D consumes them as the soak signal).
 

@@ -1951,10 +1951,6 @@ void snapshot_restore(const char *test_name) {
         // to the pre-MemPool-restore block above (issue #320) — a pin release
         // after the MemPool refcount rewind is an over-release (premature
         // dispose of a slot-referenced cap).
-        // Reset the death-notify registry (issue #105 Part B) so a test that
-        // registered death watches can never leak a stale watch across
-        // snapshot cycles.
-        kernel::ipc::DeathNotify::snapshot_reset();
         // Reset the R-MEM pressure latch (issue #575) so a latched
         // warning can never leak into the next test cycle. The latch
         // reset itself stays x86-grouped here (pre-existing arch-parity
@@ -1977,6 +1973,12 @@ void snapshot_restore(const char *test_name) {
         // in the next cycle.
         cap::WdogCap::snapshot_reset();
 #endif
+        // Reset the death-notify registry on every arch (issue #105 Part B;
+        // #662 fix2: was x86-gated above, which left supervisor-installed
+        // watches persisting for the whole suite off-x86). A test that
+        // registered death watches can never leak a stale watch across
+        // snapshot cycles.
+        kernel::ipc::DeathNotify::snapshot_reset();
     }
 
     // ---- Refresh snapshot scheduler state ----

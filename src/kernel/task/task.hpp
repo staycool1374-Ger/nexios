@@ -549,6 +549,24 @@ struct TaskControlBlock {
     /// @brief Total slot size (stack + guard page).  0 if HHDM.
     uint64_t kstack_slot_size_;
 
+    /// @brief Authoritative charged kernel-stack page count (INV-BUD-9).
+    ///        Derived from live geometry (kernel_stack_top - kernel_stack),
+    ///        which equals the birth reserve size; falls back to
+    ///        ceil(STACK_SIZE / PAGE_SIZE) when the geometry is absent.
+    ///        This is the INV-BUD-9 single source for the teardown credit
+    ///        AND the PMM free count: it must equal the birth reserve, and
+    ///        the birth reserve is ceil(birth stack_size / PAGE_SIZE).
+    [[nodiscard]] size_t kstack_pages() const noexcept {
+        if (kernel_stack != nullptr &&
+            kernel_stack_top >
+                reinterpret_cast<uint64_t>(kernel_stack)) {
+            return (kernel_stack_top - reinterpret_cast<uint64_t>(kernel_stack) +
+                    arch::PAGE_SIZE - 1) /
+                   arch::PAGE_SIZE;
+        }
+        return (STACK_SIZE + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
+    }
+
   private:
     /// @brief Root physical address of the task's private PML4 (issue #377).
     ///        Privatized: the factory installs exactly once (MP-1.2), exec

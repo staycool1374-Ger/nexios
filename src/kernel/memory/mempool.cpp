@@ -226,9 +226,9 @@ void MemPool::push_block_locked(size_t idx, uint8_t *block_ptr,
     kernel::test::ResourceTracker::instance().track_mempool_free(idx);
 }
 
-bool MemPool::find_owner_pool(void *block, size_t &pool_idx_out,
+bool MemPool::find_owner_pool(const void *block, size_t &pool_idx_out,
                               size_t &offset_out, size_t &block_idx_out) {
-    uint8_t *p = static_cast<uint8_t *>(block);
+    const uint8_t *p = static_cast<const uint8_t *>(block);
     for (size_t i = 0; i < POOL_COUNT; ++i) {
         auto &pool = pools_[i];
         if (!pool.initialized)
@@ -392,6 +392,20 @@ bool MemPool::is_block_pinned(void *block) {
     if (offset % pool.block_size == 0 && block_idx < pool.block_count)
         return pool.is_block_pinned(block_idx);
     return false;
+}
+
+bool MemPool::is_block_reclaimed(const void *block) noexcept {
+    if (!block)
+        return false;
+    size_t i = 0;
+    size_t offset = 0;
+    size_t block_idx = 0;
+    if (!find_owner_pool(block, i, offset, block_idx))
+        return false;
+    const auto &pool = pools_[i];
+    if (offset % pool.block_size != 0 || block_idx >= pool.block_count)
+        return false;
+    return pool.is_block_freed(block_idx);  // block-base aligned only
 }
 
 } // namespace kernel
