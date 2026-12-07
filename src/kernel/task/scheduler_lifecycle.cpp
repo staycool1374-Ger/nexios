@@ -829,7 +829,7 @@ Scheduler::WakeResult Scheduler::wake_waiting_parent(
 // enqueue the same byte-identical line as a URC (console deferral) while
 // fb_terminated_line keeps its pinned rendering (test_framebuffer pin).
 static void format_terminated_line(char *out, size_t cap, const char *name,
-                                   uint64_t id) {
+                                   uint64_t id, bool exited = false) {
     if (out == nullptr || cap == 0)
         return;
     uint64_t written = 0;
@@ -855,15 +855,16 @@ static void format_terminated_line(char *out, size_t cap, const char *name,
     } while (remaining && digit_pos < sizeof(digit_buf));
     while (digit_pos > 0 && written < cap - 1)
         out[written++] = digit_buf[--digit_pos];
-    const char *line_tail = ") terminated";
+    const char *line_tail = exited ? ") exited" : ") terminated";
     while (*line_tail && written < cap - 1)
         out[written++] = *line_tail++;
     out[written] = '\0';
 }
 
-void Scheduler::fb_terminated_line(const char *name, uint64_t id) noexcept {
+void Scheduler::fb_terminated_line(const char *name, uint64_t id,
+                                   bool exited) noexcept {
     char line[160] = {};
-    format_terminated_line(line, sizeof(line), name, id);
+    format_terminated_line(line, sizeof(line), name, id, exited);
     service::Terminal::write_fb(line);
     service::Terminal::write_fb("\n");
 }
@@ -884,16 +885,27 @@ void Scheduler::note_termination_and_free(TaskControlBlock *t) noexcept {
         // the machine-readable notice; on queue overflow the legacy
         // immediate pair keeps the line visible.  Lock order:
         // scheduler_lock_ -> urc lock (leaf: bounded copy, no calls out).
+        // A voluntary exit is announced as an exit, never a kill: the
+        // tag ([EXIT] vs [KILL]) and verb ("exited" vs "terminated")
+        // follow the latched death cause.
+        const bool exited = (t->death_cause ==
+                             static_cast<uint64_t>(ipc::DeathCause::Exit));
         char line[160] = {};
-        format_terminated_line(line, sizeof(line), t->name, t->id);
+        format_terminated_line(line, sizeof(line), t->name, t->id, exited);
         log::dmesg_push_sev(log::ErrorSubsystem::TASK,
                             log::kDmesgBase_TASK + 17,
                             log::LogSeverity::INFO, line, 0);
-        if (!kernel::console::urc::emit(kernel::console::urc::Tag::Kill,
+        using kernel::console::urc::Tag;
+        if (!kernel::console::urc::emit(exited ? Tag::Exit : Tag::Kill,
                                         line)) {
-            Logger::info("Scheduler: task '%s' (ID=%u) terminated", t->name,
-                         t->id);
-            fb_terminated_line(t->name, t->id); // issue #269
+            if (exited) {
+                Logger::info("Scheduler: task '%s' (ID=%u) exited", t->name,
+                             t->id);
+            } else {
+                Logger::info("Scheduler: task '%s' (ID=%u) terminated", t->name,
+                             t->id);
+            }
+            fb_terminated_line(t->name, t->id, exited); // issue #269
         }
     }
     t->cleanup();

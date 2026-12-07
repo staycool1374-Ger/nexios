@@ -976,8 +976,11 @@ class Scheduler {
 #endif
     /// @brief Framebuffer mirror of the reap `terminated` line (issue #269).
     ///        Public for the framebuffer render test; production callers
-    ///        are the two reap_orphans log sites.
-    static void fb_terminated_line(const char *name, uint64_t id) noexcept;
+    ///        are the two reap_orphans log sites.  `exited` selects the
+    ///        voluntary-exit verb ("exited" vs "terminated"); the render
+    ///        test uses the default.
+    static void fb_terminated_line(const char *name, uint64_t id,
+                                   bool exited = false) noexcept;
 
     /// @brief Checks if a context switch is needed (reschedule flag).
     /// @return True if a switch is pending.

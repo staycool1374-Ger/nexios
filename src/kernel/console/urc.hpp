@@ -47,9 +47,11 @@ static constexpr uint8_t kNoPrefix = 0xFF;
 /// @brief Producer tags.  Order matches the compile-time prefix table.
 enum class Tag : uint8_t {
     Elf = 0, ///< ELF loader progress lines ("[ELF] ...").
-    Kill = 1, ///< Task-death notices ("[KILL] ...").
+    Kill = 1, ///< Task-death notices for kills/faults ("[KILL] ...").
     Test = 2, ///< Test seam lines ("[TST] ...").
-    Count = 3, ///< Tag count (not a producer).
+    Exit = 3, ///< Voluntary task exits ("[EXIT] ...": a clean exit is
+              ///< announced as an exit, never a kill).
+    Count = 4, ///< Tag count (not a producer).
 };
 
 /// @brief Enqueue one async line (ISR-safe, bounded, never blocks).

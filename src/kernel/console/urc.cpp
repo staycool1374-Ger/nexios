@@ -57,8 +57,8 @@ static size_t s_rejected = 0;
 /// @brief Seed the compile-time prefix table (idempotent).
 ///        Must run under s_lock.
 void seed_prefixes() {
-    static const char *const kSeed[] = {"ELF", "KILL", "TST"};
-    static constexpr size_t kSeedCount = 3;
+    static const char *const kSeed[] = {"ELF", "KILL", "TST", "EXIT"};
+    static constexpr size_t kSeedCount = 4;
     static_assert(kSeedCount <= static_cast<size_t>(Tag::Count),
                   "urc seed table exceeds Tag::Count");
     static_assert(kSeedCount <= kMaxPrefixes, "urc seeds exceed table");
