@@ -27,8 +27,11 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <kernel/nexios_config.h>
+#include <kernel/arch/timer.hpp>
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/sync/notify.hpp>
+#include <kernel/sync/sync_srv.hpp>
+#include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include "test_sched_helpers.hpp"
@@ -77,6 +80,18 @@ JARVIS_TEST(srv_sync_set_wait_roundtrip, "PRE: none | POST: none") {
        sys_event_set_srv(owner, 0x5) -> SYS_ERR_OK
        sys_event_wait_srv(0x5, clear=0) parks, PD replies SATISFIED
        JARVIS_ASSERT_EQ(woken_bits, 0x5) */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_set_srv(cur->id, 0x5));
+    // clear_on_exit=1 keeps the owner group clean for the next test while
+    // proving the bits were actually stored by the PD.
+    const uint64_t start = arch::Timer::ticks();
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_wait_srv(0x5, 1));
+    JARVIS_ASSERT(arch::Timer::ticks() - start < 100); // satisfied, no park
+#endif
     JARVIS_TEST_PASS();
 }
 
@@ -91,6 +106,19 @@ JARVIS_TEST(srv_sync_bits_sticky_no_lost_set, "PRE: none | POST: none") {
        sys_event_set_srv(owner, 0x3) -> OK
        sys_event_wait_srv(0x3) -> SATISFIED without blocking
        JARVIS_ASSERT(no park observed via token sequence) */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    // SET lands before WAIT_ARM: the PD's sticky store must still satisfy.
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_set_srv(cur->id, 0x3));
+    const uint64_t start = arch::Timer::ticks();
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_wait_srv(0x3, 1));
+    JARVIS_ASSERT(arch::Timer::ticks() - start < 100); // no park
+    // Consumed by clear_on_exit: the owner group reads empty again.
+    JARVIS_ASSERT_EQ(0U, sync::sync_srv::stale_wake_drops_total());
+#endif
     JARVIS_TEST_PASS();
 }
 
