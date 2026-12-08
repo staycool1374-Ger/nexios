@@ -46,7 +46,7 @@ namespace {
 constexpr size_t kPoolSizes[MemPool::POOL_COUNT] = {
     16, 32, 64, 128, 256, 512, 1024, 2048, kMemPoolMaxBlockSize};
 constexpr size_t kPoolCounts[MemPool::POOL_COUNT] = {256, 128, 320, 32, 16,
-                                                    8,   16,  64, 64};
+                                                    16,  16,  64, 64};
 static_assert(kPoolSizes[MemPool::POOL_COUNT - 1] == kMemPoolMaxBlockSize,
               "MemPool top class must equal kMemPoolMaxBlockSize (F21 #573)");
 // Issue #573 (INV-F21-7): pool index 2 holds exactly 320 blocks —
