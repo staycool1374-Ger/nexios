@@ -49,6 +49,21 @@ void remove_waiter_entry() {
     (void)g_remove_waiter_group->wait_err(&value);
 }
 
+#if CONFIG_SYNC_SRV
+// clear_on_exit helper: only scheduled once the caller has parked, so a
+// non-zero g_clear_helper_sets proves the caller actually blocked (i.e.
+// the owner group was empty after the clear-on-exit wait).
+uint64_t g_clear_helper_target = 0;
+uint64_t g_clear_helper_sets = 0;
+
+void clear_helper_entry() {
+    (void)sync::sync_srv::sys_event_set_srv(g_clear_helper_target, 0x8);
+    __atomic_store_n(&g_clear_helper_sets, 1, __ATOMIC_RELEASE);
+    for (;;)
+        Scheduler::reschedule();
+}
+#endif
+
 } // namespace
 
 // Runmode: kernel
@@ -134,6 +149,29 @@ JARVIS_TEST(srv_sync_clear_on_exit, "PRE: none | POST: none") {
        set(0xF); wait(0xF, clear=1) -> SATISFIED, group reads 0x0
        second wait(0xF, clear=0) -> ARMED (parks)
        cancel second wait (WAIT_CANCEL) for isolation */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_set_srv(cur->id, 0xF));
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_wait_srv(0xF, 1));
+    // Deterministic emptiness proof: the next wait can only be satisfied
+    // by the helper's SET, and the helper only runs once the caller parks.
+    g_clear_helper_target = cur->id;
+    __atomic_store_n(&g_clear_helper_sets, 0, __ATOMIC_RELEASE);
+    auto *helper = TaskControlBlock::create(clear_helper_entry, 20, 0);
+    JARVIS_ASSERT(helper != nullptr);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*helper);
+    }
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_wait_srv(0x8, 1));
+    JARVIS_ASSERT_EQ(1ULL,
+                     __atomic_load_n(&g_clear_helper_sets, __ATOMIC_ACQUIRE));
+    kernel::test::terminate_and_drain(*helper);
+#endif
     JARVIS_TEST_PASS();
 }
 
