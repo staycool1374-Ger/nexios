@@ -46,6 +46,7 @@ host_tests = [
   'test_verdict_parser',
   'test_sdf_compose_order',
   'test_check_config_dead',
+  'test_entropy_wire_parity',
 ]
 foreach name : host_tests
   test('host/' + name,
