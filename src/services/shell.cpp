@@ -396,6 +396,9 @@ void Shell::init() {
 #if CONFIG_ENTROPY_SRV_FAULT_INJECT && CONFIG_ENTROPY_SRV
     register_command("entropyfault", "Terminate entropy-srv PD (fault drill)", cmd_entropyfault);
 #endif
+#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV
+    register_command("schedfault", "Terminate sched-policy PD (fault drill)", cmd_schedfault);
+#endif
 #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                           \
     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
      CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                           \
@@ -2690,6 +2693,22 @@ void Shell::cmd_entropyfault(int, const char**) {
     }
     kernel::daemon::terminate("entropy-srv");
     Terminal::write("S ENTROPY fault kill issued\n");
+}
+#endif
+
+#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV
+/// @brief Diagnostic fault drill (issue #568, strangler step c).
+/// Terminates the sched-policy PD so the supervisor path (death-notify →
+/// restart → cap re-derive → rebind → epoch bump) can be demonstrated.
+/// Diagnostic only; compiled out by default (never shipped).
+void Shell::cmd_schedfault(int, const char**) {
+    const uint64_t pid = kernel::sched::sched_policy_srv::get_pid();
+    if (pid == 0) {
+        Terminal::write("schedfault: sched-policy not running\n");
+        return;
+    }
+    kernel::daemon::terminate("sched-policy");
+    Terminal::write("S SCHED-POLICY fault kill issued\n");
 }
 #endif
 

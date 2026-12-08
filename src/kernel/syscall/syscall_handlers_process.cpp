@@ -31,6 +31,9 @@
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#if CONFIG_SCHED_POLICY_SRV
+#include <kernel/task/sched_policy_srv.hpp>
+#endif
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/memory/pmm.hpp>
@@ -87,8 +90,35 @@ uint64_t Syscall::sys_set_affinity(uint64_t arg0, uint64_t arg1, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // Issue #23: destination-CPU admission denial propagates as -1
     // (fail-closed); clamp/no-op paths still succeed with 0.
+#if CONFIG_SCHED_POLICY_SRV
+    // F15 (#568): the placement *policy* verdict is a prefix to the
+    // mechanism, asked only for user-task callers that are not the PD
+    // itself. The mechanism below stays untouched (D1/D2, §3.5).
+    const uint32_t target_generation = t->generation;
+    uint64_t effective_mask = arg1;
+    if (syscall_is_user_task() &&
+        !kernel::sched::sched_policy_srv::is_self()) {
+        const auto verdict = kernel::sched::sched_policy_srv::place(
+            *t, arg1, effective_mask);
+        if (verdict == kernel::sched::sched_policy_srv::PlaceVerdict::DENY)
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        if (verdict == kernel::sched::sched_policy_srv::PlaceVerdict::KERNEL)
+            effective_mask = arg1;
+        // S5: the RPC parked this task; the target may have died and been
+        // reaped. Re-resolve and require the FULL S7 liveness predicate
+        // (null, TERMINATED, REAPED or generation mismatch all fail).
+        t = (arg0 == 0) ? syscall_task() : Scheduler::find_task(arg0);
+        if (!kernel::sched::sched_policy_srv::target_live(t,
+                                                          target_generation))
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+    if (Scheduler::set_affinity_err(*t, effective_mask) !=
+        errors::SCHED_ERR_OK)
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#else
     if (Scheduler::set_affinity_err(*t, arg1) != errors::SCHED_ERR_OK)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#endif
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
 }
 

@@ -57,6 +57,7 @@
 #include <kernel/sync/sync_srv.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/entropy/entropy_srv.hpp>
+#include <kernel/task/sched_policy_srv.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/mutex.hpp>
 #include <kernel/sync/queue.hpp>
@@ -3104,6 +3105,22 @@ void TaskControlBlock::complete_teardown() noexcept {
     // (same discipline as the latches above).
     entropy::entropy_srv::note_dead_owner(static_cast<uint32_t>(id),
                                          generation);
+#endif
+#if CONFIG_SCHED_POLICY_SRV
+    // Issue #568 F15: latch the dead owner for the sched-policy churn-budget
+    // tombstone ring. A dead owner's churn-budget row returns to the pool,
+    // so the next place for a recycled id starts from a clean budget.
+    // Lock-free, no IPC, no dmesg - cleanup holds no scheduler lock (same
+    // discipline as the latches above).
+    //
+    // The uint32_t cast is the wire field width (SchedPolicyRpc carries u32
+    // ids, the proc_wire precedent), NOT a task-table index: task ids are
+    // monotonic u64 with no reuse (scheduler_id_table.cpp:73-95). A wide id
+    // fails closed at the S11 guard in place() before it can reach the
+    // proxy, and because ids are never reused a truncated record can never
+    // name a recycled live owner.
+    sched::sched_policy_srv::note_dead_owner(static_cast<uint32_t>(id),
+                                            generation);
 #endif
     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
 

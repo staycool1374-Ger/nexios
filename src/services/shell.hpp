@@ -135,6 +135,10 @@ private:
     /// @brief Diagnostic: terminate entropy-srv PD (issue #566 fault drill).
     static void cmd_entropyfault(int argc, const char** argv);
 #endif
+#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV
+    /// @brief Diagnostic: terminate sched-policy PD (issue #568 fault drill).
+    static void cmd_schedfault(int argc, const char** argv);
+#endif
 #if CONFIG_TERM_SRV
     /// @brief Probe term-srv PD liveness (issue #51 parity harness).
     static void cmd_termprobe(int argc, const char** argv);
