@@ -65,6 +65,9 @@ Tombstone g_tombstones[CONFIG_SCHED_POLICY_SRV_MAX_OWNERS] = {};
 uint64_t g_tombstone_head = 0;
 /// @brief Reservation counter (index one past the newest record).
 uint64_t g_tombstone_tail = 0;
+/// @brief Single-drainer claim (a second concurrent drain returns: the
+///        active drainer or the next place delivers the records).
+bool g_drain_busy = false;
 /// @brief Lifetime tombstone drops past the ring (evidence counter).
 uint64_t g_tombstone_drops = 0;
 /// @brief Tombstone drops already reported via dmesg (report-once seam).
@@ -175,6 +178,12 @@ void drain_tombstones() {
         // them for the next live drain rather than dropping silently.
         return;
     }
+    // One drainer at a time: two concurrent drains would advance the head
+    // twice for the same records and skip notices. A second drainer
+    // returns - the active one (or the next place) delivers.
+    if (__atomic_exchange_n(&g_drain_busy, true, __ATOMIC_ACQ_REL)) {
+        return;
+    }
     const uint64_t head =
         __atomic_load_n(&g_tombstone_head, __ATOMIC_ACQUIRE);
     const uint64_t tail =
@@ -214,6 +223,7 @@ void drain_tombstones() {
                 "Sched-policy: owner-death notice refused (retained)", 0);
         }
     }
+    __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
 }
 
 } // namespace
@@ -285,6 +295,7 @@ void on_restart(uint64_t pid) {
     __atomic_fetch_add(&g_epoch, 1U, __ATOMIC_ACQ_REL);
     __atomic_store_n(&g_tombstone_tail, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tombstone_head, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
 }
 
 PlaceVerdict place(TaskControlBlock &target, uint64_t requested_mask,
@@ -399,6 +410,7 @@ void snapshot_reset() {
     __atomic_store_n(&g_epoch, 1U, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tombstone_tail, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tombstone_head, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tombstone_drops, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_tombstone_drops_reported, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&g_owner_dead_sent, 0ULL, __ATOMIC_RELEASE);
