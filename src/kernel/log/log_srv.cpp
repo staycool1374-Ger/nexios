@@ -156,7 +156,9 @@ bool rpc(const LogRpc &req, LogRpc &reply) {
 /// @brief One-way OWNER_DEAD drain (no reply, so no guard is burned).
 ///        A refused send stops the drain and advances the head only over
 ///        the accepted prefix: the remainder stays latched (S12).
-void drain_tombstones() {
+/// @param allow_warn False on the sink forward path: a dmesg push there
+///        would re-enter the dmesg task's own pop loop (S8).
+void drain_tombstones(bool allow_warn) {
     const uint64_t pid = get_log_srv_pid();
     if (pid == 0 || !log_srv_alive()) {
         // Without a live server the records cannot be delivered; keep
@@ -199,7 +201,9 @@ void drain_tombstones() {
     }
     if (accepted < pending) {
         __atomic_fetch_add(&g_owner_dead_refused, 1ULL, __ATOMIC_RELAXED);
-        warn(36, "Log-srv: owner-death notice refused (retained)");
+        if (allow_warn) {
+            warn(36, "Log-srv: owner-death notice refused (retained)");
+        }
     }
     __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
 }
@@ -333,7 +337,7 @@ LogVerdict admit_read(uint64_t requested, uint64_t &admitted_out) {
         __atomic_fetch_add(&g_stats.fallback, 1ULL, __ATOMIC_RELAXED);
         return LogVerdict::KERNEL;
     }
-    drain_tombstones();
+    drain_tombstones(true);
     LogRpc req{};
     req.op = static_cast<uint8_t>(LogSrvOp::KLOG_VERDICT);
     if (!fill_owner(req)) {
@@ -384,7 +388,7 @@ bool push_record(const log::LogEntry &entry) {
         __atomic_fetch_add(&g_stats.mirror_gap, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
-    drain_tombstones();
+    drain_tombstones(false);
     // Bounded length of the 96 B message field (always NUL-terminated by
     // the ring's owned copy, but never trusted past the cap).
     uint32_t msg_len = 0;
