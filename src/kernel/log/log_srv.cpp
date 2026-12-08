@@ -554,6 +554,12 @@ void stats_reset() {
     __atomic_store_n(&g_stats.fallback, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_stats.rpc_timeout, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_stats.self_leg, 0ULL, __ATOMIC_RELAXED);
+    // Drain evidence lives outside g_stats (lock-free teardown counters);
+    // stats() reports them, so stats_reset() must zero them too - a stale
+    // count would break phase attribution for the S5/S12 oracle.
+    __atomic_store_n(&g_owner_dead_sent, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_owner_dead_refused, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tombstone_drops, 0ULL, __ATOMIC_RELAXED);
 }
 
 #if CONFIG_LOG_SRV_FAULT_INJECT

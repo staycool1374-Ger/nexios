@@ -185,7 +185,10 @@ void log_srv_on_restart(uint64_t pid);
 ///        no IPC - runs inside TCB cleanup).
 void log_srv_note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
 /// @brief True when the caller is the log-srv PD itself (self leg: its own
-///        read must never RPC itself).
+///        read must never RPC itself).  Id-only by design (plan (c)): the
+///        handler checks it before any RPC, and rpc()/admit_read() gate on
+///        the generation-validated alive() first, so a recycled id can only
+///        ever land on the kernel leg - no IPC, no leak.
 bool is_self();
 /// @brief Ask the PD for a read verdict.
 /// @param requested Caller-requested byte count.
