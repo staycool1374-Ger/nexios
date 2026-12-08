@@ -47,6 +47,7 @@ host_tests = [
   'test_sdf_compose_order',
   'test_check_config_dead',
   'test_entropy_wire_parity',
+  'test_sched_policy_wire_parity',
 ]
 foreach name : host_tests
   test('host/' + name,
