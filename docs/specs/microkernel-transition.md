@@ -962,14 +962,29 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 ### 8.9 Log server
 
 1. **State.** `log::DmesgService` and `log::KlogService` singletons in the
-   kernel; `log/log_srv.cpp` proxy exists.
-2. **Invariants.** The kernel keeps a fixed ring and the panic raw path;
-   log-srv is a sink and mirror. Early boot logs stay in the kernel ring until
-   log-srv drains them.
-3. **Protocol.** Ring + Notify; producers never block on log-srv.
-4. **Failure.** log-srv death drops nothing from the kernel ring; drain
-   resumes after restart.
-5. **Verification.** `logging_debug`; `log_no_block` under log-srv kill.
+   kernel are the authoritative rings; `log/log_srv.cpp` is the kernel
+   proxy and `userspace/log-srv.c` the PD. F16 (#569) landed the record
+   forward into the PD mirror, the read verdict on syscall 48 and the
+   wire-v2 protocol, all behind `CONFIG_LOG_SRV` (default 0).
+2. **Invariants.** The kernel keeps a fixed ring, the renderer, the user
+   copy, the clear arm and the panic raw path; log-srv is a sink and mirror.
+   Early boot logs stay in the kernel ring until the drain task forwards
+   them. Non-goal (D7): the `KlogService` text stream is not mirrored into
+   the PD - it is the `Logger` fast path, and an IPC send behind every
+   `Logger::info` would be worse than the problem it solves.
+3. **Protocol.** Ring + Notify; producers never block on log-srv: the sink
+   forward is one-way `IPC::send(NONBLOCK)` (at most 4 chunks per record, a
+   refusal is a counted drop), and the read verdict is one bounded RPC
+   (`CONFIG_LOG_SRV_RPC_TIMEOUT_TICKS`, 5000, the Q5 interim guard) with a
+   fully validated reply identity.
+4. **Failure.** log-srv death drops nothing from the kernel ring; the
+   drain resumes after restart (forward resumption only - the pre-restart
+   mirror is not replayed and the gap is counted as `mirror_gap`). A deny
+   or an unreachable PD falls back to the kernel leg at `ENFORCE=0`; an
+   unreachable PD falls back even at `ENFORCE=1`; a deny at `ENFORCE=1`
+   fails closed with the frozen generic error, never a 0-byte success.
+5. **Verification.** `logging_debug`; `log_no_block` under log-srv kill;
+   `log_srv`/`log_srv_live` (QE-owned, `docs/specs/log-srv.md`).
 
 ### 8.10 Servers without code
 
@@ -1174,6 +1189,7 @@ Only these are valid:
 | `cap_schedctx`, `mm_usermgr`, `irq_mux`, `srv_supervisor`, `srv_timer` | §8.1–§8.4, §8.7 |
 | `srv_sync` | §8.10, T-1 29/30 (F12 #565; flips at M15) |
 | `srv_sched_policy` | §8.10, T-1 77 (F15 #568; placement verdict only — the clamp chain and admission stay kernel mechanism; flips at M15) |
+| `srv_log` | §8.10, T-1 4/48 (F16 #569; sink/mirror + read verdict only — the rings, renderer, user copy, clear arm and panic path stay kernel mechanism; flips at M7) |
 | `revoke_cascade`, `stale_use_fails`, `death_drain` | #50 |
 | `core_footprint`, `no_kernel_fs` | #49 kernel minimality (#89 tracker) |
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
@@ -1188,6 +1204,8 @@ Only these are valid:
 `shm_mgr_live` (QE-owned, #567 contract above),
 `sched_policy_srv`, `sched_policy_live` (QE-owned, #568 contract in
 `audits/plan-568.md`),
+`log_srv`, `log_srv_live` (QE-owned, #569 contract in
+`docs/specs/log-srv.md`),
 `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
 `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
 only, per `tools/test-policy.tsv`).
