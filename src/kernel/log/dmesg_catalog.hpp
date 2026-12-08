@@ -107,6 +107,14 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
      "Sched-policy: placement denied"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 34, LogSeverity::WARN,
      "Sched-policy: owner-death notice refused (retained)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 35, LogSeverity::WARN,
+     "Log-srv: read verdict fallback (kernel ring leg)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 36, LogSeverity::WARN,
+     "Log-srv: owner-death notice refused (retained)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 37, LogSeverity::WARN,
+     "Log-srv: read RPC bound expired"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 38, LogSeverity::WARN,
+     "Log-srv: read denied"},
 };
 
 /// @brief ELF loader records (canonical base kDmesgBase_ELF).

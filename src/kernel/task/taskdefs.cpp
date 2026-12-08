@@ -493,9 +493,12 @@ constexpr TaskDef g_task_defs[] = {
      ServerMode::SPORADIC, pd_restart_term_srv, 8},
 #endif
 #if CONFIG_LOG_SRV
-    // log-srv: Klog/Dmesg sink PD (issue #51, strangler step a).
-    // Sporadic server SS(1,10,0); sink + drop/meter only, no log-source
-    // changes. Panic path never leaves the kernel.
+    // log-srv: Klog/Dmesg sink PD (issue #51, strangler step a; F16 #569
+    // completes the sink/mirror forward and the read verdict).
+    // Sporadic server SS(1,10,0); policy-only PD - the kernel keeps the
+    // dmesg/klog rings, the renderer, the user copy and the panic path;
+    // the PD owns the mirror and the read verdict only. The row is
+    // unchanged by F16 (role, priority, period, restart class).
      {"log-srv", TaskType::SPORADIC_SERVER, true, nullptr,
       "bin/log-srv.c.elf", 20, 10, 0, 1, 10, 0, "log-srv",
       pd_set_log_srv, pd_pid_log_srv, 1, 0, false,

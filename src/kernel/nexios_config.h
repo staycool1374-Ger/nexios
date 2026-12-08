@@ -2080,10 +2080,16 @@ extern "C" void panic(const char *msg);
 #define CONFIG_TERM_SRV 0
 #endif
 
-/// log-srv externalization master switch (issue #51, strangler step a).
-/// 0 = in-kernel Klog/Dmesg sink (shipped default, bit-identical).
-/// 1 = log-srv PD sinks logs; kernel keeps panic path. Guarded like above.
-/// Default: 0.
+/// log-srv externalization master switch (issue #51, strangler step a;
+/// widened by issue #569, F16).
+/// 0 = kernel ring read path (shipped default; syscall-result-identical).
+/// 1 = log-srv serves the read verdict; the kernel keeps the rings, the
+/// renderer, the user copy and the panic path. All log-srv kernel code is
+/// `#if CONFIG_LOG_SRV`-guarded (empty TU when 0); no runtime `if` on this
+/// knob.
+/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
+/// `meson setup build/meson-<arch>-log --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_LOG_SRV=1"`
+/// (ENFORCE leg adds `-DCONFIG_LOG_SRV_ENFORCE=1`).
 #ifndef CONFIG_LOG_SRV
 #define CONFIG_LOG_SRV 0
 #endif
@@ -2098,6 +2104,62 @@ extern "C" void panic(const char *msg);
 /// 1 = compile the diagnostic `logfault` shell command. Debug-only.
 #ifndef CONFIG_LOG_SRV_FAULT_INJECT
 #define CONFIG_LOG_SRV_FAULT_INJECT 0
+#endif
+
+/// Log-srv enforcement (issue #569, F16): 0 = advisory (a deny, a zero
+/// admitted window, a bound expiry, an unreachable PD or an invalid reply
+/// still serves from the kernel ring leg, counted); 1 = a deny fails the
+/// read with the frozen SYS_ERR_GENERIC_FAIL. An unreachable PD or an
+/// invalid reply always falls back to the kernel leg (even at 1). Requires
+/// CONFIG_LOG_SRV.
+#ifndef CONFIG_LOG_SRV_ENFORCE
+#define CONFIG_LOG_SRV_ENFORCE 0
+#endif
+
+/// Log-srv read-verdict RPC bound (issue #569; Q5 interim uniform guard):
+/// every kernel->server call is bounded by this many ticks, fail-closed
+/// past it.
+#ifndef CONFIG_LOG_SRV_RPC_TIMEOUT_TICKS
+#define CONFIG_LOG_SRV_RPC_TIMEOUT_TICKS 5000
+#endif
+
+/// Log-srv owner-table bound (issue #569): one read-window row per task,
+/// so a kill burst can never overflow the tombstone ring.
+#ifndef CONFIG_LOG_SRV_MAX_OWNERS
+#define CONFIG_LOG_SRV_MAX_OWNERS CONFIG_MAX_TASKS
+#endif
+
+/// Log-srv PD mirror capacity (issue #569), in bytes; holds 64 B record
+/// slots (`CONFIG_LOG_SRV_MIRROR_BYTES / 64`).
+#ifndef CONFIG_LOG_SRV_MIRROR_BYTES
+#define CONFIG_LOG_SRV_MIRROR_BYTES 8192
+#endif
+
+/// Log-srv per-owner read window per epoch (issue #569), in bytes.
+#ifndef CONFIG_LOG_SRV_READ_WINDOW_BYTES
+#define CONFIG_LOG_SRV_READ_WINDOW_BYTES 65536
+#endif
+
+// Log-srv knobs are validated here (not in the earlier log validator group)
+// because an undefined macro reads as 0 in `#if`: the `RPC_TIMEOUT_TICKS >= 1`
+// check would trip before the late `#ifndef` defaults above land.
+#if CONFIG_LOG_SRV_ENFORCE != 0 && CONFIG_LOG_SRV_ENFORCE != 1
+#error "CONFIG_LOG_SRV_ENFORCE must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_LOG_SRV_ENFORCE && !CONFIG_LOG_SRV
+#error "CONFIG_LOG_SRV_ENFORCE requires CONFIG_LOG_SRV=1"
+#endif
+#if CONFIG_LOG_SRV_RPC_TIMEOUT_TICKS < 1
+#error "CONFIG_LOG_SRV_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
+#endif
+#if CONFIG_LOG_SRV_MAX_OWNERS < CONFIG_MAX_TASKS
+#error "CONFIG_LOG_SRV_MAX_OWNERS must be >= CONFIG_MAX_TASKS"
+#endif
+#if CONFIG_LOG_SRV_MIRROR_BYTES < 128 || (CONFIG_LOG_SRV_MIRROR_BYTES % 64) != 0
+#error "CONFIG_LOG_SRV_MIRROR_BYTES must be a multiple of 64 and >= 128"
+#endif
+#if CONFIG_LOG_SRV_READ_WINDOW_BYTES < 1
+#error "CONFIG_LOG_SRV_READ_WINDOW_BYTES must be >= 1"
 #endif
 
 /// cap-broker externalization master switch (issue #240, strangler step a).
