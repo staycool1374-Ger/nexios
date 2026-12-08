@@ -795,6 +795,61 @@
 #define CONFIG_ENTROPY_SRV_FAULT_INJECT 0
 #endif
 
+/// Sched-policy-srv PD externalization (issue #568, F15, strangler step a).
+/// 0 = kernel placement path (shipped default; bit-identical behaviour).
+/// 1 = sched-policy PD serves the placement verdict; the kernel keeps the
+/// clamp chain, the admission arithmetic and the mutation. All sched-policy
+/// kernel code is `#if CONFIG_SCHED_POLICY_SRV`-guarded (empty TUs when 0);
+/// no runtime `if` on this knob.
+/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
+/// `meson setup build/meson-<arch>-schedpol --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_SCHED_POLICY_SRV=1"`
+/// (ENFORCE leg adds `-DCONFIG_SCHED_POLICY_SRV_ENFORCE=1`).
+#ifndef CONFIG_SCHED_POLICY_SRV
+#define CONFIG_SCHED_POLICY_SRV 0
+#endif
+
+/// Sched-policy enforcement (issue #568): 0 = advisory (a PD deny still
+/// runs the kernel mechanism, counted); 1 = a PD deny fails the call with
+/// the frozen SYS_ERR_GENERIC_FAIL. An unreachable PD or an invalid reply
+/// always falls back to the kernel mechanism (even at 1). Requires
+/// CONFIG_SCHED_POLICY_SRV.
+#ifndef CONFIG_SCHED_POLICY_SRV_ENFORCE
+#define CONFIG_SCHED_POLICY_SRV_ENFORCE 0
+#endif
+
+/// Sched-policy RPC bound (issue #568; Q5 interim uniform guard): every
+/// kernel->server call is bounded by this many ticks, fail-closed past it.
+#ifndef CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS
+#define CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS 5000
+#endif
+
+/// Sched-policy owner-table bound (issue #568): one churn-budget row per
+/// task, so a kill burst can never overflow the tombstone ring.
+#ifndef CONFIG_SCHED_POLICY_SRV_MAX_OWNERS
+#define CONFIG_SCHED_POLICY_SRV_MAX_OWNERS CONFIG_MAX_TASKS
+#endif
+
+/// Sched-policy per-owner churn budget per epoch (issue #568): placement
+/// moves one owner may request before the PD crosses its budget.
+#ifndef CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET
+#define CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET 64
+#endif
+
+/// Sched-policy placement classes (issue #568): USER/KERNEL_RT/KERNEL/PD.
+/// Pinned at 4 - the wire enum carries the class in one byte and the PD's
+/// compiled-in envelope table is indexed by it.
+#ifndef CONFIG_SCHED_POLICY_SRV_MAX_CLASSES
+#define CONFIG_SCHED_POLICY_SRV_MAX_CLASSES 4
+#endif
+
+/// Sched-policy fault-injection surface (issue #568).
+/// 1 = compile the diagnostic `schedfault` shell command (terminate the
+/// sched-policy PD) plus the forced-target seams. Debug-only; never
+/// shipped. Default: 0.
+#ifndef CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
+#define CONFIG_SCHED_POLICY_SRV_FAULT_INJECT 0
+#endif
+
 /// Driver PD externalization (issue #48, strangler step a). One knob per
 /// role so each PD flips independently; 0 = in-kernel driver (shipped
 /// default, bit-identical behavior). All driver-PD kernel code is
@@ -1757,6 +1812,35 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_ENTROPY_SRV_FAULT_INJECT && !CONFIG_ENTROPY_SRV
 #error "CONFIG_ENTROPY_SRV_FAULT_INJECT requires CONFIG_ENTROPY_SRV=1"
+#endif
+#if CONFIG_SCHED_POLICY_SRV != 0 && CONFIG_SCHED_POLICY_SRV != 1
+#error "CONFIG_SCHED_POLICY_SRV must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_ENFORCE != 0 && CONFIG_SCHED_POLICY_SRV_ENFORCE != 1
+#error "CONFIG_SCHED_POLICY_SRV_ENFORCE must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_ENFORCE && !CONFIG_SCHED_POLICY_SRV
+#error "CONFIG_SCHED_POLICY_SRV_ENFORCE requires CONFIG_SCHED_POLICY_SRV=1"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS < 1
+#error "CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_MAX_OWNERS < CONFIG_MAX_TASKS
+#error "CONFIG_SCHED_POLICY_SRV_MAX_OWNERS must be >= CONFIG_MAX_TASKS"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET < 1 ||                              \
+    CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET > 65535
+#error "CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET must be in [1, 65535]"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_MAX_CLASSES != 4
+#error "CONFIG_SCHED_POLICY_SRV_MAX_CLASSES must be 4 (the wire enum is pinned)"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT != 0 &&                                  \
+    CONFIG_SCHED_POLICY_SRV_FAULT_INJECT != 1
+#error "CONFIG_SCHED_POLICY_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && !CONFIG_SCHED_POLICY_SRV
+#error "CONFIG_SCHED_POLICY_SRV_FAULT_INJECT requires CONFIG_SCHED_POLICY_SRV=1"
 #endif
 #if CONFIG_TIMER_SRV_MAX_TIMERS < 1
 #error "CONFIG_TIMER_SRV_MAX_TIMERS must be >= 1 (default 50)"

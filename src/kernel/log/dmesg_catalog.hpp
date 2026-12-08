@@ -99,6 +99,14 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
      "Entropy-srv: draw fallback (kernel CSPRNG)"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 30, LogSeverity::WARN,
      "Entropy-srv: draw denied (budget)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 31, LogSeverity::WARN,
+     "Sched-policy: place RPC bound expired"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 32, LogSeverity::WARN,
+     "Sched-policy: placement fallback (kernel mechanism)"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 33, LogSeverity::WARN,
+     "Sched-policy: placement denied"},
+    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 34, LogSeverity::WARN,
+     "Sched-policy: owner-death notice refused (retained)"},
 };
 
 /// @brief ELF loader records (canonical base kDmesgBase_ELF).
