@@ -32,6 +32,7 @@
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/entropy/entropy_srv.hpp>
+#include <kernel/log/log_srv.hpp>
 #include <string.hpp>
 
 // (The saved-stack accessor that fed the waitpid RAX override is gone:
@@ -515,6 +516,24 @@ uint64_t Syscall::sys_klog(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     size_t written = 0;
 
     if (syscall_is_user_task()) {
+#if CONFIG_LOG_SRV
+        // F16 (#569): log-srv read verdict, strictly BEFORE the SMAP window
+        // and before g_user_access_recover_ip is armed. The PD's own read
+        // (is_self) stays on the kernel leg. Restrictive-only: the verdict
+        // can only narrow user_size, never widen it (S9).
+        if (!kernel::log_srv::is_self()) {
+            uint64_t admitted = user_size;
+            const auto verdict =
+                kernel::log_srv::admit_read(user_size, admitted);
+            if (verdict == kernel::log_srv::LogVerdict::DENY)
+                return static_cast<uint64_t>(
+                    errors::SYS_ERR_GENERIC_FAIL);
+            if (verdict == kernel::log_srv::LogVerdict::KERNEL ||
+                admitted >= user_size)
+                admitted = user_size;
+            user_size = static_cast<size_t>(admitted);
+        }
+#endif
         auto buf = checked(user_buf, user_size);
         if (!buf.valid())
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);

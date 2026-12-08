@@ -58,6 +58,7 @@
 #include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/entropy/entropy_srv.hpp>
 #include <kernel/task/sched_policy_srv.hpp>
+#include <kernel/log/log_srv.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/mutex.hpp>
 #include <kernel/sync/queue.hpp>
@@ -3121,6 +3122,21 @@ void TaskControlBlock::complete_teardown() noexcept {
     // name a recycled live owner.
     sched::sched_policy_srv::note_dead_owner(static_cast<uint32_t>(id),
                                             generation);
+#endif
+#if CONFIG_LOG_SRV
+    // Issue #569 F16: latch the dead owner for the log-srv read-window
+    // tombstone ring. The dead owner's read window returns to the pool on
+    // the next drain; the drain itself runs in task context.
+    // Lock-free, no IPC, no dmesg - cleanup holds no scheduler lock
+    // (same discipline as the latches above).
+    //
+    // The uint32_t cast is the wire field width (LogRpc carries u32 ids,
+    // the proc_wire precedent), NOT a task-table index: task ids are
+    // monotonic u64 with no reuse (scheduler_id_table.cpp:73-95). A wide id
+    // fails closed at the S11 guard in admit_read()/push_record() before it
+    // can reach the proxy, and because ids are never reused a truncated
+    // record can never name a recycled live owner.
+    log_srv::log_srv_note_dead_owner(static_cast<uint32_t>(id), generation);
 #endif
     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
 

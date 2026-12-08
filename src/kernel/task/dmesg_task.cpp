@@ -8,6 +8,7 @@
 
 #include <kernel/task/dmesg_task.hpp>
 #include <kernel/log/dmesg.hpp>
+#include <kernel/nexios_config.h>
 #include <kernel/arch/serial.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/sync/sync_errors.hpp>
@@ -17,6 +18,9 @@
 #include <kernel/ipc/ipc_errors.hpp>
 #include <kernel/syscall/syscall_errors.hpp>
 #include <string.hpp>
+#if CONFIG_LOG_SRV
+#include <kernel/log/log_srv.hpp>
+#endif
 
 namespace kernel::task {
 
@@ -30,6 +34,13 @@ void dmesg_task_main() {
             // Canonical issue-#234 line format via the single renderer.
             log::format_dmesg_entry(buf, sizeof(buf), entry);
             arch::Serial::puts(buf);
+#if CONFIG_LOG_SRV
+            // F16 (#569): one-way NONBLOCK sink forward - a counted drop,
+            // never a block (S7); counters only, no dmesg push from here
+            // (S8). The ring content is consumed by this loop exactly as
+            // before; the forward is a mirror, not a second consumer.
+            (void)log_srv::push_record(entry);
+#endif
 
             for (int i = 0; i < 100; ++i)
                 arch::pause();

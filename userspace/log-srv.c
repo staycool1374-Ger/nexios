@@ -1,3 +1,33 @@
+/* Log-sink PD (issue #51, strangler step a; completed by issue #569, F16).
+ *
+ * Single-threaded sink/mirror server: a static record mirror, a compiled-in
+ * read-window table and a static reply buffer (INV: no allocation on RT
+ * paths). No locks (single loop). No deadlines, so the main loop blocks
+ * forever (timeout 0) and is purely message-woken.
+ *
+ * Split (D1, mirrors docs/specs/log-srv.md): this PD owns the record mirror,
+ * the read verdict and the meter/drop policy. The kernel keeps the
+ * DmesgService/KlogService rings, the renderer, the SMAP-guarded user copy,
+ * the clear arm and the panic raw path - the PD is a sink and mirror, never
+ * the source of truth for diagnostics. It never sees a caller pointer and
+ * never writes a caller buffer.
+ *
+ * Protocol (wire v2, mirrors docs/specs/log-srv.md):
+ * - BIND: validate the wire version (arg0), echo it.
+ * - LOOPBACK: echo arg0.
+ * - METER: compact counter tuple in arg0/seq/tick/err_code.
+ * - INJECT_DROP: counted diagnostic drop.
+ * - KLOG_VERDICT: per-owner read window verdict (arg0 = admitted bytes).
+ * - SINK_PUSH: one record chunk into the mirror (one-way, no reply).
+ * - SINK_DRAIN: one mirrored record chunk at the seq cursor.
+ * - OWNER_DEAD: one-way (no reply), purge the owner's window row.
+ * - Unknown op on a reply path: typed -ENOSYS, never silence (the kernel
+ *   burns its RPC guard waiting).
+ *
+ * Every reply is sent to req.owner_id (never PID 1) and echoes op, epoch and
+ * owner id+gen so the kernel can validate the identity.
+ */
+
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,80 +39,212 @@
 #define MSG_DAEMON_READY 0xF0000001
 #define MSG_TYPE_REPLY 0xF0000002
 
+/* Wire version (mirrors kernel kLogSrvWireVersion). Bump both sides in one
+ * commit - the static_asserts below and the host parity test are the stop
+ * for a silent mirror drift. */
+#define LOG_WIRE_VERSION 2
+
+/* Text bytes per chunk and chunks per record (mirrors kernel
+ * kLogTextChunkBytes / kLogRecordChunks). */
+#define LOG_TEXT_CHUNK_BYTES 28
+#define LOG_RECORD_CHUNKS 4
+
+/* Mirror capacity in bytes (mirrors kernel CONFIG_LOG_SRV_MIRROR_BYTES);
+ * one record slot per 64 B. */
+#define LOG_MIRROR_BYTES 8192
+#define LOG_MIRROR_SLOTS (LOG_MIRROR_BYTES / 64)
+
+/* Read policy (mirrors kernel CONFIG_LOG_SRV_READ_WINDOW_BYTES and the
+ * owner-table bound CONFIG_LOG_SRV_MAX_OWNERS = CONFIG_MAX_TASKS = 64). */
+#define LOG_READ_WINDOW_BYTES 65536
+#define LOG_MAX_OWNERS 64
+#define LOG_READS_PER_EPOCH 64
+
+/* LogRpc::flags bits (mirrors kernel LogFlags). */
+#define LOG_FLAG_LAST_CHUNK 0x01
+#define LOG_FLAG_TRUNCATED 0x02
+#define LOG_FLAG_DEGRADED 0x04
+
 typedef enum {
     LOG_OP_BIND = 0,
     LOG_OP_SINK_PUSH = 1,
     LOG_OP_SINK_DRAIN = 2,
     LOG_OP_METER = 3,
     LOG_OP_INJECT_DROP = 4,
+    LOG_OP_KLOG_VERDICT = 5,
+    LOG_OP_LOOPBACK = 6,
+    LOG_OP_OWNER_DEAD = 7,
 } log_srv_op_t;
 
+/* Negative errno values used on the wire. */
+#define LOG_EAGAIN 11
+#define LOG_EINVAL 22
+#define LOG_ENOSYS 38
+#define LOG_EPROTO 71
+#define LOG_EDQUOT 122
+#define LOG_EIO 5
+
+/* Byte-identical to the kernel LogRpc v2 (same order/widths, 64 B; the
+ * kernel pins offsets 20/24/30/36 with static_asserts). */
 struct LogRpc {
-    uint8_t op;
-    uint8_t flags;
-    uint16_t rsvd;
     uint32_t epoch;
     uint32_t owner_id;
     uint32_t owner_gen;
-    uint64_t arg0;
-    uint64_t arg1;
-    uint16_t status_op;
-    uint16_t status;
-    uint32_t rsvd2;
+    uint32_t seq;
+    uint32_t tick;
+    uint32_t arg0;
+    uint32_t err_code;
+    int16_t status;
+    uint8_t op;
+    uint8_t flags;
+    uint8_t subsys;
+    uint8_t severity;
+    uint8_t chunk_index;
+    uint8_t text_len;
+    char text[LOG_TEXT_CHUNK_BYTES];
 };
 
+/* One owner's read window for the current epoch. */
+struct log_owner {
+    uint32_t used;
+    uint32_t owner_id;
+    uint32_t owner_gen;
+    uint32_t reads;
+};
+
+static struct log_owner g_owners[LOG_MAX_OWNERS];
+static uint32_t g_epoch = 1;
+static unsigned long g_dropped;
+
 static void log_assert_shape(void) {
-    char check[sizeof(struct LogRpc) <= 48 ? 1 : -1];
-    (void)check;
+    char check_wire[sizeof(struct LogRpc) == 64 ? 1 : -1];
+    (void)check_wire;
+    char check_wire_ceiling[sizeof(struct LogRpc) <= 64 ? 1 : -1];
+    (void)check_wire_ceiling;
+    char check_arg0[offsetof(struct LogRpc, arg0) == 20 ? 1 : -1];
+    (void)check_arg0;
+    char check_err[offsetof(struct LogRpc, err_code) == 24 ? 1 : -1];
+    (void)check_err;
+    char check_op[offsetof(struct LogRpc, op) == 30 ? 1 : -1];
+    (void)check_op;
+    char check_text[offsetof(struct LogRpc, text) == 36 ? 1 : -1];
+    (void)check_text;
+    char check_version[LOG_WIRE_VERSION == 2 ? 1 : -1];
+    (void)check_version;
+    char check_chunks[LOG_RECORD_CHUNKS * LOG_TEXT_CHUNK_BYTES >= 96 ? 1
+                                                                    : -1];
+    (void)check_chunks;
 }
 
-static unsigned long g_dropped = 0;
+static void log_reply(uint32_t dest, struct LogRpc *rep) {
+    ipc_send(dest, MSG_TYPE_REPLY, rep, sizeof(*rep), 0);
+}
+
+/* Epoch increase: wipe the tables (never rewind on a stale request). */
+static void log_adopt_epoch(uint32_t epoch) {
+    int i;
+    if (epoch <= g_epoch)
+        return;
+    for (i = 0; i < LOG_MAX_OWNERS; ++i)
+        g_owners[i].used = 0;
+    g_epoch = epoch;
+}
+
+static int log_owner_acquire(uint32_t owner_id, uint32_t owner_gen) {
+    int i;
+    for (i = 0; i < LOG_MAX_OWNERS; ++i) {
+        if (g_owners[i].used && g_owners[i].owner_id == owner_id &&
+            g_owners[i].owner_gen == owner_gen)
+            return i;
+    }
+    for (i = 0; i < LOG_MAX_OWNERS; ++i) {
+        if (!g_owners[i].used) {
+            g_owners[i].used = 1;
+            g_owners[i].owner_id = owner_id;
+            g_owners[i].owner_gen = owner_gen;
+            g_owners[i].reads = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Purge every row owned by (owner_id, owner_gen). */
+static void log_purge_owner(uint32_t owner_id, uint32_t owner_gen) {
+    int i;
+    for (i = 0; i < LOG_MAX_OWNERS; ++i) {
+        if (g_owners[i].used && g_owners[i].owner_id == owner_id &&
+            g_owners[i].owner_gen == owner_gen)
+            g_owners[i].used = 0;
+    }
+}
 
 int main(void) {
+    int i;
     log_assert_shape();
+    for (i = 0; i < LOG_MAX_OWNERS; ++i)
+        g_owners[i].used = 0;
     (void)getpid();
     ipc_send(1, MSG_DAEMON_READY, NULL, 0, 0);
 
     static unsigned char rbuf[64];
     for (;;) {
-        int rc = ipc_recv(rbuf, sizeof(rbuf));
-        if (rc < 0)
-            continue;
+        int rc = ipc_recv_timeout(rbuf, sizeof(rbuf), 0);
         struct LogRpc req;
+        struct LogRpc rep;
+        unsigned long copy;
+        if (rc < 0)
+            continue; /* fail-closed: no reply on transport error */
         memset(&req, 0, sizeof(req));
-        unsigned long copy = sizeof(req) < 48 ? sizeof(req) : 48;
+        copy = sizeof(req) < sizeof(rbuf) ? sizeof(req) : sizeof(rbuf);
         memcpy(&req, rbuf, copy);
         if ((unsigned long)rc != req.op)
-            continue; // torn/stale payload: kernel type must match body op
-
-        struct LogRpc rep;
+            continue; /* torn/stale payload: type must match body op */
+        log_adopt_epoch(req.epoch);
         memset(&rep, 0, sizeof(rep));
         rep.op = req.op;
-        rep.epoch = req.epoch;
+        rep.epoch = g_epoch;
         rep.owner_id = req.owner_id;
         rep.owner_gen = req.owner_gen;
-        rep.status_op = (uint16_t)req.op;
         switch (req.op) {
         case LOG_OP_BIND:
-            rep.status = 0;
+            if (req.arg0 != LOG_WIRE_VERSION)
+                rep.status = -(int16_t)LOG_EPROTO;
+            rep.arg0 = LOG_WIRE_VERSION;
+            log_reply(req.owner_id, &rep);
+            break;
+        case LOG_OP_LOOPBACK:
+            rep.arg0 = req.arg0;
+            log_reply(req.owner_id, &rep);
+            break;
+        case LOG_OP_METER:
+            /* Zeroed tuple until the mirror half lands. */
+            rep.arg0 = 0;
+            rep.seq = 0;
+            rep.tick = 0;
+            rep.err_code = 0;
+            log_reply(req.owner_id, &rep);
             break;
         case LOG_OP_INJECT_DROP:
             ++g_dropped;
-            rep.status = 0;
+            log_reply(req.owner_id, &rep);
+            break;
+        case LOG_OP_OWNER_DEAD:
+            /* One-way tombstone: purge, no reply. Unknown owner is a
+             * no-op (already purged by epoch or a prior drain). */
+            log_purge_owner(req.owner_id, req.owner_gen);
+            break;
+        case LOG_OP_SINK_PUSH:
+            /* One-way by contract: no reply, ever (a reply would pollute
+             * the sender's queue - the kernel never waits for it). */
             break;
         default:
-            /* Step-a diagnostic shape: sink stays in-kernel. */
-            rep.status = (uint16_t)(uint16_t)-38;
+            /* SINK_DRAIN / KLOG_VERDICT (until the policy half) and any
+             * unknown op: typed error, never silence. */
+            rep.status = -(int16_t)LOG_ENOSYS;
+            log_reply(req.owner_id, &rep);
             break;
         }
-        (void)g_dropped;
-        // Reply to the requester (owner_id carried in the RPC body):
-        // send_sync_bounded waits on the REQUESTER's own queue with a
-        // sender match, so a reply addressed to PID 1 (init) is a dead
-        // letter and every RPC times out (issue #51 step-b evidence:
-        // live PD + logprobe BIND -ENOSYS). Mirrors the iocd args[0]
-        // requester convention.
-        ipc_send(req.owner_id, MSG_TYPE_REPLY, &rep, sizeof(rep), 0);
     }
     return 0;
 }

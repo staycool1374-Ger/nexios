@@ -2788,15 +2788,33 @@ void Shell::cmd_termprobe(int, const char**) {
 #endif
 
 #if CONFIG_LOG_SRV
-/// @brief Probe the log-srv PD (issue #51, parity harness).
-/// BINDs and reports ok/-ENOSYS (no numeric formatting needed).
+/// @brief Probe the log-srv PD (issue #51/#569, parity harness).
+/// BINDs, then LOOPBACKs a payload, then reads the METER tuple; prints the
+/// actual rc so the oracle distinguishes -ENOSYS from transport failures.
 void Shell::cmd_logprobe(int, const char**) {
-    const int64_t rc = kernel::log_srv::log_srv_probe_bind();
-    if (rc == 0) {
-        Terminal::write("S LOG op=bind rc=0\n");
-    } else {
-        Terminal::write("S LOG op=bind rc=-ENOSYS\n");
+    char line[64] = {0};
+    const int64_t bind_rc = kernel::log_srv::log_srv_probe_bind();
+    fmt::mini_snprintf(line, sizeof(line), "S LOG op=bind rc=%lld\n", bind_rc);
+    Terminal::write(line);
+    if (bind_rc != 0) {
+        return;
     }
+    uint32_t echo = 0;
+    const int64_t loop_rc = kernel::log_srv::probe_loopback(0x51U, echo);
+    fmt::mini_snprintf(line, sizeof(line), "S LOG op=loopback rc=%lld\n",
+                       loop_rc);
+    Terminal::write(line);
+    if (loop_rc != 0) {
+        return;
+    }
+    uint32_t records = 0;
+    uint32_t dropped = 0;
+    const int64_t meter_rc =
+        kernel::log_srv::probe_meter(records, dropped);
+    fmt::mini_snprintf(line, sizeof(line),
+                       "S LOG op=meter rec=%u drop=%u rc=%lld\n", records,
+                       dropped, meter_rc);
+    Terminal::write(line);
 }
 #endif
 
