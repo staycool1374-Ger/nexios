@@ -51,16 +51,20 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // scheduler
     {"scheduler_core",       44,    44,      44     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624) + #556 F4 direct_seam_waiver_requires_marked
-    {"scheduler_o1",         13,    0,       0      },  // O(1) priority map / ready queue
-    {"scheduler_atomic",      6,    0,       0      },  // atomic context-switch invariants
-    {"scheduler_sporadic",   25,    0,       0      },  // sporadic server policy
-    {"scheduler_idle",       40,    0,       0      },  // idle task, cleanup, monitor, mem accounting
+    // Columns verified via `--class dump-counts` on the station (KVM/TCG),
+    // schema 2026-12-08 (#677): every row below registers the full x86
+    // count on aarch64 and riscv64 too; `sched_affinity` is the only
+    // arch-gated scheduler class (see tools/test-policy.tsv).
+    {"scheduler_o1",         13,   13,      13      },  // O(1) priority map / ready queue (#677: aa64/rv64 13, run green)
+    {"scheduler_atomic",      6,    6,       6      },  // atomic context-switch invariants
+    {"scheduler_sporadic",   25,   25,      25      },  // sporadic server policy
+    {"scheduler_idle",       40,   40,      40      },  // idle task, cleanup, monitor, mem accounting
     {"scheduler_zombie",      8,    8,       8      },  // zombie cleanup + wcet cleanup + #593 refusal guard + #672 late/reaped legs
-    {"scheduler_preemption", 13,    0,       0      },  // preemption, under-syscall, block-arm
-    {"scheduler_budget",      9,    0,       0      },  // task budget accounting + #649 window-capacity x3
-    {"scheduler_cpu_load",    5,    0,       0      },  // idle/CPU load metrics
-    {"scheduler_starvation",  3,    0,       0      },  // starvation, inversion chain, nested-mutex deadlock load
-    {"scheduler_hrt",         4,    0,       0      },  // hard-RT dispatch: rdtsc canary, wake latency, jitter
+    {"scheduler_preemption", 13,   13,      13      },  // preemption, under-syscall, block-arm
+    {"scheduler_budget",      9,    9,       9      },  // task budget accounting + #649 window-capacity x3 (#677: run green both arches)
+    {"scheduler_cpu_load",    5,    5,       5      },  // idle/CPU load metrics
+    {"scheduler_starvation",  3,    3,       3      },  // starvation, inversion chain, nested-mutex deadlock load
+    {"scheduler_hrt",         4,    4,       4      },  // hard-RT dispatch: rdtsc canary, wake latency, jitter
 
     // task
     {"task_core",             7,    7,       7      },  // TCB cleanup, page tables, clone with real user parents
@@ -257,7 +261,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
     {"ui_framebuffer",        6,    0,       0      },  // framebuffer init/draw/clear/scroll + render pin
     {"path_tracer",           7,    0,       0      },  // PathTracer core primitive
-    {"scheduler_dispatch_path", 4, 0,      0      },  // dispatch segments
+    {"scheduler_dispatch_path", 4, 4,      4      },  // dispatch segments (#677: registers fully off-x86)
     {"task_path",             6,    0,       0      },  // task create/cleanup segments + teardown chain
     {"vmm_path",              7,    0,       0      },  // VMM map/rollback segments + injector
 
@@ -299,7 +303,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"hrt_monotonic",         6,    0,       0      },  // HRT monotonic clock + wall bound
     {"timer_wheel",           8,    0,       0      },  // event-timer wheel
     {"task_metering",         9,    0,       0      },  // per-task exec-ns metering
-    {"sched_edf",             7,    0,       0      },  // deadline-aware preemptive scheduling
+    {"sched_edf",             7,    7,       7      },  // deadline-aware preemptive scheduling (#677: registers fully off-x86)
     {"sched_admission",       12,   0,       0      },  // enforced admission + fork guards
     {"sched_admission_verify", 7,   0,       0      },  // admission journeys
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes

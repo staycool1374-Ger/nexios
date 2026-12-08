@@ -61,6 +61,17 @@ class|hal|outer_timeout|1200
 # per-test guards — the 135-test aggregate has multiple hang sources). The
 # release gate runs proc_elf in debug ON only; release is debug-only.
 class|proc_elf|build_scope|debug
+# (2026-12-08) #677: scheduler_o1 + scheduler_budget are arch-neutral and
+# verified green on aarch64 and riscv64 (13/13, 9/9). Their tests are
+# debug-only registrations, so the release legs keep them out.
+class|scheduler_o1|build_scope|debug
+class|scheduler_budget|build_scope|debug
+# (2026-12-08) #677: sched_affinity is the only arch-gated scheduler class
+# (test_registry.cpp guards its entry on x86_64). Requesting it off-x86 is a
+# clean exclusion, not an empty-registry TIMEOUT.
+class|sched_affinity|arch_scope|x86_64
+class|sched_affinity|expected_empty|1
+class|sched_affinity|scope_cause|special-arch: affinity placement is verified on the x86_64 SMP harness; the class is not registered off-x86
 
 # (2026-10-26) The 43 measured+30pct class rows were REMOVED: their values
 # were computed in MILLISECONDS from guest TIME rows but this field is

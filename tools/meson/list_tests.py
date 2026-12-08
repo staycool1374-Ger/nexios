@@ -35,12 +35,13 @@ AARCH64_CLASSES = ("core_basic core_sync core_task core_syscall "
                    "core_tracing ipc hal logging_debug random task_tcb_log "
                    "storage drivers ui servers task_fpu configuration_build "
                    "task_core process_lifecycle shell_interaction cap_irq "
-                   "cap_irq_notify testrunner").split()
+                   "cap_irq_notify scheduler_o1 scheduler_budget "
+                   "testrunner").split()
 RISCV64_CLASSES = ("arch_riscv64 scheduler_zombie configuration_build "
                    "memory_vmm memory_page_tables timing_core hal_timer "
                    "irq_early_std storage drivers ui servers task_fpu "
                    "shell_interaction cap_irq cap_irq_notify task_core "
-                   "process_lifecycle hal").split()
+                   "process_lifecycle hal scheduler_o1 scheduler_budget").split()
 
 
 def policy(arch, cls, key):
