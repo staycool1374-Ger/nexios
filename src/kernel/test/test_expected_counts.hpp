@@ -112,7 +112,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_shm",               7,    0,       0      },  // cap-gated shared-memory rings
     {"shm_mgr",               1,    1,       1      },  // #567 F14 ring-epoch reject (QE; +1 TX-counter leg in TX builds)
     {"shm_mgr_live",          8,    8,       8      },  // #567 live PD contract (QE): bind/loopback, grant, enforce, bound, restart, death, revoke, max-rings
-    {"cap_death",             9,    0,       0      },  // async task-death notifications
+    {"cap_death",            12,    0,       0      },  // async task-death notifications + #665 INV-665-1 x3
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
     {"cap_broker",             7,   7,       7      },  // broker pins: ENFORCE-off parity, consult-deny, SET/GET round-trip, invalidate+epoch, SDF row + live BIND/LOOPBACK, refresh echo-gap tripwire (b5 isolation stays stub)
     {"cap_broker_live",       13,  13,      13     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, PD-restart fallback
@@ -322,7 +322,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
     {"ipc",                111,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
-    {"capability",          209,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured)
+    {"capability",          212,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured; #665 cap_death x3 added)
     {"proc_elf",            148,  86,      86     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (3 real + 2 stubs) + aggregate lag fixed to dump-counts
     {"libc_verify",          8,    0,       0      },  // hosted Ring-3 verify (x86_64 only)
     {"libc_stdio",            5,   0,       0      },  // fmt/snprintf/sscanf/fprintf-to-fd/full-run (x86_64 only)

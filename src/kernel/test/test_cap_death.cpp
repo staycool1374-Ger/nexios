@@ -32,7 +32,9 @@
 #include <kernel/ipc/death_notify.hpp>
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/sync/notify.hpp>
 #include <kernel/test/resource_tracker.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/irq_guard.hpp>
@@ -75,6 +77,15 @@ TaskControlBlock *make_parked(uint64_t /*unused_prio*/, uint64_t *out_id = nullp
         *out_id = t->id;
     Scheduler::add_task(*t);
     return t;
+}
+
+// Parked waiter for the BLOCKED-release funnel: blocks in Notify::wait_err
+// on the shared group (never woken; the harness terminates it).
+sync::Notify *g_park_group = nullptr;
+
+void park_entry() {
+    uint64_t value = 0;
+    (void)g_park_group->wait_err(&value);
 }
 
 } // namespace
@@ -435,6 +446,175 @@ JARVIS_TEST(death_recv_nonblocking_none, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: INV-665-1 ordering (issue #665) - the death-record latch is
+//           globally visible before the dying TCB leaves the id table, so
+//           the removal funnel can never observe an ACTIVE watch.
+// Input: Watch a parked helper; terminate it; drain the zombie list.
+// Expect: removal witness count 0; after removal no ACTIVE watch and the
+//         PENDING record drains exactly once with id + generation + code.
+// Depends: DeathNotify latch/deliver split, scheduler_integrity witness
+JARVIS_TEST(death_latch_before_removal, "PRE: none | POST: none") {
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    uint64_t hid = 0;
+    auto *h = make_parked(22, &hid);
+    JARVIS_ASSERT(h != nullptr);
+    JARVIS_ASSERT(hid != 0);
+    Scheduler::reschedule();
+    const uint32_t hgen = h->generation;
+    const size_t base = ipc::DeathNotify::live_count();
+    sched_verify::reset_death_order_violations_for_test();
+
+    JARVIS_ASSERT_EQ(0ULL, death_syscall(
+        static_cast<uint64_t>(SyscallNumber::DEATH_WATCH), hid, 0, 0, 0));
+    JARVIS_ASSERT(ipc::DeathNotify::active_watch_on(hid, hgen));
+
+    Scheduler::terminate(*h, 11);
+    Scheduler::drain_zombie_list();
+
+    // The removal funnel ran: latch-first leaves zero violations latched.
+    JARVIS_ASSERT_EQ(0ULL, sched_verify::death_order_violations());
+    JARVIS_ASSERT(Scheduler::find_task(hid) == nullptr);
+    JARVIS_ASSERT(!ipc::DeathNotify::active_watch_on(hid, hgen));
+
+    ipc::DeathRecord rec{};
+    JARVIS_ASSERT_EQ(1, ipc::DeathNotify::recv(*cur, rec));
+    JARVIS_ASSERT_EQ(hid, rec.dead_id);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(hgen), rec.dead_gen);
+    JARVIS_ASSERT_EQ(11ULL, rec.exit_code);
+    JARVIS_ASSERT_EQ(base, ipc::DeathNotify::live_count());
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: INV-665-1 witness stays zero across death funnels (issue #665):
+//           terminate_err on a READY watched task and on a BLOCKED watched
+//           task (different release shapes, same latch-before-removal rule).
+// Input: Two watched helpers, one per funnel; reset the witness first.
+// Expect: witness 0; exactly two records drained; registry back to baseline.
+// Depends: terminate_err, Notify park, cleanup() latch, witness counter
+JARVIS_TEST(death_order_counter_zero_across_funnels, "PRE: none | POST: none") {
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const size_t base = ipc::DeathNotify::live_count();
+    sched_verify::reset_death_order_violations_for_test();
+
+    // Funnel 1: terminate_err on a watched READY task.
+    uint64_t id1 = 0;
+    auto *t1 = make_parked(23, &id1);
+    JARVIS_ASSERT(t1 != nullptr);
+    JARVIS_ASSERT(id1 != 0);
+    Scheduler::reschedule();
+    JARVIS_ASSERT(ipc::DeathNotify::watch(*cur, id1, 0));
+    Scheduler::terminate(*t1, 21);
+    Scheduler::drain_zombie_list();
+
+    // Funnel 2: terminate_err on a watched task parked BLOCKED on a
+    // Notify wait (the release path differs from a READY target).
+    sync::Notify group;
+    JARVIS_ASSERT(group.init_err() == errors::SYNC_ERR_OK);
+    g_park_group = &group;
+    auto *t2 = TaskControlBlock::create(park_entry, 20, 10);
+    JARVIS_ASSERT(t2 != nullptr);
+    const uint64_t id2 = t2->id;
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*t2);
+    }
+    kernel::test::yield_as(*t2);
+    const uint64_t wait_start = arch::Timer::ticks();
+    while (t2->state != TaskState::BLOCKED &&
+           arch::Timer::ticks() - wait_start < 500) {
+        Scheduler::reschedule();
+        arch::hlt();
+    }
+    JARVIS_ASSERT(t2->state == TaskState::BLOCKED);
+    JARVIS_ASSERT(ipc::DeathNotify::watch(*cur, id2, 0));
+    Scheduler::terminate(*t2, 22);
+    Scheduler::drain_zombie_list();
+    g_park_group = nullptr;
+
+    JARVIS_ASSERT_EQ(0ULL, sched_verify::death_order_violations());
+
+    ipc::DeathRecord rec{};
+    size_t drained = 0;
+    while (ipc::DeathNotify::recv(*cur, rec) == 1)
+        ++drained;
+    JARVIS_ASSERT_EQ(2U, drained);
+    JARVIS_ASSERT_EQ(base, ipc::DeathNotify::live_count());
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: The reclaim pass never drops a PENDING record whose watched
+//           task was already removed from the id table (issue #665/INV-K4):
+//           the record stays deliverable and exactly once.
+// Input: Watch a victim, kill it (PENDING), fill the rest of the registry,
+//        then request one more watch to force the reclaim pass.
+// Expect: the extra watch fails (nothing reclaimable), the victim record
+//         still drains with its original id/generation/exit code, and the
+//         freed slot admits the watch afterwards.
+// Depends: slot_reclaimable PENDING guard, record retention
+JARVIS_TEST(death_reclaim_after_removal_keeps_record,
+            "PRE: none | POST: none") {
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    constexpr size_t kMax = CONFIG_CAP_MAX_DEATH_WATCHES;
+    uint64_t ids[kMax];
+    TaskControlBlock *helpers[kMax];
+    const size_t base = ipc::DeathNotify::live_count();
+
+    uint64_t victim_id = 0;
+    auto *victim = make_parked(59, &victim_id);
+    JARVIS_ASSERT(victim != nullptr);
+    JARVIS_ASSERT(victim_id != 0);
+    Scheduler::reschedule();
+    const uint32_t victim_gen = victim->generation;
+    JARVIS_ASSERT(ipc::DeathNotify::watch(*cur, victim_id, 0));
+    Scheduler::terminate(*victim, 77);
+    Scheduler::drain_zombie_list();
+    JARVIS_ASSERT(Scheduler::find_task(victim_id) == nullptr);
+    JARVIS_ASSERT_EQ(base + 1, ipc::DeathNotify::live_count());
+
+    // Fill every remaining slot with a live watched helper.
+    for (size_t i = 0; i + 1 < kMax; ++i) {
+        helpers[i] = make_parked(60 + static_cast<int>(i), &ids[i]);
+        JARVIS_ASSERT(helpers[i] != nullptr);
+        JARVIS_ASSERT(ipc::DeathNotify::watch(*cur, ids[i], 0));
+    }
+    JARVIS_ASSERT_EQ(base + kMax, ipc::DeathNotify::live_count());
+
+    // No FREE slot: the reclaim pass must keep the PENDING victim slot.
+    uint64_t extra_id = 0;
+    auto *extra = make_parked(90, &extra_id);
+    JARVIS_ASSERT(extra != nullptr);
+    JARVIS_ASSERT(!ipc::DeathNotify::watch(*cur, extra_id, 0));
+    JARVIS_ASSERT_EQ(base + kMax, ipc::DeathNotify::live_count());
+
+    // The record survived removal + reclaim, intact and exactly once.
+    ipc::DeathRecord rec{};
+    JARVIS_ASSERT_EQ(1, ipc::DeathNotify::recv(*cur, rec));
+    JARVIS_ASSERT_EQ(victim_id, rec.dead_id);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(victim_gen), rec.dead_gen);
+    JARVIS_ASSERT_EQ(77ULL, rec.exit_code);
+    JARVIS_ASSERT_EQ(0, ipc::DeathNotify::recv(*cur, rec));
+
+    // The consumed slot is reusable.
+    JARVIS_ASSERT(ipc::DeathNotify::watch(*cur, extra_id, 0));
+
+    // Teardown: kill the helpers, drain, consume every PENDING record.
+    for (size_t i = 0; i + 1 < kMax; ++i)
+        kernel::test::terminate_if_live(helpers[i]);
+    kernel::test::terminate_if_live(extra);
+    Scheduler::drain_zombie_list();
+    ipc::DeathRecord drain{};
+    while (ipc::DeathNotify::recv(*cur, drain) == 1) {
+    }
+    JARVIS_ASSERT_EQ(base, ipc::DeathNotify::live_count());
+    JARVIS_TEST_PASS();
+}
+
 void register_cap_death_tests() {
     Logger::info("Registering cap_death tests");
     JARVIS_REGISTER_TEST(death_watch_consume_roundtrip);
@@ -446,4 +626,7 @@ void register_cap_death_tests() {
     JARVIS_REGISTER_TEST(death_watch_exactly_once);
     JARVIS_REGISTER_TEST(death_watch_unwatch_before_death);
     JARVIS_REGISTER_TEST(death_recv_nonblocking_none);
+    JARVIS_REGISTER_TEST(death_latch_before_removal);
+    JARVIS_REGISTER_TEST(death_order_counter_zero_across_funnels);
+    JARVIS_REGISTER_TEST(death_reclaim_after_removal_keeps_record);
 }
