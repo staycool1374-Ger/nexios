@@ -177,7 +177,7 @@ number retired · **RETIRE** number retired without replacement ·
 | 74 | SEND_FAST | live, register passing | KEEP |
 | 75 | RECV_FAST | live; arg3 timeout ticks, 0 = forever (`syscall_handlers_ipc.cpp:sys_recv_fast`) | KEEP |
 | 76 | SEND_SYNC_FAST | live; calls blocking `IPC::send_sync` | KEEP |
-| 77 | SET_AFFINITY | live (`Scheduler::set_affinity_err`) | KEEP mechanism; placement policy → sched-policy srv |
+| 77 | SET_AFFINITY | live (`Scheduler::set_affinity_err`) | KEEP mechanism; placement policy → sched-policy srv (proxy landed, knob 0; flip at M15) |
 | 78 | GET_AFFINITY | live | KEEP |
 | 79 | TIMES | live (`Scheduler::read_times`) | KEEP |
 | 80–83 | CLOCK_GETTIME, NANOSLEEP, TIMER_CREATE, TIMERFD_CREATE | live in-kernel | MOVE → timer-srv |
@@ -232,6 +232,16 @@ probe), `Scheduler::queue_target`, `Scheduler::read_times`, and
 `Scheduler::is_current_on_any_cpu`. Pinning per #167 is honoured: isolated RT
 cores are excluded from the balancer. Placement policy moves to the
 scheduler-policy server (F15). Violations fail with a typed error.
+
+F15 (#568) has landed as strangler step a at knob 0
+(`CONFIG_SCHED_POLICY_SRV`, proxy + PD + SDF row, no dispatch move). The
+split is verdict-only (D1/D2): the PD decides cross-family authority, the
+per-class envelope and the per-owner churn budget; the kernel keeps the
+clamp chain, the Liu-Leyland admission arithmetic, the quiesce/lock
+windows and the mutation, and intersects the PD envelope
+(`requested & granted`) before running the unchanged mechanism. A PD
+reply can only remove a placement change, never widen one. See
+`docs/specs/sched-policy-srv.md`.
 
 ## 4. Kernel object model
 
@@ -465,10 +475,10 @@ The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
 (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
 DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
 TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
-SUPERVISOR, SYNC_SRV, SHM_MGR, ENTROPY_SRV (19; timer-srv #194, supervisor #191,
-sync-srv #565, shm-mgr #567 and entropy-srv #566 landed — knobs 0, flips at M15).
-REQUIRED additions: rows for mem-mgr, irq-mux,
-sched-policy; per row a
+SUPERVISOR, SYNC_SRV, SHM_MGR, ENTROPY_SRV, SCHED_POLICY_SRV (20; timer-srv
+#194, supervisor #191, sync-srv #565, shm-mgr #567, entropy-srv #566 and
+sched-policy #568 landed — knobs 0, flips at M15).
+REQUIRED additions: rows for mem-mgr, irq-mux; per row a
 priority, a budget/period, an Untyped quota, its channels, and its restart
 class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
 any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
@@ -965,7 +975,10 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
 proc-mgr (F11), sync-srv (F12), entropy-srv (F13), SHM-manager (F14),
 scheduler-policy server (F15). Each SHALL get an SDF row, a restart class and
-a test class before its MOVE rows in T-1 take effect.
+a test class before its MOVE rows in T-1 take effect. F15 (#568) has landed
+its row (`PdRole::SCHED_POLICY_SRV`, policy-only empty set, Restartable,
+fail-safe bit declared) plus the kernel proxy and the PD at knob 0; the
+dispatch MOVE and the flip follow at M15.
 
 ## 9. Failure, supervision and death semantics
 
@@ -1160,6 +1173,7 @@ Only these are valid:
 | `mk_irq_slot_death_drain` | D3 |
 | `cap_schedctx`, `mm_usermgr`, `irq_mux`, `srv_supervisor`, `srv_timer` | §8.1–§8.4, §8.7 |
 | `srv_sync` | §8.10, T-1 29/30 (F12 #565; flips at M15) |
+| `srv_sched_policy` | §8.10, T-1 77 (F15 #568; placement verdict only — the clamp chain and admission stay kernel mechanism; flips at M15) |
 | `revoke_cascade`, `stale_use_fails`, `death_drain` | #50 |
 | `core_footprint`, `no_kernel_fs` | #49 kernel minimality (#89 tracker) |
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
@@ -1172,6 +1186,8 @@ Only these are valid:
 `core_sched`, `core_sync`, `ipc`, `capability`, `servers`, `cap_broker`,
 `cap_broker_live` (QE-owned, #515 contract above), `shm_mgr`,
 `shm_mgr_live` (QE-owned, #567 contract above),
+`sched_policy_srv`, `sched_policy_live` (QE-owned, #568 contract in
+`audits/plan-568.md`),
 `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
 `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
 only, per `tools/test-policy.tsv`).
@@ -1200,7 +1216,7 @@ before every kernel deletion.
 | M12 | mem-mgr policy: retype-only creation; retire FRAME_CREATE; supervisor switches to the full §8.7 item 3 restart protocol | M4, M5, M11 | `core_memory`, `capability`, `servers` |
 | M13 | SchedContext donation or enforced priority rule (#190, Q1) | M3, M11 | `cap_schedctx`, `core_sched` |
 | M14 | proc-mgr | M11, M12 | `proc_elf`, `core_task` |
-| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv flipped, debug 1) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) + `entropy_srv`/`entropy_live` (entropy-srv landed knob 0; flip at M15) |
+| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv flipped, debug 1) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) + `entropy_srv`/`entropy_live` (entropy-srv landed knob 0; flip at M15) + `srv_sched_policy` (sched-policy landed step-a knob 0; flip at M15) |
 | M16 | Per-subsystem kernel deletion after its gate, then 2×3 matrix | each flip | 2×3 matrix |
 
 Rationale: mem-mgr is bootstrap-early and policy-late because every server
@@ -1225,7 +1241,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
 | F13 | #566 | entropy-srv PD | landed, knob 0 (flip at M15) |
 | F14 | #567 | SHM-manager PD + ring epoch | landed step-a (knobs 0, flip at M15) |
-| F15 | #568 | Scheduler-policy server | new |
+| F15 | #568 | Scheduler-policy server | landed step-a (knob 0, flip at M15) — verdict-only proxy on syscall 77, PD `userspace/sched-policy.c`, `docs/specs/sched-policy-srv.md` |
 | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |
 | F17 | #570 | IPC baseline and overhead harness | `bench` |
 | F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
