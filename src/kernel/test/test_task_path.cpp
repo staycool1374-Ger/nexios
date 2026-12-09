@@ -200,8 +200,11 @@ static void test_task_path_registry_math() {
 
 // Canonical teardown chain (issue #324 Tick 13): terminate_err →
 // release_zombie → cleanup_step pop → free records Terminate, Release,
-// DrainPop + all 14 cleanup blocks in order. Drives an unregistered task
-// synchronously under IrqGuard (no dispatch, no ISR pollution).
+// DrainPop + all 14 cleanup blocks in order. Drives a scheduler-managed
+// task synchronously under IrqGuard (no dispatch, no ISR pollution):
+// registered via add_task because since #668 terminate_err refuses a
+// foreign (unregistered) TCB reference in its locked phase (the same
+// tracker-symmetry requirement the pinned/destroy tests above document).
 static void test_task_teardown_canonical_chain() {
     auto *tcb = TaskControlBlock::create(task_path_noop_entry, 20,
                                          TaskControlBlock::NO_PERIOD);
@@ -209,6 +212,7 @@ static void test_task_teardown_canonical_chain() {
     bool chain_ok = false;
     {
         arch::IrqGuard guard{};
+        Scheduler::add_task(*tcb);
         path_reset();
         const errors::SchedulerError err =
             Scheduler::terminate_err(*tcb, 0);

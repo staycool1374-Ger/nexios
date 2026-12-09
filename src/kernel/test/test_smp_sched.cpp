@@ -668,6 +668,10 @@ JARVIS_TEST(smp_terminate_remote_current_refused, "PRE: none | POST: none") {
     JARVIS_ASSERT(runner != nullptr);
     arch::IrqGuard frozen_world;
     SmpQuiesceGuard parked_ap;
+    // Register before the terminate calls: since #668 terminate_err refuses a
+    // foreign (unregistered) TCB reference in its locked phase, so the
+    // post-guard leg below would never reach SCHED_ERR_OK.
+    Scheduler::add_task(*runner);
     uint64_t zombies_before = Scheduler::zombie_count();
     {
         SmpSlotGuard ap_is_runner(1, runner);
