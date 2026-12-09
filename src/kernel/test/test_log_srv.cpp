@@ -293,6 +293,33 @@ JARVIS_TEST(lgs_admit_read_live, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: A reply whose epoch does not match the request is never
+//           consumed as a verdict: the read fails open to the kernel
+//           ring leg and the channel serves again once unforced.
+// Input: FAULT_INJECT build; adopt the daemon, force the epoch
+//        mismatch, admit_read, unforce, admit_read.
+// Expect: KERNEL + fallback 1 while forced; not DENY afterwards.
+// Depends: force_epoch_mismatch seam, check_reply epoch conjunct
+JARVIS_TEST(lgs_epoch_mismatch_forced, "PRE: none | POST: none") {
+#if CONFIG_LOG_SRV && CONFIG_LOG_SRV_FAULT_INJECT
+    LogPidCellRestore restore;
+    JARVIS_ASSERT(ensure_log_serving());
+    log_srv::stats_reset();
+    log_srv::force_epoch_mismatch(true);
+    JARVIS_ASSERT(log_srv::epoch_mismatch_forced());
+    uint64_t admitted = 0;
+    JARVIS_ASSERT(log_srv::admit_read(64, admitted) ==
+                  log_srv::LogVerdict::KERNEL);
+    JARVIS_ASSERT_EQ(1ULL, log_srv::stats().fallback);
+    log_srv::force_epoch_mismatch(false);
+    JARVIS_ASSERT(!log_srv::epoch_mismatch_forced());
+    JARVIS_ASSERT(log_srv::admit_read(64, admitted) !=
+                  log_srv::LogVerdict::DENY);
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_log_srv_tests() {
     JARVIS_REGISTER_TEST(lgs_wire_layout);
     JARVIS_REGISTER_TEST(lgs_row_shape);
@@ -305,4 +332,5 @@ void register_log_srv_tests() {
     JARVIS_REGISTER_TEST(lgs_epoch_bump_on_restart);
     JARVIS_REGISTER_TEST(lgs_stats_reset);
     JARVIS_REGISTER_TEST(lgs_admit_read_live);
+    JARVIS_REGISTER_TEST(lgs_epoch_mismatch_forced);
 }

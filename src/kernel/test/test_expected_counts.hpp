@@ -309,7 +309,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"sched_admission_verify", 7,   0,       0      },  // admission journeys
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"sched_policy_srv",     13,   13,      13      },  // #568 kernel proxy: wire/SDF/pid cell/reset/self/fallback/target-live x2/tombstone/epoch/live-place/forced x2 (ON bodies)
-    {"log_srv",              11,   11,      11      },  // #569 kernel proxy: wire/SDF/pid cell/reset/self x2/fallback/tombstone/epoch/stats/live-read (ON bodies)
+    {"log_srv",              12,   12,      12      },  // #569 kernel proxy: wire/SDF/pid cell/reset/self x2/fallback/tombstone/epoch/stats/live-read/forced-epoch (ON bodies)
     {"srv_timer",             3,    0,       0      },  // timer-srv stubs for #194
     {"srv_sync",              10,   0,       0      },  // sync-srv stubs
 
@@ -343,7 +343,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"tlb_shootdown",          3,   3,       3      },  // cross-CPU shootdown E2E (skips single-CPU)
     {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time
     {"ui",                  87,   87,      87     },  // shell_* + framebuffer + debug_dump + sampler
-    {"logging_debug",       48,   48,      48      },  // dmesg + klog + debug + gcov + #569 log_srv x11 (measured dump-counts)
+    {"logging_debug",       49,   49,      49      },  // dmesg + klog + debug + gcov + #569 log_srv x12 (measured dump-counts)
     {"random",              28,   0,       0      },  // random_* + #566 entropy_srv x11
     {"bench",               39,   0,       0      },  // bench_* (TF_BENCH) incl. 4 mk_baseline M0 F17
     {"syscall_affinity",    4,    0,       0      },  // SET/GET affinity syscalls
