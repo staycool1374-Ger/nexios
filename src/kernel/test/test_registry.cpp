@@ -714,6 +714,10 @@ static void run_aperiodic_servers_group() {
 
 static void run_srv_timer_group() { register_srv_timer_tests(); }
 
+void register_entropy_srv_tests();
+
+static void run_entropy_srv_group() { register_entropy_srv_tests(); }
+
 // ---- Test class table ----
 // Each class maps to a helper above (one definition site per
 // register_*_tests() call).  The "safe" class is the curated TF_RELEASE
@@ -1104,6 +1108,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"random_syscall", []() { run_random_syscall_group(); }},
     {"random_vfs", []() { run_random_vfs_group(); }},
     {"random_vfs_write", []() { run_random_vfs_write_group(); }},
+    {"entropy_srv", []() { run_entropy_srv_group(); }},
 
     // -- logging / debug --
     {"logging_dmesg", []() { run_logging_dmesg_group(); }},
@@ -1469,6 +1474,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
          run_random_syscall_group();
          run_random_vfs_group();
          run_random_vfs_write_group();
+         run_entropy_srv_group();
      }},
     // bench: TF_BENCH-only (runner is_bench heuristic needs the class
     // name to start with "be").  bench_wcet_memory lives here rather
