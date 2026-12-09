@@ -308,6 +308,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"sched_admission",       12,   0,       0      },  // enforced admission + fork guards
     {"sched_admission_verify", 7,   0,       0      },  // admission journeys
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
+    {"sched_policy_srv",     10,   10,      10      },  // #568 kernel proxy: wire/SDF/pid cell/reset/self/fallback/target-live x2/tombstone/epoch (ON bodies)
     {"srv_timer",             3,    0,       0      },  // timer-srv stubs for #194
     {"srv_sync",              10,   0,       0      },  // sync-srv stubs
 

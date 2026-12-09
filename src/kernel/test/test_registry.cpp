@@ -718,6 +718,12 @@ void register_entropy_srv_tests();
 
 static void run_entropy_srv_group() { register_entropy_srv_tests(); }
 
+void register_sched_policy_srv_tests();
+
+static void run_sched_policy_srv_group() {
+    register_sched_policy_srv_tests();
+}
+
 // ---- Test class table ----
 // Each class maps to a helper above (one definition site per
 // register_*_tests() call).  The "safe" class is the curated TF_RELEASE
@@ -1155,6 +1161,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"sched_admission_verify",
      []() { run_sched_admission_verify_group(); }},
     {"aperiodic_servers", []() { run_aperiodic_servers_group(); }},
+    {"sched_policy_srv", []() { run_sched_policy_srv_group(); }},
     {"srv_timer", []() { run_srv_timer_group(); }},
 
     // -- safe: curated subset with TF_RELEASE tests --
@@ -1216,6 +1223,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
          run_scheduler_budget_group();
          run_scheduler_cpu_load_group();
          run_scheduler_starvation_group();
+         run_sched_policy_srv_group();
      }},
     {"core_task",
      []() {
