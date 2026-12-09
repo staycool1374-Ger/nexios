@@ -31,6 +31,11 @@
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#if CONFIG_ENTROPY_SRV
+#include <string.hpp>
+#include <kernel/daemon/daemon_mgr.hpp>
+#include <kernel/syscall/syscall_errors.hpp>
+#endif
 
 using namespace kernel;
 
@@ -54,6 +59,30 @@ struct PidCellRestore {
         : saved(entropy::entropy_srv::get_pid()) {}
     ~PidCellRestore() { entropy::entropy_srv::set_pid(saved); }
 };
+
+/// @brief Adopt the boot-spawned entropy PD into the proxy PID cell.
+///        Mirrors the shm-mgr live pattern: a snapshot_reset() wipe
+///        leaves a healthy daemon unpinned, so pin the live entry pid.
+bool ensure_entropy_serving() {
+    for (uint64_t entry_idx = 0; entry_idx < daemon::entry_count();
+         ++entry_idx) {
+        const daemon::DaemonEntry &entry = daemon::get_entry(entry_idx);
+        if (entry.name == nullptr ||
+            strcmp(entry.name, "entropy-srv") != 0) {
+            continue;
+        }
+        if (entry.pid == 0) {
+            return false;
+        }
+        auto *srv = Scheduler::find_task(entry.pid);
+        if (srv == nullptr) {
+            return false;
+        }
+        entropy::entropy_srv::set_pid(entry.pid);
+        return entropy::entropy_srv::alive();
+    }
+    return false;
+}
 
 } // namespace
 #endif
@@ -242,6 +271,28 @@ JARVIS_TEST(entropy_expand_no_reuse, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: A live PD draw is KEYED (kernel test task routes to the PD):
+//           adopt the boot-spawned daemon, draw, and the stats show one
+//           RPC served with PD seed material and no fallback.
+// Input: ensure_entropy_serving(); stats_reset; draw(64).
+// Expect: KEYED verdict, draw_rpc 1, keyed 1, fallback 0.
+// Depends: entropy-srv PD, draw RPC path
+JARVIS_TEST(entropy_live_draw_keyed, "PRE: none | POST: none") {
+#if CONFIG_ENTROPY_SRV
+    namespace es = entropy::entropy_srv;
+    JARVIS_ASSERT(ensure_entropy_serving());
+    es::stats_reset();
+    es::EntropyKey key{};
+    JARVIS_ASSERT(es::draw(64, key) == es::EntropyVerdict::KEYED);
+    const es::EntropyStats st = es::stats();
+    JARVIS_ASSERT_EQ(1ULL, st.draw_rpc);
+    JARVIS_ASSERT_EQ(1ULL, st.keyed);
+    JARVIS_ASSERT_EQ(0ULL, st.fallback);
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_wire_layout);
     JARVIS_REGISTER_TEST(entropy_row_shape);
@@ -251,4 +302,5 @@ void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_fallback_counted);
     JARVIS_REGISTER_TEST(entropy_tombstone_ring_bounded);
     JARVIS_REGISTER_TEST(entropy_expand_no_reuse);
+    JARVIS_REGISTER_TEST(entropy_live_draw_keyed);
 }
