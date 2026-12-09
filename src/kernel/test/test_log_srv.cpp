@@ -31,6 +31,10 @@
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#if CONFIG_LOG_SRV
+#include <string.hpp>
+#include <kernel/daemon/daemon_mgr.hpp>
+#endif
 
 using namespace kernel;
 
@@ -43,6 +47,25 @@ struct LogPidCellRestore {
     explicit LogPidCellRestore() : saved(log_srv::get_log_srv_pid()) {}
     ~LogPidCellRestore() { log_srv::set_log_srv_pid(saved); }
 };
+
+/// @brief Adopt the boot-spawned log-srv PD into the proxy PID cell
+///        (shm-mgr live pattern: a snapshot_reset() wipe leaves the
+///        daemon healthy but unpinned).
+bool ensure_log_serving() {
+    for (uint64_t entry_idx = 0; entry_idx < daemon::entry_count();
+         ++entry_idx) {
+        const daemon::DaemonEntry &entry = daemon::get_entry(entry_idx);
+        if (entry.name == nullptr || strcmp(entry.name, "log-srv") != 0) {
+            continue;
+        }
+        if (entry.pid == 0 || Scheduler::find_task(entry.pid) == nullptr) {
+            return false;
+        }
+        log_srv::set_log_srv_pid(entry.pid);
+        return log_srv::log_srv_alive();
+    }
+    return false;
+}
 
 } // namespace
 #endif
@@ -248,6 +271,28 @@ JARVIS_TEST(lgs_stats_reset, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: A live PD read verdict goes over the wire: the adopted
+//           daemon answers one KLOG_VERDICT RPC, kernel leg not used.
+// Input: ensure_log_serving(); stats_reset; admit_read(64).
+// Expect: read_rpc 1, fallback 0, self_leg 0, verdict not DENY.
+// Depends: log-srv PD, KLOG_VERDICT RPC path
+JARVIS_TEST(lgs_admit_read_live, "PRE: none | POST: none") {
+#if CONFIG_LOG_SRV
+    LogPidCellRestore restore;
+    JARVIS_ASSERT(ensure_log_serving());
+    log_srv::stats_reset();
+    uint64_t admitted = 0;
+    const log_srv::LogVerdict verdict = log_srv::admit_read(64, admitted);
+    JARVIS_ASSERT(verdict != log_srv::LogVerdict::DENY);
+    const log_srv::LogStats st = log_srv::stats();
+    JARVIS_ASSERT_EQ(1ULL, st.read_rpc);
+    JARVIS_ASSERT_EQ(0ULL, st.fallback);
+    JARVIS_ASSERT_EQ(0ULL, st.self_leg);
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_log_srv_tests() {
     JARVIS_REGISTER_TEST(lgs_wire_layout);
     JARVIS_REGISTER_TEST(lgs_row_shape);
@@ -259,4 +304,5 @@ void register_log_srv_tests() {
     JARVIS_REGISTER_TEST(lgs_tombstone_ring_bounded);
     JARVIS_REGISTER_TEST(lgs_epoch_bump_on_restart);
     JARVIS_REGISTER_TEST(lgs_stats_reset);
+    JARVIS_REGISTER_TEST(lgs_admit_read_live);
 }

@@ -33,6 +33,10 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include "test_sched_helpers.hpp"
+#if CONFIG_SCHED_POLICY_SRV
+#include <string.hpp>
+#include <kernel/daemon/daemon_mgr.hpp>
+#endif
 
 using namespace kernel;
 
@@ -45,6 +49,26 @@ struct PidCellRestore {
     explicit PidCellRestore() : saved(sched::sched_policy_srv::get_pid()) {}
     ~PidCellRestore() { sched::sched_policy_srv::set_pid(saved); }
 };
+
+/// @brief Adopt the boot-spawned sched-policy PD into the proxy PID cell
+///        (shm-mgr live pattern: a snapshot_reset() wipe leaves the
+///        daemon healthy but unpinned).
+bool ensure_sched_policy_serving() {
+    for (uint64_t entry_idx = 0; entry_idx < daemon::entry_count();
+         ++entry_idx) {
+        const daemon::DaemonEntry &entry = daemon::get_entry(entry_idx);
+        if (entry.name == nullptr ||
+            strcmp(entry.name, "sched-policy") != 0) {
+            continue;
+        }
+        if (entry.pid == 0 || Scheduler::find_task(entry.pid) == nullptr) {
+            return false;
+        }
+        sched::sched_policy_srv::set_pid(entry.pid);
+        return sched::sched_policy_srv::alive();
+    }
+    return false;
+}
 
 } // namespace
 #endif
@@ -271,6 +295,32 @@ JARVIS_TEST(sps_epoch_bump_on_restart, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: A live PD placement goes over the wire: the adopted daemon
+//           answers one PLACE RPC and the kernel leg is not used.
+// Input: ensure_sched_policy_serving(); stats_reset; place(self, 0x1).
+// Expect: place_rpc 1, fallback 0, self_leg 0, ADMIT with mask 0x1.
+// Depends: sched-policy PD, PLACE RPC path
+JARVIS_TEST(sps_place_live, "PRE: none | POST: none") {
+#if CONFIG_SCHED_POLICY_SRV
+    namespace sps = sched::sched_policy_srv;
+    PidCellRestore restore;
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(ensure_sched_policy_serving());
+    sps::stats_reset();
+    uint64_t mask_out = 0;
+    JARVIS_ASSERT(sps::place(*cur, 0x1ULL, mask_out) ==
+                  sps::PlaceVerdict::ADMIT);
+    const sps::PlaceStats st = sps::stats();
+    JARVIS_ASSERT_EQ(1ULL, st.place_rpc);
+    JARVIS_ASSERT_EQ(0ULL, st.fallback);
+    JARVIS_ASSERT_EQ(0ULL, st.self_leg);
+    JARVIS_ASSERT_EQ(0x1ULL, mask_out);
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_sched_policy_srv_tests() {
     JARVIS_REGISTER_TEST(sps_wire_layout);
     JARVIS_REGISTER_TEST(sps_row_shape);
@@ -282,4 +332,5 @@ void register_sched_policy_srv_tests() {
     JARVIS_REGISTER_TEST(sps_target_live_state);
     JARVIS_REGISTER_TEST(sps_tombstone_ring_bounded);
     JARVIS_REGISTER_TEST(sps_epoch_bump_on_restart);
+    JARVIS_REGISTER_TEST(sps_place_live);
 }
