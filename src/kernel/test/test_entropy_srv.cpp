@@ -293,6 +293,29 @@ JARVIS_TEST(entropy_live_draw_keyed, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: Two live draws both go through the PD: keyed and draw_rpc
+//           advance by two, fallback stays zero.
+// Input: ensure_entropy_serving(); stats_reset; draw(64) twice.
+// Expect: keyed 2, draw_rpc 2, fallback 0.
+// Depends: entropy-srv PD, draw RPC path
+JARVIS_TEST(entropy_live_keyed_counter, "PRE: none | POST: none") {
+#if CONFIG_ENTROPY_SRV
+    namespace es = entropy::entropy_srv;
+    JARVIS_ASSERT(ensure_entropy_serving());
+    es::stats_reset();
+    es::EntropyKey first{};
+    es::EntropyKey second{};
+    JARVIS_ASSERT(es::draw(64, first) == es::EntropyVerdict::KEYED);
+    JARVIS_ASSERT(es::draw(64, second) == es::EntropyVerdict::KEYED);
+    const es::EntropyStats st = es::stats();
+    JARVIS_ASSERT_EQ(2ULL, st.keyed);
+    JARVIS_ASSERT_EQ(2ULL, st.draw_rpc);
+    JARVIS_ASSERT_EQ(0ULL, st.fallback);
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_wire_layout);
     JARVIS_REGISTER_TEST(entropy_row_shape);
@@ -303,4 +326,5 @@ void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_tombstone_ring_bounded);
     JARVIS_REGISTER_TEST(entropy_expand_no_reuse);
     JARVIS_REGISTER_TEST(entropy_live_draw_keyed);
+    JARVIS_REGISTER_TEST(entropy_live_keyed_counter);
 }
