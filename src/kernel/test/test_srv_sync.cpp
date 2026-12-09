@@ -261,7 +261,11 @@ JARVIS_TEST(srv_sync_crash_restart, "PRE: none | POST: none") {
     /* Pseudocode (knob-1 only):
        arm wait in task W; terminate PD; W observes typed wake (no hang)
        supervisor restarts PD -> epoch == old + 1, rebind OK
-       ResourceTracker snapshot/restore around all of it == 0 */
+       ResourceTracker snapshot/restore around all of it == 0
+       BLOCKED (QE 2026-12-09, station KVM): after terminating the PD the
+       daemon entry is re-spawned (recorded pid changes) but
+       sync_srv_alive() is false and the next tests lose the server - the
+       restart liveness/isolation contract needs dev triage first. */
     JARVIS_TEST_PASS();
 }
 
