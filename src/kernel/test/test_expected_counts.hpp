@@ -271,7 +271,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"random_syscall",        4,    0,       0      },  // getrandom syscall
     {"random_vfs",            2,    0,       0      },  // /dev/random VFS node
     {"random_vfs_write",      2,    0,       0      },  // /dev/random VFS write
-    {"entropy_srv",          10,   10,      10      },  // #566 kernel proxy: wire/SDF/pid cell/reset/self/fallback/tombstone/expand/live-keyed/live-counter (ON bodies)
+    {"entropy_srv",          11,   11,      11      },  // #566 kernel proxy: wire/SDF/pid cell/reset/self/fallback/tombstone/expand/live-keyed/live-counter/live-budget (ON bodies)
 
     // logging / debug
     {"logging_dmesg",        22,    0,       0      },  // DmesgBuffer, error strings, suppression, severity, taxonomy + #634 TASK+24 catalog row
@@ -344,7 +344,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time
     {"ui",                  87,   87,      87     },  // shell_* + framebuffer + debug_dump + sampler
     {"logging_debug",       48,   48,      48      },  // dmesg + klog + debug + gcov + #569 log_srv x11 (measured dump-counts)
-    {"random",              27,   0,       0      },  // random_* + #566 entropy_srv x10
+    {"random",              28,   0,       0      },  // random_* + #566 entropy_srv x11
     {"bench",               39,   0,       0      },  // bench_* (TF_BENCH) incl. 4 mk_baseline M0 F17
     {"syscall_affinity",    4,    0,       0      },  // SET/GET affinity syscalls
     {"tls",                 13,   12,      12     },  // TLS publish/apply + errno cell

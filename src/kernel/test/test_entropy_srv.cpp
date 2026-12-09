@@ -316,6 +316,30 @@ JARVIS_TEST(entropy_live_keyed_counter, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: ENFORCE crosses the per-owner PD budget: the next draw is
+//           denied with the frozen failure instead of falling back.
+// Input: ENFORCE build; adopt the daemon; draw 4 KiB until exhaustion.
+// Expect: a DENY verdict within the budget window and deny counted.
+//         Runs LAST: the owner's PD-side budget stays exhausted for the
+//         epoch (no kernel-visible reset), so nothing may follow it.
+// Depends: entropy-srv per-owner budget, ENFORCE deny leg
+JARVIS_TEST(entropy_live_budget_enforce, "PRE: none | POST: none") {
+#if CONFIG_ENTROPY_SRV && CONFIG_ENTROPY_SRV_ENFORCE
+    namespace es = entropy::entropy_srv;
+    JARVIS_ASSERT(ensure_entropy_serving());
+    es::stats_reset();
+    bool denied = false;
+    for (size_t attempt = 0; attempt < 600 && !denied; ++attempt) {
+        es::EntropyKey key{};
+        denied = es::draw(4096, key) == es::EntropyVerdict::DENY;
+    }
+    JARVIS_ASSERT(denied);
+    JARVIS_ASSERT(es::stats().deny >= 1);
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_wire_layout);
     JARVIS_REGISTER_TEST(entropy_row_shape);
@@ -327,4 +351,5 @@ void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_expand_no_reuse);
     JARVIS_REGISTER_TEST(entropy_live_draw_keyed);
     JARVIS_REGISTER_TEST(entropy_live_keyed_counter);
+    JARVIS_REGISTER_TEST(entropy_live_budget_enforce);
 }
