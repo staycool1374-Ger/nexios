@@ -50,17 +50,37 @@ void remove_waiter_entry() {
 }
 
 #if CONFIG_SYNC_SRV
-// clear_on_exit helper: only scheduled once the caller has parked, so a
-// non-zero g_clear_helper_sets proves the caller actually blocked (i.e.
-// the owner group was empty after the clear-on-exit wait).
-uint64_t g_clear_helper_target = 0;
-uint64_t g_clear_helper_sets = 0;
+// SET helper: spawned at a priority above the harness, so it only runs once
+// the caller has parked.  A non-zero g_sync_helper_sets therefore proves the
+// caller actually blocked (empty owner group / unsatisfied wait).
+uint64_t g_sync_helper_target = 0;
+uint64_t g_sync_helper_bits = 0;
+uint64_t g_sync_helper_sets = 0;
 
-void clear_helper_entry() {
-    (void)sync::sync_srv::sys_event_set_srv(g_clear_helper_target, 0x8);
-    __atomic_store_n(&g_clear_helper_sets, 1, __ATOMIC_RELEASE);
+void sync_set_helper_entry() {
+    // Witness FIRST: the waiter is woken (and may preempt us) inside the
+    // SET RPC, so a post-RPC store races the caller's check.
+    __atomic_store_n(&g_sync_helper_sets, 1, __ATOMIC_RELEASE);
+    (void)sync::sync_srv::sys_event_set_srv(g_sync_helper_target,
+                                            g_sync_helper_bits);
     for (;;)
         Scheduler::reschedule();
+}
+
+/// @brief Spawn the SET helper for (target, bits) and reset its witness.
+///        Priority 5 stays BELOW the harness (10): the helper can never
+///        preempt, so it only runs once the caller has actually parked.
+///        Caller owns the returned task and must terminate_and_drain it.
+TaskControlBlock *spawn_set_helper(uint64_t target, uint64_t bits) {
+    g_sync_helper_target = target;
+    g_sync_helper_bits = bits;
+    __atomic_store_n(&g_sync_helper_sets, 0, __ATOMIC_RELEASE);
+    auto *helper = TaskControlBlock::create(sync_set_helper_entry, 5, 0);
+    if (helper == nullptr)
+        return nullptr;
+    arch::IrqGuard guard;
+    Scheduler::add_task(*helper);
+    return helper;
 }
 #endif
 
@@ -158,19 +178,14 @@ JARVIS_TEST(srv_sync_clear_on_exit, "PRE: none | POST: none") {
                      sync::sync_srv::sys_event_wait_srv(0xF, 1));
     // Deterministic emptiness proof: the next wait can only be satisfied
     // by the helper's SET, and the helper only runs once the caller parks.
-    g_clear_helper_target = cur->id;
-    __atomic_store_n(&g_clear_helper_sets, 0, __ATOMIC_RELEASE);
-    auto *helper = TaskControlBlock::create(clear_helper_entry, 20, 0);
+    auto *helper = spawn_set_helper(cur->id, 0x8);
     JARVIS_ASSERT(helper != nullptr);
-    {
-        arch::IrqGuard guard;
-        Scheduler::add_task(*helper);
-    }
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
                      sync::sync_srv::sys_event_wait_srv(0x8, 1));
     JARVIS_ASSERT_EQ(1ULL,
-                     __atomic_load_n(&g_clear_helper_sets, __ATOMIC_ACQUIRE));
+                     __atomic_load_n(&g_sync_helper_sets, __ATOMIC_ACQUIRE));
     kernel::test::terminate_and_drain(*helper);
+    JARVIS_ASSERT(!TaskControlBlock::is_valid(helper));
 #endif
     JARVIS_TEST_PASS();
 }
@@ -187,6 +202,37 @@ JARVIS_TEST(srv_sync_parity_matrix, "PRE: none | POST: none") {
          for order in {set_first, wait_first}:
            run cell via proxy, record (satisfied?, remaining bits)
        JARVIS_ASSERT_EQ each cell vs OFF reference row */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    // 2x2 grid: clear_on_exit x (set-before-wait / wait-before-set).
+    // Disjoint bits per cell so a leaked bit cannot satisfy a later cell.
+    for (uint64_t clear = 0; clear <= 1; ++clear) {
+        // set-before-wait: sticky satisfaction, no park needed.
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                         sync::sync_srv::sys_event_set_srv(cur->id, 0x5));
+        const uint64_t start = arch::Timer::ticks();
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                         sync::sync_srv::sys_event_wait_srv(0x5, clear));
+        JARVIS_ASSERT(arch::Timer::ticks() - start < 100);
+        if (clear == 0)
+            JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                             sync::sync_srv::sys_event_wait_srv(0x5, 1));
+
+        // wait-before-set: parks; the helper supplies the bits.
+        auto *helper = spawn_set_helper(cur->id, 0xA);
+        JARVIS_ASSERT(helper != nullptr);
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                         sync::sync_srv::sys_event_wait_srv(0xA, clear));
+        JARVIS_ASSERT_EQ(
+            1ULL, __atomic_load_n(&g_sync_helper_sets, __ATOMIC_ACQUIRE));
+        kernel::test::terminate_and_drain(*helper);
+        JARVIS_ASSERT(!TaskControlBlock::is_valid(helper));
+        if (clear == 0)
+            JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                             sync::sync_srv::sys_event_wait_srv(0xA, 1));
+    }
+#endif
     JARVIS_TEST_PASS();
 }
 
@@ -261,6 +307,30 @@ JARVIS_TEST(srv_sync_stale_wake_token, "PRE: none | POST: none") {
        arm(T); inject foreign pulse(F); expect re-park, retry count 1
        deliver own SET; expect SATISFIED with own bits intact
        JARVIS_ASSERT(retries <= CONFIG_MAX_TASKS) */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    const uint64_t stale_before =
+        sync::sync_srv::stale_wake_drops_total();
+    // Foreign pulse already sitting in the notify word: the wait must hold
+    // it aside (never consume it), park, and re-inject it on exit.
+    cur->notify.notify(0x1234);
+    auto *helper = spawn_set_helper(cur->id, 0x4);
+    JARVIS_ASSERT(helper != nullptr);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_wait_srv(0x4, 1));
+    JARVIS_ASSERT_EQ(1ULL,
+                     __atomic_load_n(&g_sync_helper_sets, __ATOMIC_ACQUIRE));
+    // The foreign value was restored (never silently dropped) and it was
+    // not miscounted as a stale sync wake.
+    uint64_t held = 0;
+    JARVIS_ASSERT(cur->notify.try_wait(&held));
+    JARVIS_ASSERT_EQ(0x1234ULL, held);
+    JARVIS_ASSERT_EQ(stale_before,
+                     sync::sync_srv::stale_wake_drops_total());
+    kernel::test::terminate_and_drain(*helper);
+    JARVIS_ASSERT(!TaskControlBlock::is_valid(helper));
+#endif
     JARVIS_TEST_PASS();
 }
 
