@@ -321,6 +321,53 @@ JARVIS_TEST(sps_place_live, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: The forced-generation seam drives the stale_target conjunct:
+//           a live target is refused while the seam is on, and accepted
+//           again once it is off.
+// Input: FAULT_INJECT build; force_stale_target(true/false).
+// Expect: false + stale_target 1 while forced; true afterwards.
+// Depends: force_stale_target seam, target_live generation conjunct
+JARVIS_TEST(sps_forced_stale_target, "PRE: none | POST: none") {
+#if CONFIG_SCHED_POLICY_SRV && CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
+    namespace sps = sched::sched_policy_srv;
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    sps::stats_reset();
+    sps::force_stale_target(true);
+    JARVIS_ASSERT(sps::stale_target_forced());
+    JARVIS_ASSERT(!sps::target_live(cur, cur->generation));
+    JARVIS_ASSERT_EQ(1ULL, sps::stats().stale_target);
+    sps::force_stale_target(false);
+    JARVIS_ASSERT(!sps::stale_target_forced());
+    JARVIS_ASSERT(sps::target_live(cur, cur->generation));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: The forced-state seam drives the zombie conjunct: a live
+//           target is refused while the seam is on, accepted afterwards.
+// Input: FAULT_INJECT build; force_dead_target(true/false).
+// Expect: false + stale_target 1 while forced; true afterwards.
+// Depends: force_dead_target seam, target_live state conjunct
+JARVIS_TEST(sps_forced_dead_target, "PRE: none | POST: none") {
+#if CONFIG_SCHED_POLICY_SRV && CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
+    namespace sps = sched::sched_policy_srv;
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    sps::stats_reset();
+    sps::force_dead_target(true);
+    JARVIS_ASSERT(sps::dead_target_forced());
+    JARVIS_ASSERT(!sps::target_live(cur, cur->generation));
+    JARVIS_ASSERT_EQ(1ULL, sps::stats().stale_target);
+    sps::force_dead_target(false);
+    JARVIS_ASSERT(!sps::dead_target_forced());
+    JARVIS_ASSERT(sps::target_live(cur, cur->generation));
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_sched_policy_srv_tests() {
     JARVIS_REGISTER_TEST(sps_wire_layout);
     JARVIS_REGISTER_TEST(sps_row_shape);
@@ -333,4 +380,6 @@ void register_sched_policy_srv_tests() {
     JARVIS_REGISTER_TEST(sps_tombstone_ring_bounded);
     JARVIS_REGISTER_TEST(sps_epoch_bump_on_restart);
     JARVIS_REGISTER_TEST(sps_place_live);
+    JARVIS_REGISTER_TEST(sps_forced_stale_target);
+    JARVIS_REGISTER_TEST(sps_forced_dead_target);
 }
