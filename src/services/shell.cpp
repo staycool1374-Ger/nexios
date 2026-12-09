@@ -72,6 +72,7 @@
 #include <kernel/driver/block_srv.hpp>
 #include <kernel/term/term_srv.hpp>
 #include <kernel/log/log_srv.hpp>
+#include <kernel/task/sched_policy_srv.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/proc/proc_mgr_proxy.hpp>
 #if defined(CONFIG_ARCH_X86_64)
