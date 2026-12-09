@@ -724,6 +724,10 @@ static void run_sched_policy_srv_group() {
     register_sched_policy_srv_tests();
 }
 
+void register_log_srv_tests();
+
+static void run_log_srv_group() { register_log_srv_tests(); }
+
 // ---- Test class table ----
 // Each class maps to a helper above (one definition site per
 // register_*_tests() call).  The "safe" class is the curated TF_RELEASE
@@ -1119,6 +1123,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     // -- logging / debug --
     {"logging_dmesg", []() { run_logging_dmesg_group(); }},
     {"logging_klog", []() { run_logging_klog_group(); }},
+    {"log_srv", []() { run_log_srv_group(); }},
     {"debug_core", []() { run_debug_core_group(); }},
     {"debug_gcov", []() { run_debug_gcov_group(); }},
 
@@ -1471,6 +1476,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"logging_debug",
      []() {
          run_logging_dmesg_group();
+         run_log_srv_group();
          run_logging_klog_group();
          run_debug_core_group();
          run_debug_gcov_group();
