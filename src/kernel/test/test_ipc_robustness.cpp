@@ -641,7 +641,7 @@ TEST_CLASS(IpcPriorityOrderedWake) {
 };
 
 // Manually wake the scheduler once (peer tasks below run at lower priority
-// than the harness; one reschedule+h‏lt hands them the CPU).
+// than the harness; one reschedule+hlt hands them the CPU).
 static void sync296_yield_once() {
     __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
                      __ATOMIC_RELEASE);
