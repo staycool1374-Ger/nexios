@@ -37,12 +37,15 @@
 
 using namespace kernel;
 
-namespace {
-
 /// @brief Boot-time initrd boundaries (linker symbols from the embedded
 /// cpio object) — used to restore the real archive after each test.
+///        File scope on purpose: an extern "C" declaration inside an
+///        unnamed namespace gets internal linkage, and GCC 15 mangles the
+///        name (undefined reference to _binary_initrd_cpio_*).
 extern "C" uint8_t _binary_initrd_cpio_start[];
 extern "C" uint8_t _binary_initrd_cpio_end[];
+
+namespace {
 
 constexpr size_t k_synth_cap = 4096;
 uint8_t g_synth_archive[k_synth_cap];

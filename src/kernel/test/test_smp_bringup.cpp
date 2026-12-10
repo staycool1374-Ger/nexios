@@ -43,12 +43,15 @@
 
 using namespace kernel;
 
-namespace {
-
+// File scope on purpose: an extern "C" declaration inside an unnamed
+// namespace gets internal linkage, and GCC 15 mangles the name
+// (undefined reference to _binary_ap_trampoline_*).
 extern "C" {
 extern uint8_t _binary_ap_trampoline_start[];
 extern uint8_t _binary_ap_trampoline_size[];
 }
+
+namespace {
 
 /// @brief Compares the staged low block against the linked blob via the
 ///        HHDM alias (same physical page, kernel-half mapping that test

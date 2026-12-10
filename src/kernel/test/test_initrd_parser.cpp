@@ -25,12 +25,15 @@
 
 using namespace kernel;
 
-namespace {
-
 /// @brief Boot-time initrd boundaries (linker symbols from the embedded
 /// cpio object; kernel.cpp uses the same pair at boot).
+///        File scope on purpose: an extern "C" declaration inside an
+///        unnamed namespace gets internal linkage, and GCC 15 mangles the
+///        name (undefined reference to _binary_initrd_cpio_*).
 extern "C" uint8_t _binary_initrd_cpio_start[];
 extern "C" uint8_t _binary_initrd_cpio_end[];
+
+namespace {
 
 constexpr size_t SYNTH_CAP = 4096;
 uint8_t synth_archive[SYNTH_CAP];
