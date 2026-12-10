@@ -1130,12 +1130,15 @@ JARVIS_TEST(vfsd_identity_stable_accepted, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
-namespace {
 // E2E fixture (issue #333): the shared read-only fat32 test image,
 // mounted at /mnt for one OPEN round-trip. reset_and_remount clears
 // the mount between tests, so no teardown is needed.
+// File scope on purpose: inside the anonymous namespace below, the
+// extern "C" names get internal linkage and GCC 15 mangles them.
 extern "C" uint8_t _binary_build_fat32_img_start[];
 extern "C" uint8_t _binary_build_fat32_img_end[];
+
+namespace {
 void setup_fat32_mnt() {
     if (!kernel::gs::get_fat32_partition()) {
         uint64_t bytes = static_cast<uint64_t>(

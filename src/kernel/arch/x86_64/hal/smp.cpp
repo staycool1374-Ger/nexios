@@ -49,6 +49,15 @@
 #include <kernel/task/task.hpp>
 #include <logger.hpp>
 
+// Raw trampoline blob (objcopy -I binary, symbols redefined by mk/rules.mk).
+// File scope on purpose: inside the anonymous namespace below the extern "C"
+// names get internal linkage and GCC 15 mangles them (undefined reference).
+extern "C" {
+extern uint8_t _binary_ap_trampoline_start[];
+extern uint8_t _binary_ap_trampoline_end[];
+extern uint8_t _binary_ap_trampoline_size[];
+}
+
 namespace kernel::smp {
 
 namespace {
@@ -56,13 +65,6 @@ namespace {
 // Start-gate flag (spec §3.4.3): BSP publishes (RELEASE) after
 // reboot_from_table() finishes spawning; APs spin (ACQUIRE + pause).
 static bool scheduler_ready_ = false;
-
-// Raw trampoline blob (objcopy -I binary, symbols redefined by mk/rules.mk).
-extern "C" {
-extern uint8_t _binary_ap_trampoline_start[];
-extern uint8_t _binary_ap_trampoline_end[];
-extern uint8_t _binary_ap_trampoline_size[];
-}
 
 // One park stack per potential AP (4 KiB each; AP runs ap_main + halt only).
 alignas(16) uint8_t ap_stacks[CONFIG_MAX_CPUS > 1 ? CONFIG_MAX_CPUS - 1 : 1]
