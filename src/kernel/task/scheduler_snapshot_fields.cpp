@@ -99,6 +99,11 @@ void Scheduler::restore_task_fields(const TaskFields *saved) {
             t->exec_window_start_tick = saved[j].exec_window_start_tick;
             t->exit_code = saved[j].exit_code;
             t->context = saved[j].context;
+            // #678: the parked ISR depth travels WITH context (it describes
+            // the frames context.rsp holds) - rewinding it here keeps the
+            // pair consistent.  The irq_*_save latches above are different:
+            // they are ownership state, deliberately not rewound.
+            t->isr_depth_save = static_cast<uint16_t>(saved[j].isr_depth_save);
             // Direction 1: keep the harness's ACTIVE context.rsp (see above).
             // Per audits/deep-analysis-h2-ssdeadline-v0.3.9.md §4.6/§5: the
             // harness IS a legitimate deferred-switch resume target (it is
@@ -233,6 +238,8 @@ void Scheduler::capture_task_fields(TaskFields *out) {
         out[idx].exec_window_start_tick = t->exec_window_start_tick;
         out[idx].exit_code = t->exit_code;
         out[idx].context = t->context;
+        out[idx].isr_depth_save =
+            t->isr_depth_save; // #678: travels with context
         out[idx].kernel_stack = reinterpret_cast<uint64_t>(t->kernel_stack);
         out[idx].kernel_stack_top = t->kernel_stack_top;
         out[idx].waiting_child_pid = t->waiting_child_pid;

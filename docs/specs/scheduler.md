@@ -150,7 +150,9 @@ Park gate (all must hold; otherwise status-quo-ante arm-only return):
 `CONFIG_RESCHED_PARK_ON_BLOCKED==1`, `CONFIG_TICK_HZ!=0`,
 `irq_guard_depth_own()==0`, no held tracked spinlock, not a hardware ISR
 (`arch::isr_context_park_denied(entry_if)` is false, i.e. `isr_nesting==0`
-**or** in owner-verified syscall-trap level (INV-NEST-3 — stale per-CPU
+(or the owner-verified trap level: since #678 the counter travels per task
+and reads the parked-frame count of the running task) **or** in
+owner-verified syscall-trap level (INV-NEST-3 — stale per-CPU
 sets cannot admit) **or** IF==1 — interrupt gates clear IF on all
 three arches, and the riscv64 nesting count is a known stale baseline,
 #583), IRQ entitlement (entry IF==1 or trap level), current valid + BLOCKED

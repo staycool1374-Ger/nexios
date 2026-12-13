@@ -431,7 +431,7 @@ struct TaskControlBlock {
           blocked_next(nullptr), blocked_prev(nullptr),
           blocked_on_queue(nullptr), reply_wait(false),
           reply_wait_dest_id(0), reply_wait_dest_gen(0),
-          blocked_in_recv(false),
+          blocked_in_recv(false), isr_depth_save(0),
           irq_depth_save(0), irq_owner_save(0),
           reply_ticket(0),
           last_caller_id(0), last_caller_gen(0),
@@ -1159,6 +1159,23 @@ struct TaskControlBlock {
     /// (waitpid, pager, IRQ) and resumes them with stale wait state.
     bool blocked_in_recv;
 
+    /// @brief #678: per-task ISR-frame save slot (uint16_t ON PURPOSE - it
+    ///        occupies the alignment padding after `blocked_in_recv`, so the
+    ///        TCB does not grow; the class is exactly full).  The
+    ///        deferred-switch epilogue stores the outgoing task's live
+    ///        `isr_nesting_depth` here and publishes the incoming task's
+    ///        value into the live counter, so ISR-frame accounting travels
+    ///        with the stack that owns the frames.  0 = no parked frames;
+    ///        bounded by kIsrDepthParkedMax at BOTH ends of the travel, so
+    ///        a stale/poisoned slot can never publish an implausible depth.
+    ///        Zero at every memset birth site (create/create_user/clone/
+    ///        spawn_thread/create_carved/elf finalize/rerun).  Unlike
+    ///        irq_depth_save it IS captured in TaskFields, because it must
+    ///        rewind together with `context`.  Do NOT relocate into the
+    ///        last_caller_gen / ipc_direct_attempts / ipc_wake_obs_tick16
+    ///        cluster - that 8-byte group is exactly full.
+    uint16_t isr_depth_save;
+
     /// @brief M2 follow-up (#545 Phase-1b): per-task IrqGuard depth/owner
     ///        save slots.  The deferred-switch epilogue saves the outgoing
     ///        task's live depth/owner here and restores the incoming task's,
@@ -1168,6 +1185,10 @@ struct TaskControlBlock {
     ///        covers it).  Zero means no suspended scope.
     uint64_t irq_depth_save;
     uint64_t irq_owner_save;
+
+    /// @brief #678: upper bound accepted from the live counter or a saved
+    ///        slot; anything larger is clamped and counted.
+    static constexpr uint64_t kIsrDepthParkedMax = 8;
 
     /// @brief M3 one-shot reply token state (F3/Q2, INV-MK-3/INV-MK-11).
     ///        reply_ticket: 0 = none, else token|kReplyTicketLive (single

@@ -322,7 +322,8 @@ an in-flight DMA target can be handed to the producer.  Same fix pattern;
    ▼
  isr_common epilogue:
    cli; deferred-switch? (generation check, depth ≤ 2, stack-bounds check) → switch
-   pop GPRs; add rsp,16; dec [isr_nesting_depth]; iretq
+   pop GPRs; add rsp,16; dec [isr_nesting_depth] (saturates at 0 → g_depth_sat); iretq
+   (at a committed apply the depth was first rebased per task: #678)
 ```
 
 ### 6.1 IRQ allocation

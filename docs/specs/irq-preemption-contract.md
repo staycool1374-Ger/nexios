@@ -78,12 +78,25 @@ domain, and the line is diagnostic-only, read by no gate (#647).
 are tick-domain phase deltas that must sum to `elapsed_ticks`, and the
 line is read by no gate.
 
-INV-NEST-2 (per-execution-context depth, #641): on rv64 every committed
-trap-tail switch rebases `isr_nesting_depth` to 1 before the shared tail
-dec, so the incoming context lands on exactly 0 (x86_64 parity at
-isr_stubs.asm:418-421; aarch64 never increments). Abandoned parked-trap
-frames never leak into task context; resumed absorbed frames saturate the
-dec (expected `g_depth_sat` noise, not an imbalance signal).
+INV-NEST-2 (per-execution-context depth, #641/#678): `isr_nesting_depth`
+counts ISR frames on the stack the CPU is currently running, so it is a
+property of the running task and travels with it.  At every committed
+trap-tail switch the seam (`scheduler_on_context_switch`, argument
+`apply_epilogue = 1`) stores the outgoing stack's live depth in the
+outgoing task's `isr_depth_save`, then rebases the live counter to the
+INCOMING task's saved depth (floor 1) so the shared tail dec lands on the
+frames still live on that stack, or 0 for a fresh task.  The rebase is
+legal only there (committed apply, IRQs masked, exactly one tail dec
+follows); never in task context or snapshot_restore (#514).  Per arch:
+x86_64 `isr_stubs.asm` (seam + saturating tail dec), riscv64
+`syscall_entry.S` (seam + pre-existing saturating dec), aarch64 (no entry
+inc and no tail dec, counter identically 0, the epilogue writes
+`apply_epilogue = 0` explicitly - INV-DEPTH-6: asm always delivers a
+register value, there is no "absent argument").  The dec saturates at 0
+and counts into `g_depth_sat`; the seam clamps implausible values (both
+directions) and counts into `g_depth_clamp`.  An unrecoverable fault
+leaves the depth raised and the EOI unwritten by design - a halted CPU is
+not an accounting violation.
 
 INV-NEST-3 (owner-keyed trap level, #644): `in_syscall_trap_level()` is
 nesting-matched AND owner-verified (slot task pointer + generation must

@@ -1227,6 +1227,12 @@ class Scheduler {
         /// @brief IPC wake-sweep confirmation stamp (#642): rewinds with the
         ///        snapshot so no cross-test observation survives.
         uint16_t ipc_wake_obs_tick16;
+        /// @brief #678: ISR-frame parked depth.  Rewinds with `context` -
+        ///        the slot names how many trap frames the parked
+        ///        `context.rsp` still holds, so rewinding it independently
+        ///        of `context` would make the pair inconsistent (unlike the
+        ///        irq_*_save ownership latches, deliberately not rewound).
+        uint64_t isr_depth_save;
     };
     static uint64_t snapshot_task_fields_size() {
         return sizeof(TaskFields) * MAX_TASKS;
@@ -2036,6 +2042,14 @@ extern uint64_t deadline_detection_integrity;
 ///        timer ISR inside the owner-swap).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t fpu_nm_depth_max;
+/// @brief #678: saturating ISR-depth exit counter (x86 jns guard and rv64
+///        beqz guard both increment it).  Reset in test_isolate restore.
+// NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+extern uint64_t g_depth_sat;
+/// @brief #678: clamped-depth counter from the seam's per-task depth travel
+///        (save or load clamp).  Evidence only; reset in test_isolate.
+// NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+extern uint64_t g_depth_clamp;
 /// @brief Tracks which task's FPU state is currently in the registers.
 ///        Single-core archs ONLY: the plain global in global_state.cpp, read
 ///        via fpu_owner_own().  On x86_64 the owner lives in

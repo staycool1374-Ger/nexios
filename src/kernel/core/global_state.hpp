@@ -433,7 +433,13 @@ bool try_set_nic(::net::Nic *nic) noexcept;
 ///        the deferred task switch.  Reads scheduler_next_task_id,
 ///        updates current_task(), clears the arm, and performs
 ///        canary/IPC checks.
-extern "C" void scheduler_on_context_switch() noexcept;
+/// @param apply_epilogue 1 = committed ISR-epilogue apply that will execute
+///        exactly one depth `dec` after return (x86_64 isr_stubs.asm,
+///        riscv64 syscall_entry.S); 0 = task-context/test call or an arch
+///        with no entry `inc` (aarch64 WRITES 0 explicitly - INV-DEPTH-6:
+///        asm always delivers a register value, so "no argument" does not
+///        exist).  Only this declaration carries the default.
+extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue = 0) noexcept;
 
 /// @brief ISR-entry pre-save hook (isr_stubs.asm:217-220).  Fires on every ISR
 /// entry, recording the interrupted task's RSP before any context switch.
@@ -499,8 +505,9 @@ extern "C" void scheduler_abort_switch_fixup() noexcept;
 /// @brief Context-switch bridge called from isr_stubs.asm to apply
 ///        the deferred task switch.  Reads scheduler_next_task_id,
 ///        updates current_task(), clears the arm, and performs
-///        canary/IPC checks.
-extern "C" void scheduler_on_context_switch() noexcept;
+///        canary/IPC checks.  Parameter contract on the first declaration
+///        above (no repeated default here).
+extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept;
 
 } // namespace gs
 } // namespace kernel

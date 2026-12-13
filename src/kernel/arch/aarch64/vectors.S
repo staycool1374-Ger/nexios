@@ -336,6 +336,16 @@ irq_context_switch_common:
 
     // Update current task (no caller-saved regs to protect — 
     // all user registers are in the save area on the stack)
+    // INV-DEPTH-6 (#678): apply_epilogue MUST be 0 on this arch - there is
+    // no entry inc and no .restore dec, so isr_nesting_depth is identically
+    // 0 here (isr_nesting_own() reads the plain global).  x0 still holds
+    // scheduler_validate_pending_switch's return (1 on this committed path
+    // at :318), and asm has no concept of an absent argument - AAPCS
+    // delivers whatever x0 holds.  Publishing a depth here would stick
+    // isr_nesting_own() != 0 forever (park deny, direct-switch refusal).
+    // x0 is dead: the interrupted value lives in the save area and
+    // restore_all reloads it.
+    mov     x0, xzr
     bl      scheduler_on_context_switch
 
     // Handle CR3 (page table) switch

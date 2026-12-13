@@ -136,6 +136,10 @@ uint64_t irq_entry_tsc = 0;
 // deferred-switch gate). Cold in steady state; nonzero proves the
 // self-heal engaged.
 uint64_t g_depth_sat = 0;
+// #678: clamped-depth event counter (seam save/load).  Evidence only -
+// never read by a gate; approximate under SMP by design; reset in test
+// isolation.
+uint64_t g_depth_clamp = 0;
 uint64_t scheduler_corruption_count = 0;
 uint64_t deadline_detection_integrity = 0;
 // Tracks which task's FPU state is currently in the registers, single-core
@@ -638,7 +642,7 @@ static bool is_foreign_singleton(uint64_t depth, uint64_t owner,
     return (depth == 1) && (owner != 0) && (owner != own_token);
 }
 
-extern "C" void scheduler_on_context_switch() noexcept {
+extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept {
 
     uint64_t id = __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
 
@@ -754,6 +758,43 @@ extern "C" void scheduler_on_context_switch() noexcept {
                 irq_guard_depth[cpu] = 0;
                 irq_guard_owner[cpu] = 0;
             }
+        }
+    }
+
+    // #678 (INV-DEPTH-2/3/5/6/7): ISR-frame count travels with the task.
+    // The deferred-switch epilogue abandons the innermost ISR frame; the
+    // single tail dec that follows this call performs that frame's exit on
+    // the INCOMING stack.  So the live counter is rebased to the incoming
+    // task's parked depth (floor 1, so the tail dec lands on saved-1
+    // frames still live on that stack, or 0 for a fresh task).  Legal only
+    // here: committed apply, IRQs masked, exactly one tail dec follows
+    // (#514 / INV-NEST-1) - never in task context or snapshot_restore.
+    // INV-DEPTH-7: every genuine call site is inside an ISR epilogue whose
+    // entry inc ran and whose dec has not, so the nesting conjunct below
+    // never suppresses real travel; it is a fail-closed extra barrier.
+    if (apply_epilogue != 0 && kernel::isr_nesting_own() != 0 &&
+        !arch::interrupts_enabled()) {
+        const bool incoming_valid =
+            (t != nullptr) && (t->magic == kernel::TaskControlBlock::TCB_MAGIC);
+        const bool outgoing_valid =
+            (outgoing_task != nullptr) &&
+            (outgoing_task->magic == kernel::TaskControlBlock::TCB_MAGIC);
+        if (outgoing_valid && incoming_valid && outgoing_task != t) {
+            uint64_t live = kernel::isr_nesting_own();
+            if (live > kernel::TaskControlBlock::kIsrDepthParkedMax) {
+                ++g_depth_clamp;
+                live = kernel::TaskControlBlock::kIsrDepthParkedMax;
+            }
+            outgoing_task->isr_depth_save = static_cast<uint16_t>(live);
+            uint64_t saved = t->isr_depth_save;
+            if (saved > kernel::TaskControlBlock::kIsrDepthParkedMax) {
+                // One counter, one expected value: a poisoned slot also
+                // bumps g_depth_clamp exactly once and publishes live=1.
+                ++g_depth_clamp;
+                saved = 0;
+            }
+            t->isr_depth_save = 0;
+            kernel::isr_nesting_own() = (saved != 0) ? saved : 1;
         }
     }
 

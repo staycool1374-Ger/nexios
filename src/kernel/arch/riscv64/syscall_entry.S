@@ -368,24 +368,17 @@ apply:
     # pointer — the trap entry reads the kstack top from
     # scheduler_load_kstack_top directly, so nothing is maintained here.
 
-    # Call scheduler_on_context_switch()
+    # Call scheduler_on_context_switch(apply_epilogue = 1)
+    # #678 (INV-DEPTH-6): 1 = committed apply; the seam rebases the depth to
+    # the incoming task's parked value (floor 1) and the guarded tail dec
+    # below performs exactly one dec.  a0 is reloaded from the frame by
+    # restore_all, so clobbering it here is safe.
     addi sp, sp, -16
     sd ra, 0(sp)
+    li a0, 1
     call scheduler_on_context_switch
     ld ra, 0(sp)
     addi sp, sp, 16
-
-    # Issue #641: per-context depth rebase — parity with x86_64
-    # isr_stubs.asm:418-421 ("reset nesting depth ..."). This trap level
-    # has been absorbed by the switch committed at 357-365 (save/sp/load,
-    # save_rsp clear); without the rebase the abandoned frame's +1 carries into the incoming task and
-    # every strict isr_nesting_own()==0 check refuses (M3 direct switch:
-    # refused_isr on rv64). Set 1 so the shared tail dec lands on exactly
-    # 0. Reached only on the committed path (a0==1); abort (a0==0), defer
-    # (a0==2) and gen_skip never touch the counter.
-    la t0, isr_nesting_depth
-    li t1, 1
-    sd t1, 0(t0)
 
     # Re-derive per-hart offset: scheduler_on_context_switch may
     # clobber t2 (caller-saved); recompute from tp (reserved).
@@ -483,6 +476,9 @@ abort_switch:
     # above, so this dec lands the incoming task on exactly 0. Saturations
     # on resumed absorbed frames are expected (their +1 was dropped by the
     # rebase) and are no longer an imbalance signal by themselves.
+    # #678: with the seam rebasing to the incoming task's parked depth
+    # instead of a constant 1, saturations should now be zero/rare across a
+    # suite - a nonzero g_depth_sat is a real drift signal again (record it).
     la t0, isr_nesting_depth
     ld t1, 0(t0)
     beqz t1, 80f

@@ -177,6 +177,14 @@ void dump_scheduler_info() {
     // ISR / corruption tracking (own CPU's nesting slot, issue #25 C1)
     pkd("isr_nesting",
         __atomic_load_n(&isr_nesting_own(), __ATOMIC_ACQUIRE));
+    // #678: parked depth of the current task + the two saturation counters.
+    if (auto *cur = Scheduler::current_task();
+        cur != nullptr && cur->magic == TaskControlBlock::TCB_MAGIC) {
+        pkd("isr_depth_saved",
+            __atomic_load_n(&cur->isr_depth_save, __ATOMIC_ACQUIRE));
+    }
+    pkd("depth_sat", g_depth_sat);
+    pkd("depth_clamp", g_depth_clamp);
     pkd("corruption_count", scheduler_corruption_count);
 
     L::raw_write("[DUMP] === end scheduler ===\n");

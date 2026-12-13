@@ -471,6 +471,11 @@ class PerCpuAsmChecker(Checker):
          "isr_nesting_depth must be gs-relative ([gs:0x20]) in ISR asm (INV-PC2)"),
         (re.compile(r"\[\s*rel\s+irq_entry_tsc\s*\]"),
          "irq_entry_tsc must be gs-relative ([gs:0x28]) in ISR asm (INV-PC2)"),
+        # #678 defect A: the ISR depth slot must never be force-written to a
+        # constant; it travels per task via scheduler_on_context_switch.
+        (re.compile(r"mov\s+qword\s+\[\s*gs:0x20\s*\]\s*,"),
+         "the ISR depth slot must never be force-written; it travels per "
+         "task via scheduler_on_context_switch (issue #678)"),
     ]
 
     # INV-PC4 (issue #25 C1): deferred-switch atoms are per-CPU arrays.

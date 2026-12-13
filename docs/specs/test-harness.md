@@ -258,9 +258,10 @@ the guard keeps it that way.
   armed flag through `seam_mark_on_create()`); scopes may nest (park
   outer, direct inner); `snapshot_restore` asserts seam-inactive
   (log-only). Release inertness identical to §5.1.
-- rv64 task context reads `isr_nesting_depth == 0` after the #641
-  committed-switch rebase, so the direct-switch ISR conjunct needs no
-  seam waiver; §5.2 constraints unchanged.
+- Task context reads its own parked-frame count after the #678
+  per-task rebase (0 if never suspended in a trap; rv64/x86_64), so the
+  direct-switch ISR conjunct needs no seam waiver; §5.2 constraints
+  unchanged.
 - Tripwire scope (issue #556 F4): the `ds_unexpected_unmarked_` counter is
   PARK-window-scoped by design — it counts only while a park window is open
   on the CPU (`park_ctx_window_open()`), so it is inert in a

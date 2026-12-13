@@ -99,14 +99,16 @@ inline uint64_t &isr_nesting_own() {
 #else
 extern "C" uint64_t isr_nesting_depth;
 /// @brief Own-CPU ISR nesting depth (single-core archs: the plain global).
-///        Counter is per-execution-context (issue #641, INV-NEST-2): every
-///        committed trap-tail switch rebases it to 1 so the shared tail
-///        dec lands the incoming context on 0 (x86_64 does the same at
-///        isr_stubs.asm:418-421; aarch64 never increments).  Task context
-///        therefore reads 0; a nonzero task-context read is a stale
-///        aggregate carry (abandoned parked-trap frames), never live
-///        nesting.  Handover normalization (kernel.cpp) zeroes the boot
-///        carry once; the rebase keeps it zero across switches.
+///        Counter is per-execution-context (INV-NEST-2, #641/#678): at every
+///        committed trap-tail switch the seam rebases it to the INCOMING
+///        task's parked depth (floor 1), so the shared tail dec lands on the
+///        frames still live on that task's own stack (or 0 for a fresh
+///        task).  A task never suspended in a trap reads 0; a task resumed
+///        inside a trap reads the number of frames parked on its stack.
+///        The only decrement is the shared asm tail dec, which saturates at
+///        0 (counts into g_depth_sat).  aarch64 never increments (its
+///        epilogue writes apply_epilogue = 0 explicitly).  Handover
+///        normalization (kernel.cpp) zeroes the boot carry once.
 inline uint64_t &isr_nesting_own() {
     return isr_nesting_depth;
 }
@@ -149,6 +151,8 @@ namespace arch {
 // counter so the plain global reads 0 trivially) and must observe NO
 // STORE.  The returned value is logged so future drift is boot-visible.
 // Never zero the counter in snapshot_restore or task context (#514).
+// #678: the per-task travel lives in scheduler_on_context_switch, not here -
+// the verify-only posture on x86_64/aarch64 is unchanged and still correct.
 uint64_t normalize_isr_nesting_baseline() noexcept;
 
 } // namespace arch

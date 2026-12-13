@@ -26,6 +26,12 @@ extern scheduler_load_rsp_from
 ; Issue #25 (Phase A): isr_nesting_depth / irq_entry_tsc live in per_cpu[0]
 ; (linker aliases in linker_x86_64.ld); isr_common below uses gs:0x20 /
 ; gs:0x28 for them, never [rel] (INV-PC2).
+; #678: gs:0x20 is no longer force-written to a constant.  It travels per
+; task through scheduler_on_context_switch (INV-DEPTH-2/3/5) and its only
+; asm mutations are the entry inc and the saturating exit dec below.
+; A fault with no recovery (first_chance_halt) never returns and leaves
+; the depth raised on purpose - a halted CPU is not an accounting
+; violation.
 extern scheduler_load_cr3_from
 extern scheduler_load_tls_from ; Issue #74: TLS base publish slot
 extern scheduler_load_kstack_base
@@ -40,6 +46,7 @@ extern scheduler_abort_switch_fixup
 extern scheduler_diag_pre_save
 extern scheduler_diag_depth_skip
 extern scheduler_diag_rsp_abort
+extern g_depth_sat
 
 ; Uniform-frame discipline (exception-table-audit.md §3.2): every vector
 ; reaches isr_common with an 8-byte vector + 8-byte error slot at [rsp]/[rsp+8].
@@ -176,6 +183,9 @@ isr_common:
     ; the AP idles).  The arm is left set (NOT cleared here); the outer
     ; epilogue applies it microseconds later.  Vector lives at
     ; [rsp+15*8] (same layout the entry block loads rdi/rsi/rdx from).
+    ; #678: the depth read here is now per-task-travelling and monotonically
+    ; maintained (the force-1 reset that desynchronized it is gone), so a
+    ; nested apply no longer nets "depth := 0".
     cmp qword [gs:0x20], 1
     jbe .apply_allowed
     cmp qword [gs:0x20], 3
@@ -404,6 +414,12 @@ isr_common:
     push r9
     push r10
     push r11
+    ; #678 (INV-DEPTH-6): 1 = committed apply; the seam rebases the depth to
+    ; the incoming task's parked value and .restore below performs exactly
+    ; one dec.  rdi was pushed above, so the interrupted value is intact in
+    ; the frame; writing it AFTER the pushes (never before, never after the
+    ; call) is the only correct point.
+    mov edi, 1
     call scheduler_on_context_switch
     pop r11
     pop r10
@@ -414,11 +430,6 @@ isr_common:
     pop rdx
     pop rcx
     pop rax
-
-    ; Reset nesting depth — the old task may have had a pending SYSCALL
-    ; (depth=1) that was absorbed by the context switch.  The new task
-    ; must start from a clean depth so its own ISRs nest correctly.
-    mov qword [gs:0x20], 1
 
     ; Load the next task's CR3.  If no CR3 was published for this switch
     ; (kernel/harness context) or it was consumed, fall back to the static
@@ -527,7 +538,20 @@ isr_common:
     pop r15
 
     add rsp, 16
+    ; #678 (INV-DEPTH-4): saturating exit decrement.  A bare dec wraps to
+    ; UINT64_MAX on underflow, after which the nested-apply gates above
+    ; (cmp 3/jae always taken, cmp 1/jbe never) invert PERMANENTLY.  Cold
+    ; path (drift only); dec sets SF and jns tests it, so this adds only a
+    ; never-taken branch to the existing dec - no extra load.  Do NOT
+    ; rewrite as cmp+dec (adds a load to the hottest line).  RFLAGS clobber
+    ; is free: iretq reloads it from the frame.  [rel g_depth_sat] is a
+    ; single global evidence counter, not a per-CPU switch atom (INV-PC4
+    ; does not apply).
     dec qword [gs:0x20]
+    jns .depth_done
+    inc qword [gs:0x20]
+    lock inc qword [rel g_depth_sat]
+.depth_done:
     iretq
 
 global __isr_vector

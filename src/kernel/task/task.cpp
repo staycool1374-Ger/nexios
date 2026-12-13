@@ -1325,6 +1325,9 @@ TaskControlBlock *TaskControlBlock::create(void (*entry)(), uint64_t priority,
     Logger::print_dec(MemPool::pool_free_count(8));
     Logger::raw_write(" tcnt=");
     Logger::print_dec(Scheduler::task_count());
+    // #678: sizeof evidence against the MemPool class ceiling.
+    Logger::raw_write(" tsz=");
+    Logger::print_dec(sizeof(TaskControlBlock));
     Logger::raw_write("\n");
 #endif
     auto *tcb = static_cast<TaskControlBlock *>(
