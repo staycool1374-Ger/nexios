@@ -1,0 +1,28 @@
+# AUDIT REPORT 20261214-103633-plan-smp-restore-r6
+PATCH: (plan audit — no code diff; artifact reviewed: audits/plan-678-smp-restore.md REVISION r6)
+FILES: src/kernel/test/test_isolate.cpp, docs/specs/test-harness.md
+
+## FINDINGS
+- [S3] plan step 3 belt branch — belt-caught tasks are repaired inline but never enter the frozen array, so the step-6 guards (which key off `frozen_remote_is`) do not cover them
+  WHY: A belt-caught task whose live RSP falls outside its rewound `[kernel_stack, kernel_stack_top)` would get its context re-initialised by the step-6a validation and flagged by the frame scan; unreachable in-tree today (a moved stack implies idle-recreation, and idle is class-B frozen), but structural — prescribe belt-append-as-class-C (skip, never break, on a full array) or document the idle-only-recreation invariant it rests on.
+- [S3] plan step 3 belt gate-failure path — "mutate nothing" leaves the memcpy disposition implicit
+  WHY: The safe outcome (fall through to the per-entry `break` with no `memcpy`, since the belt match already establishes possible liveness) follows from the described structure but is never stated; one sentence ("on gate failure the entry is skipped, not rewound") removes implementer discretion on a safety-relevant branch. The `do NOT continue` half is correct as specified (continuing would re-match an alias and rewind anyway).
+- [S3] plan OPEN QUESTIONS — the "static_assert-only variant" contradicts R27
+  WHY: No static assertion can prove dynamic counts (`task_count()`, per-CPU divergence); the runtime `count < capacity` guard IS the mitigation, and the capacity accounting itself rests on admission enforcement plus boot order (note `create_ap_idle` appends before its insert check) rather than one airtight check — strike the variant, keep the guards.
+- [S3] plan hygiene — stale gate labels and overlapping capacity risks
+  WHY: TEST STRATEGY still says "Post-change gate (r4)" with "r5 code in tree", and two risk entries ("Class B capacity overflow", "Frozen array overrun") now mitigate the same array with different text (the older one still claims census reporting, which lives in the guard logs) — one hygiene pass to re-date and merge.
+
+## PATCH
+No machine patch applies: this is a plan-artifact audit (no code diff under review). The S3 items are precision/hardening notes; no src/ or plan file was modified by this audit.
+
+## VERIFICATION (r5 findings disposition + r6 new machinery)
+- R25 [S2] belt gate — RESOLVED as specified. The belt branch gates first on `magic + find_task(id) == t`, mutates nothing and logs the pointer (never the id) on failure, repairs only on a pass; the class-C failure log likewise uses `ptr=0x<p>`. The gate-failed fall-through lands on the existing per-entry `break`, i.e. the safe no-memcpy direction under the loop structure the plan describes.
+- R26 [S3] depth bound — RESOLVED and verified. No freeze-time copy exists for belt/C tasks, so the bound is mechanical, and the mechanics check out: the switch-in rebase reads `t->isr_depth_save` with clamp + poison-zeroing and a floor of 1 (global_state.cpp:783-798), the only decrement is the shared asm tail dec saturating at 0 (cpu_context.hpp:104-111, counting into `g_depth_sat`), and the AP's next save re-publishes the live depth (:788) — under-count only, never wrap, then self-heal. "Belt- or C-only" wording present.
+- R27 [S3] capacity — RESOLVED as specified. Accounting stated (A <= 7, B <= task_count minus A-dups, C <= 7, total <= 71 < 72) with a defensive `count < capacity` + one-shot log on all three append sites (Pass A, Pass B, class C). Admission control (`alloc_id`/`alloc_id_err` refuse at `size >= MAX_TASKS`, scheduler_id_table.cpp:86/143; `Scheduler::MAX_TASKS = CONFIG_MAX_TASKS = 64`, scheduler.hpp:1615) plus early AP boot makes the bound hold; the guard is a loud backstop, never a silent overrun, and appends are atomic struct copies (no torn entries — "break" only skips remaining tasks).
+- R28 [S3] INV-6 premise — RESOLVED as specified. IF=0 correctly demoted to BSP-only ordering; safety rests on the stated healthy-suite premise plus value-idempotence (repair writes exactly the switch path's own RUNNING+dequeue, and the AP's next save overwrites the re-applied context before any load), with `scheduler_lock_` considered and rejected on no-AP-dependent-wait grounds. The residual mid-window-switch interleave is the same premise-covered class r3 was audited against.
+- R29 [S3] torn read + one-shot scope — RESOLVED as specified. `is_queued_on` verified lock-free (flag + per-bucket `contains` + EDF target, no locks, scheduler.hpp:1528-1540), so the torn-read caveat is correctly folded into the stated residual rather than a new hole; per-boot one-shot scope stated with the fresh-boot-per-run gate reading.
+- INV-9 residual — confirmed honestly fail-open (a hit rewinds a live stack), bounded (AP-side wake + dispatch inside one entry's belt-check→memcpy interval; BSP-side wake impossible), detected (frame scan + AP heartbeat), quotable, cure-owned by the follow-up. Accepted as a stated residual, not a hidden hole.
+- Class-C detector and carry-live publish — unchanged from r5 and consistent: divergence-only appends (INV-7-gated repair, pointer log, stack skip without re-apply), snapshot/freeze-time values never installed, W4 transient gone; appending a gate-failed C entry is safe (skip-only, no repair).
+- Retrieval artifacts (all five prior reports + KVM tallies consumed with dispositions), scope (test-only, no production files), rollback (r6-delta revert correctly marked not acceptable for landing), 3-arch posture — all intact.
+
+DECISION: APPROVED

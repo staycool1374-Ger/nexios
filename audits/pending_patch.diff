@@ -1,428 +1,704 @@
-diff --git a/docs/specs/ipc-baseline.md b/docs/specs/ipc-baseline.md
-index f8988659c..477393dce 100644
---- a/docs/specs/ipc-baseline.md
-+++ b/docs/specs/ipc-baseline.md
-@@ -162,3 +162,10 @@ R-HW record on one agreed machine stays owner-gated per §3.4.
- - Daemon interference is excluded by construction (client/relays above
-   daemon prio 20); a loaded host can still stretch TCG wall time —
-   tick counts, not wall, are the stable comparator.
-+- Completion counts are gates on every platform (issue #667): the
-+  peer-rendezvous legs (`ipc_throughput_peer_crossing`,
-+  `cs_bench_task_pingpong_p99`) must reach `k_trips` completions on TCG
-+  and KVM alike — a missed rendezvous is a dispatch defect, never a
-+  sensor. Dispatch relief (scheduler.md R7/INV-EDF-4) adds ≤ N ticks per
-+  hop only under denial, so per-hop magnitudes remain sensors while
-+  completion counts stay gates.
-diff --git a/docs/specs/liveness.md b/docs/specs/liveness.md
-index c0bef9895..f8ef684e3 100644
---- a/docs/specs/liveness.md
-+++ b/docs/specs/liveness.md
-@@ -11,8 +11,9 @@ enforcement points, `docs/lock-rank-ledger.md` owns rank truth.
- |---|---|---|
- | Bitmap starvation window | `kStarvationBreakerTicks` = 20 denied ticks | exactly one forced dispatch per window (R4) |
- | EDF relief | same shared 20-tick window (R-RELIEF) | one forced victim-band dispatch per window max, even with EDF pending (R5) |
--| Covered wait | `kWaitCeilingTicks` = 1000 consecutive ticks | count + one dmesg WARN per task per boot (`kDmesgBase_SCHED + 26`); wait never mutated (R6) |
-+| Covered wait | `kWaitCeilingTicks` = 1000 consecutive ticks | count + one dmesg WARN per task per boot (`kDmesgBase_SCHED + 26`), only when runnable work exists elsewhere — a fully idle machine waits quietly (issue #667); wait never mutated (R6) |
- | Relief accounting | per-window `relief_fires` / `relief_deferred` | `relief_fires + breaker_fires ≤ ticks/20`, always |
-+| EDF denial relief | same shared 20-tick window (`kEdfReliefDenyTicks`, issue #667 R7) | one forced EDF-head dispatch per window max when no bitmap victim exists (INV-EDF-4); counted as `edf_relief_fires` |
+diff --git a/docs/specs/test-harness.md b/docs/specs/test-harness.md
+index 15904477f..74eb536da 100644
+--- a/docs/specs/test-harness.md
++++ b/docs/specs/test-harness.md
+@@ -121,7 +121,19 @@ snapshot (daemons prio 20 > init 10), so it does not reproduce a live defect;
+ the guard keeps it that way.
  
- Nobody is killed, no priority is mutated, no queue is reordered by the
- liveness machinery. The only dispatch-affecting state is the pre-existing
-@@ -43,16 +44,16 @@ every level that continues.
-   `restore_state()` (same block as the #242 breaker reset). Never
-   inherited across tests or boots.
- - **Monotone** (`wait_ceiling_count`, `relief_fires`, `relief_deferred`,
--  `breaker_fires`, per-class escalation counts): never rewound by snapshot
--  restore (oracles precedent, INV-ORA-5); reset only by the
--  `reset_liveness_counters_for_test()` seam, called where
-+  `breaker_fires`, `edf_relief_fires`, per-class escalation counts): never
-+  rewound by snapshot restore (oracles precedent, INV-ORA-5); reset only by
-+  the `reset_liveness_counters_for_test()` seam, called where
-   `reset_sched_oracles_for_test()` is called.
- 
- ## 5. Readout
- 
- `kernel::liveness::LivenessReadout` (schedoracles shape): `wait_ceiling_count`,
--`relief_fires`, `relief_deferred`, `breaker_fires`, `max_ready_age`,
--`wait_windows_max`, `holder_blocked_observed` (B probe). Plus
-+`relief_fires`, `relief_deferred`, `breaker_fires`, `edf_relief_fires`,
-+`max_ready_age`, `wait_windows_max`, `holder_blocked_observed` (B probe). Plus
- `grace_cycles`/`grace_source` from the tick-watchdog readout (Increment C
- owns the numbers; D consumes them as the soak signal).
- 
-diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
-index 082627b84..4dedf2c06 100644
---- a/docs/specs/scheduler.md
-+++ b/docs/specs/scheduler.md
-@@ -81,8 +81,19 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
-   (closed list: IPC receive/reply waits, join, lock park, sync-object
-   waits; §4) for `kWaitCeilingTicks` (= 1000) consecutive ticks trips a
-   counted escalation (`wait_ceiling_count` + one dmesg WARN per task per
--  boot, `kDmesgBase_SCHED + 26`); the wait itself is never mutated. Full
--  semantics live in `docs/specs/liveness.md`.
-+  boot, `kDmesgBase_SCHED + 26`, only when runnable work exists elsewhere
-+  — a fully idle machine waits quietly, issue #667); the wait itself is
-+  never mutated. Full semantics live in `docs/specs/liveness.md`.
-+- **R7 — EDF yield-release (issue #667).**  A voluntary yield never leaves
-+  the CPU idle while a dispatchable EDF head is READY: `reschedule()`
-+  arms a per-CPU latch when the EDF head is releasable (no strict
-+  preemption, task context, RUNNING caller), and the next `next_task()`
-+  dispatches the head once instead of the bitmap pick (INV-EDF-1..3).
-+  A shared-budget backstop covers a lost release: with no bitmap victim
-+  and no strict preemption, a still-releasable head denied for
-+  `kEdfReliefDenyTicks` (= 20, shared 1-in-20 budget with R4/R5) ticks
-+  is force-dispatched once (INV-EDF-4, counted as `edf_relief_fires`).
-+  Worst-case interference stays one forced tick per 20 denied ticks.
- 
- ## 2. Invariants
- 
-@@ -104,6 +115,7 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
- | INV-RQ-4 | Every READY task owned by this CPU and member of neither the bitmap level for its effective priority nor the EDF chain is rescued within one tick, irrespective of `edf_eligible` (#600: tick sweep + restore rebuild route through `enqueue_ready`) | [IMPLEMENTED] |
- | INV-RQ-5 | `edf_peek_valid_own` terminates in ≤ `STRANDED_RESCUE_SCAN_MAX` iterations; a non-membership-marked head is force-dropped, a magic-bad head fails closed (head nulled, links never adopted), a bound hit nukes the chain fail-closed (#600) | [IMPLEMENTED] |
- | INV-RQ-6 | Every TCB with `in_edf_queue_ == true` is reachable from `edf_ready_[queue_target(t)].head_` at every ISR boundary; a twice-confirmed violation is counted in `edf_unreachable_count_` (detection-only, never mutates; amortized once per 64 ticks, ~O(flagged × chain) ≤ 1 µs) (#601) | [IMPLEMENTED] |
-+| INV-EDF-1 | A voluntary yield never idles the CPU while a dispatchable EDF head is READY: one consume-once latch per yield releases exactly one EDF-head dispatch; the incumbent is re-enqueued and may re-win next tick; arming is task-context-only (never the adopted on_tick guard path) (issue #667) | [IMPLEMENTED] |
- | INV-5 | State-transition coherence: leaving runnable states ⇒ dequeue. `send_sync` is the historical exception (BLOCKED-in-runq, healed by the peek loop) | [PARTIALLY CHANGED] — see §5 |
- | INV-6 | Every priority change must re-index the ready queue via `move_priority()` | [IMPLEMENTED] |
- | INV-7 | Reaper/termination invariants (a-f): full unlink from RQ / AllTasks / DeadlineList / id_table / blocked_senders / current before free | binding |
-@@ -376,6 +388,38 @@ non-membership-marked head (`edf_remove` is flag-gated) and is now bounded
- counted by `edf_chain_drop_count_`). `RQM::move_priority`'s
- remove→enqueue composite is one `IrqGuard` unit (INV-RQ-1 extension).
- 
-+### 3.5 EDF yield-release (issue #667) [IMPLEMENTED]
-+
-+AUTO-policy dispatch starves a never-blocking spinner's READY EDF peer:
-+the spinner's voluntary `reschedule()` arms nothing (INV-4 defers the
-+decision to the tick) and the tick's strict pick cannot see the EDF
-+queue, so `edf_preempt_candidate()` stays null (later deadline) while a
-+runnable EDF task waits unboundedly (convicted on KVM: the 500-poll
-+rendezvous never meets; FIXED strict priority completes it). Two
-+coupled mechanisms, both deadline-order preserving except where noted:
-+
-+- Yield path (INV-EDF-1..3): `reschedule()` sets `edf_yield_release_[cpu]`
-+  when the head is releasable (`edf_release_candidate()` — same guards
-+  as the preempt pick minus the `edf_earlier` conjunct; never armed from
-+  the adopted on_tick guard path, INV-EDF-6). The next `next_task()`
-+  consumes the latch (cleared on read) and dispatches the head once via
-+  the same Select/Dequeue steps as the bitmap path. No deferred-switch
-+  arm is published by the yield (INV-4 unchanged); the tick still owns
-+  the pick, and the RMS tail clears any un-consumed latch unconditionally.
-+- Denial backstop (INV-EDF-4): with no bitmap victim (`STARVABLE_NONE`)
-+  and no strict preemption, a still-releasable head increments
-+  `edf_deny_ticks_[cpu]`; at `kEdfReliefDenyTicks` (= 20) the head is
-+  force-dispatched once and the counter resets, sharing the single
-+  1-in-20 budget with the R4/R5 bitmap relief (one forced dispatch per
-+  window total, never both). Any other outcome resets the counter
-+  (fail-closed: no stale accumulation).
-+- Interference bound: at most one forced tick per 20 denied ticks, same
-+  as R4; the yield path adds zero ticks (it redirects one dispatch the
-+  tick would have made anyway). Counters: `edf_relief_fires` (monotone,
-+  must-read-0 outside the dedicated negative test), `edf_deny_ticks()`
-+  accessor, latch state reset by `reset_starvation_breaker()` on init
-+  and snapshot restore (INV-EDF-8).
-+
- ## 4. Sporadic Server Interaction
- 
+ ### 2.3 Restore order (binding)
++The quiesce window spans steps 0 through 22 and closes immediately before
++`arch::sti()`.
  ```
-diff --git a/src/kernel/task/liveness_ledger.cpp b/src/kernel/task/liveness_ledger.cpp
-index cdea173d8..016aa256d 100644
---- a/src/kernel/task/liveness_ledger.cpp
-+++ b/src/kernel/task/liveness_ledger.cpp
-@@ -25,6 +25,7 @@ uint64_t s_wait_ceiling_count = 0;
- uint64_t s_relief_fires = 0;
- uint64_t s_relief_deferred = 0;
- uint64_t s_breaker_fires = 0;
-+uint64_t s_edf_relief_fires = 0;
++0  quiesce_enter() -> freeze_remote_currents()
++   [BINDING PAIR: quiesce_enter() is the first scheduler-touching statement
++   (flag + cancel-all); the freeze must sample directly after the cancel-all
++   and must not move above it.  INV-SMP-RESTORE-1 (#678)]
++   Frozen set = class A (per-CPU registry currents) ∪ class B (every live
++   task labelled RUNNING, every idle task, every task queued on an AP).
++   EVERY frozen entry gets its freeze-time TaskContext/isr_depth_save
++   re-applied (context repair); only class A (and any post-freeze completion,
++   class C) is forced RUNNING and dequeued (scheduling repair); class A is
++   additionally fail-closed against the snapshot task set.
+ 1  canary check (nu region) + PTE-walk dump if corrupt
+ 2  clear deferred-switch globals (load_rsp/load_cr3/next_task_id/save_rsp/nesting)
+ 3  drain_zombie_list()
+@@ -143,20 +155,32 @@ the guard keeps it that way.
+ 11 kernel PML4[0..255] restore
+ 12 user page content restore
+ 13 MemPool restore (data then meta)
+-14 Scheduler: restore_state → set_shell_task → set_ticks_for_test → restore_task_fields
+-    → rebuild_all_tasks → restore_rqpod → rebuild_ready_queue
++14 Scheduler: restore_state → set_shell_task → set_ticks_for_test →
++   restore_task_fields → repair_frozen_entries (validated, dual repair) →
++   rebuild_all_tasks → restore_rqpod → rebuild_ready_queue →
++   restore_percpu (pod whose current[c] is the LIVE registry value, read at
++   publish time)
+ 15 re-identify current task by RSP ownership (else set_current_index(0))
++   [BSP last: the local truth is the live RSP, not the snapshot]
+ 16 BufferPool restore
+ 17 ResourceCounters restore
+-18 kernel-stack restore (skip current; fix live context.rsp to live RSP)
+-19 current-task state fix (force RUNNING; first switch AWAY, not TO)
++18 kernel-stack restore (skip THIS CPU's current AND every frozen remote
++   current; fix live context.rsp to live RSP)
++19 current-task state fix (force RUNNING; first switch AWAY, not TO) for the
++   local current; frozen remote currents were already forced RUNNING and
++   unqueued by the validated repair (INV-SMP-RESTORE-3)
+ 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
+-    + reload_daemon_tasks; else just rebuild_ready_queue
++   + reload_daemon_tasks; else just rebuild_ready_queue
+ 21 daemon restore_state; vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
+ 22 refresh snapshot (post-reload recapture)
+-23 post-check canaries; arch::sti()
++23 post-check canaries; quiesce_exit(); arch::sti()
+ ```
  
- // WARNed task ids are tracked in-slot (rsvd bit 0), so the one-shot
- // WARN is exact per task with no auxiliary table.
-@@ -117,6 +118,10 @@ void note_breaker_fire() noexcept {
-     __atomic_fetch_add(&s_breaker_fires, 1ULL, __ATOMIC_RELAXED);
- }
- 
-+void note_edf_relief_fire() noexcept {
-+    __atomic_fetch_add(&s_edf_relief_fires, 1ULL, __ATOMIC_RELAXED);
-+}
++**SMP assumption (binding, #678).** The window stops AP dispatch only.
++Pool/PMM/PML4-user byte safety additionally assumes the AP is
++non-allocating at the test boundary (poll_ap_idle join discipline); an
++AP-allocating test must join before returning or it voids this assumption.
 +
- bool note_wait_ceiling(uint64_t task_id, bool contended) noexcept {
- #if CONFIG_LIVENESS_ACTION == 0
-     (void)task_id;
-@@ -175,6 +180,8 @@ LivenessReadout read_liveness() noexcept {
-         __atomic_load_n(&s_relief_deferred, __ATOMIC_RELAXED);
-     out.breaker_fires =
-         __atomic_load_n(&s_breaker_fires, __ATOMIC_RELAXED);
-+    out.edf_relief_fires =
-+        __atomic_load_n(&s_edf_relief_fires, __ATOMIC_RELAXED);
-     uint64_t worst_age = 0;
-     uint64_t worst_wait = 0;
-     for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu) {
-@@ -218,6 +225,7 @@ void reset_liveness_counters_for_test() noexcept {
-     s_relief_fires = 0;
-     s_relief_deferred = 0;
-     s_breaker_fires = 0;
-+    s_edf_relief_fires = 0;
+ ## 3. ResourceTracker — Universal Leak Detector
+ 
+ - `ResourceCounters`: mempool per-pool, `pmm_pages_used`, tasks, bufpool
+@@ -302,9 +326,33 @@ the guard keeps it that way.
+ | INV-1..7 | scheduler invariants (see `specs/scheduler.md`) |
+ | D5/D6 | magic stays TCB_MAGIC until unlink; 0xDD poison only by MemPool::free; canonical termination sequence |
+ | RQ | a current task must never be queued |
++| SMP-RESTORE-1 | window-consistent freeze: `quiesce_enter()` → `freeze_remote_currents()` adjacent; frozen set = class A (registry currents) ∪ class B (RUNNING / idle / AP-queued), sampled inside the window, never re-read from the registry (#678) |
++| SMP-RESTORE-2 | no live-frame rewind: no restore write touches a frozen task's kernel-stack bytes, `TaskContext` or `isr_depth_save` |
++| SMP-RESTORE-3 | every validated class-A frozen task leaves the restore `RUNNING` and unqueued (`in_ready_queue_`/`in_edf_queue_` false) so `rebuild_ready_queue()` cannot enqueue it |
++| SMP-RESTORE-3b | class B is read-only for *scheduling* state (it keeps the restored state and stays dispatchable); its context is still repaired (INV-3c) |
++| SMP-RESTORE-3c | the context repair (freeze-time `TaskContext` + `isr_depth_save`) applies to EVERY frozen entry — a stack-only skip would pair a live stack with a snapshot rsp |
++| SMP-RESTORE-4 | single publish: pod built from the snapshot, every AP `current` overwritten with the LIVE registry value read before the write; BSP RSP-match last |
++| SMP-RESTORE-5 | the restore leaves no restore-sourced deferred-switch arm (construction property; see note) |
++| SMP-RESTORE-6 | BSP-only writes, no AP-dependent wait; all cross-CPU writes are validated publishes or quiesce atoms |
++| SMP-RESTORE-7 | validated mutation: every write to a frozen task (A/B repair, class C, stack-loop belt) is gated by `magic == TCB_MAGIC && find_task(id) == t`; on failure zero mutations |
++| SMP-RESTORE-8 | freeze-instant completeness: at the freeze no task is executing outside A ∪ B (a pre-commit incoming is not yet executing; the arm is not actionable until the commit) |
++| SMP-RESTORE-9 | post-freeze coverage: a completion after the freeze is detected by class C and the stack-loop belt; RESIDUAL: a completion landing inside one entry's belt-check→memcpy interval is not covered |
+ | Snapshot | rebuild_ready_queue heals all ready-queue desyncs |
+ | H2 | deferred-switch race — RESOLVED 2026-08-13/15 (see `specs/ipc.md`) |
+ 
++Notes: *quiesce != AP parked; the window is a dispatch-only skip* (#678).
++*INV-SMP-RESTORE-5 is a construction property; its probe is CONFIG_DEBUG-only
++and log-only — release has no enforcement point (R5).*
++*The frozen set is a SUPERSET of the registry currents: `cpu_ctx(c).current` is
++not the live truth (the apply-side RSP swap precedes the publish,
++`isr_stubs.asm` `mov rsp,[load_rsp_from]` vs the `scheduler_on_context_switch`
++publish), so a registry-only freeze is a defect — see INV-8.*
++*Every frozen entry is context-repaired (INV-3c): skipping only the stack
++rewind would leave a live stack paired with a snapshot rsp.*
++*The publish carries the LIVE per-CPU current (never the snapshot's or the
++freeze-time value); class C + the stack-loop belt cover post-freeze
++completions (INV-9, residual stated).*
++
+ ## 8. Per-arch gate matrix (issue #357)
+ 
+ Authoritative in-repo copy of the v0.5.5 per-arch gates; the Meson flow
+diff --git a/src/kernel/test/test_isolate.cpp b/src/kernel/test/test_isolate.cpp
+index 12ab7271a..c241b3ee6 100644
+--- a/src/kernel/test/test_isolate.cpp
++++ b/src/kernel/test/test_isolate.cpp
+@@ -386,6 +386,310 @@ static void dump_pte_walk(uint64_t va) {
+     }
  }
  
- } // namespace liveness
-diff --git a/src/kernel/task/liveness_ledger.hpp b/src/kernel/task/liveness_ledger.hpp
-index 887a52aab..5e7ba25ff 100644
---- a/src/kernel/task/liveness_ledger.hpp
-+++ b/src/kernel/task/liveness_ledger.hpp
-@@ -27,6 +27,7 @@ struct LivenessReadout {
-     uint64_t relief_fires = 0;
-     uint64_t relief_deferred = 0;
-     uint64_t breaker_fires = 0;
-+    uint64_t edf_relief_fires = 0;
-     uint64_t max_ready_age = 0;
-     uint64_t wait_windows_max = 0;
-     uint64_t holder_blocked_observed = 0;
-@@ -54,6 +55,9 @@ void note_breaker_fire() noexcept;
- 
- /// @brief Record a deferred relief tick (status quo EDF served instead).
- void note_relief_deferred() noexcept;
-+/// @brief Record an EDF-denial relief dispatch (issue #667 INV-EDF-4 —
-+///        shares the single 1-in-20 budget with the bitmap relief above).
-+void note_edf_relief_fire() noexcept;
- 
- /// @brief Record a wait-ceiling hit for a task (count + one-shot WARN).
- /// @param contended True iff runnable work exists elsewhere (ready queue
-diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
-index 3023ac89f..64594c444 100644
---- a/src/kernel/task/scheduler.hpp
-+++ b/src/kernel/task/scheduler.hpp
-@@ -1769,6 +1769,27 @@ struct SwSlots {
-     ///        priorities are never mutated (PI/admission untouched).
-     static uint64_t starve_level_[CONFIG_MAX_CPUS];
-     static uint32_t starve_ticks_[CONFIG_MAX_CPUS];
-+    /// @brief EDF yield-release trigger (issue #667, INV-EDF-4): shares the
-+    ///        kStarvationBreakerTicks window and the single 1-in-20 budget
-+    ///        with the bitmap breaker — one window's forced dispatch is spent
-+    ///        either on the bitmap victim or on the EDF head, never both.
-+    static constexpr uint32_t kEdfReliefDenyTicks = kStarvationBreakerTicks;
-+    /// @brief Yield-release latch + EDF denial counter, per CPU (issue #667).
-+    ///        Tick-owned writes under scheduler_lock_; policy-runtime only —
-+    ///        reset by reset_starvation_breaker() on init and snapshot
-+    ///        restore (INV-EDF-8), never preserved across tests. Set by
-+    ///        reschedule() on a voluntary yield with a releasable EDF head;
-+    ///        consumed once by next_task(); cleared at every RMS tail.
-+    static uint8_t edf_yield_release_[CONFIG_MAX_CPUS];
-+    static uint32_t edf_deny_ticks_[CONFIG_MAX_CPUS];
-+    /// @brief Read the yield-release latch (test/diagnostic context only).
-+    static bool edf_yield_release_armed() noexcept;
-+    /// @brief Read the EDF denial counter (test/diagnostic context only).
-+    static uint64_t edf_deny_ticks() noexcept;
-+    /// @brief Consume the yield-release latch (dispatch only): returns the
-+    ///        latched value and clears it unconditionally (INV-EDF-3 —
-+    ///        one dispatch max, never two ticks).
-+    static bool edf_yield_release_take(uint64_t cpu) noexcept;
-     /// @brief Forced pick below @p top for the breaker: lowest eligible
-     ///        non-idle READY level under top (the maximally-waiting victim),
-     ///        eligibility-filtered exactly like next_task() (READY/RUNNING,
-diff --git a/src/kernel/task/scheduler_dispatch.cpp b/src/kernel/task/scheduler_dispatch.cpp
-index 22a9dfe6d..3a2b49a72 100644
---- a/src/kernel/task/scheduler_dispatch.cpp
-+++ b/src/kernel/task/scheduler_dispatch.cpp
-@@ -70,6 +70,18 @@ TaskControlBlock *Scheduler::next_task() noexcept {
-         edf_remove(*edf_next, sched_cpu());
-         return edf_next;
-     }
-+    // Issue #667 INV-EDF-1/INV-EDF-3: consume a voluntary-yield release
-+    // exactly once — the EDF head runs instead of the bitmap pick for one
-+    // dispatch. The latch is cleared on read (consume-once); a null head
-+    // falls through to the bitmap unchanged.
-+    if (edf_yield_release_take(sched_cpu())) {
-+        if (auto *rel = sched_queue::edf_release_candidate()) {
-+            edf_remove(*rel, sched_cpu());
-+            kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
-+            kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
-+            return rel;
-+        }
++// =====================================================================
++// SMP-ready restore containment (issue #678, audits/plan-678-smp-restore.md).
++//
++// snapshot_restore() rewinds kernel stacks and TCB scheduling fields from
++// the snapshot.  That is only safe for tasks that are NOT executing
++// somewhere: a task that is a CPU's live `current` is running on that CPU
++// (always: the per-CPU idle task; sometimes: a daemon or test task
++// dispatched to the AP), and rewinding its stack replaces live interrupt
++// frames / return addresses with snapshot-time bytes -> `ret` pops 0 ->
++// RIP=0 -> nested #PF in the timer ISR -> first-chance halt without EOI ->
++// APIC ISR latched -> the AP timer wedge.
++//
++// The set of live remote currents is frozen ONCE, inside the quiesce
++// window and immediately after the cancel-all (INV-SMP-RESTORE-1: the
++// adjacency of quiesce_enter() and freeze_remote_currents() IS the
++// invariant).  Every later skip / repair / republish reads the frozen set,
++// never the registry - restore_percpu() has already overwritten the
++// per-CPU currents with snapshot values by then.
++// =====================================================================
++struct FrozenEntry {
++    uint64_t cpu;
++    uint8_t cls; // A = registry current, B = live/idle superset, C = late
++    TaskControlBlock *t;
++    TaskContext ctx;
++    uint16_t isr_depth_save;
++};
++enum : uint8_t { FROZEN_A = 0, FROZEN_B = 1, FROZEN_C = 2 };
++static constexpr uint64_t FROZEN_CAPACITY = CONFIG_MAX_TASKS + CONFIG_MAX_CPUS;
++static FrozenEntry g_frozen[FROZEN_CAPACITY];
++static uint64_t g_frozen_count = 0;
++
++/// @brief True when @p t is in the frozen set (A union B union C).
++///        Single-CPU boots: the set is empty, one loop check, no-op.
++static bool frozen_remote_is(const TaskControlBlock *t) noexcept {
++    for (uint64_t i = 0; i < g_frozen_count; ++i) {
++        if (g_frozen[i].t == t)
++            return true;
 +    }
- 
-     {
-         // Issue #25 C1: dequeue from the OWN queue only (no stealing);
-diff --git a/src/kernel/task/scheduler_queue.cpp b/src/kernel/task/scheduler_queue.cpp
-index 6a36507f3..df9abe65b 100644
---- a/src/kernel/task/scheduler_queue.cpp
-+++ b/src/kernel/task/scheduler_queue.cpp
-@@ -291,7 +291,11 @@ TaskControlBlock *edf_peek_valid_own() noexcept {
- /// @brief The EDF task that should preempt the current task, or nullptr.
- ///        Shared by needs_switch(), next_task() and reschedule() so the
- ///        arm and the dispatch decision can never disagree.
--TaskControlBlock *edf_preempt_candidate() noexcept {
-+///        require_earlier == true keeps the edf_earlier(*e, *cur) conjunct
-+///        (strict preemption); false skips only that conjunct (yield
-+///        release, issue #667 INV-EDF-1 — every other guard is verbatim,
-+///        including the #345 self-pick guard).
-+static TaskControlBlock *edf_candidate(bool require_earlier) noexcept {
-     TaskControlBlock *e = edf_peek_valid_own();
-     if (e == nullptr)
-         return nullptr;
-@@ -309,11 +313,21 @@ TaskControlBlock *edf_preempt_candidate() noexcept {
-         return e;
-     if (!edf_eligible(*cur))
-         return e;
-+    if (!require_earlier)
-+        return e;
-     if (e != cur && edf_earlier(*e, *cur))
-         return e;
-     return nullptr;
- }
- 
-+TaskControlBlock *edf_preempt_candidate() noexcept {
-+    return edf_candidate(true);
++    return false;
 +}
 +
-+TaskControlBlock *edf_release_candidate() noexcept {
-+    return edf_candidate(false);
++/// @brief One-shot capacity diagnostic (R27): the accounting proves this
++///        cannot bind (A <= 7, B <= 64 - duplicates, C <= 7 => <= 71 < 72),
++///        so a firing means a future membership change broke the bound and
++///        must fail loudly instead of overrunning .bss.
++static void frozen_capacity_reached(uint8_t cls) noexcept {
++    static bool logged[3] = {false, false, false};
++    if (cls > FROZEN_C || logged[cls])
++        return;
++    logged[cls] = true;
++    Logger::raw_write("[SMP-RESTORE] frozen capacity reached (class ");
++    Logger::raw_write(cls == FROZEN_A ? "A" : cls == FROZEN_B ? "B" : "C");
++    Logger::raw_write(")\n");
 +}
 +
- /// @brief Invalidate a pending deferred-switch arm that targets @p task_id.
- ///        The deferred-switch pair (save_rsp_to / load_rsp_from / load_cr3_from
- ///        / next_task_id / load_kstack_base-top) is published by
-diff --git a/src/kernel/task/scheduler_queue_internal.hpp b/src/kernel/task/scheduler_queue_internal.hpp
-index 60fef824d..916c32ccc 100644
---- a/src/kernel/task/scheduler_queue_internal.hpp
-+++ b/src/kernel/task/scheduler_queue_internal.hpp
-@@ -31,6 +31,12 @@ void edf_detach(TaskControlBlock &t) noexcept;
- void migrate_dispatch_queue(TaskControlBlock &t) noexcept;
- TaskControlBlock *edf_peek_valid_own() noexcept;
- TaskControlBlock *edf_preempt_candidate() noexcept;
-+/// @brief Yield-release EDF pick (issue #667, INV-EDF-1): same as
-+///        edf_preempt_candidate() but without the edf_earlier(*e, *cur)
-+///        conjunct — returns the EDF head whenever it is dispatchable,
-+///        regardless of deadline order. All other guards (e == cur,
-+///        magic, state, edf_eligible, lazy drop, walk bound) are verbatim.
-+TaskControlBlock *edf_release_candidate() noexcept;
- 
- /// @brief Invalidate any pending deferred-switch arm targeting task_id.
- void invalidate_pending_switch_to(uint64_t task_id) noexcept;
-diff --git a/src/kernel/task/scheduler_registry.cpp b/src/kernel/task/scheduler_registry.cpp
-index 046e38f6e..6bbf14caa 100644
---- a/src/kernel/task/scheduler_registry.cpp
-+++ b/src/kernel/task/scheduler_registry.cpp
-@@ -79,6 +79,11 @@ constinit bool Scheduler::suppress_terminated_log_ = false;
- // restore (policy-runtime, never preserved across tests).
- uint64_t Scheduler::starve_level_[CONFIG_MAX_CPUS];
- uint32_t Scheduler::starve_ticks_[CONFIG_MAX_CPUS];
-+// Issue #667: yield-release latch + EDF denial counter (INV-EDF-8 — same
-+// reset discipline as the bitmap breaker above: init + snapshot restore,
-+// never preserved across tests).
-+uint8_t Scheduler::edf_yield_release_[CONFIG_MAX_CPUS];
-+uint32_t Scheduler::edf_deny_ticks_[CONFIG_MAX_CPUS];
-     constinit TaskControlBlock *Scheduler::idle_task_ = nullptr;
- TaskControlBlock *Scheduler::idle_tasks_[CONFIG_MAX_CPUS] = {};
- 
-@@ -357,12 +362,31 @@ void Scheduler::reset_starvation_breaker() noexcept {
-     // Issue #242: unwatched (NONE) with zero count on every CPU.
-     // Zero-init would fake-watch level 0 (the idle band); like
-     // scheduler_next_task_id above, the explicit reset is the owner.
-+    // Issue #667 INV-EDF-8: the yield-release latch and denial counter
-+    // ride the same single reset point.
-     for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-         starve_level_[c] = PriorityMap::STARVABLE_NONE;
-         starve_ticks_[c] = 0;
-+        edf_yield_release_[c] = 0;
-+        edf_deny_ticks_[c] = 0;
-     }
- }
- 
-+bool Scheduler::edf_yield_release_armed() noexcept {
-+    return edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] != 0;
++/// @brief Fail-closed terminator for the one shape no test-only containment
++///        can handle: a CPU's live current that is absent from the restored
++///        snapshot task set.  The pool rewind (MemPool::restore_pool_data)
++///        unconditionally rewrites every block, so the live TCB is destroyed
++///        before any post-rewind hook could run, and pinning a block that was
++///        free at capture trips ENSURE(!is_block_freed) - a panic anyway.
++///        Declaring it a fatal harness-contract violation is the honest
++///        choice; keeping such a task alive needs a production rewind
++///        exemption (tracked follow-up issue).
++[[noreturn]] static void
++frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu) noexcept {
++    Logger::raw_write("[SMP-RESTORE] live AP task id=");
++    Logger::print_dec(t->id);
++    Logger::raw_write(" on cpu ");
++    Logger::print_dec(cpu);
++    Logger::raw_write(" absent from the restored snapshot set - harness "
++                      "contract violation: AP-affine tasks must join/drain "
++                      "before the test returns\n");
++    panic("snapshot_restore: live AP task absent from restored snapshot set");
++    for (;;) {
++        arch::pause(); // panic() halts; this only satisfies [[noreturn]]
++    }
 +}
 +
-+bool Scheduler::edf_yield_release_take(uint64_t cpu) noexcept {
-+    const uint64_t c = cpu % CONFIG_MAX_CPUS;
-+    const bool latched = edf_yield_release_[c] != 0;
-+    edf_yield_release_[c] = 0;
-+    return latched;
-+}
-+
-+uint64_t Scheduler::edf_deny_ticks() noexcept {
-+    return edf_deny_ticks_[sched_cpu() % CONFIG_MAX_CPUS];
-+}
-+
- void Scheduler::note_rqm_enqueue_refused_already() noexcept {
-     __atomic_fetch_add(&rqm_enqueue_refused_already_, 1ULL, __ATOMIC_RELAXED);
- }
-diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
-index fe6cd363a..ff47da32c 100644
---- a/src/kernel/task/scheduler_tick.cpp
-+++ b/src/kernel/task/scheduler_tick.cpp
-@@ -1414,7 +1414,8 @@ void Scheduler::rate_monotonic_schedule() noexcept {
-     // once need_resched is clear (bitmap is blind to the EDF queue).
-     if (harness_nonpreempt &&
-         !__atomic_load_n(&Scheduler::SwSlots::need_resched(), __ATOMIC_ACQUIRE) &&
--        edf_preempt_candidate() == nullptr) {
-+        edf_preempt_candidate() == nullptr &&
-+        !Scheduler::edf_yield_release_armed()) {
-         uint64_t cur_prio = effective_priority(current);
-         uint64_t highest_ready = rq_own().highest_ready_priority();
-         if (highest_ready < cur_prio)
-@@ -1478,9 +1479,30 @@ void Scheduler::rate_monotonic_schedule() noexcept {
-         uint64_t cpu = sched_cpu() % CONFIG_MAX_CPUS;
-         uint64_t top = rq_own().highest_ready_priority();
-         uint64_t victim = rq_own().bitmap().lowest_starvable_below(top);
-+        // Issue #667 INV-EDF-4: EDF denial relief shares the single 1-in-20
-+        // budget with the bitmap breaker. No bitmap victim + no strict
-+        // preemption + a releasable EDF head means an EDF task is denied by
-+        // deadline order, not by contention: count the denial; at the shared
-+        // bound force one dispatch of the head. Any other outcome resets the
-+        // denial count (fail-closed: no stale accumulation across windows).
-+        TaskControlBlock *edf_relief = nullptr;
-+        if (victim == PriorityMap::STARVABLE_NONE &&
-+            edf_preempt_candidate() == nullptr) {
-+            edf_relief = sched_queue::edf_release_candidate();
-+        }
-+        if (edf_relief == nullptr) {
-+            edf_deny_ticks_[cpu] = 0;
-+        }
-         if (victim == PriorityMap::STARVABLE_NONE) {
-             starve_level_[cpu] = PriorityMap::STARVABLE_NONE;
-             starve_ticks_[cpu] = 0;
-+            if (edf_relief != nullptr &&
-+                ++edf_deny_ticks_[cpu] >= kEdfReliefDenyTicks) {
-+                sched_queue::edf_remove(*edf_relief, sched_cpu());
-+                breaker_next = edf_relief;
-+                kernel::liveness::note_edf_relief_fire();
-+                edf_deny_ticks_[cpu] = 0;
++/// @brief Freeze the superset of tasks that may be executing somewhere
++///        (INV-SMP-RESTORE-1/8).  Read-only; must be the statement directly
++///        after Scheduler::quiesce_enter() in snapshot_restore().
++///        Pass A: per-CPU registry currents (validated, fail-closed).
++///        Pass B: every RUNNING / idle / AP-queued task (read-only superset):
++///        a task can run briefly before it is published as current, so the
++///        registry alone (invariant W1) is not sufficient.
++static void freeze_remote_currents() noexcept {
++    g_frozen_count = 0;
++    // ---- Pass A: registry currents (r3 semantics) ----
++    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
++        TaskControlBlock *t = Scheduler::current_on_cpu(c);
++        if (!t || t == Scheduler::current_task() ||
++            t->magic != TaskControlBlock::TCB_MAGIC)
++            continue;
++        // Membership is verified read-only against the captured task array
++        // (the id table/registry are about to be restored; the snapshot is
++        // the world this restore will install).
++        const uint64_t captured_count =
++            *reinterpret_cast<const uint64_t *>(g_snapshot + off_sched_misc());
++        auto *const captured =
++            reinterpret_cast<TaskControlBlock *const *>(g_snapshot +
++                                                        off_sched_tasks());
++        bool member = false;
++        for (uint64_t i = 0; i < captured_count; ++i) {
++            if (captured[i] == t) {
++                member = true;
++                break;
 +            }
-         } else {
-             starve_level_[cpu] = victim;
-             ++starve_ticks_[cpu];
-@@ -1544,6 +1566,10 @@ void Scheduler::rate_monotonic_schedule() noexcept {
-     }
- 
-     __atomic_store_n(&Scheduler::SwSlots::need_resched(), false, __ATOMIC_RELEASE);
-+    // Issue #667 INV-EDF-3: the yield-release latch never survives the tick
-+    // that armed it — consume-or-clear unconditionally (a lost wake keeps
-+    // no stale arm for the next tick).
-+    edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 0;
- }
- 
- namespace {
-@@ -1866,6 +1892,25 @@ void Scheduler::reschedule() noexcept {
-                          __ATOMIC_RELEASE);
-         break;
-     }
-+    // Issue #667 INV-EDF-1: a voluntary yield releases exactly one EDF
-+    // dispatch when the EDF head is dispatchable but does not preempt
-+    // (deadline inversion). Set only in task context (no scheduler_lock_
-+    // take — the adopted on_tick guard path must not arm; INV-EDF-6) for
-+    // a RUNNING caller. The tick still owns the pick (no deferred arm
-+    // published here — INV-4 unchanged); the latch is consumed once by
-+    // next_task() and cleared at the RMS tail.
-+    {
-+        const bool edf_release =
-+            !edf_preempt && current->state == TaskState::RUNNING &&
-+            scheduler_lock_depth_own() == 0 &&
-+            sched_queue::edf_release_candidate() != nullptr;
-+        if (edf_release) {
-+            edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 1;
-+            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-+                             __ATOMIC_RELEASE);
++        }
++        if (!member)
++            frozen_contract_violation(t, c);
++        if (g_frozen_count >= FROZEN_CAPACITY) {
++            frozen_capacity_reached(FROZEN_A);
 +            break;
 +        }
++        g_frozen[g_frozen_count++] = {c, FROZEN_A, t, t->context,
++                                      t->isr_depth_save};
 +    }
++    // ---- Pass B: live / idle / AP-dispatchable superset ----
++    // No membership check and no panic: a non-baseline RUNNING/queued task is
++    // a test leftover; freezing it is harmless and aborting the suite for it
++    // would turn a benign shape into an outage.
++    for (uint64_t i = 0; i < Scheduler::task_count(); ++i) {
++        TaskControlBlock *t = Scheduler::task_at(i);
++        if (!t || t->magic != TaskControlBlock::TCB_MAGIC ||
++            frozen_remote_is(t))
++            continue;
++        bool live = t->state == TaskState::RUNNING ||
++                    Scheduler::is_idle_task(t);
++        if (!live) {
++            for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
++                if (Scheduler::is_queued_on(*t, c)) {
++                    live = true;
++                    break;
++                }
++            }
++        }
++        if (!live)
++            continue;
++        if (g_frozen_count >= FROZEN_CAPACITY) {
++            frozen_capacity_reached(FROZEN_B);
++            break;
++        }
++        g_frozen[g_frozen_count++] = {0, FROZEN_B, t, t->context,
++                                      t->isr_depth_save};
++    }
++}
++
++/// @brief Undo restore_task_fields()'s unconditional write of TaskContext
++///        (incl. context.rsp), isr_depth_save and scheduling state for
++///        frozen tasks.
++///        (1) context repair for EVERY entry (INV-3c): a stack-only skip
++///        would leave the mixed live-stack / snapshot-rsp pair;
++///        (2) scheduling repair for class A only (INV-3): leave it RUNNING
++///        and unqueued so rebuild_ready_queue() cannot re-enqueue a task the
++///        AP is physically running (spec 7 "RQ: a current task must never be
++///        queued").  Class B keeps the restored scheduling state so it stays
++///        normally dispatchable (INV-3b).
++///        INV-SMP-RESTORE-7: every mutation is gated on
++///        magic + find_task(id) == t; on failure NOTHING is written.
++static void repair_frozen_entries() noexcept {
++    for (uint64_t i = 0; i < g_frozen_count; ++i) {
++        FrozenEntry &entry = g_frozen[i];
++        if (!entry.t || entry.t->magic != TaskControlBlock::TCB_MAGIC ||
++            Scheduler::find_task(entry.t->id) != entry.t) {
++            static bool repair_skip_logged = false;
++            if (!repair_skip_logged) {
++                repair_skip_logged = true;
++                Logger::raw_write(
++                    "[SMP-RESTORE] repair skipped: frozen index=");
++                Logger::print_dec(i);
++                Logger::raw_write(" not in restored task set\n");
++            }
++            continue;
++        }
++        entry.t->context = entry.ctx;
++        entry.t->isr_depth_save = entry.isr_depth_save;
++        if (entry.cls != FROZEN_A)
++            continue;
++        entry.t->state = TaskState::RUNNING;
++        entry.t->in_ready_queue_ = false;
++        entry.t->in_edf_queue_ = false;
++        entry.t->runq_next_ = nullptr;
++        entry.t->runq_prev_ = nullptr;
++        entry.t->edf_next_ = nullptr;
++        entry.t->edf_prev_ = nullptr;
++    }
++}
++
++/// @brief Single publish of the per-CPU pod (INV-4): the pod is built from the
++///        snapshot copy, but every AP `current` is overwritten with the LIVE
++///        registry value read before the write - the snapshot's and the
++///        freeze-time currents are never installed (W4 gone, no re-stale of a
++///        post-freeze completion).  A divergence from the freeze-time value
++///        is the class-C detector: log it, append it to the frozen set (stack
++///        skip) and run the validated class-A scheduling repair on it.
++static void publish_carry_live(const SchedPerCpuPod &snapshot_pod) noexcept {
++    static SchedPerCpuPod s_pod;
++    s_pod = snapshot_pod;
++    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
++        TaskControlBlock *live = Scheduler::current_on_cpu(c);
++        s_pod.current[c] = live;
++        TaskControlBlock *at_freeze = nullptr;
++        for (uint64_t i = 0; i < g_frozen_count; ++i) {
++            if (g_frozen[i].cls == FROZEN_A && g_frozen[i].cpu == c) {
++                at_freeze = g_frozen[i].t;
++                break;
++            }
++        }
++        if (live == at_freeze)
++            continue;
++        static bool switch_logged = false;
++        if (!switch_logged) {
++            switch_logged = true;
++            Logger::raw_write("[SMP-RESTORE] post-freeze switch cpu=");
++            Logger::print_dec(c);
++            Logger::raw_write(" old=");
++            Logger::print_dec(at_freeze ? at_freeze->id : 0);
++            Logger::raw_write(" new=");
++            Logger::print_dec(live ? live->id : 0);
++            Logger::raw_write("\n");
++        }
++        if (!live)
++            continue; // nothing to skip; restore_percpu falls back to idle
++        if (g_frozen_count >= FROZEN_CAPACITY) {
++            frozen_capacity_reached(FROZEN_C);
++        } else {
++            // ctx is unused for class C (the context repair already ran).
++            g_frozen[g_frozen_count++] = {c, FROZEN_C, live, TaskContext{},
++                                          0};
++        }
++        if (live->magic != TaskControlBlock::TCB_MAGIC ||
++            Scheduler::find_task(live->id) != live) {
++            static bool target_logged = false;
++            if (!target_logged) {
++                target_logged = true;
++                Logger::raw_write("[SMP-RESTORE] post-freeze switch target "
++                                  "not in restored set ptr=0x");
++                Logger::print_hex(reinterpret_cast<uint64_t>(live));
++                Logger::raw_write("\n");
++            }
++            continue;
++        }
++        live->state = TaskState::RUNNING;
++        if (live->in_ready_queue_ || live->in_edf_queue_)
++            Scheduler::dequeue_ready(*live);
++    }
++    Scheduler::restore_percpu(s_pod);
++}
++
++#if defined(CONFIG_DEBUG)
++/// @brief One-shot bounded census of the frozen set (INV-8 observability,
++///        R20/R22): the attribution table compares panic-dump ids against
++///        frozen membership, so the ids must be in the log.  At most 16 ids
++///        per class, no allocation, no unbounded serial.  Per-boot latch
++///        (R29b): a fresh boot per qemu_test.py run reads the first fire.
++static void frozen_census_log_once() noexcept {
++    static bool logged = false;
++    if (logged)
++        return;
++    logged = true;
++    uint64_t count_a = 0;
++    uint64_t count_b = 0;
++    for (uint64_t i = 0; i < g_frozen_count; ++i) {
++        if (g_frozen[i].cls == FROZEN_A)
++            ++count_a;
++        else if (g_frozen[i].cls == FROZEN_B)
++            ++count_b;
++    }
++    Logger::raw_write("[SMP-RESTORE] frozen A=");
++    Logger::print_dec(count_a);
++    Logger::raw_write(" B=");
++    Logger::print_dec(count_b);
++    Logger::raw_write("\n");
++    const uint8_t classes[2] = {FROZEN_A, FROZEN_B};
++    const char *const names[2] = {"A", "B"};
++    for (int k = 0; k < 2; ++k) {
++        Logger::raw_write("[SMP-RESTORE] frozen ");
++        Logger::raw_write(names[k]);
++        Logger::raw_write(" ids=[");
++        uint64_t shown = 0;
++        uint64_t total = 0;
++        for (uint64_t i = 0; i < g_frozen_count; ++i) {
++            if (g_frozen[i].cls != classes[k])
++                continue;
++            ++total;
++            if (shown < 16) {
++                if (shown)
++                    Logger::raw_write(",");
++                Logger::print_dec(g_frozen[i].t ? g_frozen[i].t->id : 0);
++                ++shown;
++            }
++        }
++        Logger::raw_write("]");
++        if (total > shown) {
++            Logger::raw_write(" +");
++            Logger::print_dec(total - shown);
++            Logger::raw_write(" more");
++        }
++        Logger::raw_write("\n");
++    }
++}
++#endif
++
+ bool snapshot_create() {
+     arch::IrqGuard guard;
+ #if defined(CONFIG_DEBUG)
+@@ -406,19 +710,16 @@ bool snapshot_create() {
+     // PMM/PT-pool interaction), so all captures below stay exact.
+     if (auto *harness = Scheduler::get_harness_task())
+         harness->ensure_cspace();
+-    // Issue #25 C1: quiesce the AP across the scheduler window (flag +
+-    // cancel all arms per the spec order).  Placed AFTER the snapshot
+-    // allocation below so an alloc-failure early-return cannot leak a
+-    // parked AP.  No outer global take (non-recursive lock + nested
+-    // takers inside): safety comes from restore-time healing —
++    // Issue #25 C1: the AP is quiesced across the whole snapshot window
++    // (flag + cancel all arms per the spec order).  The window opens right
++    // after the snapshot-buffer allocation below (an alloc-failure early
++    // return must not leak a parked AP) and is closed by the quiesce_exit()
++    // at the end of this function.  No outer global take (non-recursive lock
++    // + nested takers inside): safety comes from restore-time healing -
+     // rebuild_ready_queue re-derives queues from task states, RSP-match
+-    // re-identifies current, magic checks drop stale entries, mailbox
+-    // is cleared (never restored), and the AP's try-gated paths cannot
++    // re-identifies current, magic checks drop stale entries, mailbox is
++    // cleared (never restored), and the AP's try-gated paths cannot
+     // interleave destructively (quiesced + cancelled).
+-    //
+-    // NOTE: quiesce_enter() is called further below (after the PMM
+-    // allocation); quiesce_exit() runs at every exit path of this
+-    // function — keep them paired when editing control flow here.
  
-     if ((!next || next == current))
-         break;
+     // Count user-owned pages from the owner bitmap
+     size_t user_page_count = 0;
+@@ -456,6 +757,12 @@ bool snapshot_create() {
+     g_snapshot_guard_pages = guard_pages;
+     g_snapshot_buf_frame = buf_phys;
+ 
++    // Open the quiesce window here: it must also cover the PMM / MemPool /
++    // PD / kstack captures below (an AP allocation during the MemPool byte
++    // capture tears the captured pool -> a phantom allocation replayed by
++    // every restore).
++    Scheduler::quiesce_enter();
++
+     // ---- PMM ----
+     {
+         __builtin_memcpy(g_snapshot + off_pmm_bitmap(), PMM::bitmap_ptr(),
+@@ -536,11 +843,7 @@ bool snapshot_create() {
+     }
+ 
+     // ---- Scheduler ----
+-    // Quiesce here (after allocation, before any scheduler capture):
+-    // flag + cancel all arms.  AP dispatch parks; in-flight IPI drains
+-    // land before or skip-and-retry after (never torn — see rationale
+-    // at the top of this function).
+-    Scheduler::quiesce_enter();
++    // (the quiesce window is already open - see the top of this function)
+     {
+         auto *tasks = reinterpret_cast<TaskControlBlock **>(g_snapshot +
+                                                              off_sched_tasks());
+@@ -971,6 +1274,15 @@ void snapshot_restore(const char *test_name) {
+         }
+     }
+ 
++    // INV-SMP-RESTORE-1: the adjacency of these two calls IS the invariant.
++    // quiesce_enter() is the first scheduler-touching statement (flag +
++    // cancel-all); the freeze must sample after the cancel-all and before any
++    // other scheduler call.  cancel_pending_switch_cpu() never touches
++    // cpu_ctx(c).current, so the sampled values are unchanged but are now
++    // taken inside the enforced window.
++    Scheduler::quiesce_enter();
++    freeze_remote_currents();
++
+     // Clear any pending context-switch state
+     __atomic_store_n(&::kernel::Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
+     __atomic_store_n(&::kernel::Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
+@@ -1527,11 +1839,10 @@ void snapshot_restore(const char *test_name) {
+ #endif
+ 
+     // ---- Scheduler ----
+-    // Quiesce across the scheduler window (flag + cancel all arms): the
+-    // AP cannot dispatch or drain mid-restore.  No outer global take
+-    // (restore paths take it per-op where needed; see rationale at
+-    // snapshot_create).
+-    Scheduler::quiesce_enter();
++    // The quiesce window was opened at the top of this function
++    // (INV-SMP-RESTORE-1: quiesce_enter() -> freeze_remote_currents()).
++    // No outer global take (restore paths take it per-op where needed;
++    // see rationale at snapshot_create).
+     {
+         auto *tasks = reinterpret_cast<TaskControlBlock *const *>(
+             g_snapshot + off_sched_tasks());
+@@ -1569,6 +1880,15 @@ void snapshot_restore(const char *test_name) {
+         // so the intrusive linked lists are valid after this point.
+         Scheduler::restore_task_fields(task_fields);
+ 
++        // INV-SMP-RESTORE-2/3/3c: restore_task_fields() unconditionally wrote
++        // t->context (scheduler_snapshot_fields.cpp:101), isr_depth_save
++        // (:106) and scheduling state for EVERY task, including tasks live on
++        // another CPU.  This validated repair (INV-7) restores the context of
++        // every frozen entry and, for class A, leaves it RUNNING + unqueued
++        // BEFORE rebuild_ready_queue() (which routes only on
++        // state == READY) runs.
++        repair_frozen_entries();
++
+         // Rebuild AllTasksRegistry linked lists now that per-task priority
+         // fields are restored to their snapshot values.  The earlier
+         // restore_state() → all_tasks_.restore() read stale priorities from
+@@ -1589,13 +1909,22 @@ void snapshot_restore(const char *test_name) {
+             Scheduler::rebuild_ready_queue();
+         }
+ 
+-        // Restore per-CPU runtime (AP currents, switch atoms; mailbox is
+-        // cleared, not restored — spec §3.4.5).  BSP current ([0]) is
+-        // owned by the RSP-match re-identification below.
++        // Single publish of the per-CPU runtime (INV-SMP-RESTORE-4 step 9):
++        // the pod carries the snapshot's switch atoms (INV-5, Assumption A1)
++        // but every AP current is overwritten with the LIVE registry value
++        // read before the write - the snapshot's and the freeze-time values
++        // are never installed (W4 gone, no re-stale).  The id table was
++        // restored in order step (3), so it is visible here.  The BSP current
++        // is still owned by the RSP-match re-identification below.
++        // TRADE (R24): an arm / need_resched raised in (freeze, publish] is
++        // discarded by this write; safe because pre-freeze arms were already
++        // cancelled by quiesce_enter(), the atom write is generation-ordered,
++        // and a discarded arm only defers a switch to the AP's next tick (it
++        // can never name a rewound frame).
+         {
+             auto *percpu = reinterpret_cast<const SchedPerCpuPod *>(
+                 g_snapshot + off_sched_percpu());
+-            Scheduler::restore_percpu(*percpu);
++            publish_carry_live(*percpu);
+         }
+ 
+ #if defined(CONFIG_ARCH_X86_64)
+@@ -1649,7 +1978,9 @@ void snapshot_restore(const char *test_name) {
+     // below (issue #197): rebuild_ready_queue() resets + relinks every
+     // CPU's runq, and the AP tick reads those queues lock-free — exiting
+     // here reopens the torn-read race that wild-jumps the AP (~1/8).
+-    // The AP simply idles parked; nothing below waits on AP progress.
++    // Quiesce stops AP *dispatch* only: the AP keeps executing its task and
++    // taking ISRs (that is why the frozen-current containment above exists).
++    // Nothing below waits on AP progress.
+ 
+     // ---- BufferPool ----
+     BufferPool::restore_state(
+@@ -1686,12 +2017,21 @@ void snapshot_restore(const char *test_name) {
+                         // live RSP actually residing inside this task's stack
+                         // (the RSP-match in restore_state can leave
+                         // current_task_ptr_ stale vs. the real running task).
++                        // #678: frozen_remote_is() covers tasks live on OTHER
++                        // CPUs (their stacks are live too).  The
++                        // is_current_on_any_cpu() clause is a DELIBERATE
++                        // re-ordering belt - dead by design after INV-1, kept
++                        // permanently so a future mis-ordering degrades to the
++                        // measured 12/15 behaviour instead of 2/5.  Do not
++                        // remove it in later cleanups.
+                         bool on_live_stack =
+                             (cur_rsp >=
+                                  reinterpret_cast<uint64_t>(t->kernel_stack) &&
+                              cur_rsp < reinterpret_cast<uint64_t>(
+                                            t->kernel_stack_top));
+-                        bool skip = (t == current) || on_live_stack;
++                        bool skip = (t == current) || on_live_stack ||
++                                    frozen_remote_is(t) ||
++                                    Scheduler::is_current_on_any_cpu(t);
+                         // Skip current task — its stack is active
+                         if (!skip) {
+                             uint64_t kstart = reinterpret_cast<uint64_t>(
+@@ -1742,6 +2082,44 @@ void snapshot_restore(const char *test_name) {
+                             __builtin_memcpy(t->kernel_stack,
+                                              in + sizeof(uint64_t) * 2,
+                                              saved_size);
++                        } else if (!frozen_remote_is(t) &&
++                                   t != Scheduler::current_task() &&
++                                   Scheduler::is_current_on_any_cpu(t)) {
++                            // Belt-only skip (INV-9 (b)): t became current
++                            // AFTER the publish.  Its context.rsp is dead (a
++                            // running task saves before any load), so skipping
++                            // the stack is safe, but its restored state may be
++                            // READY+queued -> class-A scheduling repair.
++                            // Gate FIRST (R25): the pointer came from a live
++                            // cross-CPU registry read; never mutate or splice
++                            // a possibly-garbage TCB into the runq.
++                            if (t->magic != TaskControlBlock::TCB_MAGIC ||
++                                Scheduler::find_task(t->id) != t) {
++                                static bool late_logged = false;
++                                if (!late_logged) {
++                                    late_logged = true;
++                                    Logger::raw_write("[SMP-RESTORE] late "
++                                                      "current not in restored "
++                                                      "set ptr=0x");
++                                    Logger::print_hex(
++                                        reinterpret_cast<uint64_t>(t));
++                                    Logger::raw_write("\n");
++                                }
++                                // mutate nothing; the per-entry break below
++                                // keeps this kstack entry handled exactly once
++                            } else {
++                                t->state = TaskState::RUNNING;
++                                if (t->in_ready_queue_ || t->in_edf_queue_)
++                                    Scheduler::dequeue_ready(*t);
++                                static bool belt_logged = false;
++                                if (!belt_logged) {
++                                    belt_logged = true;
++                                    Logger::raw_write("[SMP-RESTORE] late "
++                                                      "current id=");
++                                    Logger::print_dec(t->id);
++                                    Logger::raw_write(" (belt repair)\n");
++                                }
++                            }
+                         }
+                         break;
+                     }
+@@ -1792,6 +2170,10 @@ void snapshot_restore(const char *test_name) {
+                 continue;
+             if (t == cur)
+                 continue;
++            // #678: a frozen remote current's context.rsp is LIVE - never
++            // reinitialise it (the snapshot frame was never set up on it).
++            if (frozen_remote_is(t))
++                continue;
+             uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
+             if (base == 0)
+                 continue;
+@@ -1833,6 +2215,10 @@ void snapshot_restore(const char *test_name) {
+                 continue;
+             if (t == cur)
+                 continue;
++            // #678: a frozen remote current's context.rsp is LIVE - never
++            // reinitialise it (the snapshot frame was never set up on it).
++            if (frozen_remote_is(t))
++                continue;
+             uint64_t rsp = TASK_STACK_PTR(t);
+             uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
+             if (base == 0 || rsp < base || rsp >= t->kernel_stack_top)
+@@ -1893,9 +2279,6 @@ void snapshot_restore(const char *test_name) {
+         Scheduler::rebuild_ready_queue();
+     }
+     kernel::gs::mark_vfs_touched(false);
+-    // Issue #197: close the quiesce window opened above (covers the queue
+-    // rebuild + TSS/iopb/mmio/death-notify resets — all BSP-local).
+-    Scheduler::quiesce_exit();
+ 
+     // ---- Daemon ----
+     {
+@@ -1991,6 +2374,40 @@ void snapshot_restore(const char *test_name) {
+     // original next_task_id_ from the snapshot so daemon PIDs don't drift
+     // across cycles.
+     {
++#if defined(CONFIG_DEBUG)
++        // INV-SMP-RESTORE-5 observability (R5): log-only, never mutating.
++        // Release relies on construction (i/ii/iii); this probe is NOT
++        // enforcement.  Triage of a nonzero observation: a target inside the
++        // frozen set is a live AP arm (no action); otherwise dump
++        // sched_runq_trace_dump() and re-run with CONFIG_DEBUG_IPC_SCHED.
++        {
++            static SchedPerCpuPod s_verify_pod;
++            Scheduler::capture_percpu(s_verify_pod);
++            for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
++                if (s_verify_pod.load_rsp_from[c] != 0 ||
++                    s_verify_pod.save_rsp_to[c] != 0 ||
++                    s_verify_pod.next_task_id[c] != UINT64_MAX) {
++                    static bool arm_logged = false;
++                    if (!arm_logged) {
++                        arm_logged = true;
++                        Logger::raw_write("[SMP-RESTORE] arm present on cpu ");
++                        Logger::print_dec(c);
++                        Logger::raw_write(" (load=");
++                        Logger::print_hex(s_verify_pod.load_rsp_from[c]);
++                        Logger::raw_write(" save=");
++                        Logger::print_hex(s_verify_pod.save_rsp_to[c]);
++                        Logger::raw_write(" next=");
++                        Logger::print_dec(s_verify_pod.next_task_id[c]);
++                        Logger::raw_write(")\n");
++                    }
++                }
++            }
++        }
++        // INV-8 observability: the bounded frozen-id census (R20/R22) - the
++        // attribution table compares panic-dump ids against frozen
++        // membership, so the ids must appear in the log.
++        frozen_census_log_once();
++#endif
+         auto *tasks_snap = reinterpret_cast<TaskControlBlock **>(
+             g_snapshot + off_sched_tasks());
+         auto *idtable_snap = reinterpret_cast<TaskControlBlock **>(
+@@ -2074,6 +2491,10 @@ void snapshot_restore(const char *test_name) {
+     kernel::block_srv::block_srv_bump_epoch();
+ #endif
+ 
++    // Issue #197/#678: close the quiesce window at the very end - it also
++    // covers the daemon restart and the post-reload recapture above.
++    Scheduler::quiesce_exit();
++
+     // Belt-and-suspenders: ensure interrupts enabled before returning to
+     // test code.  Nested IrqGuards inside reload_daemon_tasks can disrupt
+     // the outer guard's saved IF flag when task kernel stacks are restored.

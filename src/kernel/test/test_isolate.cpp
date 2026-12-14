@@ -386,6 +386,310 @@ static void dump_pte_walk(uint64_t va) {
     }
 }
 
+// =====================================================================
+// SMP-ready restore containment (issue #678, audits/plan-678-smp-restore.md).
+//
+// snapshot_restore() rewinds kernel stacks and TCB scheduling fields from
+// the snapshot.  That is only safe for tasks that are NOT executing
+// somewhere: a task that is a CPU's live `current` is running on that CPU
+// (always: the per-CPU idle task; sometimes: a daemon or test task
+// dispatched to the AP), and rewinding its stack replaces live interrupt
+// frames / return addresses with snapshot-time bytes -> `ret` pops 0 ->
+// RIP=0 -> nested #PF in the timer ISR -> first-chance halt without EOI ->
+// APIC ISR latched -> the AP timer wedge.
+//
+// The set of live remote currents is frozen ONCE, inside the quiesce
+// window and immediately after the cancel-all (INV-SMP-RESTORE-1: the
+// adjacency of quiesce_enter() and freeze_remote_currents() IS the
+// invariant).  Every later skip / repair / republish reads the frozen set,
+// never the registry - restore_percpu() has already overwritten the
+// per-CPU currents with snapshot values by then.
+// =====================================================================
+struct FrozenEntry {
+    uint64_t cpu;
+    uint8_t cls; // A = registry current, B = live/idle superset, C = late
+    TaskControlBlock *t;
+    TaskContext ctx;
+    uint16_t isr_depth_save;
+};
+enum : uint8_t { FROZEN_A = 0, FROZEN_B = 1, FROZEN_C = 2 };
+static constexpr uint64_t FROZEN_CAPACITY = CONFIG_MAX_TASKS + CONFIG_MAX_CPUS;
+static FrozenEntry g_frozen[FROZEN_CAPACITY];
+static uint64_t g_frozen_count = 0;
+
+/// @brief True when @p t is in the frozen set (A union B union C).
+///        Single-CPU boots: the set is empty, one loop check, no-op.
+static bool frozen_remote_is(const TaskControlBlock *t) noexcept {
+    for (uint64_t i = 0; i < g_frozen_count; ++i) {
+        if (g_frozen[i].t == t)
+            return true;
+    }
+    return false;
+}
+
+/// @brief One-shot capacity diagnostic (R27): the accounting proves this
+///        cannot bind (A <= 7, B <= 64 - duplicates, C <= 7 => <= 71 < 72),
+///        so a firing means a future membership change broke the bound and
+///        must fail loudly instead of overrunning .bss.
+static void frozen_capacity_reached(uint8_t cls) noexcept {
+    static bool logged[3] = {false, false, false};
+    if (cls > FROZEN_C || logged[cls])
+        return;
+    logged[cls] = true;
+    Logger::raw_write("[SMP-RESTORE] frozen capacity reached (class ");
+    Logger::raw_write(cls == FROZEN_A ? "A" : cls == FROZEN_B ? "B" : "C");
+    Logger::raw_write(")\n");
+}
+
+/// @brief Fail-closed terminator for the one shape no test-only containment
+///        can handle: a CPU's live current that is absent from the restored
+///        snapshot task set.  The pool rewind (MemPool::restore_pool_data)
+///        unconditionally rewrites every block, so the live TCB is destroyed
+///        before any post-rewind hook could run, and pinning a block that was
+///        free at capture trips ENSURE(!is_block_freed) - a panic anyway.
+///        Declaring it a fatal harness-contract violation is the honest
+///        choice; keeping such a task alive needs a production rewind
+///        exemption (tracked follow-up issue).
+[[noreturn]] static void
+frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu) noexcept {
+    Logger::raw_write("[SMP-RESTORE] live AP task id=");
+    Logger::print_dec(t->id);
+    Logger::raw_write(" on cpu ");
+    Logger::print_dec(cpu);
+    Logger::raw_write(" absent from the restored snapshot set - harness "
+                      "contract violation: AP-affine tasks must join/drain "
+                      "before the test returns\n");
+    panic("snapshot_restore: live AP task absent from restored snapshot set");
+    for (;;) {
+        arch::pause(); // panic() halts; this only satisfies [[noreturn]]
+    }
+}
+
+/// @brief Freeze the superset of tasks that may be executing somewhere
+///        (INV-SMP-RESTORE-1/8).  Read-only; must be the statement directly
+///        after Scheduler::quiesce_enter() in snapshot_restore().
+///        Pass A: per-CPU registry currents (validated, fail-closed).
+///        Pass B: every RUNNING / idle / AP-queued task (read-only superset):
+///        a task can run briefly before it is published as current, so the
+///        registry alone (invariant W1) is not sufficient.
+static void freeze_remote_currents() noexcept {
+    g_frozen_count = 0;
+    // ---- Pass A: registry currents (r3 semantics) ----
+    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+        TaskControlBlock *t = Scheduler::current_on_cpu(c);
+        if (!t || t == Scheduler::current_task() ||
+            t->magic != TaskControlBlock::TCB_MAGIC)
+            continue;
+        // Membership is verified read-only against the captured task array
+        // (the id table/registry are about to be restored; the snapshot is
+        // the world this restore will install).
+        const uint64_t captured_count =
+            *reinterpret_cast<const uint64_t *>(g_snapshot + off_sched_misc());
+        auto *const captured =
+            reinterpret_cast<TaskControlBlock *const *>(g_snapshot +
+                                                        off_sched_tasks());
+        bool member = false;
+        for (uint64_t i = 0; i < captured_count; ++i) {
+            if (captured[i] == t) {
+                member = true;
+                break;
+            }
+        }
+        if (!member)
+            frozen_contract_violation(t, c);
+        if (g_frozen_count >= FROZEN_CAPACITY) {
+            frozen_capacity_reached(FROZEN_A);
+            break;
+        }
+        g_frozen[g_frozen_count++] = {c, FROZEN_A, t, t->context,
+                                      t->isr_depth_save};
+    }
+    // ---- Pass B: live / idle / AP-dispatchable superset ----
+    // No membership check and no panic: a non-baseline RUNNING/queued task is
+    // a test leftover; freezing it is harmless and aborting the suite for it
+    // would turn a benign shape into an outage.
+    for (uint64_t i = 0; i < Scheduler::task_count(); ++i) {
+        TaskControlBlock *t = Scheduler::task_at(i);
+        if (!t || t->magic != TaskControlBlock::TCB_MAGIC ||
+            frozen_remote_is(t))
+            continue;
+        bool live = t->state == TaskState::RUNNING ||
+                    Scheduler::is_idle_task(t);
+        if (!live) {
+            for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+                if (Scheduler::is_queued_on(*t, c)) {
+                    live = true;
+                    break;
+                }
+            }
+        }
+        if (!live)
+            continue;
+        if (g_frozen_count >= FROZEN_CAPACITY) {
+            frozen_capacity_reached(FROZEN_B);
+            break;
+        }
+        g_frozen[g_frozen_count++] = {0, FROZEN_B, t, t->context,
+                                      t->isr_depth_save};
+    }
+}
+
+/// @brief Undo restore_task_fields()'s unconditional write of TaskContext
+///        (incl. context.rsp), isr_depth_save and scheduling state for
+///        frozen tasks.
+///        (1) context repair for EVERY entry (INV-3c): a stack-only skip
+///        would leave the mixed live-stack / snapshot-rsp pair;
+///        (2) scheduling repair for class A only (INV-3): leave it RUNNING
+///        and unqueued so rebuild_ready_queue() cannot re-enqueue a task the
+///        AP is physically running (spec 7 "RQ: a current task must never be
+///        queued").  Class B keeps the restored scheduling state so it stays
+///        normally dispatchable (INV-3b).
+///        INV-SMP-RESTORE-7: every mutation is gated on
+///        magic + find_task(id) == t; on failure NOTHING is written.
+static void repair_frozen_entries() noexcept {
+    for (uint64_t i = 0; i < g_frozen_count; ++i) {
+        FrozenEntry &entry = g_frozen[i];
+        if (!entry.t || entry.t->magic != TaskControlBlock::TCB_MAGIC ||
+            Scheduler::find_task(entry.t->id) != entry.t) {
+            static bool repair_skip_logged = false;
+            if (!repair_skip_logged) {
+                repair_skip_logged = true;
+                Logger::raw_write(
+                    "[SMP-RESTORE] repair skipped: frozen index=");
+                Logger::print_dec(i);
+                Logger::raw_write(" not in restored task set\n");
+            }
+            continue;
+        }
+        entry.t->context = entry.ctx;
+        entry.t->isr_depth_save = entry.isr_depth_save;
+        if (entry.cls != FROZEN_A)
+            continue;
+        entry.t->state = TaskState::RUNNING;
+        entry.t->in_ready_queue_ = false;
+        entry.t->in_edf_queue_ = false;
+        entry.t->runq_next_ = nullptr;
+        entry.t->runq_prev_ = nullptr;
+        entry.t->edf_next_ = nullptr;
+        entry.t->edf_prev_ = nullptr;
+    }
+}
+
+/// @brief Single publish of the per-CPU pod (INV-4): the pod is built from the
+///        snapshot copy, but every AP `current` is overwritten with the LIVE
+///        registry value read before the write - the snapshot's and the
+///        freeze-time currents are never installed (W4 gone, no re-stale of a
+///        post-freeze completion).  A divergence from the freeze-time value
+///        is the class-C detector: log it, append it to the frozen set (stack
+///        skip) and run the validated class-A scheduling repair on it.
+static void publish_carry_live(const SchedPerCpuPod &snapshot_pod) noexcept {
+    static SchedPerCpuPod s_pod;
+    s_pod = snapshot_pod;
+    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+        TaskControlBlock *live = Scheduler::current_on_cpu(c);
+        s_pod.current[c] = live;
+        TaskControlBlock *at_freeze = nullptr;
+        for (uint64_t i = 0; i < g_frozen_count; ++i) {
+            if (g_frozen[i].cls == FROZEN_A && g_frozen[i].cpu == c) {
+                at_freeze = g_frozen[i].t;
+                break;
+            }
+        }
+        if (live == at_freeze)
+            continue;
+        static bool switch_logged = false;
+        if (!switch_logged) {
+            switch_logged = true;
+            Logger::raw_write("[SMP-RESTORE] post-freeze switch cpu=");
+            Logger::print_dec(c);
+            Logger::raw_write(" old=");
+            Logger::print_dec(at_freeze ? at_freeze->id : 0);
+            Logger::raw_write(" new=");
+            Logger::print_dec(live ? live->id : 0);
+            Logger::raw_write("\n");
+        }
+        if (!live)
+            continue; // nothing to skip; restore_percpu falls back to idle
+        if (g_frozen_count >= FROZEN_CAPACITY) {
+            frozen_capacity_reached(FROZEN_C);
+        } else {
+            // ctx is unused for class C (the context repair already ran).
+            g_frozen[g_frozen_count++] = {c, FROZEN_C, live, TaskContext{},
+                                          0};
+        }
+        if (live->magic != TaskControlBlock::TCB_MAGIC ||
+            Scheduler::find_task(live->id) != live) {
+            static bool target_logged = false;
+            if (!target_logged) {
+                target_logged = true;
+                Logger::raw_write("[SMP-RESTORE] post-freeze switch target "
+                                  "not in restored set ptr=0x");
+                Logger::print_hex(reinterpret_cast<uint64_t>(live));
+                Logger::raw_write("\n");
+            }
+            continue;
+        }
+        live->state = TaskState::RUNNING;
+        if (live->in_ready_queue_ || live->in_edf_queue_)
+            Scheduler::dequeue_ready(*live);
+    }
+    Scheduler::restore_percpu(s_pod);
+}
+
+#if defined(CONFIG_DEBUG)
+/// @brief One-shot bounded census of the frozen set (INV-8 observability,
+///        R20/R22): the attribution table compares panic-dump ids against
+///        frozen membership, so the ids must be in the log.  At most 16 ids
+///        per class, no allocation, no unbounded serial.  Per-boot latch
+///        (R29b): a fresh boot per qemu_test.py run reads the first fire.
+static void frozen_census_log_once() noexcept {
+    static bool logged = false;
+    if (logged)
+        return;
+    logged = true;
+    uint64_t count_a = 0;
+    uint64_t count_b = 0;
+    for (uint64_t i = 0; i < g_frozen_count; ++i) {
+        if (g_frozen[i].cls == FROZEN_A)
+            ++count_a;
+        else if (g_frozen[i].cls == FROZEN_B)
+            ++count_b;
+    }
+    Logger::raw_write("[SMP-RESTORE] frozen A=");
+    Logger::print_dec(count_a);
+    Logger::raw_write(" B=");
+    Logger::print_dec(count_b);
+    Logger::raw_write("\n");
+    const uint8_t classes[2] = {FROZEN_A, FROZEN_B};
+    const char *const names[2] = {"A", "B"};
+    for (int k = 0; k < 2; ++k) {
+        Logger::raw_write("[SMP-RESTORE] frozen ");
+        Logger::raw_write(names[k]);
+        Logger::raw_write(" ids=[");
+        uint64_t shown = 0;
+        uint64_t total = 0;
+        for (uint64_t i = 0; i < g_frozen_count; ++i) {
+            if (g_frozen[i].cls != classes[k])
+                continue;
+            ++total;
+            if (shown < 16) {
+                if (shown)
+                    Logger::raw_write(",");
+                Logger::print_dec(g_frozen[i].t ? g_frozen[i].t->id : 0);
+                ++shown;
+            }
+        }
+        Logger::raw_write("]");
+        if (total > shown) {
+            Logger::raw_write(" +");
+            Logger::print_dec(total - shown);
+            Logger::raw_write(" more");
+        }
+        Logger::raw_write("\n");
+    }
+}
+#endif
+
 bool snapshot_create() {
     arch::IrqGuard guard;
 #if defined(CONFIG_DEBUG)
@@ -406,19 +710,16 @@ bool snapshot_create() {
     // PMM/PT-pool interaction), so all captures below stay exact.
     if (auto *harness = Scheduler::get_harness_task())
         harness->ensure_cspace();
-    // Issue #25 C1: quiesce the AP across the scheduler window (flag +
-    // cancel all arms per the spec order).  Placed AFTER the snapshot
-    // allocation below so an alloc-failure early-return cannot leak a
-    // parked AP.  No outer global take (non-recursive lock + nested
-    // takers inside): safety comes from restore-time healing —
+    // Issue #25 C1: the AP is quiesced across the whole snapshot window
+    // (flag + cancel all arms per the spec order).  The window opens right
+    // after the snapshot-buffer allocation below (an alloc-failure early
+    // return must not leak a parked AP) and is closed by the quiesce_exit()
+    // at the end of this function.  No outer global take (non-recursive lock
+    // + nested takers inside): safety comes from restore-time healing -
     // rebuild_ready_queue re-derives queues from task states, RSP-match
-    // re-identifies current, magic checks drop stale entries, mailbox
-    // is cleared (never restored), and the AP's try-gated paths cannot
+    // re-identifies current, magic checks drop stale entries, mailbox is
+    // cleared (never restored), and the AP's try-gated paths cannot
     // interleave destructively (quiesced + cancelled).
-    //
-    // NOTE: quiesce_enter() is called further below (after the PMM
-    // allocation); quiesce_exit() runs at every exit path of this
-    // function — keep them paired when editing control flow here.
 
     // Count user-owned pages from the owner bitmap
     size_t user_page_count = 0;
@@ -455,6 +756,12 @@ bool snapshot_create() {
     g_snapshot_guard_phys = phys;
     g_snapshot_guard_pages = guard_pages;
     g_snapshot_buf_frame = buf_phys;
+
+    // Open the quiesce window here: it must also cover the PMM / MemPool /
+    // PD / kstack captures below (an AP allocation during the MemPool byte
+    // capture tears the captured pool -> a phantom allocation replayed by
+    // every restore).
+    Scheduler::quiesce_enter();
 
     // ---- PMM ----
     {
@@ -536,11 +843,7 @@ bool snapshot_create() {
     }
 
     // ---- Scheduler ----
-    // Quiesce here (after allocation, before any scheduler capture):
-    // flag + cancel all arms.  AP dispatch parks; in-flight IPI drains
-    // land before or skip-and-retry after (never torn — see rationale
-    // at the top of this function).
-    Scheduler::quiesce_enter();
+    // (the quiesce window is already open - see the top of this function)
     {
         auto *tasks = reinterpret_cast<TaskControlBlock **>(g_snapshot +
                                                              off_sched_tasks());
@@ -970,6 +1273,15 @@ void snapshot_restore(const char *test_name) {
             }
         }
     }
+
+    // INV-SMP-RESTORE-1: the adjacency of these two calls IS the invariant.
+    // quiesce_enter() is the first scheduler-touching statement (flag +
+    // cancel-all); the freeze must sample after the cancel-all and before any
+    // other scheduler call.  cancel_pending_switch_cpu() never touches
+    // cpu_ctx(c).current, so the sampled values are unchanged but are now
+    // taken inside the enforced window.
+    Scheduler::quiesce_enter();
+    freeze_remote_currents();
 
     // Clear any pending context-switch state
     __atomic_store_n(&::kernel::Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
@@ -1527,11 +1839,10 @@ void snapshot_restore(const char *test_name) {
 #endif
 
     // ---- Scheduler ----
-    // Quiesce across the scheduler window (flag + cancel all arms): the
-    // AP cannot dispatch or drain mid-restore.  No outer global take
-    // (restore paths take it per-op where needed; see rationale at
-    // snapshot_create).
-    Scheduler::quiesce_enter();
+    // The quiesce window was opened at the top of this function
+    // (INV-SMP-RESTORE-1: quiesce_enter() -> freeze_remote_currents()).
+    // No outer global take (restore paths take it per-op where needed;
+    // see rationale at snapshot_create).
     {
         auto *tasks = reinterpret_cast<TaskControlBlock *const *>(
             g_snapshot + off_sched_tasks());
@@ -1569,6 +1880,15 @@ void snapshot_restore(const char *test_name) {
         // so the intrusive linked lists are valid after this point.
         Scheduler::restore_task_fields(task_fields);
 
+        // INV-SMP-RESTORE-2/3/3c: restore_task_fields() unconditionally wrote
+        // t->context (scheduler_snapshot_fields.cpp:101), isr_depth_save
+        // (:106) and scheduling state for EVERY task, including tasks live on
+        // another CPU.  This validated repair (INV-7) restores the context of
+        // every frozen entry and, for class A, leaves it RUNNING + unqueued
+        // BEFORE rebuild_ready_queue() (which routes only on
+        // state == READY) runs.
+        repair_frozen_entries();
+
         // Rebuild AllTasksRegistry linked lists now that per-task priority
         // fields are restored to their snapshot values.  The earlier
         // restore_state() → all_tasks_.restore() read stale priorities from
@@ -1589,13 +1909,22 @@ void snapshot_restore(const char *test_name) {
             Scheduler::rebuild_ready_queue();
         }
 
-        // Restore per-CPU runtime (AP currents, switch atoms; mailbox is
-        // cleared, not restored — spec §3.4.5).  BSP current ([0]) is
-        // owned by the RSP-match re-identification below.
+        // Single publish of the per-CPU runtime (INV-SMP-RESTORE-4 step 9):
+        // the pod carries the snapshot's switch atoms (INV-5, Assumption A1)
+        // but every AP current is overwritten with the LIVE registry value
+        // read before the write - the snapshot's and the freeze-time values
+        // are never installed (W4 gone, no re-stale).  The id table was
+        // restored in order step (3), so it is visible here.  The BSP current
+        // is still owned by the RSP-match re-identification below.
+        // TRADE (R24): an arm / need_resched raised in (freeze, publish] is
+        // discarded by this write; safe because pre-freeze arms were already
+        // cancelled by quiesce_enter(), the atom write is generation-ordered,
+        // and a discarded arm only defers a switch to the AP's next tick (it
+        // can never name a rewound frame).
         {
             auto *percpu = reinterpret_cast<const SchedPerCpuPod *>(
                 g_snapshot + off_sched_percpu());
-            Scheduler::restore_percpu(*percpu);
+            publish_carry_live(*percpu);
         }
 
 #if defined(CONFIG_ARCH_X86_64)
@@ -1649,7 +1978,9 @@ void snapshot_restore(const char *test_name) {
     // below (issue #197): rebuild_ready_queue() resets + relinks every
     // CPU's runq, and the AP tick reads those queues lock-free — exiting
     // here reopens the torn-read race that wild-jumps the AP (~1/8).
-    // The AP simply idles parked; nothing below waits on AP progress.
+    // Quiesce stops AP *dispatch* only: the AP keeps executing its task and
+    // taking ISRs (that is why the frozen-current containment above exists).
+    // Nothing below waits on AP progress.
 
     // ---- BufferPool ----
     BufferPool::restore_state(
@@ -1686,12 +2017,21 @@ void snapshot_restore(const char *test_name) {
                         // live RSP actually residing inside this task's stack
                         // (the RSP-match in restore_state can leave
                         // current_task_ptr_ stale vs. the real running task).
+                        // #678: frozen_remote_is() covers tasks live on OTHER
+                        // CPUs (their stacks are live too).  The
+                        // is_current_on_any_cpu() clause is a DELIBERATE
+                        // re-ordering belt - dead by design after INV-1, kept
+                        // permanently so a future mis-ordering degrades to the
+                        // measured 12/15 behaviour instead of 2/5.  Do not
+                        // remove it in later cleanups.
                         bool on_live_stack =
                             (cur_rsp >=
                                  reinterpret_cast<uint64_t>(t->kernel_stack) &&
                              cur_rsp < reinterpret_cast<uint64_t>(
                                            t->kernel_stack_top));
-                        bool skip = (t == current) || on_live_stack;
+                        bool skip = (t == current) || on_live_stack ||
+                                    frozen_remote_is(t) ||
+                                    Scheduler::is_current_on_any_cpu(t);
                         // Skip current task — its stack is active
                         if (!skip) {
                             uint64_t kstart = reinterpret_cast<uint64_t>(
@@ -1742,6 +2082,44 @@ void snapshot_restore(const char *test_name) {
                             __builtin_memcpy(t->kernel_stack,
                                              in + sizeof(uint64_t) * 2,
                                              saved_size);
+                        } else if (!frozen_remote_is(t) &&
+                                   t != Scheduler::current_task() &&
+                                   Scheduler::is_current_on_any_cpu(t)) {
+                            // Belt-only skip (INV-9 (b)): t became current
+                            // AFTER the publish.  Its context.rsp is dead (a
+                            // running task saves before any load), so skipping
+                            // the stack is safe, but its restored state may be
+                            // READY+queued -> class-A scheduling repair.
+                            // Gate FIRST (R25): the pointer came from a live
+                            // cross-CPU registry read; never mutate or splice
+                            // a possibly-garbage TCB into the runq.
+                            if (t->magic != TaskControlBlock::TCB_MAGIC ||
+                                Scheduler::find_task(t->id) != t) {
+                                static bool late_logged = false;
+                                if (!late_logged) {
+                                    late_logged = true;
+                                    Logger::raw_write("[SMP-RESTORE] late "
+                                                      "current not in restored "
+                                                      "set ptr=0x");
+                                    Logger::print_hex(
+                                        reinterpret_cast<uint64_t>(t));
+                                    Logger::raw_write("\n");
+                                }
+                                // mutate nothing; the per-entry break below
+                                // keeps this kstack entry handled exactly once
+                            } else {
+                                t->state = TaskState::RUNNING;
+                                if (t->in_ready_queue_ || t->in_edf_queue_)
+                                    Scheduler::dequeue_ready(*t);
+                                static bool belt_logged = false;
+                                if (!belt_logged) {
+                                    belt_logged = true;
+                                    Logger::raw_write("[SMP-RESTORE] late "
+                                                      "current id=");
+                                    Logger::print_dec(t->id);
+                                    Logger::raw_write(" (belt repair)\n");
+                                }
+                            }
                         }
                         break;
                     }
@@ -1792,6 +2170,10 @@ void snapshot_restore(const char *test_name) {
                 continue;
             if (t == cur)
                 continue;
+            // #678: a frozen remote current's context.rsp is LIVE - never
+            // reinitialise it (the snapshot frame was never set up on it).
+            if (frozen_remote_is(t))
+                continue;
             uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
             if (base == 0)
                 continue;
@@ -1832,6 +2214,10 @@ void snapshot_restore(const char *test_name) {
             if (!t || t->magic != TaskControlBlock::TCB_MAGIC)
                 continue;
             if (t == cur)
+                continue;
+            // #678: a frozen remote current's context.rsp is LIVE - never
+            // reinitialise it (the snapshot frame was never set up on it).
+            if (frozen_remote_is(t))
                 continue;
             uint64_t rsp = TASK_STACK_PTR(t);
             uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
@@ -1893,9 +2279,6 @@ void snapshot_restore(const char *test_name) {
         Scheduler::rebuild_ready_queue();
     }
     kernel::gs::mark_vfs_touched(false);
-    // Issue #197: close the quiesce window opened above (covers the queue
-    // rebuild + TSS/iopb/mmio/death-notify resets — all BSP-local).
-    Scheduler::quiesce_exit();
 
     // ---- Daemon ----
     {
@@ -1991,6 +2374,40 @@ void snapshot_restore(const char *test_name) {
     // original next_task_id_ from the snapshot so daemon PIDs don't drift
     // across cycles.
     {
+#if defined(CONFIG_DEBUG)
+        // INV-SMP-RESTORE-5 observability (R5): log-only, never mutating.
+        // Release relies on construction (i/ii/iii); this probe is NOT
+        // enforcement.  Triage of a nonzero observation: a target inside the
+        // frozen set is a live AP arm (no action); otherwise dump
+        // sched_runq_trace_dump() and re-run with CONFIG_DEBUG_IPC_SCHED.
+        {
+            static SchedPerCpuPod s_verify_pod;
+            Scheduler::capture_percpu(s_verify_pod);
+            for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+                if (s_verify_pod.load_rsp_from[c] != 0 ||
+                    s_verify_pod.save_rsp_to[c] != 0 ||
+                    s_verify_pod.next_task_id[c] != UINT64_MAX) {
+                    static bool arm_logged = false;
+                    if (!arm_logged) {
+                        arm_logged = true;
+                        Logger::raw_write("[SMP-RESTORE] arm present on cpu ");
+                        Logger::print_dec(c);
+                        Logger::raw_write(" (load=");
+                        Logger::print_hex(s_verify_pod.load_rsp_from[c]);
+                        Logger::raw_write(" save=");
+                        Logger::print_hex(s_verify_pod.save_rsp_to[c]);
+                        Logger::raw_write(" next=");
+                        Logger::print_dec(s_verify_pod.next_task_id[c]);
+                        Logger::raw_write(")\n");
+                    }
+                }
+            }
+        }
+        // INV-8 observability: the bounded frozen-id census (R20/R22) - the
+        // attribution table compares panic-dump ids against frozen
+        // membership, so the ids must appear in the log.
+        frozen_census_log_once();
+#endif
         auto *tasks_snap = reinterpret_cast<TaskControlBlock **>(
             g_snapshot + off_sched_tasks());
         auto *idtable_snap = reinterpret_cast<TaskControlBlock **>(
@@ -2073,6 +2490,10 @@ void snapshot_restore(const char *test_name) {
 #if CONFIG_BLOCK_SRV
     kernel::block_srv::block_srv_bump_epoch();
 #endif
+
+    // Issue #197/#678: close the quiesce window at the very end - it also
+    // covers the daemon restart and the post-reload recapture above.
+    Scheduler::quiesce_exit();
 
     // Belt-and-suspenders: ensure interrupts enabled before returning to
     // test code.  Nested IrqGuards inside reload_daemon_tasks can disrupt

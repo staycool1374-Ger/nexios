@@ -121,7 +121,19 @@ snapshot (daemons prio 20 > init 10), so it does not reproduce a live defect;
 the guard keeps it that way.
 
 ### 2.3 Restore order (binding)
+The quiesce window spans steps 0 through 22 and closes immediately before
+`arch::sti()`.
 ```
+0  quiesce_enter() -> freeze_remote_currents()
+   [BINDING PAIR: quiesce_enter() is the first scheduler-touching statement
+   (flag + cancel-all); the freeze must sample directly after the cancel-all
+   and must not move above it.  INV-SMP-RESTORE-1 (#678)]
+   Frozen set = class A (per-CPU registry currents) ∪ class B (every live
+   task labelled RUNNING, every idle task, every task queued on an AP).
+   EVERY frozen entry gets its freeze-time TaskContext/isr_depth_save
+   re-applied (context repair); only class A (and any post-freeze completion,
+   class C) is forced RUNNING and dequeued (scheduling repair); class A is
+   additionally fail-closed against the snapshot task set.
 1  canary check (nu region) + PTE-walk dump if corrupt
 2  clear deferred-switch globals (load_rsp/load_cr3/next_task_id/save_rsp/nesting)
 3  drain_zombie_list()
@@ -143,19 +155,31 @@ the guard keeps it that way.
 11 kernel PML4[0..255] restore
 12 user page content restore
 13 MemPool restore (data then meta)
-14 Scheduler: restore_state → set_shell_task → set_ticks_for_test → restore_task_fields
-    → rebuild_all_tasks → restore_rqpod → rebuild_ready_queue
+14 Scheduler: restore_state → set_shell_task → set_ticks_for_test →
+   restore_task_fields → repair_frozen_entries (validated, dual repair) →
+   rebuild_all_tasks → restore_rqpod → rebuild_ready_queue →
+   restore_percpu (pod whose current[c] is the LIVE registry value, read at
+   publish time)
 15 re-identify current task by RSP ownership (else set_current_index(0))
+   [BSP last: the local truth is the live RSP, not the snapshot]
 16 BufferPool restore
 17 ResourceCounters restore
-18 kernel-stack restore (skip current; fix live context.rsp to live RSP)
-19 current-task state fix (force RUNNING; first switch AWAY, not TO)
+18 kernel-stack restore (skip THIS CPU's current AND every frozen remote
+   current; fix live context.rsp to live RSP)
+19 current-task state fix (force RUNNING; first switch AWAY, not TO) for the
+   local current; frozen remote currents were already forced RUNNING and
+   unqueued by the validated repair (INV-SMP-RESTORE-3)
 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
-    + reload_daemon_tasks; else just rebuild_ready_queue
+   + reload_daemon_tasks; else just rebuild_ready_queue
 21 daemon restore_state; vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
 22 refresh snapshot (post-reload recapture)
-23 post-check canaries; arch::sti()
+23 post-check canaries; quiesce_exit(); arch::sti()
 ```
+
+**SMP assumption (binding, #678).** The window stops AP dispatch only.
+Pool/PMM/PML4-user byte safety additionally assumes the AP is
+non-allocating at the test boundary (poll_ap_idle join discipline); an
+AP-allocating test must join before returning or it voids this assumption.
 
 ## 3. ResourceTracker — Universal Leak Detector
 
@@ -302,8 +326,32 @@ the guard keeps it that way.
 | INV-1..7 | scheduler invariants (see `specs/scheduler.md`) |
 | D5/D6 | magic stays TCB_MAGIC until unlink; 0xDD poison only by MemPool::free; canonical termination sequence |
 | RQ | a current task must never be queued |
+| SMP-RESTORE-1 | window-consistent freeze: `quiesce_enter()` → `freeze_remote_currents()` adjacent; frozen set = class A (registry currents) ∪ class B (RUNNING / idle / AP-queued), sampled inside the window, never re-read from the registry (#678) |
+| SMP-RESTORE-2 | no live-frame rewind: no restore write touches a frozen task's kernel-stack bytes, `TaskContext` or `isr_depth_save` |
+| SMP-RESTORE-3 | every validated class-A frozen task leaves the restore `RUNNING` and unqueued (`in_ready_queue_`/`in_edf_queue_` false) so `rebuild_ready_queue()` cannot enqueue it |
+| SMP-RESTORE-3b | class B is read-only for *scheduling* state (it keeps the restored state and stays dispatchable); its context is still repaired (INV-3c) |
+| SMP-RESTORE-3c | the context repair (freeze-time `TaskContext` + `isr_depth_save`) applies to EVERY frozen entry — a stack-only skip would pair a live stack with a snapshot rsp |
+| SMP-RESTORE-4 | single publish: pod built from the snapshot, every AP `current` overwritten with the LIVE registry value read before the write; BSP RSP-match last |
+| SMP-RESTORE-5 | the restore leaves no restore-sourced deferred-switch arm (construction property; see note) |
+| SMP-RESTORE-6 | BSP-only writes, no AP-dependent wait; all cross-CPU writes are validated publishes or quiesce atoms |
+| SMP-RESTORE-7 | validated mutation: every write to a frozen task (A/B repair, class C, stack-loop belt) is gated by `magic == TCB_MAGIC && find_task(id) == t`; on failure zero mutations |
+| SMP-RESTORE-8 | freeze-instant completeness: at the freeze no task is executing outside A ∪ B (a pre-commit incoming is not yet executing; the arm is not actionable until the commit) |
+| SMP-RESTORE-9 | post-freeze coverage: a completion after the freeze is detected by class C and the stack-loop belt; RESIDUAL: a completion landing inside one entry's belt-check→memcpy interval is not covered |
 | Snapshot | rebuild_ready_queue heals all ready-queue desyncs |
 | H2 | deferred-switch race — RESOLVED 2026-08-13/15 (see `specs/ipc.md`) |
+
+Notes: *quiesce != AP parked; the window is a dispatch-only skip* (#678).
+*INV-SMP-RESTORE-5 is a construction property; its probe is CONFIG_DEBUG-only
+and log-only — release has no enforcement point (R5).*
+*The frozen set is a SUPERSET of the registry currents: `cpu_ctx(c).current` is
+not the live truth (the apply-side RSP swap precedes the publish,
+`isr_stubs.asm` `mov rsp,[load_rsp_from]` vs the `scheduler_on_context_switch`
+publish), so a registry-only freeze is a defect — see INV-8.*
+*Every frozen entry is context-repaired (INV-3c): skipping only the stack
+rewind would leave a live stack paired with a snapshot rsp.*
+*The publish carries the LIVE per-CPU current (never the snapshot's or the
+freeze-time value); class C + the stack-loop belt cover post-freeze
+completions (INV-9, residual stated).*
 
 ## 8. Per-arch gate matrix (issue #357)
 
