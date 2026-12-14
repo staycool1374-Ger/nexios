@@ -442,6 +442,16 @@ static bool quarantined_kstack_covers(uint64_t va) noexcept {
     return false;
 }
 
+// Issue #704 test hooks (declared in test_isolate.hpp): let a test assert
+// quarantine at one boundary and roll-back at the next.
+bool snapshot_foreign_admissible(const TaskControlBlock *t) {
+    return quarantined_is(t);
+}
+
+uint64_t snapshot_foreign_quarantined_count() {
+    return g_exempt_count;
+}
+
 // =====================================================================
 // SMP-ready restore containment (issue #678, audits/plan-678-smp-restore.md).
 //

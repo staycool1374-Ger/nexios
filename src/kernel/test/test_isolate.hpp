@@ -24,6 +24,10 @@
 #include <types.hpp>
 #include <kernel/test/resource_tracker.hpp>
 
+namespace kernel {
+struct TaskControlBlock; // fwd for the issue #704 test hooks
+}
+
 namespace kernel::test {
 
 bool snapshot_create();
@@ -49,6 +53,19 @@ bool snapshot_is_active();
 ///        a non-zero value means an in-flight message was captured and will be
 ///        replayed on every snapshot_restore (duplicate IPC delivery).
 uint64_t snapshot_baseline_nonempty_inbox_count();
+
+/// @brief Issue #704 test hook: true when @p t was quarantined by the last
+///        snapshot_restore() - a foreign live task the boundary kept whole
+///        (TCB block, kstack slot, stack frames, private page tables) and
+///        re-admitted to the restored registry instead of rewinding it.
+///        Evaluated against the current cycle's admission set, so a test can
+///        assert quarantine at one boundary and roll-back at the next.
+/// @param t Task pointer (may be stale after the restore; only compared).
+bool snapshot_foreign_admissible(const TaskControlBlock *t);
+
+/// @brief Issue #704 test hook: number of foreign live tasks quarantined by
+///        the last snapshot_restore().
+uint64_t snapshot_foreign_quarantined_count();
 
 /// @brief Terminate old daemon tasks and reload them from initrd.
 ///        Call AFTER snapshot_restore + snapshot_destroy to replace
