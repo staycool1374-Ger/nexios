@@ -88,6 +88,29 @@ Read and update `prompts/LESSONS.md` **only** when a debugging or test-failure s
 * **Target:** All work occurs in `src/kernel/test/` on the `testbed` branch. No production code.
 * **Order:** Implement stub tests -> replace stubs with real assertions -> verify via `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class selftest` (safe class, fast) or `bash scripts/run_all_classes.sh x86_64 debug` (full suite).
  * **Gated Merging:** Tests lacking main-branch APIs remain as `JARVIS_TEST_PASS()` stubs (documented via doc-block). Merge `testbed` into `main` only when there are 0 failures on the debug matrix (`bash scripts/run_all_classes.sh {x86_64,aarch64,riscv64} debug`); the release legs run at version-gate time (full 2×3: debug+release × all archs). `testbed` is never deleted.
+### 2e. Failure Reporting Standard (mandatory - no sloppy handoffs)
+
+Every failure finding sent to the dev lane must be reproducible from the
+issue alone. No exception, no "flake" shorthand.
+
+Required in the issue comment/body:
+- **Exact commands** to reproduce, paste-ready, including arch, build,
+  class, `-smp`, `TEST_MAX_ATTEMPTS`, and any builddir.
+- **Per-run tally** with timestamps and verdicts (`N runs: x PASS, y TIMEOUT,
+  z FAIL`), never a vague "sometimes fails".
+- **One serial log per run, captured before the next run starts** (the
+  harness overwrites the shared log): copy it to a distinct path and list
+  those paths. A timeout without its log is not evidence.
+- **The failing test name plus the assert file:line and message**, quoted
+  verbatim from the log (panic text de-interleaved, not paraphrased).
+- **Control experiment**: the same class repeated on the baseline (stash
+  the suspect change) or N identical-binary reruns - state the result.
+  Never call something a flake without the control.
+- **Host load / parallel work** when timing is suspected.
+
+Never batch repeated runs without per-run artifacts, and never file an
+issue that only says "class X failed N times".
+
 ## DECISION BRIEF (operator-grade questions - mandatory shape)
 - When blocked on something only the operator can decide (test acceptance wording when the audited APIs do not exist in-tree, e.g. #472 cap::lookup/IRQ-inject items; scope calls on stub coverage): keep working every unblocked part, do NOT stall the lane. Raise it to the operator (GitHub issue comment) with a brief shaped as:
   OPTIONS: every viable option (how it works). Per option: advantages, disadvantages, what it unblocks, reversibility.
