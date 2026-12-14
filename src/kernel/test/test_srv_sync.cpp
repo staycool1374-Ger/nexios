@@ -28,6 +28,7 @@
 #include <logger.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/arch/timer.hpp>
+#include <kernel/ipc/ipc.hpp>
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/sync_srv.hpp>
@@ -247,6 +248,37 @@ JARVIS_TEST(srv_sync_rpc_bound, "PRE: none | POST: none") {
     /* Pseudocode (knob-1 + FAULT_INJECT only):
        inject drop-all; sys_event_wait_srv(0x1) with 5000-tick guard
        JARVIS_ASSERT_EQ(err, SYS_ERR_RPC_BOUND); JARVIS_ASSERT(not parked) */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    auto *srv = Scheduler::find_task(sync::sync_srv::get_sync_srv_pid());
+    JARVIS_ASSERT(srv != nullptr);
+    JARVIS_ASSERT(srv != cur);
+    // Park the PD in place: the next RPC has no server to answer it.
+    JARVIS_ASSERT_EQ(errors::TCBCTL_ERR_OK, Scheduler::admin_suspend_err(*srv));
+    const uint64_t start = arch::Timer::ticks();
+    const uint64_t rpc_err = sync::sync_srv::sys_event_wait_srv(0x1, 0);
+    const uint64_t elapsed = arch::Timer::ticks() - start;
+    // INV-MK-3: bounded typed failure, never an unbounded park.
+    JARVIS_ASSERT(rpc_err != static_cast<uint64_t>(errors::SYS_ERR_OK));
+    // Bounded, not unbounded: a hang would never return. The exact burn is
+    // logged, not asserted - a fast fail-closed path is also a valid bound.
+    Logger::info("[#565] rpc_bound elapsed=%lu ticks (guard %lu)",
+                 static_cast<unsigned long>(elapsed),
+                 static_cast<unsigned long>(CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS));
+    JARVIS_ASSERT(elapsed < 2 * CONFIG_SYNC_SRV_RPC_TIMEOUT_TICKS);
+    JARVIS_ASSERT_EQ(errors::TCBCTL_ERR_OK, Scheduler::admin_resume_err(*srv));
+    // Drain the queued WAIT_ARM aftermath: satisfy the armed wait (FIFO
+    // after WAIT_ARM), then consume our inbox and notify word so no stale
+    // reply/wake can leak into the next test.
+    (void)sync::sync_srv::sys_event_set_srv(cur->id, 0x1);
+    Message drain{};
+    while (IPC::recv(drain)) {
+    }
+    uint64_t word = 0;
+    while (cur->notify.try_wait(&word)) {
+    }
+#endif
     JARVIS_TEST_PASS();
 }
 

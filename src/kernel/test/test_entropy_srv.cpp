@@ -317,6 +317,41 @@ JARVIS_TEST(entropy_live_keyed_counter, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: Bounded RPC (INV-MK-3): with the entropy PD parked in place,
+//           a draw cannot park forever - the proxy burns the interim guard,
+//           warns once, and falls back to the kernel RNG.
+// Input: ensure_entropy_serving(); admin_suspend_err(PD); stats_reset;
+//        ticked draw(64); resume.
+// Expect: FALLBACK verdict, fallback counted, elapsed >= the RPC guard.
+// Depends: CONFIG_ENTROPY_SRV_RPC_TIMEOUT_TICKS, TCB admin suspend
+JARVIS_TEST(entropy_rpc_bound_fallback, "PRE: none | POST: none") {
+#if CONFIG_ENTROPY_SRV
+    namespace es = entropy::entropy_srv;
+    JARVIS_ASSERT(ensure_entropy_serving());
+    auto *srv = Scheduler::find_task(es::get_pid());
+    JARVIS_ASSERT(srv != nullptr);
+    JARVIS_ASSERT(srv != Scheduler::current_task());
+    JARVIS_ASSERT_EQ(errors::TCBCTL_ERR_OK,
+                     Scheduler::admin_suspend_err(*srv));
+    es::stats_reset();
+    es::EntropyKey key{};
+    const uint64_t start = arch::Timer::ticks();
+    const es::EntropyVerdict verdict = es::draw(64, key);
+    const uint64_t elapsed = arch::Timer::ticks() - start;
+    JARVIS_ASSERT(verdict == es::EntropyVerdict::FALLBACK);
+    JARVIS_ASSERT(elapsed + 100 >= CONFIG_ENTROPY_SRV_RPC_TIMEOUT_TICKS);
+    JARVIS_ASSERT(es::stats().fallback >= 1);
+    JARVIS_ASSERT_EQ(errors::TCBCTL_ERR_OK,
+                     Scheduler::admin_resume_err(*srv));
+    // Drain the queued DRAW aftermath so no stale reply leaks forward.
+    Message drain{};
+    while (IPC::recv(drain)) {
+    }
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: ENFORCE crosses the per-owner PD budget: the next draw is
 //           denied with the frozen failure instead of falling back.
 // Input: ENFORCE build; adopt the daemon; draw 4 KiB until exhaustion.
@@ -351,5 +386,6 @@ void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_expand_no_reuse);
     JARVIS_REGISTER_TEST(entropy_live_draw_keyed);
     JARVIS_REGISTER_TEST(entropy_live_keyed_counter);
+    JARVIS_REGISTER_TEST(entropy_rpc_bound_fallback);
     JARVIS_REGISTER_TEST(entropy_live_budget_enforce);
 }

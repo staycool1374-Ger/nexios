@@ -271,7 +271,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"random_syscall",        4,    0,       0      },  // getrandom syscall
     {"random_vfs",            2,    0,       0      },  // /dev/random VFS node
     {"random_vfs_write",      2,    0,       0      },  // /dev/random VFS write
-    {"entropy_srv",          11,   11,      11      },  // #566 kernel proxy: wire/SDF/pid cell/reset/self/fallback/tombstone/expand/live-keyed/live-counter/live-budget (ON bodies)
+    {"entropy_srv",          12,   12,      12      },  // #566 kernel proxy: wire/SDF/pid cell/reset/self/fallback/tombstone/expand/live-keyed/live-counter/rpc-bound/live-budget (ON bodies)
 
     // logging / debug
     {"logging_dmesg",        22,    0,       0      },  // DmesgBuffer, error strings, suppression, severity, taxonomy + #634 TASK+24 catalog row
