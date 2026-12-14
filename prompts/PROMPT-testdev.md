@@ -110,6 +110,13 @@ issue alone. No exception, no "flake" shorthand.
   suspect commit / repeat runs / recorded host load) and state the
   conclusion in the issue. Handing "could be load or a real bug" to dev
   is a QE failure.
+- **Three-arch closure, first time.** A finding convicted on one arch is
+  not closed: port the repro (or the test) and run it on x86_64, aarch64
+  AND riscv64 before claiming a fix. Single-arch green is a trap: the
+  next person boots another arch, sees "it is not fixed", and the whole
+  investigate/prove/fix/re-test cycle runs a second time on a tree that
+  has drifted meanwhile - nobody then knows where the project actually
+  stands. Arch parity is part of "done", not a follow-up.
 - The report carries: exact paste-ready commands (arch, build, class,
   \`-smp\`, \`TEST_MAX_ATTEMPTS\`, builddir), the timestamped per-run tally,
   one serial log per run captured before the next run overwrites it
