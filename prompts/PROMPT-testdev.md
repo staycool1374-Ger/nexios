@@ -93,20 +93,26 @@ Read and update `prompts/LESSONS.md` **only** when a debugging or test-failure s
 Every failure finding sent to the dev lane must be reproducible from the
 issue alone. No exception, no "flake" shorthand.
 
-Required in the issue comment/body:
-- **Exact commands** to reproduce, paste-ready, including arch, build,
-  class, `-smp`, `TEST_MAX_ATTEMPTS`, and any builddir.
-- **Per-run tally** with timestamps and verdicts (`N runs: x PASS, y TIMEOUT,
-  z FAIL`), never a vague "sometimes fails".
-- **One serial log per run, captured before the next run starts** (the
-  harness overwrites the shared log): copy it to a distinct path and list
-  those paths. A timeout without its log is not evidence.
-- **The failing test name plus the assert file:line and message**, quoted
-  verbatim from the log (panic text de-interleaved, not paraphrased).
-- **Control experiment**: the same class repeated on the baseline (stash
-  the suspect change) or N identical-binary reruns - state the result.
-  Never call something a flake without the control.
-- **Host load / parallel work** when timing is suspected.
+- **One issue per problem.** Never bundle several failures into one
+  issue. Each gets its own issue with one precise reproduction sequence
+  (exact commands) or one precise test.
+- **Flakes are hunted to a minimal sequence, not named.** Deliver e.g.
+  "10x \`--class <class>\` on <arch/build>" plus the per-run tally, and
+  the serial log file(s) where the dev can read what happened. "It is
+  flaky" is not a finding.
+- **Every leaked resource row is a finding.** If a run prints
+  \`[LEAK: ...]\` rows, write an issue for them (with the log) - never let
+  them ride along unmentioned.
+- **You decide environment vs kernel, not the dev.** Prove it yourself
+  with a control experiment on the same binary (baseline / stash the
+  suspect commit / repeat runs / recorded host load) and state the
+  conclusion in the issue. Handing "could be load or a real bug" to dev
+  is a QE failure.
+- The report carries: exact paste-ready commands (arch, build, class,
+  \`-smp\`, \`TEST_MAX_ATTEMPTS\`, builddir), the timestamped per-run tally,
+  one serial log per run captured before the next run overwrites it
+  (list the paths), the verbatim assert/panic line with file:line, and
+  the control-experiment result.
 
 Never batch repeated runs without per-run artifacts, and never file an
 issue that only says "class X failed N times".
