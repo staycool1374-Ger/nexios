@@ -43,6 +43,7 @@
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/test/test_isolate.hpp>
+#include <scope_guard.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -120,26 +121,14 @@ bool ap_parked_on_idle(uint64_t ms) {
     }
 }
 
-// ---- #704 test 8 (PARKED 2026-12-14 by QE) ----
-// The acceptance shape is written below but parked: at testbed tip
-// 343ee14ed (station x86_64 debug KVM -smp 2) the boundary restore of a
-// live AP task convicts two kernel-side defects, so the legs cannot go
-// green until the dev lane fixes them:
-//  1. INTERMITTENT PANIC "kernel-stack canary violated" on the AP:
-//     [FATAL] CANARY TRIP (kernel stack, tick): task 'task_13' id=13
-//     top=0x... free_marker=0x... (scheduler_tick.cpp).  Hypothesis
-//     (NOT proven): the class-B context repair writes a context.rsp that
-//     does not match the physically running AP task, so the next tick's
-//     ISR frame crosses the stack bottom and clobbers kernel_stack[0].
-//  2. After boundary 1 the AP task's self-terminate is refused
-//     ("sched: terminate id=13 refused (remote-current)"), i.e. the
-//     published current identity disagrees with the physically running
-//     task even though find_task(id) == t and state == RUNNING.
-// Everything the plan's assertions (i)-(vi) can observe PASSES: the
-// quarantine row is emitted, the block is pinned/not reclaimed, the id is
-// re-admitted, rsp stays in the task's stack, the 1024-deep canary is
-// intact and the AP IRQ stamp advances.  Re-enable after the fix and
-// re-run `--class smp_sched` (or smp_multicpu for the 15x tally).
+// ---- #704 test 8 (RE-PARKED 2026-12-15 after the #705/#706 capture) ----
+// Re-landed 2026-12-15 and run 6x on qe-station (x86_64 debug KVM -smp 2):
+// 1x kernel-stack canary panic (#705), 2x assertion failures, 3x TIMEOUT
+// after `[SMP-RESTORE] quarantined ...`.  The self-terminate refusal
+// ("sched: terminate id=13 refused (remote-current)") recurs on every run
+// that reaches boundary 1 (#706).  Logs archived on the station host at
+// /home/arnold/qe-704-cap.  Re-enable once the kernel-side defects are
+// fixed; the acceptance tally is #704's 15x KVM gate.
 #if 0
 /// @brief Bounded poll until the AP's published current is @p t (#704
 ///        test 8 step 1: the task must actually run on CPU1 before the
@@ -598,6 +587,26 @@ JARVIS_TEST(smp_sched_balancer_moves_nonrt_keeps_rt,
     auto *rt = smp_make_task(0, 10, &gate);
     JARVIS_ASSERT(rt != nullptr);
     TaskControlBlock *workers[4] = {};
+    // #709: JARVIS_ASSERT is record+return, so a failed assertion anywhere
+    // below would skip the teardown and leak rt + 4 workers.  `added` counts
+    // the tasks that reached the scheduler; a created-but-unadded TCB owns no
+    // scheduler state and is destroyed directly.  The guard is the ONLY
+    // teardown path (the success path falls through to it as well).
+    uint64_t added = 0;
+    auto teardown = ScopeGuard([&]() {
+        gate.post();
+        if (added >= 1)
+            kernel::test::terminate_and_drain(*rt);
+        else
+            smp_destroy_denied(rt);
+        for (uint64_t i = 0; i < 4; ++i) {
+            if (added >= i + 2)
+                kernel::test::terminate_and_drain(*workers[i]);
+            else
+                smp_destroy_denied(workers[i]);
+        }
+        Scheduler::drain_zombie_list();
+    });
     for (uint64_t i = 0; i < 4; ++i) {
         workers[i] = smp_make_task(0, 0, &gate);
         JARVIS_ASSERT(workers[i] != nullptr);
@@ -607,8 +616,11 @@ JARVIS_TEST(smp_sched_balancer_moves_nonrt_keeps_rt,
     {
         arch::IrqGuard irq;
         Scheduler::add_task(*rt);
-        for (uint64_t i = 0; i < 4; ++i)
+        ++added;
+        for (uint64_t i = 0; i < 4; ++i) {
             Scheduler::add_task(*workers[i]);
+            ++added;
+        }
         Scheduler::reset_migration_counts();
         Scheduler::balancer_tick();
         if (!has_ap) {
@@ -626,11 +638,6 @@ JARVIS_TEST(smp_sched_balancer_moves_nonrt_keeps_rt,
             JARVIS_ASSERT(moved >= 1);
         }
     }
-    gate.post();
-    kernel::test::terminate_and_drain(*rt);
-    for (uint64_t i = 0; i < 4; ++i)
-        kernel::test::terminate_and_drain(*workers[i]);
-    Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
 
@@ -827,8 +834,7 @@ JARVIS_TEST(smp_quiesce_nesting_composes, "PRE: none | POST: none") {
 // Depends: #704 quarantine layers, snapshot_restore body entry,
 //          MemPool pinned/reclaimed queries, per-CPU current
 JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
-    // QE 2026-12-14: PARKED - see the finding block above the #if 0
-    // helpers.  The acceptance body below is kept for the re-enable.
+    // RE-PARKED 2026-12-15 - see the capture block above the #if 0 helpers.
     JARVIS_TEST_PASS();
 #if 0
     // P-A: without a second CPU there is no foreign task to quarantine.
