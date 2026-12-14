@@ -95,7 +95,8 @@ issue alone. No exception, no "flake" shorthand.
 
 - **One issue per problem.** Never bundle several failures into one
   issue. Each gets its own issue with one precise reproduction sequence
-  (exact commands) or one precise test.
+  (exact commands), one precise test, **and its own log file** where the
+  failure is visible.
 - **Flakes are hunted to a minimal sequence, not named.** Deliver e.g.
   "10x \`--class <class>\` on <arch/build>" plus the per-run tally, and
   the serial log file(s) where the dev can read what happened. "It is
