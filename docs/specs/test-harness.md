@@ -58,6 +58,12 @@ instructions, so a half-arranged scenario can be dispatched prematurely.
    (v0.3.9 teardown gap closed).  Verify teardown with
    `semaphore_waiter_teardown_on_terminate`; do not re-add the old workaround
    (avoiding the scenario instead of testing it).
+7. **Join and drain before returning (issue #704):** every AP-affine test must
+   join/drain the task it dispatched to the AP (`poll_ap_idle` pattern) before
+   it returns.  The boundary quarantine of a foreign live task contains the
+   shape - it does NOT license abandoning tasks: an abandoned task keeps its
+   block and frames quarantined (a declared bounded leak) and leaves the suite
+   in a degraded state.
 
 ### Gate-blocked-lambda + post-wait BLOCKED spin (canonical pattern)
 ```cpp
@@ -109,6 +115,16 @@ remaining ticks, TaskContext incl. rsp, kstack base/top, RQ pointers +
 BufferPool state · ResourceCounters · user pages (canaries `nu`/`nu_copy`) ·
 kernel PML4[0..255] · kernel stacks · PtPoolSnapshot · HHDM PD (undo huge splits).
 
+**Four-layer ownership of a live task's footprint (issue #704).** A task that
+is executing on another CPU is NOT rewound. Its footprint is owned by four
+layers, and the boundary may rewind only tasks in the captured task set
+(INV-Q-1): **L1** TCB block (MemPool data + meta) · **L2** kernel-stack slot
+(kslot window PTEs + bump/free-list) · **L3** physical stack frames (PMM
+bitmap) · **L4** task-private page-table pages (PML4; on riscv64 also the
+deep-copied L0[0] subtree). A foreign live task is quarantined across all four
+and re-admitted to the registry; its block is never captured, so the
+quarantine is re-derived every cycle and never persists (INV-Q-5/6).
+
 The per-task `MessageQueue` is embedded in each TCB block and is therefore
 captured/restored with it (byte-exact).  **IPC-quiescence precondition
 (issue #321):** every task's inbox MUST be empty when `snapshot_create()` runs —
@@ -134,6 +150,13 @@ The quiesce window spans steps 0 through 22 and closes immediately before
    re-applied (context repair); only class A (and any post-freeze completion,
    class C) is forced RUNNING and dequeued (scheduling repair); class A is
    additionally fail-closed against the snapshot task set.
+0b (issue #704) Pass F runs FIRST inside the freeze: foreign tasks (not in
+   the captured task array) are classified Z (terminated/reaped: drain owns
+   them) / Q (RUNNING: full admission gate, then quarantine) / P (alive, not
+   RUNNING, pinned: fail closed) / S (alive, not RUNNING, not pinned: skip
+   and reclaim); then Pass A, then Pass B.
+0c unpin_stale_exemptions(): the previous cycle's quarantine pins are rolled
+   back BEFORE the drain (the drain rotates past pinned corpses forever).
 1  canary check (nu region) + PTE-walk dump if corrupt
 2  clear deferred-switch globals (load_rsp/load_cr3/next_task_id/save_rsp/nesting)
 3  drain_zombie_list()
@@ -176,6 +199,13 @@ The quiesce window spans steps 0 through 22 and closes immediately before
 23 post-check canaries; quiesce_exit(); arch::sti()
 ```
 
+**Issue #704 layers in the same order (binding):** L3/L4 quarantine right
+after the PtPool restore and before the PMM free-list rebuild · L2 kslot
+quarantine right after the kslot restore · L1 MemPool restore carries the
+skip list · L0 re-admission after `rebuild_all_tasks` and re-detach/re-admit
+around the recapture · the quarantine set is rolled back by the next
+boundary's `unpin_stale_exemptions()` before the drain.
+
 **SMP assumption (binding, #678).** The window stops AP dispatch only.
 Pool/PMM/PML4-user byte safety additionally assumes the AP is
 non-allocating at the test boundary (poll_ap_idle join discipline); an
@@ -195,6 +225,9 @@ AP-allocating test must join before returning or it voids this assumption.
 - **WARN vs FAIL:** `snapshot_restore` calls `check()` and **ignores the return
   value** — a leak delta is a **WARN-level diagnostic**, not a direct FAIL.
   Test FAIL comes from `JARVIS_ASSERT*` and the expect `FAILED:` count.
+  **Declared bounded leak (issue #704):** a quarantined foreign task's block is
+  a leak-not-UAF by design; it is WARN-only and reclaimed at the next boundary
+  that observes it dead (`unpin_stale_exemptions`) — never double-counted.
   Counters are re-synced via `restore(baseline)` so the next test's delta is
   accurate.  (Leaks still bite indirectly: a leaked TCB can wedge the next test
   → watchdog/TIMEOUT.)
@@ -337,6 +370,23 @@ AP-allocating test must join before returning or it voids this assumption.
 | SMP-RESTORE-7 | validated mutation: every write to a frozen task (A/B repair, class C, stack-loop belt) is gated by `magic == TCB_MAGIC && find_task(id) == t`; on failure zero mutations |
 | SMP-RESTORE-8 | freeze-instant completeness: at the freeze no task is executing outside A ∪ B (a pre-commit incoming is not yet executing; the arm is not actionable until the commit) |
 | SMP-RESTORE-9 | post-freeze coverage: a completion after the freeze is detected by class C and the stack-loop belt; RESIDUAL: a completion landing inside one entry's belt-check→memcpy interval is not covered |
+| SMP-Q-1 | ownership: the restore may rewind bytes, free-list entries, PTEs or frames ONLY for tasks in the captured snapshot task array (#704) |
+| SMP-Q-2 | layer completeness: every quarantined task has all four layers exempted in the same restore, or the shape fails closed at freeze; apply failure is an ENSURE-class panic, never log-and-continue |
+| SMP-Q-3 | skipped block state: `!freed ∧ pinned ∧ off-free-list` (clear freed before set pin) |
+| SMP-Q-4 | `pin_block()`'s VULN-008 gate is untouched; the exemption uses `pin_block_exempt_locked()` only |
+| SMP-Q-5 | the exemption never persists: roll-back, re-derived per cycle, never captured (recapture threads the skip list) |
+| SMP-Q-6 | no stale exemption: each installer overwrites its state from the immutable snapshot first |
+| SMP-Q-7 | registry coherence: admitted task has valid pri links, cleared runq/edf links, RUNNING, id-table member, below next_task_id_ |
+| SMP-Q-8 | accounting: no tracker mutation on the exempt path; the bounded leak is WARN-only, never double-counted |
+| SMP-Q-9 | no AP-dependent wait; all_tasks_/id_table_ surgery happens in the BSP IF=0 quiesce window under the healthy-suite premise |
+| SMP-Q-10 | stack-loop byte safety: skip any saved kstack VA inside a quarantined task's slot range (frame reuse) |
+| SMP-Q-11 | no snapshot layout change: all quarantine state lives in harness .bss |
+| SMP-Q-12 | every gate runs before any restore step; an unquarantinable shape panics with the gate named |
+| SMP-Q-13 | recapture exclusion: no capture entry point runs between detach and re-admit |
+| SMP-Q-14 | capture aliasing: `capture_pool_meta` copies a skipped block's bits from the destination `out` (baseline by induction), never from the live pool, and never drops the copy |
+| SMP-Q-15 | state-class stability: a previously quarantined task leaving the RUNNING class fails closed (row P), never a silent rewind |
+| SMP-Q-16 | dead-block reclaim: `unpin_stale_exemptions()` runs before the drain; no live foreign block is ever unpinned; no build may exist with pins and no unpin path |
+| SMP-Q-17 | single-CPU honesty: no unconditional no-op claim - the foreign set is empty, the mechanism is a behavioural no-op |
 | Snapshot | rebuild_ready_queue heals all ready-queue desyncs |
 | H2 | deferred-switch race — RESOLVED 2026-08-13/15 (see `specs/ipc.md`) |
 

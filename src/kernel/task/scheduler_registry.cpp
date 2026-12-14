@@ -675,8 +675,42 @@ TaskControlBlock *Scheduler::create_ap_idle(uint64_t cpu) noexcept {
     return idle;
 }
 
-void Scheduler::register_task(TaskControlBlock &task) {
+// Issue #704 test-isolation seam: admit a live foreign task into the restored
+// registry (see scheduler.hpp for the premise and the lock-free rationale).
+bool Scheduler::admit_foreign_task(TaskControlBlock &t) noexcept {
+    if (!validate_task_ptr(&t, "admit_foreign_task"))
+        return false;
+    if (find_task(t.id) == &t)
+        return true; // idempotent
+    if (all_tasks_.size() >= MAX_TASKS)
+        return false;
+    all_tasks_.append(t);
+    if (!id_table_insert(t.id, &t)) {
+        all_tasks_.remove(t);
+        return false;
+    }
+    if (t.id >= next_task_id_)
+        reset_next_task_id(t.id + 1);
+    t.state = TaskState::RUNNING;
+    // Only runq/edf membership is neutralised: those links point into
+    // pre-restore queue nodes that no longer exist, and the flags must match.
+    t.in_ready_queue_ = false;
+    t.in_edf_queue_ = false;
+    t.runq_next_ = nullptr;
+    t.runq_prev_ = nullptr;
+    t.edf_next_ = nullptr;
+    t.edf_prev_ = nullptr;
+    return true;
+}
 
+void Scheduler::detach_foreign_task(TaskControlBlock &t) noexcept {
+    if (find_task(t.id) != &t)
+        return; // not a member
+    all_tasks_.remove(t);
+    id_table_remove(&t);
+}
+
+void Scheduler::register_task(TaskControlBlock &task) {
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
     ENSURE(validate_task_ptr(&task, "register_task"));
     SchedulerLockGuard guard(scheduler_lock_);

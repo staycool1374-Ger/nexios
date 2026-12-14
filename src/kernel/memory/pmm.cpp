@@ -1576,6 +1576,58 @@ void PMM::restore_pool_snapshot(
                      src.owner, bytes);
 }
 
+/// @brief Issue #704 (P3): shared core of the frame quarantine.
+///        Lock-free by contract (see pmm.hpp): arguments + constinit bounds
+///        only.  @p apply mutates the bitmaps - the caller must hold
+///        pmm_lock_ and must not re-enter the public validator.
+errors::PmmError PMM::quarantine_core(uint64_t first_phys, size_t pages,
+                                      bool apply) noexcept {
+    if (first_phys % arch::PAGE_SIZE != 0 || pages == 0 || pages > 64)
+        return errors::PMM_ERR_INVALID;
+    const uint64_t first = first_phys / arch::PAGE_SIZE;
+    const uint64_t last = first + pages;
+    if (first < window_base_page_ || last > window_end_page_)
+        return errors::PMM_ERR_INVALID;
+    if (last > total_pages_)
+        return errors::PMM_ERR_INVALID;
+    const uint64_t pool_first = page_table_pool_start_ / arch::PAGE_SIZE;
+    const uint64_t pool_last = page_table_pool_end_ / arch::PAGE_SIZE;
+    for (uint64_t i = first; i < last; ++i) {
+        if (handover_owns(i))
+            return errors::PMM_ERR_FROZEN_DENY;
+        // The pool bitmap is recaptured every cycle: exempting a pool page
+        // would make the exemption permanent.
+        if (page_table_pool_start_ != 0 && i >= pool_first && i < pool_last)
+            return errors::PMM_ERR_FROZEN_DENY;
+    }
+    if (!apply)
+        return errors::PMM_ERR_OK;
+    for (uint64_t i = first; i < last; ++i) {
+        if (!bitmap_test(i)) {
+            bitmap_set(i);
+            --free_pages_;
+        }
+        owner_set_kernel(i);
+    }
+#if defined(CONFIG_DEBUG)
+    // Post-condition: every frame is allocated (a no-op if it already was).
+    for (uint64_t i = first; i < last; ++i)
+        ENSURE(bitmap_test(i));
+#endif
+    return errors::PMM_ERR_OK;
+}
+
+errors::PmmError
+PMM::quarantine_frames_validate(uint64_t first_phys, size_t pages) noexcept {
+    return quarantine_core(first_phys, pages, /*apply=*/false);
+}
+
+errors::PmmError PMM::quarantine_frames(uint64_t first_phys,
+                                        size_t pages) noexcept {
+    sync::IrqSpinLockGuard lock(pmm_lock_); // the ONLY acquisition here
+    return quarantine_core(first_phys, pages, /*apply=*/true);
+}
+
 void PMM::post_snapshot_overlay_clear() noexcept {
     sync::IrqSpinLockGuard lock(pmm_lock_);
     __builtin_memset(s_post_snap_overlay_, 0,

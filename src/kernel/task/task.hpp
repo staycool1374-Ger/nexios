@@ -1676,6 +1676,25 @@ void kslot_snapshot_capture(uint8_t *dst);
 ///        @p src, and flush the TLB for every window VA.
 void kslot_snapshot_restore(const uint8_t *src);
 
+/// @brief Issue #704 (P2): keep a live task's kstack slot mapping alive across
+///        a snapshot restore.  Purges the restored free list of every entry
+///        overlapping @p slot_va, raises the bump floor and re-maps the stack
+///        pages; MUST run after kslot_snapshot_restore().
+///        CURRENTLY UNREACHABLE for admittable shapes: an in-harness create()
+///        takes the HHDM fallback (no kslot) so kstack_slot_va_ == 0, and
+///        riscv64 rests at 0 too.  It exists as insurance for the triggers
+///        that would re-activate it: a boot-time (pre-harness) task dispatched
+///        to the AP, a future in-harness kslot enablement, or user tasks
+///        becoming admittable.
+///        HAZARD: the re-map is a BSP-local PTE rewrite + invlpg with no AP
+///        shootdown - if this ever becomes load-bearing it must be replaced by
+///        a skip inside kslot_snapshot_restore (no erase-then-remap window) or
+///        a broadcast invalidation (tracked follow-up).
+/// @return false when the slot is not a valid window slot (caller fails
+///         closed).
+bool kslot_quarantine(uint64_t slot_va, uint64_t slot_size,
+                      uint64_t stack_phys, size_t stack_pages) noexcept;
+
 // --- Software sentinel canaries (v0.4.0 MP-3) ---
 /// @brief Write an 8-byte canary value at @p va through @p pml4.
 void canary_write_at(uint64_t va, uint64_t value, uint64_t pml4);

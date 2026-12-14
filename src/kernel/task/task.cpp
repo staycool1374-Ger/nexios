@@ -931,6 +931,48 @@ void kslot_snapshot_restore(const uint8_t *src) {
                      KSLOT_POOL_SIZE * sizeof(KSlotEntry));
 }
 
+// Issue #704 (P2): keep a live task's kstack slot alive across the restore.
+// The restore just rewound the window PTEs, the bump pointer and the free
+// list; a live AP task would lose its stack mapping (and its VA could be
+// re-issued).  Expected-dead insurance for admittable shapes today (in-harness
+// tasks use the HHDM fallback), see task.hpp for the trigger list.
+bool kslot_quarantine(uint64_t slot_va, uint64_t slot_size,
+                      uint64_t stack_phys, size_t stack_pages) noexcept {
+    arch::IrqGuard _g{};
+    if (slot_va == 0 || slot_va % arch::PAGE_SIZE != 0)
+        return false;
+    if (slot_va < CONFIG_KSTACK_WINDOW_BASE ||
+        slot_va + slot_size >
+            CONFIG_KSTACK_WINDOW_BASE + CONFIG_KSTACK_WINDOW_SIZE)
+        return false;
+    if (stack_phys == 0 || stack_pages == 0)
+        return false;
+    // Purge every overlapping entry from the free list (bounded by
+    // KSLOT_POOL_SIZE): the slot is owned by the live task now.
+    int32_t *link = &s_kslot_list;
+    while (*link >= 0) {
+        KSlotEntry &entry = s_kslot_pool[*link];
+        bool overlaps =
+            !(entry.va + entry.size <= slot_va || entry.va >= slot_va + slot_size);
+        if (overlaps) {
+            int32_t idx = *link;
+            *link = entry.next;
+            entry.next = s_kslot_free_head;
+            s_kslot_free_head = idx;
+        } else {
+            link = &entry.next;
+        }
+    }
+    if (s_kslot_bump < slot_va + slot_size)
+        s_kslot_bump = slot_va + slot_size;
+    // Re-map the stack pages; the guard page at the slot base stays unmapped.
+    for (size_t i = 0; i < stack_pages; ++i)
+        kslot_backend::map_window_page(slot_va + arch::PAGE_SIZE +
+                                           i * arch::PAGE_SIZE,
+                                       stack_phys + i * arch::PAGE_SIZE);
+    return true;
+}
+
 // #434 P3: shared guard-fault predicate (arch-neutral, TCB-near).  The x86
 // #PF block and the aa64 EL1 fault entry both funnel through this — the
 // predicate IS the contract, never a per-arch copy.

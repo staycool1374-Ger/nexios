@@ -1543,6 +1543,23 @@ class Scheduler {
     static TaskControlBlock *current_on_cpu(uint64_t cpu) noexcept {
         return kernel::cpu_ctx(cpu % CONFIG_MAX_CPUS).current;
     }
+
+    /// @name Test-isolation seam (#704): foreign-task admission
+    /// The two seams are called ONLY from snapshot_restore() inside the BSP
+    /// IF=0 quiesce window, under the healthy-suite premise (no in-window
+    /// block/dispatch of the task, no AP-side task creation/destruction).
+    /// They mutate all_tasks_/id_table_ without scheduler_lock_, for a task
+    /// that is already registered (it is the AP's running task).
+    /// @brief Append a live foreign task to the restored registry so it can
+    ///        stay dispatched across a snapshot boundary.  Priority links
+    ///        stay VALID (append() rewrites them against the restored list)
+    ///        so a later remove() takes the normal path; only runq/edf
+    ///        membership is neutralised.  Idempotent.
+    /// @return false = fail closed (the caller panics).
+    static bool admit_foreign_task(TaskControlBlock &t) noexcept;
+    /// @brief Exact inverse: all_tasks_ remove + id-table tombstone.  No
+    ///        field writes; a no-op for a non-member.
+    static void detach_foreign_task(TaskControlBlock &t) noexcept;
     /// @brief Enter the AP-quiesce window (issue #25 C1): set the flag,
     ///        cancel all per-CPU armed switches (exact spec order).
     ///        Teardown/snapshot/set_affinity paths bracket work with this.

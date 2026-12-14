@@ -349,6 +349,26 @@ class PMM {
     /// @brief Capture page-table pool state into a snapshot struct.
     static void capture_pool_snapshot(
         kernel::test::PtPoolSnapshot &out);
+
+    /// @brief Issue #704 (P3): validate that
+    ///        [first_phys, first_phys + pages*PAGE) is a kernel-window frame
+    ///        range the boundary may keep alive: page-aligned, pages in
+    ///        1..64, wholly inside [window_base_page_, window_end_page_),
+    ///        not handover-owned, not intersecting the page-table pool.
+    ///        LOCK-FREE by contract: it reads only its arguments and
+    ///        boot-immutable state (constinit window/pool bounds and
+    ///        handover_owns(), which is written once at boot).  Never panics
+    ///        for caller input.
+    /// @return PMM_ERR_OK or PMM_ERR_INVALID / PMM_ERR_FROZEN_DENY.
+    static errors::PmmError
+    quarantine_frames_validate(uint64_t first_phys, size_t pages) noexcept;
+    /// @brief Issue #704 (P3): keep a live task's physical stack frames.
+    ///        Idempotent; clears any USER owner bit.  Takes pmm_lock_ exactly
+    ///        once and never calls the public validator while holding it.
+    /// @return Same codes as quarantine_frames_validate().
+    static errors::PmmError quarantine_frames(uint64_t first_phys,
+                                              size_t pages) noexcept;
+
     /// @brief Restore page-table pool state from a snapshot struct.
     static void restore_pool_snapshot(
         const kernel::test::PtPoolSnapshot &src);
@@ -473,6 +493,14 @@ class PMM {
     /// @param index Page index.
     /// @return true if the page is allocated.
     static bool bitmap_test(size_t index);
+
+    /// @brief Issue #704 (P3) shared core of the quarantine entry points.
+    ///        Lock-free by contract: it reads only its arguments and the
+    ///        constinit bounds.  The apply=true branch MUTATES the bitmaps
+    ///        and therefore REQUIRES pmm_lock_ held by its caller; it never
+    ///        takes the lock itself and never calls a public entry point.
+    static errors::PmmError quarantine_core(uint64_t first_phys, size_t pages,
+                                            bool apply) noexcept;
 
     /// @brief O(window) bitmap census of clear bits in the allocatable
     /// window (INV-PMM-1, issue #639).

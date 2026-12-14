@@ -195,6 +195,23 @@ class MemPool {
     }
 
     /// @name Test-isolation helpers (snapshot / restore)
+    /// @brief Fixed-capacity list of pool blocks a snapshot restore must NOT
+    ///        rewind (issue #704): a task that is live on another CPU owns
+    ///        its TCB block; rewinding its bytes would destroy it.
+    ///        Type-agnostic on purpose - MemPool never learns what a TCB is;
+    ///        the harness validates task identity, this layer validates block
+    ///        ownership only (snapshot_skip_validate()).
+    ///        Filled by snapshot_restore() only; an empty list is the
+    ///        production/joined-suite path and must be byte-identical to
+    ///        pre-#704 behaviour.
+    static constexpr size_t kSnapshotSkipMax = CONFIG_MAX_TASKS;
+    struct SnapshotSkipList {
+        const void *block[kSnapshotSkipMax];
+        size_t count;
+        void clear() noexcept {
+            count = 0;
+        }
+    };
     struct PoolMeta {
         size_t first_free;
         size_t free_count;
@@ -218,18 +235,42 @@ class MemPool {
     /// bitmap).
     /// @param idx  Pool index.
     /// @param[out] out  Filled with the pool's current metadata.
-    static void capture_pool_meta(size_t idx, PoolMeta &out);
+    static void capture_pool_meta(size_t idx, PoolMeta &out,
+                                  const SnapshotSkipList &skip =
+                                      SnapshotSkipList{});
     /// @brief Restore a pool's metadata from a previous snapshot and rebuild
     /// its free list.
     /// @param idx  Pool index.
     /// @param meta Previously captured metadata.
-    static void restore_pool_meta(size_t idx, const PoolMeta &meta);
+    /// @param skip Blocks the caller owns: not re-freed by this restore
+    ///             (issue #704).  The default exists only so a rollback
+    ///             compiles; every shipped call site passes its list.
+    static void restore_pool_meta(size_t idx, const PoolMeta &meta,
+                                  const SnapshotSkipList &skip =
+                                      SnapshotSkipList{});
     /// @brief Copy all pool block data into a contiguous external buffer.
     /// @param[out] dst  Destination buffer (size must be >= pool_data_bytes()).
-    static void capture_pool_data(uint8_t *dst);
+    /// @param skip Blocks to leave untouched in @p dst (issue #704).
+    static void capture_pool_data(uint8_t *dst,
+                                  const SnapshotSkipList &skip =
+                                      SnapshotSkipList{});
     /// @brief Overwrite all pool block data from a contiguous external buffer.
     /// @param src  Source buffer previously filled by capture_pool_data().
-    static void restore_pool_data(const uint8_t *src);
+    /// @param skip Blocks to leave untouched in the pool (issue #704): the
+    ///             caller owns them and their live bytes must survive.
+    static void restore_pool_data(const uint8_t *src,
+                                  const SnapshotSkipList &skip =
+                                      SnapshotSkipList{});
+    /// @brief Validate a skip list before any byte is written (issue #704,
+    ///        INV-Q-3): count bound, owned block base, live-bitmap ownership
+    ///        (the VULN-008 check), no duplicates.  Never panics for a
+    ///        caller-supplied list; the harness converts a non-OK code into
+    ///        its fail-closed terminator.
+    /// @param[out] bad_index First offending index on failure.
+    /// @return MEMPOOL_ERR_OK or the specific EXEMPT_* code.
+    static errors::MemPoolError
+    snapshot_skip_validate(const SnapshotSkipList &skip,
+                           size_t &bad_index) noexcept;
     /// @brief Calculate total bytes needed to hold all pool block data.
     /// @return Sum of (block_size * block_count) over all initialised pools.
     static size_t pool_data_bytes();
@@ -288,6 +329,13 @@ class MemPool {
     ///        Caller holds mempool_lock_.  WCET: O(1) flat.
     static void push_block_locked(size_t idx, uint8_t *block_ptr,
                                   size_t block_idx);
+    /// @brief Mark @p block_idx of pool @p pool_idx as owned without going
+    ///        through the free-list gate (issue #704, INV-Q-3/4): clears the
+    ///        freed bit and sets the pinned bit.  Caller holds mempool_lock_.
+    ///        Deliberately separate from pin_block(): the VULN-008
+    ///        ENSURE(!freed) gate stays closed for every other caller.
+    static void pin_block_exempt_locked(size_t pool_idx,
+                                        size_t block_idx) noexcept;
     /// @brief Locate the pool owning @p block (issue #254 H8: shared by
     ///        free/free_err/contains/pin/unpin/is_block_pinned — the
     ///        initialized-skip + range walk was duplicated six times).

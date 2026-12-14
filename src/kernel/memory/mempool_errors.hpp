@@ -31,7 +31,11 @@ namespace kernel::errors {
     X(DOUBLE_FREE, 4, "Block already freed")                                   \
     X(POOL_UNINIT, 5, "Pool not initialized")                                  \
     X(INVALID_POOL, 6, "Invalid pool index")                                   \
-    X(CORRUPTED, 7, "Pool metadata corrupted")
+    X(CORRUPTED, 7, "Pool metadata corrupted")                            \
+    X(EXEMPT_OVERFLOW, 8, "Snapshot skip list too long")                   \
+    X(EXEMPT_UNALIGNED, 9, "Snapshot skip: pointer is not a block base")   \
+    X(EXEMPT_FREED, 10, "Snapshot skip: block is on the free list")        \
+    X(EXEMPT_DUPLICATE, 11, "Snapshot skip: duplicate block")
 
 /// @brief Error codes for the MemPool allocator.
 // NOLINTNEXTLINE(performance-enum-size)

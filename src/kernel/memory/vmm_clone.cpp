@@ -311,5 +311,91 @@ void VMM::assert_kernel_half_converged(uint64_t child_pml4) {
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Issue #704 (L4): quarantine the task-private page-table frames
+// ---------------------------------------------------------------------------
+// Lock discipline: the walk reads page tables through the HHDM alias exactly
+// as clone_kernel_pml4() does (no VMM lock), and every frame is kept by a
+// SEQUENTIAL PMM::quarantine_frames(phys, 1) call that takes and releases
+// pmm_lock_ on its own - no nesting, no lock order between VMM and PMM.
+
+/// @brief True when @p phys is a window page the PMM may own.
+static bool private_table_frame_ok(uint64_t phys) noexcept {
+    return PMM::quarantine_frames_validate(phys, 1) == errors::PMM_ERR_OK;
+}
+
+size_t VMM::quarantine_private_tables_validate(uint64_t pml4_phys) noexcept {
+    if (pml4_phys == 0 || pml4_phys % arch::PAGE_SIZE != 0)
+        return 0;
+    if (!private_table_frame_ok(pml4_phys))
+        return 0;
+    size_t count = 1;
+#if defined(CONFIG_ARCH_RISCV64)
+    // The L0[0] subtree is the deep copy clone_kernel_pml4() allocated
+    // (vmm_clone.cpp): PML4 + L1 + every present L2.
+    auto *l0 = reinterpret_cast<const uint64_t *>(
+        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
+    const uint64_t l0_low = l0[0];
+    if ((l0_low & PAGE_PRESENT) == 0 ||
+        (l0_low & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)) != 0)
+        return count; // absent or 1GB leaf: nothing private below
+    const uint64_t l1_phys = sv39_pte_phys(l0_low);
+    if (!private_table_frame_ok(l1_phys))
+        return 0;
+    ++count;
+    auto *l1 = reinterpret_cast<const uint64_t *>(
+        arch::HHDM_OFFSET + (l1_phys & PAGE_TABLE_ADDR_MASK));
+    for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
+        const uint64_t l1_entry = l1[i];
+        if ((l1_entry & PAGE_PRESENT) == 0 ||
+            (l1_entry & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)) != 0)
+            continue;
+        const uint64_t l2_phys = sv39_pte_phys(l1_entry);
+        if (!private_table_frame_ok(l2_phys))
+            return 0;
+        ++count;
+    }
+#endif
+    return count;
+}
+
+size_t VMM::quarantine_private_tables(uint64_t pml4_phys) noexcept {
+    const size_t expected = quarantine_private_tables_validate(pml4_phys);
+    if (expected == 0)
+        return 0;
+    // Impossible by design (the structural 1+1+512 derivation); an ENSURE,
+    // never a silent cap-exhaustion branch.
+    ENSURE(expected <= kMaxPrivateTableFrames);
+    size_t done = 0;
+    // Idempotent: a frame already kept by an earlier cycle is a no-op.
+    if (PMM::quarantine_frames(pml4_phys, 1) != errors::PMM_ERR_OK)
+        return 0;
+    ++done;
+#if defined(CONFIG_ARCH_RISCV64)
+    auto *l0 = reinterpret_cast<const uint64_t *>(
+        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
+    const uint64_t l0_low = l0[0];
+    if ((l0_low & PAGE_PRESENT) == 0 ||
+        (l0_low & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)) != 0)
+        return done;
+    const uint64_t l1_phys = sv39_pte_phys(l0_low);
+    if (PMM::quarantine_frames(l1_phys, 1) != errors::PMM_ERR_OK)
+        return done;
+    ++done;
+    auto *l1 = reinterpret_cast<const uint64_t *>(
+        arch::HHDM_OFFSET + (l1_phys & PAGE_TABLE_ADDR_MASK));
+    for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
+        const uint64_t l1_entry = l1[i];
+        if ((l1_entry & PAGE_PRESENT) == 0 ||
+            (l1_entry & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)) != 0)
+            continue;
+        const uint64_t l2_phys = sv39_pte_phys(l1_entry);
+        if (PMM::quarantine_frames(l2_phys, 1) != errors::PMM_ERR_OK)
+            return done;
+        ++done;
+    }
+#endif
+    return done;
+}
 
 } // namespace kernel

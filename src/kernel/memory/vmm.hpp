@@ -950,6 +950,26 @@ class VMM {
     ///        Unconditional decl so test_isolate.cpp needs no #if;
     ///        release def is a no-op.
     static void test_table_alloc_fail_snapshot_reset() noexcept;
+
+    /// @brief Issue #704 (L4) structural maximum of a task-private page-table
+    ///        set: PML4 + <=1 L1 + <=512 L2 (an L1 has exactly 512 entries,
+    ///        each either a leaf or one L2).  The cap is the derivation of
+    ///        that maximum, not a budget, so cap-exhaustion cannot occur.
+    ///        One place per future quarantine layer to add its derivation.
+    static constexpr size_t kMaxPrivateTableFrames = 1 + 1 + 512;
+    /// @brief Issue #704 L4: validate returns the number of frames it WOULD
+    ///        quarantine (0 = rejected/not enumerable => the caller fails
+    ///        closed at freeze); apply returns the number quarantined, which
+    ///        must equal the validate value.  Enumerates the PMM-owned,
+    ///        task-private page-table pages reachable from @p pml4_phys: the
+    ///        PML4 itself on every arch, plus (riscv64) the deep-copied
+    ///        L0[0] subtree allocated by clone_kernel_pml4().  Boot-shared
+    ///        lower-half tables copied by value are NOT quarantined (boot
+    ///        pages, not task-owned).  A non-1 count on x86_64/aarch64 is a
+    ///        defect, not a shape.
+    static size_t
+    quarantine_private_tables_validate(uint64_t pml4_phys) noexcept;
+    static size_t quarantine_private_tables(uint64_t pml4_phys) noexcept;
   private:
     /// @brief Walks or creates a page-table entry at the given level.
     /// @param table Pointer to the current-level page table.

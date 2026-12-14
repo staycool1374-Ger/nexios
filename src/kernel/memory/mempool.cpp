@@ -250,26 +250,62 @@ bool MemPool::find_owner_pool(const void *block, size_t &pool_idx_out,
 // Test-isolation helpers
 // ---------------------------------------------------------------------------
 
+/// @brief Issue #704: true when @p base is one of the blocks the caller owns
+///        (linear scan, bounded by kSnapshotSkipMax).
+static bool skip_has(const MemPool::SnapshotSkipList &skip,
+                     const void *base) noexcept {
+    for (size_t i = 0; i < skip.count; ++i) {
+        if (skip.block[i] == base)
+            return true;
+    }
+    return false;
+}
+
 /// @brief Snapshot the free-list head, free count, and freed bitmap for a pool.
 /// @param idx Pool index.
 /// @param[out] out Destination to fill with metadata.
-void MemPool::capture_pool_meta(size_t idx, PoolMeta &out) {
+/// @param skip Blocks the caller owns (issue #704): their freed/pinned bits
+///        in @p out are kept from the PREVIOUS capture, never taken from the
+///        live pool - the exemption must not persist across cycles
+///        (INV-Q-5), and the snapshot keeps describing the block as it was
+///        (INV-Q-14 aliasing contract).
+void MemPool::capture_pool_meta(size_t idx, PoolMeta &out,
+                                const SnapshotSkipList &skip) {
     sync::IrqSpinLockGuard lock(mempool_lock_);
     auto &p = pools_[idx];
-    out.first_free = p.first_free;
-    out.free_count = p.free_count;
-    out.block_count = p.block_count;
-    out.block_size = p.block_size;
-    out.data = p.data;
-    p.copy_freed_bitmap(out.freed_bitmap);
-    p.copy_pinned_bitmap(out.pinned_bitmap);
+    // .bss scratch: the live bits land here first so a skipped block's old
+    // out bits can be written back before the single final copy.
+    static PoolMeta scratch{};
+    scratch.first_free = p.first_free;
+    scratch.free_count = p.free_count;
+    scratch.block_count = p.block_count;
+    scratch.block_size = p.block_size;
+    scratch.data = p.data;
+    p.copy_freed_bitmap(scratch.freed_bitmap);
+    p.copy_pinned_bitmap(scratch.pinned_bitmap);
+    for (size_t i = 0; i < skip.count; ++i) {
+        size_t pool_idx = 0;
+        size_t offset = 0;
+        size_t block_idx = 0;
+        if (!find_owner_pool(skip.block[i], pool_idx, offset, block_idx) ||
+            pool_idx != idx)
+            continue;
+        const size_t word = block_idx / 64;
+        const uint64_t mask = 1ULL << (block_idx % 64);
+        scratch.freed_bitmap[word] = (scratch.freed_bitmap[word] & ~mask) |
+                                     (out.freed_bitmap[word] & mask);
+        scratch.pinned_bitmap[word] = (scratch.pinned_bitmap[word] & ~mask) |
+                                     (out.pinned_bitmap[word] & mask);
+    }
+    out = scratch;
 }
 
 /// @brief Restore a pool's metadata from a snapshot and rebuild the free list.
 ///        Any blocks added since the snapshot are marked free.
 /// @param idx  Pool index.
 /// @param meta Previously captured metadata.
-void MemPool::restore_pool_meta(size_t idx, const PoolMeta &meta) {
+void MemPool::restore_pool_meta(size_t idx, const PoolMeta &meta,
+                                const SnapshotSkipList &skip) {
     sync::IrqSpinLockGuard lock(mempool_lock_);
     auto &p = pools_[idx];
 
@@ -294,6 +330,21 @@ void MemPool::restore_pool_meta(size_t idx, const PoolMeta &meta) {
         }
     }
 
+    // Issue #704 (INV-Q-3/4): the caller owns the skipped blocks.  Keep them
+    // off the free list WITHOUT pin_block()'s VULN-008 ENSURE - a block that
+    // was free at capture time is exactly the case that ENSURE rejects, and it
+    // is owned here by contract (the harness validated the task identity).
+    // Applied before the rebuild loop so the pinned bit keeps them out of it.
+    for (size_t i = 0; i < skip.count; ++i) {
+        size_t pool_idx = 0;
+        size_t offset = 0;
+        size_t block_idx = 0;
+        if (!find_owner_pool(skip.block[i], pool_idx, offset, block_idx) ||
+            pool_idx != idx)
+            continue;
+        pin_block_exempt_locked(pool_idx, block_idx);
+    }
+
     // Rebuild the free-list next pointers from the bitmap so the pool is
     // internally consistent even if test code modified freed blocks.
     p.first_free = static_cast<size_t>(-1);
@@ -313,28 +364,47 @@ void MemPool::restore_pool_meta(size_t idx, const PoolMeta &meta) {
 
 /// @brief Copy all pool block data into a contiguous buffer.
 /// @param[out] dst Destination buffer (must be >= pool_data_bytes()).
-void MemPool::capture_pool_data(uint8_t *dst) {
+void MemPool::capture_pool_data(uint8_t *dst, const SnapshotSkipList &skip) {
     sync::IrqSpinLockGuard lock(mempool_lock_);
     for (size_t i = 0; i < POOL_COUNT; ++i) {
         auto &p = pools_[i];
         if (!p.initialized || !p.data)
             continue;
         size_t bytes = p.block_count * p.block_size;
-        __builtin_memcpy(dst, p.data, bytes);
+        if (skip.count == 0) {
+            __builtin_memcpy(dst, p.data, bytes);
+        } else {
+            for (size_t b = 0; b < p.block_count; ++b) {
+                uint8_t *block = p.data + b * p.block_size;
+                if (!skip_has(skip, block))
+                    __builtin_memcpy(dst + b * p.block_size, block,
+                                     p.block_size);
+            }
+        }
         dst += bytes;
     }
 }
 
 /// @brief Restore all pool block data from a contiguous buffer.
 /// @param src Source buffer previously filled by capture_pool_data().
-void MemPool::restore_pool_data(const uint8_t *src) {
+void MemPool::restore_pool_data(const uint8_t *src,
+                                const SnapshotSkipList &skip) {
     sync::IrqSpinLockGuard lock(mempool_lock_);
     for (size_t i = 0; i < POOL_COUNT; ++i) {
         auto &p = pools_[i];
         if (!p.initialized || !p.data)
             continue;
         size_t bytes = p.block_count * p.block_size;
-        __builtin_memcpy(p.data, src, bytes);
+        if (skip.count == 0) {
+            __builtin_memcpy(p.data, src, bytes);
+        } else {
+            for (size_t b = 0; b < p.block_count; ++b) {
+                uint8_t *block = p.data + b * p.block_size;
+                if (!skip_has(skip, block))
+                    __builtin_memcpy(block, src + b * p.block_size,
+                                     p.block_size);
+            }
+        }
         src += bytes;
     }
 }
@@ -349,6 +419,50 @@ size_t MemPool::pool_data_bytes() {
         total += pools_[i].block_count * pools_[i].block_size;
     }
     return total;
+}
+
+/// @brief Validate a caller-supplied skip list (issue #704, INV-Q-3).
+///        Side-effect free: never mutates pool state and never panics.
+errors::MemPoolError
+MemPool::snapshot_skip_validate(const SnapshotSkipList &skip,
+                                size_t &bad_index) noexcept {
+    sync::IrqSpinLockGuard lock(mempool_lock_);
+    bad_index = 0;
+    if (skip.count > kSnapshotSkipMax) {
+        bad_index = kSnapshotSkipMax;
+        return errors::MEMPOOL_ERR_EXEMPT_OVERFLOW;
+    }
+    for (size_t i = 0; i < skip.count; ++i) {
+        size_t pool_idx = 0;
+        size_t offset = 0;
+        size_t block_idx = 0;
+        if (!skip.block[i] ||
+            !find_owner_pool(skip.block[i], pool_idx, offset, block_idx)) {
+            bad_index = i;
+            return errors::MEMPOOL_ERR_INVALID_PTR;
+        }
+        auto &p = pools_[pool_idx];
+        if (offset % p.block_size != 0 || block_idx >= p.block_count) {
+            bad_index = i;
+            return errors::MEMPOOL_ERR_EXEMPT_UNALIGNED;
+        }
+        // VULN-008 ownership check: a block on the free list is not owned.
+        if (p.is_block_freed(block_idx)) {
+            bad_index = i;
+            return errors::MEMPOOL_ERR_EXEMPT_FREED;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            size_t pj = 0;
+            size_t oj = 0;
+            size_t bj = 0;
+            if (find_owner_pool(skip.block[j], pj, oj, bj) && pj == pool_idx &&
+                bj == block_idx) {
+                bad_index = i;
+                return errors::MEMPOOL_ERR_EXEMPT_DUPLICATE;
+            }
+        }
+    }
+    return errors::MEMPOOL_ERR_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -368,6 +482,18 @@ void MemPool::pin_block(void *block) {
                "pin_block: cannot pin a free-list block");
         pool.set_block_pinned(block_idx);
     }
+}
+
+/// @brief Mark a block as owned without the free-list gate (issue #704,
+///        INV-Q-3/4).  Caller holds mempool_lock_ and has validated that the
+///        block belongs to the caller.
+void MemPool::pin_block_exempt_locked(size_t pool_idx,
+                                      size_t block_idx) noexcept {
+    ENSURE(pool_idx < POOL_COUNT);
+    auto &pool = pools_[pool_idx];
+    ENSURE(block_idx < pool.block_count);
+    pool.clear_block_freed(block_idx);
+    pool.set_block_pinned(block_idx);
 }
 
 void MemPool::unpin_block(void *block) {

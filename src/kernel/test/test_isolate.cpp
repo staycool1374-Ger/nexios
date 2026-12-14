@@ -387,6 +387,62 @@ static void dump_pte_walk(uint64_t va) {
 }
 
 // =====================================================================
+// Boundary quarantine of a foreign live task (issue #704,
+// audits/plan-704.md).  A snapshot restore may rewind bytes, free-list
+// entries, PTEs or physical frames ONLY for tasks in the captured snapshot
+// task set (INV-Q-1).  A task that is alive outside that set but executing
+// on some CPU (a test dispatched it to the AP) is quarantined instead: its
+// TCB block, kstack slot, stack frames and private page tables are kept,
+// and it is re-admitted to the restored registry.
+//
+// The exemption never persists: it is re-derived per restore, rolls back on
+// the first cycle the task is no longer live-foreign, and is never captured
+// (INV-Q-5/6).  All of it runs inside the BSP IF=0 quiesce window.
+// =====================================================================
+struct ExemptEntry {
+    uint64_t cpu;
+    TaskControlBlock *t;
+    void *block;
+    uint64_t stack_phys;
+    uint64_t stack_pages;
+    uint64_t pml4;
+    uint64_t slot_va;
+    uint64_t slot_size;
+    uint64_t table_frames;
+};
+static ExemptEntry g_exempt[CONFIG_MAX_TASKS];
+static uint64_t g_exempt_count = 0;
+struct ExemptPrev {
+    void *block;
+    TaskControlBlock *t;
+};
+static ExemptPrev g_exempt_prev[CONFIG_MAX_TASKS];
+static uint64_t g_exempt_prev_count = 0;
+static MemPool::SnapshotSkipList g_skip;
+
+/// @brief True when @p t is quarantined this cycle (INV-Q-1 membership).
+static bool quarantined_is(const TaskControlBlock *t) noexcept {
+    for (uint64_t i = 0; i < g_exempt_count; ++i) {
+        if (g_exempt[i].t == t)
+            return true;
+    }
+    return false;
+}
+
+/// @brief True when @p va lies inside a quarantined task's kstack slot
+///        (INV-Q-10: an HHDM frame-reuse of the slot VA must not be rewound).
+static bool quarantined_kstack_covers(uint64_t va) noexcept {
+    for (uint64_t i = 0; i < g_exempt_count; ++i) {
+        if (g_exempt[i].slot_va == 0)
+            continue;
+        if (va >= g_exempt[i].slot_va &&
+            va < g_exempt[i].slot_va + g_exempt[i].slot_size)
+            return true;
+    }
+    return false;
+}
+
+// =====================================================================
 // SMP-ready restore containment (issue #678, audits/plan-678-smp-restore.md).
 //
 // snapshot_restore() rewinds kernel stacks and TCB scheduling fields from
@@ -451,30 +507,171 @@ static void frozen_capacity_reached(uint8_t cls) noexcept {
 ///        choice; keeping such a task alive needs a production rewind
 ///        exemption (tracked follow-up issue).
 [[noreturn]] static void
-frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu) noexcept {
+frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu,
+                          const char *reason) noexcept {
     Logger::raw_write("[SMP-RESTORE] live AP task id=");
-    Logger::print_dec(t->id);
+    Logger::print_dec(t ? t->id : 0);
     Logger::raw_write(" on cpu ");
     Logger::print_dec(cpu);
     Logger::raw_write(" absent from the restored snapshot set - harness "
                       "contract violation: AP-affine tasks must join/drain "
-                      "before the test returns\n");
+                      "before the test returns reason=");
+    Logger::raw_write(reason ? reason : "?");
+    Logger::raw_write("\n");
     panic("snapshot_restore: live AP task absent from restored snapshot set");
     for (;;) {
         arch::pause(); // panic() halts; this only satisfies [[noreturn]]
     }
 }
 
+/// @brief Pass F of the freeze (issue #704): sweep the live task set for
+///        tasks that are NOT in the captured snapshot array ("foreign") and
+///        quarantine the ones that may be executing.
+///        MUST run before Pass A: A consults quarantined_is(), which this
+///        pass populates (load-bearing order, INV-Q-1).
+///        Classification (plan §M2): Z (terminated/reaped) -> the zombie
+///        drain owns it; P (alive, not RUNNING, pinned = quarantined in an
+///        earlier cycle) -> fail closed; S (alive, not RUNNING, not pinned)
+///        -> skip and reclaim; Q (RUNNING) -> full gate G1-G12, then admit.
+static void freeze_foreign_tasks(uint64_t captured_count,
+                                 TaskControlBlock *const *captured) noexcept {
+    for (uint64_t i = 0; i < Scheduler::task_count(); ++i) {
+        TaskControlBlock *t = Scheduler::task_at(i);
+        if (!t || t->magic != TaskControlBlock::TCB_MAGIC)
+            continue;
+        bool member = false;
+        for (uint64_t j = 0; j < captured_count; ++j) {
+            if (captured[j] == t) {
+                member = true;
+                break;
+            }
+        }
+        if (member)
+            continue;
+        // Row Z: the drain (which now runs after the stale unpin) owns it.
+        if (t->state == TaskState::TERMINATED || t->state == TaskState::REAPED)
+            continue;
+        if (t->state != TaskState::RUNNING) {
+            // Row P: quarantined in an earlier cycle and no longer running.
+            if (MemPool::is_block_pinned(t))
+                frozen_contract_violation(
+                    t, 0, "quarantined task left the RUNNING class");
+            // Row S: skip and reclaim (provably safe: the restored id table
+            // gates every re-enqueue path through find_task()).
+            static bool reclaimed_logged = false;
+            if (!reclaimed_logged) {
+                reclaimed_logged = true;
+                Logger::raw_write("[SMP-RESTORE] foreign task id=");
+                Logger::print_dec(t->id);
+                Logger::raw_write(" not executing - reclaimed\n");
+            }
+            continue;
+        }
+        // ---- Row Q: the full admission gate, fail closed in order ----
+        if (t->id == UINT64_MAX)
+            frozen_contract_violation(t, 0, "G1 id");
+        if (t->is_user_)
+            frozen_contract_violation(t, 0, "G2 user task");
+        const uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
+        const uint64_t top = t->kernel_stack_top;
+        if (t->stack_phys_ == 0 || base % arch::PAGE_SIZE != 0 ||
+            top % arch::PAGE_SIZE != 0 || base < arch::HHDM_OFFSET ||
+            top <= base)
+            frozen_contract_violation(t, 0, "G3 stack layout");
+        const uint64_t pages = (top - base) / arch::PAGE_SIZE;
+        if (pages == 0 || pages > 64)
+            frozen_contract_violation(t, 0, "G3 stack size");
+        if (PMM::quarantine_frames_validate(t->stack_phys_, pages) !=
+            errors::PMM_ERR_OK)
+            frozen_contract_violation(t, 0, "G4 stack frames");
+        if (t->get_page_table() == 0)
+            frozen_contract_violation(t, 0, "G5 no page table");
+        const size_t table_frames =
+            VMM::quarantine_private_tables_validate(t->get_page_table());
+        if (table_frames == 0)
+            frozen_contract_violation(t, 0, "G5 private tables");
+        if (t->kstack_slot_va_ != 0) {
+            const uint64_t rounded =
+                ((pages * arch::PAGE_SIZE) + arch::PAGE_SIZE - 1) &
+                ~(arch::PAGE_SIZE - 1);
+            if (t->kstack_slot_va_ % arch::PAGE_SIZE != 0 ||
+                t->kstack_slot_va_ < CONFIG_KSTACK_WINDOW_BASE ||
+                t->kstack_slot_va_ + t->kstack_slot_size_ >
+                    CONFIG_KSTACK_WINDOW_BASE + CONFIG_KSTACK_WINDOW_SIZE ||
+                t->kstack_slot_size_ != rounded + arch::PAGE_SIZE)
+                frozen_contract_violation(t, 0, "G6 kstack slot");
+        }
+        if (t->task_obj_head_ != nullptr || t->task_obj_tail_ != nullptr)
+            frozen_contract_violation(t, 0, "G7 pool-backed object attached");
+        if (t->buf_list_head != -1)
+            frozen_contract_violation(t, 0, "G8 buffer handle held");
+        if (t->blocked_on_queue != nullptr || t->blocked_next != nullptr ||
+            t->blocked_prev != nullptr)
+            frozen_contract_violation(t, 0, "G9 IPC sender-chain linked");
+        if (t->reply_wait)
+            frozen_contract_violation(t, 0, "G10 reply-wait outstanding");
+        if (g_skip.count >= MemPool::kSnapshotSkipMax)
+            frozen_contract_violation(t, 0, "G11 skip capacity");
+        g_skip.block[g_skip.count++] = t;
+        size_t bad_index = 0;
+        if (MemPool::snapshot_skip_validate(g_skip, bad_index) !=
+            errors::MEMPOOL_ERR_OK) {
+            --g_skip.count;
+            frozen_contract_violation(t, 0, "G11 skip validate");
+        }
+        if (captured_count + g_exempt_count + 1 > CONFIG_MAX_TASKS) {
+            --g_skip.count;
+            frozen_contract_violation(t, 0, "G12 task capacity");
+        }
+        ExemptEntry &entry = g_exempt[g_exempt_count];
+        entry.cpu = 0;
+        entry.t = t;
+        entry.block = t;
+        entry.stack_phys = t->stack_phys_;
+        entry.stack_pages = pages;
+        entry.pml4 = t->get_page_table();
+        entry.slot_va = t->kstack_slot_va_;
+        entry.slot_size = t->kstack_slot_size_;
+        entry.table_frames = table_frames;
+        ++g_exempt_count;
+        static bool quarantine_logged = false;
+        if (!quarantine_logged) {
+            quarantine_logged = true;
+            Logger::raw_write("[SMP-RESTORE] quarantined foreign task id=");
+            Logger::print_dec(t->id);
+            Logger::raw_write(" block=0x");
+            Logger::print_hex(reinterpret_cast<uint64_t>(t));
+            Logger::raw_write(" stack=0x");
+            Logger::print_hex(t->stack_phys_);
+            Logger::raw_write(" pages=");
+            Logger::print_dec(pages);
+            Logger::raw_write(" pml4=0x");
+            Logger::print_hex(t->get_page_table());
+            Logger::raw_write(" tables=");
+            Logger::print_dec(table_frames);
+            Logger::raw_write(" slot=0x");
+            Logger::print_hex(t->kstack_slot_va_);
+            Logger::raw_write("\n");
+        }
+    }
+}
+
 /// @brief Freeze the superset of tasks that may be executing somewhere
 ///        (INV-SMP-RESTORE-1/8).  Read-only; must be the statement directly
 ///        after Scheduler::quiesce_enter() in snapshot_restore().
-///        Pass A: per-CPU registry currents (validated, fail-closed).
-///        Pass B: every RUNNING / idle / AP-queued task (read-only superset):
-///        a task can run briefly before it is published as current, so the
-///        registry alone (invariant W1) is not sufficient.
+///        Order F -> A -> B is binding (INV-Q-1): Pass F populates the
+///        quarantine set Pass A consults.
 static void freeze_remote_currents() noexcept {
     g_frozen_count = 0;
-    // ---- Pass A: registry currents (r3 semantics) ----
+    g_exempt_count = 0;
+    g_skip.clear();
+    const uint64_t captured_count =
+        *reinterpret_cast<const uint64_t *>(g_snapshot + off_sched_misc());
+    auto *const captured = reinterpret_cast<TaskControlBlock *const *>(
+        g_snapshot + off_sched_tasks());
+    // ---- Pass F: foreign sweep (must be first) ----
+    freeze_foreign_tasks(captured_count, captured);
+    // ---- Pass A: registry currents ----
     for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
         TaskControlBlock *t = Scheduler::current_on_cpu(c);
         if (!t || t == Scheduler::current_task() ||
@@ -483,11 +680,6 @@ static void freeze_remote_currents() noexcept {
         // Membership is verified read-only against the captured task array
         // (the id table/registry are about to be restored; the snapshot is
         // the world this restore will install).
-        const uint64_t captured_count =
-            *reinterpret_cast<const uint64_t *>(g_snapshot + off_sched_misc());
-        auto *const captured =
-            reinterpret_cast<TaskControlBlock *const *>(g_snapshot +
-                                                        off_sched_tasks());
         bool member = false;
         for (uint64_t i = 0; i < captured_count; ++i) {
             if (captured[i] == t) {
@@ -495,8 +687,33 @@ static void freeze_remote_currents() noexcept {
                 break;
             }
         }
-        if (!member)
-            frozen_contract_violation(t, c);
+        if (!member) {
+            if (!quarantined_is(t))
+                frozen_contract_violation(t, c,
+                                          "current not in snapshot set");
+            // Record the owning CPU on the entry: a quarantined task is
+            // never context/scheduling-repaired (nothing rewound it).
+            bool recorded = false;
+            for (uint64_t i = 0; i < g_exempt_count; ++i) {
+                if (g_exempt[i].t == t) {
+                    g_exempt[i].cpu = c;
+                    recorded = true;
+                    break;
+                }
+            }
+            if (!recorded) {
+                static bool no_entry_logged = false;
+                if (!no_entry_logged) {
+                    no_entry_logged = true;
+                    Logger::raw_write(
+                        "[SMP-RESTORE] quarantined current without entry "
+                        "ptr=0x");
+                    Logger::print_hex(reinterpret_cast<uint64_t>(t));
+                    Logger::raw_write("\n");
+                }
+            }
+            continue;
+        }
         if (g_frozen_count >= FROZEN_CAPACITY) {
             frozen_capacity_reached(FROZEN_A);
             break;
@@ -511,7 +728,7 @@ static void freeze_remote_currents() noexcept {
     for (uint64_t i = 0; i < Scheduler::task_count(); ++i) {
         TaskControlBlock *t = Scheduler::task_at(i);
         if (!t || t->magic != TaskControlBlock::TCB_MAGIC ||
-            frozen_remote_is(t))
+            frozen_remote_is(t) || quarantined_is(t))
             continue;
         bool live = t->state == TaskState::RUNNING ||
                     Scheduler::is_idle_task(t);
@@ -595,6 +812,14 @@ static void publish_carry_live(const SchedPerCpuPod &snapshot_pod) noexcept {
                 break;
             }
         }
+        // A quarantined AP current is the expected steady state, not a
+        // post-freeze completion: never misread it as class C.
+        for (uint64_t i = 0; i < g_exempt_count; ++i) {
+            if (g_exempt[i].cpu == c) {
+                at_freeze = g_exempt[i].t;
+                break;
+            }
+        }
         if (live == at_freeze)
             continue;
         static bool switch_logged = false;
@@ -634,6 +859,64 @@ static void publish_carry_live(const SchedPerCpuPod &snapshot_pod) noexcept {
             Scheduler::dequeue_ready(*live);
     }
     Scheduler::restore_percpu(s_pod);
+}
+
+/// @brief Issue #704 (M5.3): roll back the previous cycle's exemptions that
+///        are no longer admitted THIS cycle.  MUST run before
+///        drain_zombie_list(): the drain rotates past pinned corpses forever
+///        and MemPool::free() warn-keeps a pinned block, so without this a
+///        joined task's block would be stranded for the rest of the boot.
+///        Latches are per boot (a fresh boot per qemu_test.py run).
+static void unpin_stale_exemptions() noexcept {
+    uint64_t reclaimed = 0;
+    for (uint64_t i = 0; i < g_exempt_prev_count; ++i) {
+        ExemptPrev &prev = g_exempt_prev[i];
+        bool still_admitted = false;
+        for (uint64_t j = 0; j < g_exempt_count; ++j) {
+            if (g_exempt[j].block == prev.block) {
+                still_admitted = true;
+                break;
+            }
+        }
+        if (still_admitted)
+            continue;
+        if (!prev.t || prev.t->magic != TaskControlBlock::TCB_MAGIC) {
+            MemPool::unpin_block(prev.block);
+            ++reclaimed;
+            continue;
+        }
+        if (Scheduler::is_current_on_any_cpu(prev.t)) {
+            static bool still_current_logged = false;
+            if (!still_current_logged) {
+                still_current_logged = true;
+                Logger::raw_write(
+                    "[SMP-RESTORE] stale exemption still current: kept\n");
+            }
+            continue;
+        }
+        if (prev.t->state == TaskState::TERMINATED ||
+            prev.t->state == TaskState::REAPED ||
+            Scheduler::find_task(prev.t->id) != prev.t) {
+            MemPool::unpin_block(prev.block);
+            ++reclaimed;
+        } else {
+            static bool alive_logged = false;
+            if (!alive_logged) {
+                alive_logged = true;
+                Logger::raw_write(
+                    "[SMP-RESTORE] stale exemption alive: kept\n");
+            }
+        }
+    }
+    if (reclaimed != 0) {
+        static bool reclaimed_logged = false;
+        if (!reclaimed_logged) {
+            reclaimed_logged = true;
+            Logger::raw_write("[SMP-RESTORE] reclaimed n=");
+            Logger::print_dec(reclaimed);
+            Logger::raw_write("\n");
+        }
+    }
 }
 
 #if defined(CONFIG_DEBUG)
@@ -838,8 +1121,9 @@ bool snapshot_create() {
         auto *meta = reinterpret_cast<MemPool::PoolMeta *>(g_snapshot +
                                                            off_mempool_meta());
         for (size_t i = 0; i < MemPool::pool_count(); ++i)
-            MemPool::capture_pool_meta(i, meta[i]);
-        MemPool::capture_pool_data(g_snapshot + off_mempool_data());
+            MemPool::capture_pool_meta(i, meta[i], MemPool::SnapshotSkipList{});
+        MemPool::capture_pool_data(g_snapshot + off_mempool_data(),
+                                   MemPool::SnapshotSkipList{});
     }
 
     // ---- Scheduler ----
@@ -1282,6 +1566,9 @@ void snapshot_restore(const char *test_name) {
     // taken inside the enforced window.
     Scheduler::quiesce_enter();
     freeze_remote_currents();
+    // Issue #704 (M5.3): roll back the previous cycle's exemptions BEFORE the
+    // zombie drain below - the drain rotates past pinned corpses forever.
+    unpin_stale_exemptions();
 
     // Clear any pending context-switch state
     __atomic_store_n(&::kernel::Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
@@ -1740,6 +2027,28 @@ void snapshot_restore(const char *test_name) {
         }
     }
 
+    // ---- Issue #704 (L3/L4): keep a quarantined task's frames and tables ----
+    // ONE disposition: an apply failure is fatal.  There is no record_failure
+    // and no log-and-continue - a partially quarantined task would keep
+    // running with recyclable frames/page tables, the exact S1 this exists to
+    // prevent.  It cannot fire: freeze-time validation + constinit bounds + the
+    // structural cap (PML4 + <=1 L1 + <=512 L2 = 514 = kMaxPrivateTableFrames,
+    // derived at the call site and ENSUREd in the applier) make it
+    // impossible-by-design, i.e. this is an ENSURE, not a policy choice.
+    // No pmm_lock_ is held here: each call takes it exactly once (sequential
+    // take/release, no nesting with the VMM walk).
+    for (uint64_t i = 0; i < g_exempt_count; ++i) {
+        const ExemptEntry &entry = g_exempt[i];
+        if (PMM::quarantine_frames(entry.stack_phys, entry.stack_pages) !=
+            errors::PMM_ERR_OK)
+            frozen_contract_violation(entry.t, entry.cpu,
+                                      "quarantine apply failed layer=L3");
+        const size_t tables =
+            VMM::quarantine_private_tables(entry.pml4);
+        if (tables != entry.table_frames)
+            frozen_contract_violation(entry.t, entry.cpu,
+                                      "quarantine apply failed layer=L4");
+    }
     // ---- Rebuild PMM free list from restored bitmap ----
     // The PMM bitmap and pool bitmap were restored above, but free_head_
     // and pool_free_head_ are still in their post-test state (pointing to
@@ -1761,6 +2070,19 @@ void snapshot_restore(const char *test_name) {
                 *reinterpret_cast<uint64_t *>(g_snapshot +
                                               off_user_page_count()),
                 nk));
+    }
+    // Issue #704 (L2, expected-dead insurance): re-keep a quarantined task's
+    // kstack slot after the restore above rewound the window PTEs, the bump
+    // pointer and the free list.  No-op for the admittable class (HHDM
+    // fallback: slot_va == 0).
+    for (uint64_t i = 0; i < g_exempt_count; ++i) {
+        const ExemptEntry &entry = g_exempt[i];
+        if (entry.slot_va == 0)
+            continue;
+        if (!kernel::kslot_quarantine(entry.slot_va, entry.slot_size,
+                                      entry.stack_phys, entry.stack_pages))
+            frozen_contract_violation(entry.t, entry.cpu,
+                                      "kslot quarantine failed");
     }
 
     // ---- Restore kernel PML4 user entries ----
@@ -1802,11 +2124,22 @@ void snapshot_restore(const char *test_name) {
 
     // ---- MemPool ----
     {
-        MemPool::restore_pool_data(g_snapshot + off_mempool_data());
+#if defined(CONFIG_DEBUG)
+        // Tripwire (issue #704): a call site that forgot the skip list would
+        // silently leave one layer unprotected.
+        ENSURE(g_skip.count == g_exempt_count);
+#endif
+        MemPool::restore_pool_data(g_snapshot + off_mempool_data(), g_skip);
         auto *meta = reinterpret_cast<const MemPool::PoolMeta *>(
             g_snapshot + off_mempool_meta());
         for (size_t i = 0; i < MemPool::pool_count(); ++i)
-            MemPool::restore_pool_meta(i, meta[i]);
+            MemPool::restore_pool_meta(i, meta[i], g_skip);
+#if defined(CONFIG_DEBUG)
+        for (uint64_t i = 0; i < g_exempt_count; ++i) {
+            ENSURE(MemPool::is_block_pinned(g_exempt[i].block));
+            ENSURE(!MemPool::is_block_reclaimed(g_exempt[i].block));
+        }
+#endif
     }
 
 #if defined(CONFIG_DEBUG)
@@ -1896,6 +2229,15 @@ void snapshot_restore(const char *test_name) {
         // inconsistent.  rebuild() re-inserts tasks using the corrected
         // priority field.
         Scheduler::rebuild_all_tasks();
+
+        // Issue #704 (L0): re-admit the quarantined foreign task to the
+        // restored registry so restore_percpu validates it as this CPU's
+        // current instead of falling back to idle.  Idempotent; fail-closed.
+        for (uint64_t i = 0; i < g_exempt_count; ++i) {
+            if (!Scheduler::admit_foreign_task(*g_exempt[i].t))
+                frozen_contract_violation(g_exempt[i].t, g_exempt[i].cpu,
+                                          "admit failed");
+        }
 
         // Restore the per-CPU ReadyQueueManager PODs (issue #25 C1) from
         // the snapshot.  The per-TCB runq pointers were restored above
@@ -2031,6 +2373,7 @@ void snapshot_restore(const char *test_name) {
                                            t->kernel_stack_top));
                         bool skip = (t == current) || on_live_stack ||
                                     frozen_remote_is(t) ||
+                                    quarantined_kstack_covers(saved_kstack) ||
                                     Scheduler::is_current_on_any_cpu(t);
                         // Skip current task — its stack is active
                         if (!skip) {
@@ -2083,6 +2426,7 @@ void snapshot_restore(const char *test_name) {
                                              in + sizeof(uint64_t) * 2,
                                              saved_size);
                         } else if (!frozen_remote_is(t) &&
+                                   !quarantined_is(t) &&
                                    t != Scheduler::current_task() &&
                                    Scheduler::is_current_on_any_cpu(t)) {
                             // Belt-only skip (INV-9 (b)): t became current
@@ -2119,6 +2463,20 @@ void snapshot_restore(const char *test_name) {
                                     Logger::print_dec(t->id);
                                     Logger::raw_write(" (belt repair)\n");
                                 }
+                            }
+                        } else if (quarantined_is(t) &&
+                                   Scheduler::is_current_on_any_cpu(t)) {
+                            // Informational only: the stack is covered by the
+                            // kstack clause and the scheduling state was never
+                            // rewound, so no repair is due.
+                            static bool confirmed_logged = false;
+                            if (!confirmed_logged) {
+                                confirmed_logged = true;
+                                Logger::raw_write(
+                                    "[SMP-RESTORE] quarantined current "
+                                    "confirmed id=");
+                                Logger::print_dec(t->id);
+                                Logger::raw_write("\n");
                             }
                         }
                         break;
@@ -2174,6 +2532,10 @@ void snapshot_restore(const char *test_name) {
             // reinitialise it (the snapshot frame was never set up on it).
             if (frozen_remote_is(t))
                 continue;
+            // #678/#704: a frozen or quarantined task's context.rsp is LIVE -
+            // never reinitialise it (the snapshot frame was never set up).
+            if (quarantined_is(t))
+                continue;
             uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
             if (base == 0)
                 continue;
@@ -2218,6 +2580,10 @@ void snapshot_restore(const char *test_name) {
             // #678: a frozen remote current's context.rsp is LIVE - never
             // reinitialise it (the snapshot frame was never set up on it).
             if (frozen_remote_is(t))
+                continue;
+            // #678/#704: a frozen or quarantined task's context.rsp is LIVE -
+            // never reinitialise it (the snapshot frame was never set up).
+            if (quarantined_is(t))
                 continue;
             uint64_t rsp = TASK_STACK_PTR(t);
             uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
@@ -2407,6 +2773,39 @@ void snapshot_restore(const char *test_name) {
         // attribution table compares panic-dump ids against frozen
         // membership, so the ids must appear in the log.
         frozen_census_log_once();
+        // Issue #704 census (per-boot latch, bounded ids): the attribution
+        // table compares panic-dump ids against quarantine membership.
+        {
+            static bool quarantine_logged = false;
+            if (!quarantine_logged) {
+                quarantine_logged = true;
+                Logger::raw_write("[SMP-RESTORE] quarantined n=");
+                Logger::print_dec(g_exempt_count);
+                Logger::raw_write(" ids=[");
+                uint64_t shown = 0;
+                for (uint64_t i = 0; i < g_exempt_count && shown < 16; ++i) {
+                    if (shown)
+                        Logger::raw_write(",");
+                    Logger::print_dec(g_exempt[i].t ? g_exempt[i].t->id : 0);
+                    ++shown;
+                }
+                Logger::raw_write("]");
+                if (g_exempt_count > shown) {
+                    Logger::raw_write(" +");
+                    Logger::print_dec(g_exempt_count - shown);
+                    Logger::raw_write(" more");
+                }
+                Logger::raw_write(" cpus=[");
+                shown = 0;
+                for (uint64_t i = 0; i < g_exempt_count && shown < 16; ++i) {
+                    if (shown)
+                        Logger::raw_write(",");
+                    Logger::print_dec(g_exempt[i].cpu);
+                    ++shown;
+                }
+                Logger::raw_write("]\n");
+            }
+        }
 #endif
         auto *tasks_snap = reinterpret_cast<TaskControlBlock **>(
             g_snapshot + off_sched_tasks());
@@ -2418,6 +2817,11 @@ void snapshot_restore(const char *test_name) {
         bool &preempt_snap = *reinterpret_cast<bool *>(
             g_snapshot + off_sched_misc() + sizeof(uint64_t) * 4);
         TaskControlBlock *idle_dummy = nullptr;
+        // INV-Q-13: the foreign task must not enter ANY captured array - a
+        // member at cycle N+1 would be silently rewound while its bytes are
+        // skipped.
+        for (uint64_t i = 0; i < g_exempt_count; ++i)
+            Scheduler::detach_foreign_task(*g_exempt[i].t);
         Scheduler::capture_state(tasks_snap, idtable_snap, misc_snap[0],
                                  misc_snap[1], misc_snap[2], idle_dummy,
                                  preempt_snap, &misc_snap[6], &misc_snap[7],
@@ -2430,13 +2834,15 @@ void snapshot_restore(const char *test_name) {
 
         // Recapture pool data so restore_pool_data gives back the
         // post-reload state (not the pre-test state that may reference
-        // freed or repurposed blocks).
-        MemPool::capture_pool_data(g_snapshot + off_mempool_data());
+        // freed or repurposed blocks).  INV-Q-5: the skip list is threaded
+        // through the recapture too, otherwise the exemption would be
+        // laundered into permanent state.
+        MemPool::capture_pool_data(g_snapshot + off_mempool_data(), g_skip);
         {
             auto *meta = reinterpret_cast<MemPool::PoolMeta *>(
                 g_snapshot + off_mempool_meta());
             for (size_t i = 0; i < MemPool::pool_count(); ++i)
-                MemPool::capture_pool_meta(i, meta[i]);
+                MemPool::capture_pool_meta(i, meta[i], g_skip);
         }
 
         // Recapture task fields so restore_task_fields can match the
@@ -2452,6 +2858,16 @@ void snapshot_restore(const char *test_name) {
         for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
             Scheduler::capture_rqpod(rqpod[c], c);
 
+        // Re-admit the foreign task AFTER the last captured array (INV-Q-13).
+        // A false return is fail-closed: G12 pre-checked the capacity, so it
+        // means a harness bug and must be loud, never a silently
+        // unregistered runner.
+        for (uint64_t i = 0; i < g_exempt_count; ++i) {
+            if (!Scheduler::admit_foreign_task(*g_exempt[i].t))
+                frozen_contract_violation(g_exempt[i].t, g_exempt[i].cpu,
+                                          "admit failed");
+        }
+
         // Recapture PtPoolSnapshot — daemon reload may have changed pool state.
         {
             uint64_t nu = *reinterpret_cast<uint64_t *>(
@@ -2462,6 +2878,14 @@ void snapshot_restore(const char *test_name) {
                 g_snapshot + off_pt_pool(nu, nk));
             PMM::capture_pool_snapshot(*pool);
         }
+    }
+
+    // Issue #704: remember this cycle's exemptions for the next boundary's
+    // stale-unpin pass (M5.3).  They are never captured - re-derived only.
+    g_exempt_prev_count = g_exempt_count;
+    for (uint64_t i = 0; i < g_exempt_count; ++i) {
+        g_exempt_prev[i].block = g_exempt[i].block;
+        g_exempt_prev[i].t = g_exempt[i].t;
     }
 
     // Post-check: canaries should still be intact — corruption here means
