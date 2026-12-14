@@ -1934,6 +1934,53 @@ void snapshot_restore(const char *test_name) {
 
     kernel::mem_pressure::supervisor_snapshot_reset();
 
+    // ---- Post-snapshot daemon replacement reconcile (issue #515) ----
+    // A daemon restarted inside the test is a task that did not exist at
+    // snapshot time.  The daemon table still names it at this point (it is
+    // restored to the snapshot values further below), so every pool/frame
+    // rewind from here on would free its memory underneath it: the next
+    // RPC then has no server and the tracker reports its resources as
+    // leaked.  Kill and drain it NOW, while its TCB is still valid; the
+    // table restore below puts back the snapshot-era pid and the proxy
+    // cells are re-synced from it.
+    {
+        const auto *snap_entries =
+            reinterpret_cast<const daemon::DaemonEntry *>(g_snapshot +
+                                                          off_daemon_entries());
+        const uint64_t snap_num =
+            *reinterpret_cast<uint64_t *>(g_snapshot + off_daemon_num());
+        uint64_t replaced = 0;
+        arch::IrqGuard guard;
+        for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+            const uint64_t pid = daemon::get_entry(i).pid;
+            if (pid == 0) {
+                continue;
+            }
+            bool in_snapshot = false;
+            for (uint64_t j = 0; j < snap_num; ++j) {
+                if (snap_entries[j].pid == pid) {
+                    in_snapshot = true;
+                    break;
+                }
+            }
+            if (in_snapshot) {
+                continue;
+            }
+            auto *task = Scheduler::find_task(pid);
+            if (task == nullptr ||
+                task->magic != TaskControlBlock::TCB_MAGIC) {
+                continue;
+            }
+            Logger::info("[SNAP:DAEMON] killing post-snapshot daemon pid=%u",
+                         static_cast<unsigned>(pid));
+            Scheduler::terminate(*task, 0);
+            ++replaced;
+        }
+        if (replaced != 0) {
+            Scheduler::drain_zombie_list();
+        }
+    }
+
     // ---- PMM ----
     {
         __builtin_memcpy(PMM::bitmap_ptr(), g_snapshot + off_pmm_bitmap(),
@@ -2663,6 +2710,28 @@ void snapshot_restore(const char *test_name) {
         uint64_t num =
             *reinterpret_cast<uint64_t *>(g_snapshot + off_daemon_num());
         daemon::restore_state(entries, num);
+        // #515: the proxy PID cells are TU statics, not snapshot content.
+        // A daemon restarted inside the test left them pointing at the dead
+        // replacement; re-derive each from the restored table through the
+        // table's own set_pid_fn contract.
+        for (uint64_t i = 0; i < num; ++i) {
+            const auto &entry = daemon::get_entry(i);
+            if (entry.set_pid_fn != nullptr) {
+                entry.set_pid_fn(entry.pid);
+            }
+            // #515: a restored entry can name a task that died inside the
+            // test.  Heal the cell so the supervisor re-spawns it instead
+            // of every later RPC talking to a corpse.
+            if (entry.pid != 0) {
+                auto *task = Scheduler::find_task(entry.pid);
+                if (task == nullptr ||
+                    task->magic != TaskControlBlock::TCB_MAGIC ||
+                    task->state == TaskState::TERMINATED ||
+                    task->state == TaskState::REAPED) {
+                    daemon::notify_death(entry.pid, true);
+                }
+            }
+        }
     }
 
     // ---- VFSD / IOCD PIDs ----

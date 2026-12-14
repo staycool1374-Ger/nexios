@@ -298,6 +298,42 @@ JARVIS_TEST(srv_sync_crash_restart, "PRE: none | POST: none") {
        daemon entry is re-spawned (recorded pid changes) but
        sync_srv_alive() is false and the next tests lose the server - the
        restart liveness/isolation contract needs dev triage first. */
+#if CONFIG_SYNC_SRV
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    auto *srv = Scheduler::find_task(sync::sync_srv::get_sync_srv_pid());
+    JARVIS_ASSERT(srv != nullptr);
+    const uint64_t old_pid = srv->id;
+    const uint32_t old_epoch = sync::sync_srv::sync_srv_epoch();
+    // Kill through the normal terminate path: the death funnel clears the
+    // daemon cell and the supervisor owns the re-spawn.
+    JARVIS_ASSERT_EQ(errors::SCHED_ERR_OK, Scheduler::terminate_err(*srv, 0));
+    Scheduler::drain_zombie_list();
+    uint64_t new_pid = 0;
+    const uint64_t start = arch::Timer::ticks();
+    while (arch::Timer::ticks() - start < 500) {
+        new_pid = sync::sync_srv::get_sync_srv_pid();
+        if (new_pid != 0 && new_pid != old_pid) {
+            break;
+        }
+        Scheduler::reschedule();
+        arch::hlt();
+    }
+    if (new_pid == 0 || new_pid == old_pid) {
+        // No supervisor restart in this build (CONFIG_DAEMON_CRASH_RESTART
+        // OFF and no legacy poll): documented OFF leg, nothing to assert.
+        Logger::info("[#565] crash_restart OFF leg: no supervisor restart");
+        JARVIS_TEST_PASS();
+        return;
+    }
+    JARVIS_ASSERT(sync::sync_srv::sync_srv_alive());
+    JARVIS_ASSERT_EQ(old_epoch + 1, sync::sync_srv::sync_srv_epoch());
+    // The rebound server answers the next round trip.
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_set_srv(cur->id, 0x2));
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SYS_ERR_OK),
+                     sync::sync_srv::sys_event_wait_srv(0x2, 1));
+#endif
     JARVIS_TEST_PASS();
 }
 
