@@ -242,6 +242,28 @@ JARVIS_TEST(entropy_tombstone_ring_bounded, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: The dead-owner latch drains: a latched owner record is sent as
+//           OWNER_DEAD on the next proxy call (piggyback), counted once.
+// Input: ensure_entropy_serving(); stats_reset; note_dead_owner(x, 1);
+//        draw(64).
+// Expect: owner_dead_sent >= 1 and no tombstone drop.
+// Depends: drain_tombstones piggyback path, stats
+JARVIS_TEST(entropy_owner_dead_drained, "PRE: none | POST: none") {
+#if CONFIG_ENTROPY_SRV
+    namespace es = entropy::entropy_srv;
+    JARVIS_ASSERT(ensure_entropy_serving());
+    es::stats_reset();
+    es::note_dead_owner(0x7FFFFFF0U, 1U);
+    es::EntropyKey key{};
+    (void)es::draw(64, key);
+    JARVIS_ASSERT(es::stats().owner_dead_sent >= 1);
+    JARVIS_ASSERT_EQ(0ULL, es::stats().tombstone_drops);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+
+// Runmode: kernel
 // Testidea: expand is a pure function of the key: same key gives the same
 //           stream, different keys differ, and interleaved calls do not
 //           share state.
@@ -391,6 +413,7 @@ void register_entropy_srv_tests() {
     JARVIS_REGISTER_TEST(entropy_self_leg);
     JARVIS_REGISTER_TEST(entropy_fallback_counted);
     JARVIS_REGISTER_TEST(entropy_tombstone_ring_bounded);
+    JARVIS_REGISTER_TEST(entropy_owner_dead_drained);
     JARVIS_REGISTER_TEST(entropy_expand_no_reuse);
     JARVIS_REGISTER_TEST(entropy_live_draw_keyed);
     JARVIS_REGISTER_TEST(entropy_live_keyed_counter);

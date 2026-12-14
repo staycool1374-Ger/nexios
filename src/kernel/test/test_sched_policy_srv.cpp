@@ -277,6 +277,32 @@ JARVIS_TEST(sps_tombstone_ring_bounded, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: The dead-owner latch drains: a latched owner record is sent as
+//           OWNER_DEAD on the next PLACE (piggyback), counted once.
+// Input: ensure_sched_policy_serving(); stats_reset; note_dead_owner(x,1);
+//        place(self, 0x1).
+// Expect: owner_dead_sent >= 1, no tombstone drop, placement still ADMIT.
+// Depends: drain_tombstones piggyback path, stats
+JARVIS_TEST(sps_owner_dead_drained, "PRE: none | POST: none") {
+#if CONFIG_SCHED_POLICY_SRV
+    namespace sps = sched::sched_policy_srv;
+    PidCellRestore restore;
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(ensure_sched_policy_serving());
+    sps::stats_reset();
+    sps::note_dead_owner(0x7FFFFFF0U, 1U);
+    uint64_t mask_out = 0;
+    JARVIS_ASSERT(sps::place(*cur, 0x1ULL, mask_out) ==
+                  sps::PlaceVerdict::ADMIT);
+    const sps::PlaceStats st = sps::stats();
+    JARVIS_ASSERT(st.owner_dead_sent >= 1);
+    JARVIS_ASSERT_EQ(0ULL, st.tombstone_drops);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: A supervisor restart bumps the epoch (server purges on it).
 // Input: PidCellRestore; record epoch, on_restart(self).
 // Expect: epoch == old + 1.
@@ -378,6 +404,7 @@ void register_sched_policy_srv_tests() {
     JARVIS_REGISTER_TEST(sps_target_live_generation);
     JARVIS_REGISTER_TEST(sps_target_live_state);
     JARVIS_REGISTER_TEST(sps_tombstone_ring_bounded);
+    JARVIS_REGISTER_TEST(sps_owner_dead_drained);
     JARVIS_REGISTER_TEST(sps_epoch_bump_on_restart);
     JARVIS_REGISTER_TEST(sps_place_live);
     JARVIS_REGISTER_TEST(sps_forced_stale_target);

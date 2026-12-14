@@ -294,6 +294,27 @@ JARVIS_TEST(lgs_admit_read_live, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: The dead-owner latch drains: a latched owner record is sent as
+//           OWNER_DEAD on the next live verdict (piggyback), counted once.
+// Input: ensure_log_serving(); stats_reset; log_srv_note_dead_owner(x,1);
+//        admit_read(64).
+// Expect: owner_dead_sent >= 1 and a non-DENY verdict.
+// Depends: drain_tombstones piggyback path, stats
+JARVIS_TEST(lgs_owner_dead_drained, "PRE: none | POST: none") {
+#if CONFIG_LOG_SRV
+    LogPidCellRestore restore;
+    JARVIS_ASSERT(ensure_log_serving());
+    log_srv::stats_reset();
+    log_srv::log_srv_note_dead_owner(0x7FFFFFF0U, 1U);
+    uint64_t admitted = 0;
+    const log_srv::LogVerdict verdict = log_srv::admit_read(64, admitted);
+    JARVIS_ASSERT(verdict != log_srv::LogVerdict::DENY);
+    JARVIS_ASSERT(log_srv::stats().owner_dead_sent >= 1);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: A reply whose epoch does not match the request is never
 //           consumed as a verdict: the read fails open to the kernel
 //           ring leg and the channel serves again once unforced.
@@ -332,5 +353,6 @@ void register_log_srv_tests() {
     JARVIS_REGISTER_TEST(lgs_epoch_bump_on_restart);
     JARVIS_REGISTER_TEST(lgs_stats_reset);
     JARVIS_REGISTER_TEST(lgs_admit_read_live);
+    JARVIS_REGISTER_TEST(lgs_owner_dead_drained);
     JARVIS_REGISTER_TEST(lgs_epoch_mismatch_forced);
 }
