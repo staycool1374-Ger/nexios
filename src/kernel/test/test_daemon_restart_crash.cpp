@@ -430,6 +430,161 @@ JARVIS_TEST(daemon_restart_supervisor_silent_when_latched,
     JARVIS_TEST_PASS();
 }
 
+// ---- #707: daemon restore reconciles against the restored live set ----
+
+namespace {
+uint64_t g_dr1_proxy = 0;
+uint64_t g_dr2_proxy = 0;
+uint64_t g_dr3_proxy = 0;
+uint64_t g_dr4_proxy = 0;
+void dr1_set_pid(uint64_t pid) { g_dr1_proxy = pid; }
+uint64_t dr1_get_pid() { return g_dr1_proxy; }
+void dr2_set_pid(uint64_t pid) { g_dr2_proxy = pid; }
+uint64_t dr2_get_pid() { return g_dr2_proxy; }
+void dr3_set_pid(uint64_t pid) { g_dr3_proxy = pid; }
+uint64_t dr3_get_pid() { return g_dr3_proxy; }
+void dr4_set_pid(uint64_t pid) { g_dr4_proxy = pid; }
+uint64_t dr4_get_pid() { return g_dr4_proxy; }
+// Far above any live task id: find_task() can never resolve it.
+constexpr uint64_t kAbsentPid = 60000;
+} // namespace
+
+// Runmode: kernel
+// Testidea: #707 restore reconcile - a restored entry naming a dead/absent
+//        task is cleared through the single-writer proxy cell (never left
+//        pointing at a corpse) and, under the crash-restart knob, arms
+//        exactly one restart request.
+// Input: register qe_dr1 with a proxy cell; capture; craft the captured
+//        copy's pid to an absent id and the cell to the same; restore.
+// Expect: entry pid 0; cell 0; no task for the absent id; (knob) wanted
+//         armed; second restore idempotent.
+// Depends: daemon::restore_state reconcile, capture_state, set_pid_fn
+JARVIS_TEST(daemon_restore_dead_pid_cleared_proxy_zeroed,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_dr1", "/nonexistent-qe-dr1",
+                                          dr1_set_pid, dr1_get_pid));
+    const uint64_t idx = daemon_index_of("qe_dr1");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    daemon::DaemonEntry saved[daemon::MAX_DAEMONS]{};
+    uint64_t saved_num = 0;
+    daemon::capture_state(saved, saved_num);
+    saved[idx].pid = kAbsentPid;
+    g_dr1_proxy = kAbsentPid;
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(idx).pid);
+    JARVIS_ASSERT_EQ(0ULL, g_dr1_proxy);
+    JARVIS_ASSERT(Scheduler::find_task(kAbsentPid) == nullptr);
+#if CONFIG_DAEMON_CRASH_RESTART
+    JARVIS_ASSERT(daemon::restart_wanted(idx));
+#endif
+    // Idempotent: the same captured table again clears again.
+    saved[idx].pid = kAbsentPid;
+    g_dr1_proxy = kAbsentPid;
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(idx).pid);
+    JARVIS_ASSERT_EQ(0ULL, g_dr1_proxy);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #707 restore reconcile - a live restored pid keeps its entry
+//        and re-derives the proxy cell from the restored world (a
+//        post-snapshot restart residue in the cell is overwritten).
+// Input: register qe_dr2, ensure it runs; capture; clobber the cell;
+//        restore twice.
+// Expect: entry pid unchanged; cell == entry pid after each restore.
+// Depends: daemon::ensure_running, restore_state, set_pid_fn
+JARVIS_TEST(daemon_restore_live_pid_proxy_rederived,
+            "PRE: vfsd image | POST: none") {
+    const char *vfsd_path = nullptr;
+    for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+        const auto &entry = daemon::get_entry(i);
+        if (entry.name != nullptr &&
+            __builtin_strcmp(entry.name, "vfsd") == 0) {
+            vfsd_path = entry.initrd_path;
+            break;
+        }
+    }
+    JARVIS_ASSERT(vfsd_path != nullptr);
+    JARVIS_ASSERT(daemon::register_daemon("qe_dr2", vfsd_path, dr2_set_pid,
+                                          dr2_get_pid));
+    daemon::ensure_running("qe_dr2");
+    const uint64_t idx = daemon_index_of("qe_dr2");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    const uint64_t live_pid = daemon::get_entry(idx).pid;
+    JARVIS_ASSERT(live_pid != 0);
+    daemon::DaemonEntry saved[daemon::MAX_DAEMONS]{};
+    uint64_t saved_num = 0;
+    daemon::capture_state(saved, saved_num);
+    g_dr2_proxy = kAbsentPid; // post-snapshot restart residue
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT_EQ(live_pid, daemon::get_entry(idx).pid);
+    JARVIS_ASSERT_EQ(live_pid, g_dr2_proxy);
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT_EQ(live_pid, g_dr2_proxy);
+    daemon::terminate("qe_dr2");
+    Scheduler::drain_zombie_list();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #707 restore reconcile - a restored pid of 0 wipes stale proxy
+//        residue and arms nothing.
+// Input: register qe_dr3 (never spawned); capture; force the captured pid
+//        to 0 and the cell to a stale id; restore.
+// Expect: entry pid 0; cell 0; (knob) no restart request armed.
+// Depends: daemon::restore_state reconcile zero-pid leg
+JARVIS_TEST(daemon_restore_zero_pid_clears_proxy_residue,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_dr3", "/nonexistent-qe-dr3",
+                                          dr3_set_pid, dr3_get_pid));
+    const uint64_t idx = daemon_index_of("qe_dr3");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    daemon::DaemonEntry saved[daemon::MAX_DAEMONS]{};
+    uint64_t saved_num = 0;
+    daemon::capture_state(saved, saved_num);
+    saved[idx].pid = 0;
+    g_dr3_proxy = kAbsentPid;
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(idx).pid);
+    JARVIS_ASSERT_EQ(0ULL, g_dr3_proxy);
+#if CONFIG_DAEMON_CRASH_RESTART
+    JARVIS_ASSERT(!daemon::restart_wanted(idx));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #707 restore reconcile - reconcile never adopts or destroys a
+//        TCB: the task count is unchanged across a restore that clears a
+//        dead pid, and a live sibling entry is untouched.
+// Input: register qe_dr4; capture; craft its pid to an absent id; note
+//        task_count and the vfsd entry pid; restore.
+// Expect: task_count unchanged; absent id still unresolvable; qe_dr4 pid
+//         0; vfsd pid unchanged.
+// Depends: daemon::restore_state no-adoption contract
+JARVIS_TEST(daemon_restore_no_tcb_adoption_tracker_zero,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_dr4", "/nonexistent-qe-dr4",
+                                          dr4_set_pid, dr4_get_pid));
+    const uint64_t idx = daemon_index_of("qe_dr4");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    const uint64_t vfsd_idx = daemon_index_of("vfsd");
+    JARVIS_ASSERT(vfsd_idx != daemon::MAX_DAEMONS);
+    const uint64_t vfsd_pid = daemon::get_entry(vfsd_idx).pid;
+    daemon::DaemonEntry saved[daemon::MAX_DAEMONS]{};
+    uint64_t saved_num = 0;
+    daemon::capture_state(saved, saved_num);
+    saved[idx].pid = kAbsentPid;
+    const uint64_t tasks_before = Scheduler::task_count();
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT_EQ(tasks_before, Scheduler::task_count());
+    JARVIS_ASSERT(Scheduler::find_task(kAbsentPid) == nullptr);
+    JARVIS_ASSERT_EQ(0ULL, daemon::get_entry(idx).pid);
+    JARVIS_ASSERT_EQ(vfsd_pid, daemon::get_entry(vfsd_idx).pid);
+    JARVIS_TEST_PASS();
+}
+
 void register_daemon_restart_crash_tests() {
     Logger::info("Registering daemon restart crash tests");
 #if 0
@@ -443,4 +598,8 @@ void register_daemon_restart_crash_tests() {
     JARVIS_REGISTER_TEST(daemon_restart_budget_snapshot_isolated);
     JARVIS_REGISTER_TEST(daemon_restart_suppressed_under_frozen_pmm);
     JARVIS_REGISTER_TEST(daemon_restart_supervisor_silent_when_latched);
+    JARVIS_REGISTER_TEST(daemon_restore_dead_pid_cleared_proxy_zeroed);
+    JARVIS_REGISTER_TEST(daemon_restore_live_pid_proxy_rederived);
+    JARVIS_REGISTER_TEST(daemon_restore_zero_pid_clears_proxy_residue);
+    JARVIS_REGISTER_TEST(daemon_restore_no_tcb_adoption_tracker_zero);
 }
