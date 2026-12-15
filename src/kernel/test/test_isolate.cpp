@@ -424,7 +424,12 @@ static MemPool::SnapshotSkipList g_skip;
 // Sampled at restore ENTRY (INV-705-1): the PMM owner bitmap is itself
 // rewound later in the restore, so a frame reused after the snapshot reads
 // USER-owned again at the copy site - ownership must be captured first.
-static constexpr uint64_t kUserPageSkipBits = 1ULL << 17; // 512 MiB of frames
+// The bitmap is indexed by PHYSICAL page index, so it must span the address
+// range, not the RAM size: RAM starts at 0x40000000 (aarch64 virt) or
+// 0x80000000 (riscv virt), so a 256 MiB guest already reaches index ~327680
+// (aarch64) / ~524288 (riscv64).  1<<20 bits covers 4 GiB of address space
+// (128 KiB .bss); an index beyond it fails closed.
+static constexpr uint64_t kUserPageSkipBits = 1ULL << 20;
 static uint8_t g_user_page_skip[kUserPageSkipBits / 8];
 
 static constexpr uint64_t kUserPageSkipListMax = 4096;
