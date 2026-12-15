@@ -655,7 +655,10 @@ JARVIS_TEST(plain_send_sync_peer_died_bound, "PRE: none | POST: none") {
 // DeathNotify::watch(S); harness kills S once all clients BLOCKED.
 // Expect: g_storm_wakes==8, g_storm_records==8;
 // spinlock_contract_check_clean; all 17 tasks drain; tracker delta 0.
-// Depends: wake_reply_waiters_of fan-out, death record fan-out
+// On a contract violation the held-lock census (addr/site/owner/rank/cpu/if)
+// is dumped before the assert, so #716 has the holder without GDB.
+// Depends: wake_reply_waiters_of fan-out, death record fan-out,
+//          spinlock_dump_held
 JARVIS_TEST(mk_death_waiter_wake_storm, "PRE: none | POST: none") {
     mk_death::g_storm_server = nullptr;
     mk_death::g_storm_wakes = 0;
@@ -734,6 +737,26 @@ JARVIS_TEST(mk_death_waiter_wake_storm, "PRE: none | POST: none") {
                  sync::spinlock_held_by_current_count());
     JARVIS_ASSERT_EQ(8ULL, mk_death::g_storm_wakes);
     JARVIS_ASSERT_EQ(8ULL, mk_death::g_storm_records);
+    if (!sync::spinlock_contract_check_clean("storm")) {
+        // Diagnostic (#716): the assert only reports the count, so dump the
+        // held-lock census here - naming the lock, its take site, owner CPU
+        // and the IF state is what a triage needs.
+        uint64_t addr[8] = {};
+        const char *site[8] = {};
+        uint64_t owner[8] = {};
+        uint8_t rank[8] = {};
+        uint8_t cpu[8] = {};
+        uint8_t take_if[8] = {};
+        const uint64_t held = sync::spinlock_dump_held(
+            addr, site, owner, rank, cpu, take_if, 8);
+        for (uint64_t i = 0; i < held; ++i) {
+            Logger::warn(
+                "[MK-DEATH] storm held[%lu] addr=0x%x site=%s owner=%lu "
+                "rank=%u cpu=%u if=%u",
+                i, addr[i], site[i] ? site[i] : "?", owner[i],
+                (unsigned)rank[i], (unsigned)cpu[i], (unsigned)take_if[i]);
+        }
+    }
     JARVIS_ASSERT(sync::spinlock_contract_check_clean("storm"));
     for (int i = 0; i < 8; ++i)
         test::terminate_and_drain2(clients[i], watchers[i]);
