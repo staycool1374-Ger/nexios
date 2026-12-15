@@ -1440,7 +1440,7 @@ JARVIS_TEST(sys_vspace_map_dispatch_end_to_end, "PRE: none | POST: none") {
     JARVIS_ASSERT(t != nullptr);
     JARVIS_ASSERT_EQ(0ULL, g_ret);
     JARVIS_ASSERT_EQ(1ULL, g_live);
-    JARVIS_ASSERT_EQ(107ULL,
+    JARVIS_ASSERT_EQ(108ULL,
                      static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_TEST_PASS();
 }
