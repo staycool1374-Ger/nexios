@@ -2142,10 +2142,13 @@ JARVIS_TEST(sys_tcb_surface_and_numbering, "PRE: none | POST: none") {
         g_101 = Syscall::handle(
             static_cast<uint64_t>(SyscallNumber::TCB_RESUME), 0xDEADBEEFULL,
             0, 0, 0, nullptr);
-        // 102 is VSPACE_MAP now; 107 is past MAX -> GENERIC_FAIL
-        // (handle rejects nr >= MAX before touching args/table/regs,
-        // syscall.cpp:139-142, so all-zero args fail closed).
-        g_102 = Syscall::handle(107, 0, 0, 0, 0, nullptr);
+        // 102 is VSPACE_MAP now; MAX_SYSCALL is past the last valid
+        // number -> GENERIC_FAIL (handle rejects nr >= MAX before touching
+        // args/table/regs, syscall.cpp:139-142, so all-zero args fail
+        // closed).
+        g_102 = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL), 0, 0, 0, 0,
+            nullptr);
         g_abi = Syscall::handle(
             static_cast<uint64_t>(SyscallNumber::ABI_VERSION), 0, 0, 0, 0,
             nullptr);
@@ -2156,7 +2159,7 @@ JARVIS_TEST(sys_tcb_surface_and_numbering, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(tcb_err(2), g_101);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_102);
     JARVIS_ASSERT_EQ(0x10000ULL, g_abi);
-    JARVIS_ASSERT_EQ(107ULL,
+    JARVIS_ASSERT_EQ(108ULL,
                      static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_TEST_PASS();
 }
