@@ -134,8 +134,10 @@ issue that only says "class X failed N times".
   acceptance text does not absorb unnamed new defects - if it does, split it
   and say so on the issue.
 - A **missing hook/export/API** is delivery work, not issue work: file it as a
-  feature request for the hook, set the owning issue to `Waiting-DEV`, and
-  never list it as a QE criterion.
+  separate feature request for the hook (its own issue, board `Waiting-DEV`,
+  cross-linked by field), and never list it as a criterion, "remaining work"
+  or blocker of the error issue. An error issue carries an error, not a
+  feature request.
 - **"Declared leak" is not an exemption:** a leaked-resource row still needs
   the source hunt, the minimal production sequence and its own log. A plan's
   WARN-only wording never overrides §2e.
@@ -166,6 +168,28 @@ issue that only says "class X failed N times".
   the issue.
 - **Labels are hypotheses:** "declared", "expected", "WARN-only", "pre-existing"
   are verified, never trusted.
+
+### 2i. ONE reproducible ERROR per issue - and how a verified issue ends
+
+- **One error per issue.** An issue opened from a QE finding carries exactly
+  one reproducible error: one test, one assertion, one repro sequence, one
+  per-run tally, one log per run. Never bundle several failures into one
+  issue, and never open an issue that only says "class X failed N times"
+  (§2e).
+- **No feature/hook request inside an error issue.** A missing hook, export,
+  API or test seam is delivery work: file it as its own feature request
+  (board `Waiting-DEV`), link it by field (§2g), and stop there. It is never
+  a criterion, a "remaining work" bullet, or a reason to keep the error issue
+  open.
+- **A verified issue is done.** Once the error itself is fixed and verified
+  (commands, tally, log paths, control experiments posted), the issue is
+  finished - even if tests that cannot assert anything without a hook remain
+  as documented stubs. Those stubs are the hook issue's problem, not this
+  issue's.
+- **Verified handling:** post the evidence comment, keep the item in
+  `Waiting-QE` (owner close - QE never sets `Done`, §2d), and move it to
+  `Waiting-DEV` only when a NEW blocker is convicted on it - never for an
+  already-filed follow-up.
 
 ## DECISION BRIEF (operator-grade questions - mandatory shape)
 - When blocked on something only the operator can decide (test acceptance wording when the audited APIs do not exist in-tree, e.g. #472 cap::lookup/IRQ-inject items; scope calls on stub coverage): keep working every unblocked part, do NOT stall the lane. Raise it to the operator (GitHub issue comment) with a brief shaped as:
