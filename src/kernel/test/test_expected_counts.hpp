@@ -176,7 +176,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
     {"servers_vfsd_auth",    27,   27,      27     },  // daemon auth, dup/pipe, fs handlers, gates
     {"servers_iocd",          7,   0,       0      },  // IOCD daemon boot/IRQ/MMIO/affinity
-    {"servers_daemon_restart", 16,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5
+    {"servers_daemon_restart", 20,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5 + #707 restore-reconcile x4
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
     {"proc_mgr",              3,   3,       3      },  // #564 Stage E (QE): loopback + fault-drill + crash-restart
@@ -335,7 +335,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"libc_syscall",          4,    0,       0      },  // image size, getpid, write-cross, no-corruption
     {"cross_boundary",        3,    0,       0      },  // ring3 vfsd/iocd chains + keyboard delivery (x86_64 only)
     {"storage",             167,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
-    {"servers",             88,   88,      88     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 + #573 F21 failure-budget x5 (measured)
+    {"servers",             92,   88,      88     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 + #573 F21 failure-budget x5 + #707 restore-reconcile x4 (x86-only class) (measured)
     {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 131,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 81,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb

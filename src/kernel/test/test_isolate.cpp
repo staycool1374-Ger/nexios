@@ -2717,28 +2717,10 @@ void snapshot_restore(const char *test_name) {
         uint64_t num =
             *reinterpret_cast<uint64_t *>(g_snapshot + off_daemon_num());
         daemon::restore_state(entries, num);
-        // #515: the proxy PID cells are TU statics, not snapshot content.
-        // A daemon restarted inside the test left them pointing at the dead
-        // replacement; re-derive each from the restored table through the
-        // table's own set_pid_fn contract.
-        for (uint64_t i = 0; i < num; ++i) {
-            const auto &entry = daemon::get_entry(i);
-            if (entry.set_pid_fn != nullptr) {
-                entry.set_pid_fn(entry.pid);
-            }
-            // #515: a restored entry can name a task that died inside the
-            // test.  Heal the cell so the supervisor re-spawns it instead
-            // of every later RPC talking to a corpse.
-            if (entry.pid != 0) {
-                auto *task = Scheduler::find_task(entry.pid);
-                if (task == nullptr ||
-                    task->magic != TaskControlBlock::TCB_MAGIC ||
-                    task->state == TaskState::TERMINATED ||
-                    task->state == TaskState::REAPED) {
-                    daemon::notify_death(entry.pid, true);
-                }
-            }
-        }
+        // #515/#707: the proxy PID cells are TU statics, not snapshot
+        // content; restore_state() itself now reconciles the restored table
+        // against the live task set and re-derives every cell through
+        // set_pid_fn (single writer) - no harness-side heal loop here.
     }
 
     // ---- VFSD / IOCD PIDs ----
