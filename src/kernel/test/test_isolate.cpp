@@ -570,6 +570,13 @@ static bool sweep_range_has_skip(uint64_t base, uint64_t size) noexcept {
 
 static uint64_t sweep_table(uint64_t *table, uint64_t level,
                             uint64_t &visits) noexcept {
+    // Issue #718: a page table handed in by a task is not trusted to be a
+    // table.  Never descend past the architectural depth, and only read a
+    // child page the PMM still owns as allocated - a stale/freed entry can
+    // otherwise point at MMIO or unmapped memory, and a read there never
+    // returns (silent zero-serial wedge inside snapshot_restore, IF=0).
+    if (level >= kSweepLevels)
+        return 0;
     uint64_t cleared = 0;
     // Root: user half only (VA[63:48] == 0 on every supported arch).
     const uint64_t entries = (level == 0) ? 256 : 512;
@@ -595,6 +602,8 @@ static uint64_t sweep_table(uint64_t *table, uint64_t level,
             ++cleared;
             continue;
         }
+        if (child == 0 || !PMM::is_allocated(child))
+            continue;
         auto *child_table =
             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
         cleared += sweep_table(child_table, level + 1, visits);
