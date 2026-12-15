@@ -165,7 +165,27 @@ bool is_managed(uint64_t pid);
 /// @name Test-isolation helpers
 /// @brief Copy all daemon entries and count into @p entries_out / @p num_out.
 void capture_state(DaemonEntry *out_entries, uint64_t &num_out);
-/// @brief Restore daemon entries and count from @p entries_in / @p num_in.
+/// @brief Restore daemon entries and count, reconciling against the
+///        restored live task set (issue #707).
+/// @param[in] entries_in  Captured entries (must hold MAX_DAEMONS).
+/// @param[in] num_in      Captured count (clamped to MAX_DAEMONS).
+///
+/// Copies the table, clamps the count, zeroes the restart-policy masks
+/// FIRST, then for every active entry: a nonzero pid naming a dead/absent
+/// task is cleared (proxy cell via set_pid_fn(0), then pid=0; under
+/// CONFIG_DAEMON_CRASH_RESTART the entry's g_restart_wanted bit is armed so
+/// the supervisor re-spawns), and every remaining active entry's proxy PID
+/// cell is re-derived through set_pid_fn (single writer - covers a live
+/// pid and a restored pid==0 over post-snapshot residue).
+///
+/// Never adopts, revives, dereferences or frees a post-snapshot TCB (its
+/// memory was rewound); orphan disposal is the pre-rewind harness step.
+/// Generation safety comes from the restored id table + magic/state
+/// filter, not a stored pointer.  Hard preconditions: single caller
+/// (snapshot_restore, after the pool/registry restore) inside the BSP
+/// IF=0 quiesce window; lock-free, allocation-free, log-free; idempotent.
+/// Deliberate dmesg delta: the clear emits no DAEMON+1 row and no serial
+/// (the notify_death-based harness loop it replaces did).
 void restore_state(const DaemonEntry *entries_in, uint64_t num_in);
 
 } // namespace daemon

@@ -155,6 +155,13 @@ The quiesce window spans steps 0 through 22 and closes immediately before
    them) / Q (RUNNING: full admission gate, then quarantine) / P (alive, not
    RUNNING, pinned: fail closed) / S (alive, not RUNNING, not pinned: skip
    and reclaim); then Pass A, then Pass B.
+   #706: a task that is still a CPU's published current is never reclaimed
+   by Row S; it falls through to the Row Q admission gate (quarantine), and
+   admission preserves its live scheduling label.  An AP-published
+   non-RUNNING current is therefore quarantined, not laundered - the AP
+   repairs its own cache on its next tick (INV-1a, scheduler.md) and the
+   normal drain frees the task after it leaves; the bounded leak clears
+   without a BSP-side write.
 0c unpin_stale_exemptions(): the previous cycle's quarantine pins are rolled
    back BEFORE the drain (the drain rotates past pinned corpses forever).
 1  canary check (nu region) + PTE-walk dump if corrupt
@@ -194,7 +201,13 @@ The quiesce window spans steps 0 through 22 and closes immediately before
    unqueued by the validated repair (INV-SMP-RESTORE-3)
 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
    + reload_daemon_tasks; else just rebuild_ready_queue
-21 daemon restore_state; vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
+21 daemon restore_state (copy + clamp; zero the restart-policy masks first;
+   reconcile each active entry against the restored live task set: a dead/
+   absent restored pid is cleared via set_pid_fn(0) then pid=0 and, under
+   CONFIG_DAEMON_CRASH_RESTART, its restart-wanted bit is armed; every
+   remaining active entry re-derives its proxy PID cell through set_pid_fn —
+   the single writer. No TCB adoption/destruction, no log, no dmesg);
+   vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
 22 refresh snapshot (post-reload recapture)
 23 post-check canaries; quiesce_exit(); arch::sti()
 ```
@@ -205,6 +218,18 @@ quarantine right after the kslot restore · L1 MemPool restore carries the
 skip list · L0 re-admission after `rebuild_all_tasks` and re-detach/re-admit
 around the recapture · the quarantine set is rolled back by the next
 boundary's `unpin_stale_exemptions()` before the drain.
+
+**Daemon reconcile at step 21 (issue #707).** The daemon table is restored
+*after* the pool/registry rewind, so a restored pid can only name a
+snapshot-era task or nothing. `daemon::restore_state()` therefore reconciles:
+a dead/absent pid is cleared (proxy cell first, then the table) so the
+supervisor re-spawns instead of an RPC talking to a corpse; a live pid (and
+a restored pid 0 over post-snapshot cell residue) is re-published to the
+proxy cell. Post-snapshot replacement tasks orphaned by the rewind are
+disposed *pre-rewind* by the harness (step 7c block, #515) — the kernel
+restore never adopts or frees them. I7 snapshot symmetry: the restart
+masks are zeroed before the reconcile, which may arm only the entries it
+cleared.
 
 **SMP assumption (binding, #678).** The window stops AP dispatch only.
 Pool/PMM/PML4-user byte safety additionally assumes the AP is
@@ -376,7 +401,7 @@ AP-allocating test must join before returning or it voids this assumption.
 | SMP-Q-4 | `pin_block()`'s VULN-008 gate is untouched; the exemption uses `pin_block_exempt_locked()` only |
 | SMP-Q-5 | the exemption never persists: roll-back, re-derived per cycle, never captured (recapture threads the skip list) |
 | SMP-Q-6 | no stale exemption: each installer overwrites its state from the immutable snapshot first |
-| SMP-Q-7 | registry coherence: admitted task has valid pri links, cleared runq/edf links, RUNNING, id-table member, below next_task_id_ |
+| SMP-Q-7 | registry coherence: admitted task has valid pri links, cleared runq/edf links, its LIVE scheduling label preserved (RUNNING stays RUNNING; READY/BLOCKED/TERMINATED are never laundered to RUNNING, #706 INV-1b; other labels fail closed), id-table member, below next_task_id_ |
 | SMP-Q-8 | accounting: no tracker mutation on the exempt path; the bounded leak is WARN-only, never double-counted |
 | SMP-Q-9 | no AP-dependent wait; all_tasks_/id_table_ surgery happens in the BSP IF=0 quiesce window under the healthy-suite premise |
 | SMP-Q-10 | stack-loop byte safety: skip any saved kstack VA inside a quarantined task's slot range (frame reuse) |

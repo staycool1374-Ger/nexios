@@ -124,11 +124,12 @@ JARVIS_TEST(procfs_root_is_directory, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(procfs_readdir_static_entries, "PRE: vfsd, iocd | POST: none") {
     vfs::Vnode *root = vfs::proc_fs.get_root();
     JARVIS_ASSERT(root != nullptr);
-    vfs::Dirent dents[3] = {};
+    vfs::Dirent dents[4] = {};
     uint64_t pos = 0;
     JARVIS_ASSERT_EQ(0, root->ops->readdir(*root, pos, dents[0]));
     JARVIS_ASSERT_EQ(0, root->ops->readdir(*root, pos, dents[1]));
     JARVIS_ASSERT_EQ(0, root->ops->readdir(*root, pos, dents[2]));
+    JARVIS_ASSERT_EQ(0, root->ops->readdir(*root, pos, dents[3]));
 
     JARVIS_ASSERT(memcmp(dents[0].d_name, "meminfo", 8) == 0);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(0), dents[0].d_ino);
@@ -136,6 +137,8 @@ JARVIS_TEST(procfs_readdir_static_entries, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(1), dents[1].d_ino);
     JARVIS_ASSERT(memcmp(dents[2].d_name, "pci", 4) == 0);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(2), dents[2].d_ino);
+    JARVIS_ASSERT(memcmp(dents[3].d_name, "health", 7) == 0);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(3), dents[3].d_ino);
     JARVIS_TEST_PASS();
 }
 
@@ -157,7 +160,7 @@ JARVIS_TEST(procfs_readdir_lists_task_pids, "PRE: vfsd, iocd | POST: none") {
     TaskControlBlock *first = Scheduler::task_at(0);
     JARVIS_ASSERT(first != nullptr);
 
-    uint64_t pos = 3;
+    uint64_t pos = 4; // static nodes 0..3 precede the PID entries
     vfs::Dirent dent{};
     JARVIS_ASSERT_EQ(0, root->ops->readdir(*root, pos, dent));
     char expected[24];

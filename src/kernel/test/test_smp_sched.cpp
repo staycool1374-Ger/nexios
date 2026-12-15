@@ -42,6 +42,8 @@
 #include <kernel/core/global_state.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/memory/mempool.hpp>
+#include <kernel/memory/pmm.hpp>
+#include <kernel/memory/vmm.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <scope_guard.hpp>
 #include "test_sched_helpers.hpp"
@@ -98,10 +100,17 @@ struct SmpSlotGuard {
     uint64_t cpu;
     TaskControlBlock *saved;
     SmpSlotGuard(uint64_t c, TaskControlBlock *fixture) noexcept
-        : cpu(c), saved(kernel::cpu_ctx(c).current) {
-        kernel::cpu_ctx(c).current = fixture;
+        : cpu(c),
+          saved(__atomic_load_n(&kernel::cpu_ctx(c).current,
+                                __ATOMIC_ACQUIRE)) {
+        // #706: the slot is read cross-CPU; §11.6 all-or-nothing per index.
+        __atomic_store_n(&kernel::cpu_ctx(c).current, fixture,
+                         __ATOMIC_RELEASE);
     }
-    ~SmpSlotGuard() noexcept { kernel::cpu_ctx(cpu).current = saved; }
+    ~SmpSlotGuard() noexcept {
+        __atomic_store_n(&kernel::cpu_ctx(cpu).current, saved,
+                         __ATOMIC_RELEASE);
+    }
     SmpSlotGuard(const SmpSlotGuard &) = delete;
     SmpSlotGuard &operator=(const SmpSlotGuard &) = delete;
 };
@@ -129,7 +138,7 @@ bool ap_parked_on_idle(uint64_t ms) {
 // that reaches boundary 1 (#706).  Logs archived on the station host at
 // /home/arnold/qe-704-cap.  Re-enable once the kernel-side defects are
 // fixed; the acceptance tally is #704's 15x KVM gate.
-#if 0
+#if 1
 /// @brief Bounded poll until the AP's published current is @p t (#704
 ///        test 8 step 1: the task must actually run on CPU1 before the
 ///        boundary, else the quarantine shape is never exercised).
@@ -836,7 +845,7 @@ JARVIS_TEST(smp_quiesce_nesting_composes, "PRE: none | POST: none") {
 JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     // RE-PARKED 2026-12-15 - see the capture block above the #if 0 helpers.
     JARVIS_TEST_PASS();
-#if 0
+#if 1
     // P-A: without a second CPU there is no foreign task to quarantine.
     if (smp::ap_count() == 0) {
         JARVIS_TEST_PASS();
@@ -912,7 +921,9 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     // (v) AP liveness: its IRQ-entry stamp advances (no #678 wedge).
     const uint64_t irq_tsc_before = arch::per_cpu[1].irq_entry_tsc;
     const uint64_t tsc_start = arch::rdtsc();
-    while (arch::rdtsc() - tsc_start < arch::Timer::tsc_freq_hz() / 1000) {
+    // Bounded 250 ms budget: 1 ms is below one TCG tick under load (the
+    // stamp advances only on an AP interrupt entry).
+    while (arch::rdtsc() - tsc_start < arch::Timer::tsc_freq_hz() / 4) {
         arch::pause();
     }
     JARVIS_ASSERT(arch::per_cpu[1].irq_entry_tsc > irq_tsc_before);
@@ -920,7 +931,12 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     // count delta is exactly -1 only when no daemon reload ran.
     const size_t free_after = MemPool::pool_free_count(kTcbPoolIndex);
     if (!vfs_touched) {
-        JARVIS_ASSERT_EQ(free_before - 1, free_after);
+        // #710: the quarantine retains the block the live task ALREADY owned
+        // (kept out of the free list), so the boundary must leave the free
+        // count exactly as it was - it neither rewinds the block nor consumes
+        // a second one.  The earlier `free_before - 1` expectation assumed a
+        // new consumption and was wrong.
+        JARVIS_ASSERT_EQ(free_before, free_after);
     } else {
         Logger::info("[#704] pool delta: before=%u after=%u (daemon reload)",
                      static_cast<unsigned>(free_before),
@@ -946,6 +962,135 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
 #endif // 0 (#704 test 8 parked)
 }
 
+/// @brief Bounded poll until @p t's scheduling label is @p want (#706).
+bool poll_task_state(TaskControlBlock *t, TaskState want, uint64_t ms) {
+    uint64_t freq = arch::Timer::tsc_freq_hz();
+    uint64_t start = arch::rdtsc();
+    uint64_t budget = (freq / 1000000ULL) * (ms * 1000ULL);
+    while (t->state != want) {
+        if (freq != 0 && arch::rdtsc() - start > budget)
+            return false;
+        asm volatile("pause");
+    }
+    return true;
+}
+
+// Runmode: kernel
+// Testidea: #706 INV-1b/INV-1a - a foreign AP task that BLOCKED just before
+//           a boundary keeps its live label across quarantine admission
+//           (never laundered to RUNNING), and the AP repairs its own
+//           published current on the first post-quiesce tick.
+// Input: x86_64 -smp 2; CPU1-pinned task enters the parked body; the BSP
+//        opens an outer quiesce window (AP dispatch parked, so the block's
+//        arm cannot be applied), tells the body to stop (it blocks),
+//        takes a snapshot boundary, then closes the window.
+// Expect: after the boundary the task is still BLOCKED, registered and
+//         quarantined; after quiesce_exit the AP leaves it for idle; the
+//         BSP terminate then succeeds; the next boundary reclaims it.
+// Depends: #704 quarantine, #706 AP-current repair, admit_foreign_task
+JARVIS_TEST(smp_quarantine_admit_preserves_blocked_state,
+            "PRE: none | POST: none") {
+    if (smp::ap_count() == 0) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    g_restore_stop = 0;
+    g_restore_started = 0;
+    g_restore_canary_bad = 0;
+    g_restore_canary_seed = 0x706B10C000ULL;
+
+    auto *t = TaskControlBlock::create(smp_restore_abandoned_entry, 11, 0);
+    JARVIS_ASSERT(t != nullptr);
+    Scheduler::set_affinity(*t, 0x2);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*t);
+    }
+    const uint64_t t_id = t->id;
+    JARVIS_ASSERT(poll_ap_runs(t, 2000));
+    JARVIS_ASSERT(poll_until(g_restore_started, 1, 2000));
+    // Join is unconditional: an early return must never leave a live AP task.
+    struct BlockedJoinGuard {
+        TaskControlBlock *task;
+        bool armed = true;
+        ~BlockedJoinGuard() {
+            if (!armed)
+                return;
+            g_restore_stop = 1;
+            (void)ap_parked_on_idle(2000);
+            (void)Scheduler::terminate_err(*task, 0);
+        }
+    } join_guard{t};
+
+    {
+        SmpQuiesceGuard quiesce;
+        g_restore_stop = 1; // body leaves the loop and blocks (INV-2 order)
+        JARVIS_ASSERT(poll_task_state(t, TaskState::BLOCKED, 2000));
+        JARVIS_ASSERT(!t->in_ready_queue_);
+        kernel::test::snapshot_restore(
+            "smp_quarantine_admit_preserves_blocked_state#1");
+        // INV-1b: the live label survives admission - never RUNNING.
+        JARVIS_ASSERT(t->state == TaskState::BLOCKED);
+        JARVIS_ASSERT(Scheduler::find_task(t_id) == t);
+        JARVIS_ASSERT(MemPool::is_block_pinned(t));
+        JARVIS_ASSERT(kernel::test::snapshot_foreign_admissible(t));
+    } // quiesce_exit -> kick -> AP reconciles and dispatches away
+    // INV-1a: the AP left the blocked task for an idle without any BSP
+    // write to its current cache.
+    JARVIS_ASSERT(ap_parked_on_idle(2000));
+    JARVIS_ASSERT_EQ(errors::SCHED_ERR_OK, Scheduler::terminate_err(*t, 0));
+    join_guard.armed = false;
+    kernel::test::snapshot_restore(
+        "smp_quarantine_admit_preserves_blocked_state#2");
+    JARVIS_ASSERT(MemPool::is_block_reclaimed(t));
+    JARVIS_ASSERT(Scheduler::find_task(t_id) == nullptr);
+    JARVIS_ASSERT(!MemPool::is_block_pinned(t));
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #705 sweep - a user entry naming a frame taken over after the
+//        snapshot is cleared, a live user entry is left untouched.
+// Input: two fresh PMM pages mapped at free user VAs in the current root;
+//        mark only the first frame as taken over; run the sweep hook.
+// Expect: exactly one entry cleared; the marked VA resolves to no frame;
+//         the unmarked VA still resolves to its frame.
+// Depends: #705 skip bitmap + sweep, PMM, VMM.
+JARVIS_TEST(smp_705_sweep_clears_taken_over_user_entry,
+            "PRE: none | POST: none") {
+    const uint64_t root = VMM::current_root_phys();
+    JARVIS_ASSERT(root != 0);
+    // Find two adjacent free user-half pages (2 MiB-granular scan).
+    uint64_t probe_va = 0x0000600000000000ULL;
+    while (probe_va < 0x0000700000000000ULL &&
+           (VMM::virt_to_phys_in_pml4(probe_va, root) != 0 ||
+            VMM::virt_to_phys_in_pml4(probe_va + arch::PAGE_SIZE, root) != 0)) {
+        probe_va += arch::PAGE_SIZE * 512;
+    }
+    JARVIS_ASSERT(probe_va < 0x0000700000000000ULL);
+    const uint64_t va_taken = probe_va;
+    const uint64_t va_live = probe_va + arch::PAGE_SIZE;
+    const uint64_t phys_taken = PMM::alloc_user_page();
+    const uint64_t phys_live = PMM::alloc_user_page();
+    JARVIS_ASSERT(phys_taken != 0);
+    JARVIS_ASSERT(phys_live != 0);
+    VMM::map_page_in_pml4(va_taken, phys_taken, true, true, root);
+    VMM::map_page_in_pml4(va_live, phys_live, true, true, root);
+    JARVIS_ASSERT_EQ(phys_taken, VMM::virt_to_phys_in_pml4(va_taken, root));
+    JARVIS_ASSERT_EQ(phys_live, VMM::virt_to_phys_in_pml4(va_live, root));
+    kernel::test::snapshot_mark_taken_over_for_test(phys_taken /
+                                                    arch::PAGE_SIZE);
+    const uint64_t cleared =
+        kernel::test::snapshot_sweep_user_entries_for_test(root);
+    JARVIS_ASSERT_EQ(1ULL, cleared);
+    JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(va_taken, root));
+    JARVIS_ASSERT_EQ(phys_live, VMM::virt_to_phys_in_pml4(va_live, root));
+    VMM::unmap_page_in_pml4(va_live, root);
+    PMM::free_page(phys_taken);
+    PMM::free_page(phys_live);
+    JARVIS_TEST_PASS();
+}
+
 void register_smp_sched_tests() {
     Logger::info("Registering smp sched tests");
     JARVIS_REGISTER_TEST(smp_sched_ap_runs_pinned);
@@ -962,5 +1107,7 @@ void register_smp_sched_tests() {
     JARVIS_REGISTER_TEST(smp_terminate_remote_current_refused);
     JARVIS_REGISTER_TEST(smp_quiesce_nesting_composes);
     JARVIS_REGISTER_TEST(smp_restore_remote_current_survives);
+    JARVIS_REGISTER_TEST(smp_quarantine_admit_preserves_blocked_state);
+    JARVIS_REGISTER_TEST(smp_705_sweep_clears_taken_over_user_entry);
 }
 #endif // CONFIG_ARCH_X86_64

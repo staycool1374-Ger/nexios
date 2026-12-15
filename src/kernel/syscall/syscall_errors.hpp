@@ -31,6 +31,11 @@ namespace kernel::errors {
     X(INVALID_NUMBER, 1, "Invalid syscall number")                             \
     X(INVALID_ARGS, 2, "Invalid syscall arguments")                            \
     X(FAULT, 3, "Page fault during syscall")                                   \
+    /* §2 errno-shaped low block (issue #712): returned negated, so libc      \
+       maps -13/-14/-22 to EACCES/EFAULT/EINVAL.  Never renumber. */           \
+    X(EACCES, 13, "Permission denied")                                         \
+    X(EFAULT, 14, "Bad address")                                               \
+    X(EINVAL, 22, "Invalid argument")                                          \
     /* Task subsystem errors (100+) */                                         \
     X(TASK_OOM, 101, "Task out of memory")                                     \
     X(TASK_TABLE_FULL, 102, "Task table full")                                 \

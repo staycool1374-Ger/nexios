@@ -25,6 +25,7 @@
 #include <kernel/task/scheduler_snapshot_internal.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #582 A1 op-ring
+#include <kernel/health/health_status.hpp> // issue #712 recovery latch
 #include <kernel/sync/spinlock_guard.hpp>
 #include <lib/logger.hpp>
 
@@ -114,6 +115,7 @@ void Scheduler::restore_rqpod(const ReadyQueuePOD &src, uint64_t cpu) noexcept {
             if (!restore_bitmap_absent(*t, cpu))
                 continue;
             ++edf_orphan_rescue_count_;
+            health::note_recovery();
             enqueue_ready(*t);
             continue;
         }
@@ -126,7 +128,8 @@ void Scheduler::restore_rqpod(const ReadyQueuePOD &src, uint64_t cpu) noexcept {
 
 void Scheduler::capture_percpu(SchedPerCpuPod &out) noexcept {
     for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-        out.current[c] = kernel::cpu_ctx(c).current;
+        out.current[c] = __atomic_load_n(&kernel::cpu_ctx(c).current,
+                                         __ATOMIC_ACQUIRE);
         out.save_rsp_to[c] =
             reinterpret_cast<uint64_t>(scheduler_save_rsp_to[c]);
         out.load_rsp_from[c] = scheduler_load_rsp_from[c];
@@ -154,10 +157,12 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
         TaskControlBlock *t = src.current[c];
         if (t && t->magic == TaskControlBlock::TCB_MAGIC &&
             id_table_find(t->id) == t) {
-            kernel::cpu_ctx(c).current = t;
+            __atomic_store_n(&kernel::cpu_ctx(c).current, t,
+                             __ATOMIC_RELEASE);
         } else if (idle_tasks_[c] &&
                    idle_tasks_[c]->magic == TaskControlBlock::TCB_MAGIC) {
-            kernel::cpu_ctx(c).current = idle_tasks_[c];
+            __atomic_store_n(&kernel::cpu_ctx(c).current, idle_tasks_[c],
+                             __ATOMIC_RELEASE);
         }
         scheduler_load_rsp_from[c] = src.load_rsp_from[c];
         scheduler_load_cr3_from[c] = src.load_cr3_from[c];

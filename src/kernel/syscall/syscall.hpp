@@ -147,7 +147,8 @@ enum class SyscallNumber : uint8_t {
     VSPACE_ACTIVATE = 104, ///< N11 bind a carved VSpace root to the TcbCap-named target (F11 Stage C, issue #564): arg0 = VSpace handle (WRITE), arg1 = TcbCap handle (READ), arg2 = flags (0), arg3 = reserved (must be 0)
     MEM_PRESSURE_WATCH = 105, ///< R-MEM supervisor registration (issue #575): arg0..3 ignored; registers the caller as pressure supervisor, idempotent, fail-closed taken code
     MEM_PRESSURE_RECV = 106, ///< R-MEM record read (issue #575): arg0 = user pointer to 32-B record; never blocks, never clears the latch
-    MAX_SYSCALL = 107,
+    HEALTH_STATUS = 107, ///< health metrics snapshot (issue #712)
+    MAX_SYSCALL = 108,
 };
 
 /// @brief Folds a list of FAST syscall numbers into a single bitmask
@@ -494,6 +495,11 @@ class Syscall {
     ///        safe_copy_to_user; never blocks, never clears. FULL path.
     static uint64_t sys_mem_pressure_recv(uint64_t, uint64_t, uint64_t,
                                           uint64_t, uint64_t *);
+    /// @brief Health metrics snapshot (issue #712): arg0 = caller buffer,
+    ///        arg1 = sizeof(HealthMetrics), arg2/arg3 = 0; EACCES for user
+    ///        tasks; FULL path (touches a caller buffer).
+    static uint64_t sys_health_status(uint64_t, uint64_t, uint64_t,
+                                      uint64_t, uint64_t *);
     static uint64_t sys_clock_gettime(uint64_t, uint64_t, uint64_t, uint64_t,
                                       uint64_t *);
     static uint64_t sys_nanosleep(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -624,11 +630,14 @@ class Syscall {
             &Syscall::sys_vspace_activate, // 104 VSPACE_ACTIVATE (N11, F11 Stage C #564)
             &Syscall::sys_mem_pressure_watch, // 105 MEM_PRESSURE_WATCH (R-MEM #575)
             &Syscall::sys_mem_pressure_recv, // 106 MEM_PRESSURE_RECV (R-MEM #575)
+            &Syscall::sys_health_status, // 107 HEALTH_STATUS (issue #712)
     };
     static_assert(syscall_table_[105] == &Syscall::sys_mem_pressure_watch,
                   "slot 105 must serve MEM_PRESSURE_WATCH (issue #575)");
     static_assert(syscall_table_[106] == &Syscall::sys_mem_pressure_recv,
                   "slot 106 must serve MEM_PRESSURE_RECV (issue #575)");
+    static_assert(syscall_table_[107] == &Syscall::sys_health_status,
+                  "slot 107 must serve HEALTH_STATUS (issue #712)");
 };
 
 } // namespace kernel
