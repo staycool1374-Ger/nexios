@@ -420,6 +420,181 @@ static ExemptPrev g_exempt_prev[CONFIG_MAX_TASKS];
 static uint64_t g_exempt_prev_count = 0;
 static MemPool::SnapshotSkipList g_skip;
 
+// Issue #705: frames the captured user-page restore must never write.
+// Sampled at restore ENTRY (INV-705-1): the PMM owner bitmap is itself
+// rewound later in the restore, so a frame reused after the snapshot reads
+// USER-owned again at the copy site - ownership must be captured first.
+static constexpr uint64_t kUserPageSkipBits = 1ULL << 17; // 512 MiB of frames
+static uint8_t g_user_page_skip[kUserPageSkipBits / 8];
+
+static constexpr uint64_t kUserPageSkipListMax = 4096;
+static uint64_t g_user_page_skip_list[kUserPageSkipListMax];
+static uint64_t g_user_page_skip_list_count = 0;
+static bool g_user_page_skip_overflow = false;
+
+static bool user_page_skip(uint64_t page_index) noexcept {
+    if (page_index >= kUserPageSkipBits)
+        return false;
+    return ((g_user_page_skip[page_index / 8] >> (page_index % 8)) & 1U) != 0;
+}
+
+/// @brief Fill g_user_page_skip from the LIVE PMM ownership.
+///        Runs after the zombie drain and BEFORE the PMM rewind (the owner
+///        bitmap is itself rewound there).  The lock-free bitmap reads are
+///        valid under the spec SMP assumption (AP non-allocating at the
+///        boundary, join discipline) - same basis as every other PMM read in
+///        this window.
+static void sample_user_page_skips() noexcept {
+    __builtin_memset(g_user_page_skip, 0, sizeof(g_user_page_skip));
+    g_user_page_skip_list_count = 0;
+    g_user_page_skip_overflow = false;
+    // Fail closed on a corrupted captured list: the SAME validation the
+    // pool-restore block performs later (which zeroes nu on corruption).  A
+    // corrupted nu would make this loop walk off the snapshot buffer and
+    // derive write targets from OOB bytes.
+    const uint64_t saved_count =
+        *reinterpret_cast<uint64_t *>(g_snapshot + off_user_page_count());
+    const uint64_t saved_count_copy = *reinterpret_cast<uint64_t *>(
+        g_snapshot + off_user_page_count_copy());
+    const uint64_t canary_before =
+        *reinterpret_cast<uint64_t *>(g_snapshot + off_canary_before());
+    const uint64_t canary_after =
+        *reinterpret_cast<uint64_t *>(g_snapshot + off_canary_after());
+    const uint64_t max_entries =
+        (g_snapshot_size - off_user_page_data()) /
+        (sizeof(uint64_t) + arch::PAGE_SIZE);
+    if (canary_before != CANARY_BEFORE || canary_after != CANARY_AFTER ||
+        saved_count != saved_count_copy || saved_count > max_entries) {
+        return; // no sampling: the later block owns the nu=0 disposition
+    }
+    const uint8_t *in = g_snapshot + off_user_page_data();
+    for (uint64_t p = 0; p < saved_count; ++p) {
+        const uint64_t page_index =
+            *reinterpret_cast<const uint64_t *>(in);
+        if (page_index >= kUserPageSkipBits) {
+            panic("snapshot_restore: user page index beyond skip bitmap");
+        }
+        const uint64_t phys = page_index * arch::PAGE_SIZE;
+        if (!PMM::is_allocated(phys) || !PMM::is_user_page(phys)) {
+            g_user_page_skip[page_index / 8] |=
+                static_cast<uint8_t>(1U << (page_index % 8));
+            if (g_user_page_skip_list_count < kUserPageSkipListMax) {
+                g_user_page_skip_list[g_user_page_skip_list_count++] =
+                    page_index;
+            } else {
+                g_user_page_skip_overflow = true;
+            }
+        }
+        in += sizeof(uint64_t) + arch::PAGE_SIZE;
+    }
+}
+
+#if defined(CONFIG_ARCH_X86_64)
+/// @brief #705 INV-705-3: walk a 4-level page table's user half and clear
+///        every entry naming a frame taken over after the snapshot.
+///        DO-NOT-DESCEND rule: a child table whose frame is itself taken
+///        over is NEVER parsed as a table (it holds stack bytes) - the
+///        parent entry is cleared instead.  Huge leaves (PDPT PS=1 -> 1 GiB,
+///        PD PS=1 -> 2 MiB) are matched by range overlap against the skip
+///        list.  Bounded by a shared hard visit budget (fail closed).
+static uint64_t sweep_taken_over_user_entries(uint64_t *pml4,
+                                              uint64_t &visits) noexcept {
+    constexpr uint64_t kAddrMask = 0x000FFFFFFFFFF000ULL;
+    constexpr uint64_t kAddrMask1G = 0x000FFFFFC0000000ULL;
+    constexpr uint64_t kAddrMask2M = 0x000FFFFFFFE00000ULL;
+    constexpr uint64_t kPresent = 1ULL;
+    constexpr uint64_t kHuge = 1ULL << 7;
+    constexpr uint64_t kVisitBudget = 1ULL << 21;
+    uint64_t cleared = 0;
+    for (uint64_t i4 = 0; i4 < 256; ++i4) {
+        const uint64_t e4 = pml4[i4];
+        if ((e4 & kPresent) == 0)
+            continue;
+        const uint64_t t3 = e4 & kAddrMask;
+        if (user_page_skip(t3 / arch::PAGE_SIZE)) {
+            pml4[i4] = 0;
+            ++cleared;
+            continue;
+        }
+        auto *pdpt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + t3);
+        for (uint64_t i3 = 0; i3 < 512; ++i3) {
+            const uint64_t e3 = pdpt[i3];
+            if ((e3 & kPresent) == 0)
+                continue;
+            if (++visits > kVisitBudget)
+                panic("snapshot_restore: user PML4 sweep budget exceeded");
+            if ((e3 & kHuge) != 0) {
+                if (g_user_page_skip_overflow)
+                    panic("snapshot_restore: huge leaf, skip list overflow");
+                const uint64_t base = e3 & kAddrMask1G;
+                for (uint64_t si = 0; si < g_user_page_skip_list_count;
+                     ++si) {
+                    const uint64_t phys =
+                        g_user_page_skip_list[si] * arch::PAGE_SIZE;
+                    if (phys >= base && phys < base + (1ULL << 30)) {
+                        pdpt[i3] = 0;
+                        ++cleared;
+                        break;
+                    }
+                }
+                continue;
+            }
+            const uint64_t t2 = e3 & kAddrMask;
+            if (user_page_skip(t2 / arch::PAGE_SIZE)) {
+                pdpt[i3] = 0;
+                ++cleared;
+                continue;
+            }
+            auto *pd = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + t2);
+            for (uint64_t i2 = 0; i2 < 512; ++i2) {
+                const uint64_t e2 = pd[i2];
+                if ((e2 & kPresent) == 0)
+                    continue;
+                if (++visits > kVisitBudget)
+                    panic("snapshot_restore: user PML4 sweep budget exceeded");
+                if ((e2 & kHuge) != 0) {
+                    if (g_user_page_skip_overflow)
+                        panic("snapshot_restore: huge leaf, skip list "
+                              "overflow");
+                    const uint64_t base = e2 & kAddrMask2M;
+                    for (uint64_t si = 0; si < g_user_page_skip_list_count;
+                         ++si) {
+                        const uint64_t phys =
+                            g_user_page_skip_list[si] * arch::PAGE_SIZE;
+                        if (phys >= base && phys < base + (1ULL << 21)) {
+                            pd[i2] = 0;
+                            ++cleared;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                const uint64_t t1 = e2 & kAddrMask;
+                if (user_page_skip(t1 / arch::PAGE_SIZE)) {
+                    pd[i2] = 0;
+                    ++cleared;
+                    continue;
+                }
+                auto *pt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + t1);
+                for (uint64_t i1 = 0; i1 < 512; ++i1) {
+                    const uint64_t e1 = pt[i1];
+                    if ((e1 & kPresent) == 0)
+                        continue;
+                    if (++visits > kVisitBudget)
+                        panic("snapshot_restore: user PML4 sweep budget "
+                              "exceeded");
+                    if (user_page_skip((e1 & kAddrMask) / arch::PAGE_SIZE)) {
+                        pt[i1] = 0;
+                        ++cleared;
+                    }
+                }
+            }
+        }
+    }
+    return cleared;
+}
+#endif // CONFIG_ARCH_X86_64
+
 /// @brief True when @p t is quarantined this cycle (INV-Q-1 membership).
 static bool quarantined_is(const TaskControlBlock *t) noexcept {
     for (uint64_t i = 0; i < g_exempt_count; ++i) {
@@ -1997,6 +2172,10 @@ void snapshot_restore(const char *test_name) {
         }
     }
 
+    // Issue #705: capture user-page ownership after the drain (it frees) and
+    // before the PMM rewind below (the owner bitmap is restored there).
+    sample_user_page_skips();
+
     // ---- PMM ----
     {
         __builtin_memcpy(PMM::bitmap_ptr(), g_snapshot + off_pmm_bitmap(),
@@ -2186,14 +2365,87 @@ void snapshot_restore(const char *test_name) {
         for (uint64_t p = 0; p < saved_count; ++p) {
             uint64_t page_index = *reinterpret_cast<uint64_t *>(in);
             if (page_index < total_pages) {
-                __builtin_memcpy(
-                    reinterpret_cast<void *>(page_index * arch::PAGE_SIZE +
-                                             arch::HHDM_OFFSET),
-                    in + sizeof(uint64_t), arch::PAGE_SIZE);
+                // Issue #705: never write a captured page back onto a frame
+                // that a quarantined live-foreign task owns now (SMP-Q-1:
+                // the boundary rewinds only resources of tasks in the
+                // captured set).  The frame was freed after the snapshot and
+                // legitimately reallocated - e.g. as the AP task's kernel
+                // stack, where the copy overwrote the stack canary.
+                // RESIDUAL (dev-owned): the captured page-table entry still
+                // names this frame; it is not zapped here.
+                const uint64_t dst_phys = page_index * arch::PAGE_SIZE;
+                bool owned_by_quarantined = false;
+                for (uint64_t qi = 0; qi < g_exempt_count; ++qi) {
+                    const uint64_t stack_base = g_exempt[qi].stack_phys;
+                    if (stack_base == 0)
+                        continue;
+                    const uint64_t stack_end =
+                        stack_base +
+                        g_exempt[qi].stack_pages * arch::PAGE_SIZE;
+                    if (dst_phys >= stack_base && dst_phys < stack_end) {
+                        owned_by_quarantined = true;
+                        break;
+                    }
+                }
+                if (owned_by_quarantined || user_page_skip(page_index)) {
+                    static bool skip_logged = false;
+                    if (!skip_logged) {
+                        skip_logged = true;
+                        Logger::raw_write(
+                            "[SMP-RESTORE] user-page restore skipped a "
+                            "frame taken over after the snapshot dst=");
+                        Logger::print_hex(dst_phys);
+                        Logger::raw_write("\n");
+                    }
+                } else {
+                    __builtin_memcpy(
+                        reinterpret_cast<void *>(page_index * arch::PAGE_SIZE +
+                                                 arch::HHDM_OFFSET),
+                        in + sizeof(uint64_t), arch::PAGE_SIZE);
+                }
             }
             in += sizeof(uint64_t) + arch::PAGE_SIZE;
         }
     }
+
+#if defined(CONFIG_ARCH_X86_64)
+    // Issue #705 INV-705-3: no restored user entry may name a frame that
+    // was taken over after the snapshot (the content copy above skipped it).
+    // Every address space is swept: the kernel PML4 user half plus each
+    // task's own page table (a captured user page may belong to either).
+    // TLB: CR3 reload flushes this CPU; an AP can only use these entries
+    // after a context switch into a user task, which loads that task's CR3
+    // (full flush) - the quiesced AP never runs user code in this window.
+    {
+        uint64_t visits = 0;
+        uint64_t cleared = 0;
+        const uint64_t pml4_phys = VMM::get_kernel_pml4();
+        if (pml4_phys) {
+            auto *pml4 = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + (pml4_phys & ~0xFFFULL));
+            cleared += sweep_taken_over_user_entries(pml4, visits);
+        }
+        for (uint64_t ti = 0; ti < Scheduler::task_count(); ++ti) {
+            auto *t = Scheduler::task_at(ti);
+            if (!t || t->magic != TaskControlBlock::TCB_MAGIC)
+                continue;
+            const uint64_t table = t->get_page_table();
+            if (table == 0 || table == pml4_phys)
+                continue;
+            auto *tp = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + (table & ~0xFFFULL));
+            cleared += sweep_taken_over_user_entries(tp, visits);
+        }
+        if (cleared != 0) {
+            Logger::raw_write(
+                "[SMP-RESTORE] user entries cleared (taken-over frames) n=");
+            Logger::print_dec(cleared);
+            Logger::raw_write("\n");
+            if (pml4_phys)
+                arch::write_cr3(pml4_phys);
+        }
+    }
+#endif // CONFIG_ARCH_X86_64
 
     // ---- MemPool ----
     {
