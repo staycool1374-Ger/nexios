@@ -627,6 +627,31 @@ uint64_t snapshot_foreign_quarantined_count() {
     return g_exempt_count;
 }
 
+void snapshot_mark_taken_over_for_test(uint64_t page_index) {
+    if (page_index >= kUserPageSkipBits)
+        return;
+    g_user_page_skip[page_index / 8] |= static_cast<uint8_t>(1U << (page_index % 8));
+    if (g_user_page_skip_list_count < kUserPageSkipListMax) {
+        g_user_page_skip_list[g_user_page_skip_list_count++] = page_index;
+    } else {
+        g_user_page_skip_overflow = true;
+    }
+}
+
+uint64_t snapshot_sweep_user_entries_for_test(uint64_t pml4_phys) {
+#if defined(CONFIG_ARCH_X86_64)
+    if (pml4_phys == 0)
+        return 0;
+    auto *pml4 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                              (pml4_phys & ~0xFFFULL));
+    uint64_t visits = 0;
+    return sweep_taken_over_user_entries(pml4, visits);
+#else
+    (void)pml4_phys;
+    return 0;
+#endif
+}
+
 // =====================================================================
 // SMP-ready restore containment (issue #678, audits/plan-678-smp-restore.md).
 //
