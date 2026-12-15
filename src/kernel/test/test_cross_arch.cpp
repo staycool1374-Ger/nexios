@@ -347,34 +347,66 @@ JARVIS_TEST(cross_timer_irq_handler, "PRE: iocd | POST: none") {
 // re-init test that exercises the arch-specific implementation.
 //
 // Runmode: kernel
-// Testidea: Call ArchInterruptController init, EOI, mask, unmask
-// Input: init() then eoi(32) then mask(1) then unmask(1)
-// Expect: No crash, snapshot/restore restores original state
+// Testidea: Call ArchInterruptController init, prove the live mask state
+// survives the round-trip (snapshot -> init -> restore -> identical).
+// Input: snapshot, init(), snapshot, restore, snapshot
+// Expect: max_vector() > 0; line 1 state identical before and after
 // Depends: kernel::arch::ArchInterruptController
 JARVIS_TEST(cross_interrupt_controller_init, "PRE: iocd | POST: none") {
+    arch::IrqState saved = arch::ArchInterruptController::snapshot();
+    const bool line1_before =
+        arch::ArchInterruptController::line_enabled(1);
+    JARVIS_ASSERT(arch::ArchInterruptController::max_vector() > 0);
     arch::ArchInterruptController::init();
+    arch::ArchInterruptController::restore(saved);
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(1) ==
+                  line1_before);
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Send EOI to interrupt controller
-// Input: eoi(32) and eoi(40)
-// Expect: No crash
+// Testidea: Send EOI to interrupt controller, prove masks are untouched.
+// Input: snapshot, eoi(32), eoi(40), snapshot, restore
+// Expect: line 1 state identical across the EOIs and after restore
 // Depends: kernel::arch::ArchInterruptController
 JARVIS_TEST(cross_interrupt_controller_eoi, "PRE: iocd | POST: none") {
+    arch::IrqState saved = arch::ArchInterruptController::snapshot();
+    const bool line1_before =
+        arch::ArchInterruptController::line_enabled(1);
     arch::ArchInterruptController::eoi(32);
     arch::ArchInterruptController::eoi(40);
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(1) ==
+                  line1_before);
+    arch::ArchInterruptController::restore(saved);
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(1) ==
+                  line1_before);
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Mask and unmask an IRQ
-// Input: mask(1), then unmask(1)
-// Expect: No crash
+// Testidea: Mask and unmask an IRQ, prove the enable bit follows.
+// Input: snapshot, mask(probe), unmask(probe), restore, re-check
+// Expect: masked -> line disabled; unmasked -> line enabled;
+//         restore returns the entry state
 // Depends: kernel::arch::ArchInterruptController
 JARVIS_TEST(cross_interrupt_controller_mask_unmask, "PRE: iocd | POST: none") {
-    arch::ArchInterruptController::mask(1);
-    arch::ArchInterruptController::unmask(1);
+#if defined(CONFIG_ARCH_X86_64)
+    constexpr uint8_t kProbe = 1; // keyboard line (hal precedent)
+#elif defined(CONFIG_ARCH_AARCH64)
+    constexpr uint8_t kProbe = 33; // SPI: distributor path on v2 and v3
+#else
+    constexpr uint8_t kProbe = 80; // high PLIC source, clear of virtio/UART
+#endif
+    arch::IrqState saved = arch::ArchInterruptController::snapshot();
+    const bool before =
+        arch::ArchInterruptController::line_enabled(kProbe);
+    arch::ArchInterruptController::mask(kProbe);
+    JARVIS_ASSERT(!arch::ArchInterruptController::line_enabled(kProbe));
+    arch::ArchInterruptController::unmask(kProbe);
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(kProbe));
+    arch::ArchInterruptController::restore(saved);
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(kProbe) ==
+                  before);
     JARVIS_TEST_PASS();
 }
 

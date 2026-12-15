@@ -54,12 +54,28 @@ TaskControlBlock *load_probe(const char *name) {
 } // namespace
 
 // Runmode: kernel
-// Testidea: Verifies MemPool::free(nullptr) is a safe no-op.
-// Input: MemPool::free(nullptr)
-// Expect: No crash, returns immediately
+// Testidea: Verifies MemPool::free(nullptr) is a safe no-op that
+// corrupts no pool state: a foreign (non-pool) pointer is equally
+// refused, and a normal alloc/free round-trip still works after.
+// Input: MemPool::free(nullptr), free of a stack address, then an
+// alloc/free round-trip.
+// Expect: No crash; the pools still hand out and reclaim blocks
+// afterwards (free-list heads intact).
 // Depends: MemPool
 JARVIS_TEST(memory_safety_mempool_free_null, "PRE: none | POST: none") {
     MemPool::free(nullptr);
+    uint64_t foreign = 0x1234;
+    MemPool::free(&foreign);
+    void *p = MemPool::alloc(32);
+    JARVIS_ASSERT_FMT(p != nullptr, "alloc(32) failed after null free");
+    void *q = MemPool::alloc(32);
+    JARVIS_ASSERT_FMT(q != nullptr, "second alloc(32) failed");
+    JARVIS_ASSERT(p != q);
+    MemPool::free(p);
+    MemPool::free(q);
+    void *r = MemPool::alloc(32);
+    JARVIS_ASSERT_FMT(r != nullptr, "pool did not recycle after free");
+    MemPool::free(r);
     JARVIS_TEST_PASS();
 }
 
@@ -117,13 +133,23 @@ JARVIS_TEST(memory_safety_pmm_free_zero, "PRE: PMM init | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies PMM::free_page with a page beyond total memory is safe.
-// Input: PMM::free_page(0xFFFFFFFFFFFFF000)
-// Expect: Guards against out-of-bounds bitmap access, returns without crash
+// Testidea: Verifies PMM::free_page with a page beyond total memory
+// is safe: the bitmap is untouched (free count unchanged) and the
+// typed overload refuses with PMM_ERR_INVALID (fail closed).
+// Input: PMM::free_page(0xFFFFFFFFFFFFF000) with the free count
+// snapshot taken on both sides; PMM::free_page_err on the same
+// address; PMM::is_allocated on the same address.
+// Expect: Guards against out-of-bounds bitmap access, returns
+// without crash; free count unchanged; err overload INVALID;
+// is_allocated false (index beyond total pages).
 // Depends: PMM
 JARVIS_TEST(memory_safety_pmm_free_beyond_total, "PRE: none | POST: none") {
+    const uint64_t free_before = PMM::free_pages_snapshot();
     uint64_t huge = 0xFFFFFFFFFFFFF000ULL;
     PMM::free_page(huge);
+    JARVIS_ASSERT_EQ(free_before, PMM::free_pages_snapshot());
+    JARVIS_ASSERT(PMM::free_page_err(huge) == errors::PMM_ERR_INVALID);
+    JARVIS_ASSERT(!PMM::is_allocated(huge));
     JARVIS_TEST_PASS();
 }
 

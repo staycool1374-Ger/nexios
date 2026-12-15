@@ -21,6 +21,8 @@
 
 #include <test.hpp>
 #include <logger.hpp>
+#include <kernel/arch/io.hpp>
+#include <kernel/arch/timer.hpp>
 
 using namespace kernel;
 
@@ -44,20 +46,32 @@ JARVIS_TEST(gcov_instrument_updates_bitmask, "PRE: none | POST: none") {
 
 // Runmode: kernel
 // Testidea: Verifies gcov_flush_to_serial() emits non-empty trace data.
-// Input: Call gcov_flush_to_serial()
-// Expect: Serial output contains coverage data
-// Depends: kernel::GcovHandler
+// Input: Call gcov_flush_to_serial(), capture serial bytes.
+// Expect: Serial output carries the framed coverage record
+//         (@@COVBEGIN@@ ... @@COVEND@@, see docs/specs/coverage.md).
+// Gap: the flush writes raw binary COM1 via arch::outb (x86-only;
+//      no-op elsewhere) and bypasses Terminal::write, so
+//      Terminal::capture_begin/end cannot observe it. No in-kernel
+//      serial-capture hook exists; stays a stub until one lands.
+// Depends: kernel::GcovHandler, serial-capture hook (HOOK-NEEDED)
 JARVIS_TEST(gcov_flush_outputs_data, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies consecutive rdtsc() calls return strictly increasing
-// values.
-// Input: Call rdtsc() twice with small delay
-// Expect: Second value > first value
-// Depends: kernel::arch::rdtsc()
+// Testidea: Verifies consecutive rdtsc() reads are non-decreasing and
+// the TSC is calibrated (coarse clocks may return equal values, so
+// >= instead of >).
+// Input: Three back-to-back arch::rdtsc() reads.
+// Expect: t1 >= t0, t2 >= t1; arch::Timer::tsc_freq_hz() != 0.
+// Depends: kernel::arch::rdtsc(), kernel::arch::Timer
 JARVIS_TEST(rdtsc_monotonic, "PRE: none | POST: none") {
+    JARVIS_ASSERT(arch::Timer::tsc_freq_hz() != 0);
+    const uint64_t t0 = arch::rdtsc();
+    const uint64_t t1 = arch::rdtsc();
+    const uint64_t t2 = arch::rdtsc();
+    JARVIS_ASSERT(t1 >= t0);
+    JARVIS_ASSERT(t2 >= t1);
     JARVIS_TEST_PASS();
 }
 

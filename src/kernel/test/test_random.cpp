@@ -142,14 +142,34 @@ JARVIS_TEST(random_zero_length, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: CPUID-based RDRAND/RDSEED detection should not crash
-// Expect: Returns true or false without faulting
+// Testidea: CPUID-based RDRAND/RDSEED detection is consistent: repeated
+// calls agree, and on x86 the helpers match the raw CPUID feature bits
+// (off-x86 they are documented always-false stubs).
+// Input: has_rdrand/has_rdseed twice + raw cpuid leaves (x86 only)
+// Expect: Both calls agree; x86 matches ECX1.RDRAND / EBX7.RDSEED;
+//         aarch64/riscv64 both false
+// Depends: kernel::arch::has_rdrand, kernel::arch::has_rdseed,
+// kernel::arch::cpuid (x86)
 JARVIS_TEST(random_cpuid_detection, "PRE: none | POST: none") {
-    // Just ensure the functions don't crash
-    bool has_rr = arch::has_rdrand();
-    bool has_rs = arch::has_rdseed();
-    Logger::info("RDRAND: %s, RDSEED: %s", has_rr ? "yes" : "no",
-                 has_rs ? "yes" : "no");
+    const bool rr1 = arch::has_rdrand();
+    const bool rs1 = arch::has_rdseed();
+    const bool rr2 = arch::has_rdrand();
+    const bool rs2 = arch::has_rdseed();
+    JARVIS_ASSERT(rr1 == rr2);
+    JARVIS_ASSERT(rs1 == rs2);
+#if defined(CONFIG_ARCH_X86_64)
+    const arch::CpuIdResult leaf1 = arch::cpuid(1);
+    JARVIS_ASSERT(rr1 ==
+                  ((leaf1.ecx & arch::CPUID_ECX1_RDRAND) != 0));
+    const arch::CpuIdResult leaf7 = arch::cpuid(7, 0);
+    JARVIS_ASSERT(rs1 ==
+                  ((leaf7.ebx & arch::CPUID_EBX7_RDSEED) != 0));
+#else
+    JARVIS_ASSERT(!rr1);
+    JARVIS_ASSERT(!rs1);
+#endif
+    Logger::info("RDRAND: %s, RDSEED: %s", rr1 ? "yes" : "no",
+                 rs1 ? "yes" : "no");
     JARVIS_TEST_PASS();
 }
 

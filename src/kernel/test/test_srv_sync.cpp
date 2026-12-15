@@ -91,16 +91,39 @@ TaskControlBlock *spawn_set_helper(uint64_t target, uint64_t bits) {
 // Testidea: OFF-leg identity (I1): at CONFIG_SYNC_SRV=0 the 29/30
 // syscalls keep the pre-F12 in-kernel EventGroup/Notify behavior,
 // byte-identical to the unknobbed tree.
-// Input: Knob-0 build; event_set/event_wait round-trip on a fresh group.
-// Expect: Bits apply and satisfy exactly as before; no proxy involved.
-// Depends: sys_event_set/sys_event_wait OFF leg
+// Input: Knob-0 build; EventGroup set/wait round-trip on a fresh
+// group (the exact OFF-leg primitive the 29/30 path wraps):
+// set_bits, try_wait, wait-before-set satisfaction, and
+// clear_on_exit; all strictly non-blocking (no parked waiter).
+// Expect: Bits apply and satisfy exactly as before (sticky set,
+// satisfied wait, clear_on_exit empties); waiter count returns to
+// 0; no proxy involved.
+// Depends: sys_event_set/sys_event_wait OFF leg (EventGroup)
 JARVIS_TEST(srv_sync_off_leg_parity, "PRE: none | POST: none") {
-    /* Pseudocode (real form, knob-1 matrix):
-       for each (set_bits, wait_mask, clear_on_exit):
-         OFF: EventGroup direct set/wait -> record outcome bits
-         ON:  sys_event_set/wait via sync-srv PD -> record outcome bits
-         JARVIS_ASSERT_EQ(off_bits, on_bits)  // parity, I1
-       Knob-0 now: OFF leg only; ON leg passes by absence. */
+    sync::EventGroup group;
+    JARVIS_ASSERT(group.init_err() == errors::SYNC_ERR_OK);
+    JARVIS_ASSERT_EQ(0ULL, group.get_bits());
+    JARVIS_ASSERT_EQ(0ULL, group.waiter_count());
+    JARVIS_ASSERT(group.set_bits_err(0x5) == errors::SYNC_ERR_OK);
+    JARVIS_ASSERT_EQ(0x5ULL, group.get_bits());
+    JARVIS_ASSERT(group.try_wait_bits(0x5));
+    JARVIS_ASSERT(!group.try_wait_bits(0xA));
+    bool out = false;
+    JARVIS_ASSERT(group.try_wait_bits_err(0x5, &out) ==
+                  errors::SYNC_ERR_OK);
+    JARVIS_ASSERT(out);
+    // Sticky satisfaction: wait_bits on already-set bits returns at
+    // once (no park) and reports the stored bits.
+    JARVIS_ASSERT_EQ(0x5ULL, group.wait_bits(0x5, false));
+    JARVIS_ASSERT_EQ(0x5ULL, group.get_bits());
+    // clear_on_exit consumes the bits for the next waiter.
+    JARVIS_ASSERT_EQ(0x0ULL, group.wait_bits(0x5, true));
+    JARVIS_ASSERT_EQ(0ULL, group.get_bits());
+    JARVIS_ASSERT(!group.try_wait_bits(0x5));
+    group.clear_bits(0x5);
+    JARVIS_ASSERT_EQ(0ULL, group.get_bits());
+    JARVIS_ASSERT_EQ(0ULL, group.waiter_count());
+    JARVIS_ASSERT(!group.remove_waiter(*Scheduler::current_task()));
     JARVIS_TEST_PASS();
 }
 

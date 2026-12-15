@@ -26,17 +26,35 @@ JARVIS_TEST(lock_validator_nested_acquire, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Independent SpinLock objects do not interfere.
-// Input: Lock A, unlock A, lock B, unlock B.
-// Expect: Each operation succeeds independently.
+// Testidea: Independent SpinLock objects do not interfere: each
+// lock word tracks only its own holder; try_lock refuses a held
+// lock and succeeds once it is free.
+// Input: Lock A, lock B, probe both, unlock A, unlock B.
+// Expect: Each held lock reports locked with a published holder;
+// the peer stays free; both report free at the end.
 // Depends: SpinLock
 JARVIS_TEST(lock_validator_independent_locks, "PRE: none | POST: none") {
     sync::SpinLock a;
     sync::SpinLock b;
+    JARVIS_ASSERT(!a.is_locked_for_debug());
+    JARVIS_ASSERT(!b.is_locked_for_debug());
     a.lock();
+    JARVIS_ASSERT(a.is_locked_for_debug());
+    JARVIS_ASSERT(a.holder() != nullptr);
+    JARVIS_ASSERT(!b.is_locked_for_debug());
+    JARVIS_ASSERT(!a.try_lock());
     b.lock();
+    JARVIS_ASSERT(a.is_locked_for_debug());
+    JARVIS_ASSERT(b.is_locked_for_debug());
+    JARVIS_ASSERT(!b.try_lock());
+    a.unlock();
+    JARVIS_ASSERT(!a.is_locked_for_debug());
+    JARVIS_ASSERT(b.is_locked_for_debug());
+    JARVIS_ASSERT(a.try_lock());
     a.unlock();
     b.unlock();
+    JARVIS_ASSERT(!a.is_locked_for_debug());
+    JARVIS_ASSERT(!b.is_locked_for_debug());
     JARVIS_TEST_PASS();
 }
 

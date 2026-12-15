@@ -29,6 +29,13 @@
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/nexios_config.h>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
+#include <kernel/arch/x86_64/hal/smp.hpp>
+#include <kernel/arch/timer.hpp>
+#include <kernel/arch/io.hpp>
+#include <kernel/arch/irq_guard.hpp>
+#include "test_sched_helpers.hpp"
 
 using namespace kernel;
 
@@ -93,16 +100,105 @@ JARVIS_TEST(pml4_sync_unmap_selective, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+namespace {
+
+uint64_t g_remote_pml4 = 0;
+uint64_t g_remote_phys = 0;
+volatile uint64_t g_remote_seen = 0; // 0 pending, 1 visible, 2 timeout
+constexpr uint64_t kRemoteBoundTicks = 500;
+
+/// @brief AP walker: a single table walk must resolve the BSP-installed
+///        entry (page tables are the shared structure; the TLB half is
+///        still PENDING — there is no shootdown API to prove it with).
+void pml4_remote_walker_entry() {
+    const uint64_t t0 = arch::Timer::ticks();
+    for (;;) {
+        if (VMM::virt_to_phys_in_pml4(kSyncVa, g_remote_pml4) ==
+            g_remote_phys) {
+            g_remote_seen = 1;
+            break;
+        }
+        if (arch::Timer::ticks() - t0 > kRemoteBoundTicks) {
+            g_remote_seen = 2;
+            break;
+        }
+        arch::pause();
+    }
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+/// @brief Bounded poll until the AP is parked back on its idle task
+///        (frees must never run while the AP still owns the task).
+bool poll_ap_idle_local(uint64_t bound_ticks) {
+    const uint64_t t0 = arch::Timer::ticks();
+    for (;;) {
+        TaskControlBlock *cur = Scheduler::current_on_cpu(1);
+        if (cur != nullptr && Scheduler::is_idle_task(cur)) {
+            return true;
+        }
+        if (arch::Timer::ticks() - t0 > bound_ticks) {
+            return false;
+        }
+        arch::pause();
+    }
+}
+
+}  // namespace
+
 // Runmode: kernel
-// Testidea: A page-table update on one CPU is visible to all CPUs:
-//           after map + shootdown, every online CPU walks the new entry.
-// Input: Map on CPU0, shootdown, walk on CPU1.
-// Expect: CPU1 resolves the new mapping (no stale miss).
-// Depends: Cross-CPU shootdown completion (not yet implemented)
-JARVIS_TEST(pml4_sync_remote_visible, "PRE: none | POST: none | PENDING: shootdown") {
-    /* Pseudocode:
-     *   map_on(0, va); shootdown_sync(); JARVIS_ASSERT(walk_on(1, va) == phys);
-     */
+// Testidea: A page-table update on one CPU is visible to all CPUs: the
+//           AP walks a BSP-installed entry in a shared private PML4.
+//           Table-memory visibility (the single-CPU-half companion is
+//           pml4_sync_remap_visible); the TLB-invalidation half stays
+//           PENDING — no shootdown path exists yet.
+// Input: Map VA->phys in a shared PML4, dispatch a CPU1-pinned walker.
+// Expect: 0 APs: trivial pass. 1 AP: walker observes the mapping
+//         (seen == 1), AP back on idle, no PMM delta (harness).
+// Depends: VMM::map_page_in_pml4/virt_to_phys_in_pml4, set_affinity
+JARVIS_TEST(pml4_sync_remote_visible, "PRE: none | POST: none") {
+    if (smp::ap_count() == 0) {
+        JARVIS_ASSERT(smp::ap_count() == 0);
+        JARVIS_TEST_PASS();
+        return;
+    }
+    g_remote_pml4 = VMM::clone_kernel_pml4();
+    JARVIS_ASSERT(g_remote_pml4 != 0);
+    g_remote_phys = PMM::alloc_page();
+    JARVIS_ASSERT(g_remote_phys != 0);
+    g_remote_seen = 0;
+    VMM::map_page_in_pml4(kSyncVa, g_remote_phys, false, false,
+                          g_remote_pml4);
+    auto *walker =
+        TaskControlBlock::create(pml4_remote_walker_entry, 10, 10);
+    JARVIS_ASSERT(walker != nullptr);
+    const uint64_t walker_id = walker->id;
+    Scheduler::set_affinity(*walker, 0x2);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*walker);
+    }
+    Scheduler::reschedule();
+    const uint64_t t0 = arch::Timer::ticks();
+    while (g_remote_seen == 0) {
+        if (arch::Timer::ticks() - t0 > kRemoteBoundTicks + 500) {
+            break;
+        }
+        arch::hlt();
+    }
+    JARVIS_ASSERT_FMT(g_remote_seen == 1, "AP walk saw %lu",
+                      g_remote_seen);
+    JARVIS_ASSERT_FMT(poll_ap_idle_local(kRemoteBoundTicks + 500),
+                      "AP still on walker at drain");
+    kernel::test::terminate_and_drain(*walker);
+    JARVIS_ASSERT(Scheduler::find_task(walker_id) == nullptr);
+    VMM::free_user_pages(g_remote_pml4);
+    PMM::free_page(g_remote_pml4);
+    PMM::free_page(g_remote_phys);
+    g_remote_pml4 = 0;
+    g_remote_phys = 0;
     JARVIS_TEST_PASS();
 }
 

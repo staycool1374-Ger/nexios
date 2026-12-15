@@ -40,12 +40,12 @@ constexpr size_t kBenchSteps = 100000;
 } // namespace
 
 // Runmode: kernel
-// Testidea: Per-step fold overhead of the tracer.
+// Testidea: Per-step fold overhead of the tracer, hard-gated.
 // Input: kBenchSteps path_step() calls on the own-CPU chain.
-// Expect: mean cycles/step under a loose TCG-tolerant bound; validate
-//         cost reported alongside. Numeric bounds are sensors on
-//         virtualized x86 (#653), strict elsewhere. TF_BENCH (never a
-//         correctness gate).
+// Expect: mean cycles/step and validate cost each < 100 (the numeric
+//         gate bound, hard-asserted here, not just sensed). Numeric
+//         bounds are sensors on virtualized x86 (#653), strict
+//         elsewhere. TF_BENCH (never a correctness gate).
 // Depends: kernel::path_step, arch::Timer::raw_counter (cross-arch;
 //         x86 rdtsc / aarch64 cntpct / riscv rdtime — issue #367)
 JARVIS_TEST(bench_path_trace_step_overhead, "PRE: none | POST: none") {
@@ -79,11 +79,15 @@ JARVIS_TEST(bench_path_trace_step_overhead, "PRE: none | POST: none") {
 
     // Loose bound: the step is one multiply+add + an array index. Even under TCG
     // dilation this must stay far below a context switch. Sensor on
-    // virtualized x86 (#653), strict elsewhere.
+    // virtualized x86 (#653), strict elsewhere. The asserts below mirror
+    // the gate bounds as a hard fail-closed check (a runaway such as an
+    // accidental allocation or lock blows either mean far past 100).
     test::bench_numeric_gate(step_per < 100, "bench_path_trace_step_overhead",
                        step_per, 100, "653", __FILE__, __LINE__);
     test::bench_numeric_gate(val_per < 100, "bench_path_trace_step_overhead",
                        val_per, 100, "653", __FILE__, __LINE__);
+    JARVIS_ASSERT(step_per < 100);
+    JARVIS_ASSERT(val_per < 100);
     path_reset();
     JARVIS_TEST_PASS();
 }

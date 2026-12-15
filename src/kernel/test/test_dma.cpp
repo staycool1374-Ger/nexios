@@ -109,15 +109,33 @@ JARVIS_TEST(dma_prd_from_sg, "PRE: iocd | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies pci_set_bus_master on the host bridge (harmless no-op).
-// Input: arch::PciBdf for 00:00.0, enable then disable
-// Expect: No crash, returns normally
+// Testidea: Verifies pci_set_bus_master on the host bridge performs
+// a working read-modify-write of the PCI COMMAND register: enable
+// sets the BUS_MASTER bit, disable clears it, and the original word
+// is restored afterwards (no controller state leaked).
+// Input: arch::PciBdf for 00:00.0, enable then disable then restore
+// Expect: Device present (vendor != 0xFFFF); BUS_MASTER set after
+// enable, clear after disable, original word restored at the end
 // Depends: arch::pci_config_readw, arch::pci_config_writel
 JARVIS_TEST(dma_bus_master_host_bridge, "PRE: iocd | POST: none") {
     arch::PciBdf bdf = {0, 0, 0};
-    // Just verify the code doesn't crash
+    JARVIS_ASSERT(arch::pci_device_exists(bdf));
+    const uint64_t addr =
+        arch::pci_make_addr(bdf, arch::PCI_COMMAND);
+    const uint16_t before = arch::pci_config_readw(addr);
     dma::pci_set_bus_master(bdf, true);
+    const uint16_t enabled = arch::pci_config_readw(addr);
+    JARVIS_ASSERT_FMT((enabled & arch::PCI_CMD_BUS_MASTER) != 0,
+                      "bus master bit not set (cmd=0x%x)", enabled);
     dma::pci_set_bus_master(bdf, false);
+    const uint16_t disabled = arch::pci_config_readw(addr);
+    JARVIS_ASSERT_FMT((disabled & arch::PCI_CMD_BUS_MASTER) == 0,
+                      "bus master bit stuck (cmd=0x%x)", disabled);
+    if ((before & arch::PCI_CMD_BUS_MASTER) != 0) {
+        dma::pci_set_bus_master(bdf, true);
+    }
+    JARVIS_ASSERT_EQ(before, arch::pci_config_readw(addr));
+    JARVIS_ASSERT(arch::pci_device_exists(bdf));
     JARVIS_TEST_PASS();
 }
 
@@ -150,13 +168,37 @@ JARVIS_TEST(dma_prd_reset, "PRE: iocd | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies free_buffer with a zero-initialized buffer is a no-op.
-// Input: dma::free_buffer({})
-// Expect: No crash
-// Depends: none
+// Testidea: Verifies free_buffer on a zero-initialized buffer is a
+// no-op (unguarded free path): no PMM movement, no state change.
+// Input: dma::free_buffer({}) with the PMM free count snapshot
+// taken on both sides.
+// Expect: PMM free count unchanged; buffer fields stay zero.
+// Depends: dma::free_buffer, PMM free-count snapshot
 JARVIS_TEST(dma_free_empty_buffer, "PRE: iocd | POST: none") {
+    const uint64_t free_before = PMM::free_pages_snapshot();
     dma::DmaBuffer buf = {};
     dma::free_buffer(buf);
+    JARVIS_ASSERT_EQ(free_before, PMM::free_pages_snapshot());
+    JARVIS_ASSERT_EQ((uint64_t)0, buf.phys_addr);
+    JARVIS_ASSERT_EQ((uint64_t)0, buf.virt_addr);
+    JARVIS_ASSERT_EQ((size_t)0, buf.size);
+    JARVIS_ASSERT(!buf.owned);
+    // Double-free is equally inert: freeing twice never moves PMM.
+    dma::free_buffer(buf);
+    JARVIS_ASSERT_EQ(free_before, PMM::free_pages_snapshot());
+    // A real alloc/free round-trip still works afterwards (the no-op
+    // path corrupted no pool state) and zeroes the handle.
+    dma::DmaBuffer live = dma::alloc_buffer(512);
+    JARVIS_ASSERT(live.phys_addr != 0);
+    JARVIS_ASSERT(live.owned);
+    const uint64_t free_after_alloc = PMM::free_pages_snapshot();
+    JARVIS_ASSERT(free_after_alloc <= free_before);
+    dma::free_buffer(live);
+    JARVIS_ASSERT_EQ((uint64_t)0, live.phys_addr);
+    JARVIS_ASSERT(!live.owned);
+    // The DMA buffer pool may cache the block, so the free count only has
+    // to return to at least the post-alloc level - pages are never lost.
+    JARVIS_ASSERT(PMM::free_pages_snapshot() >= free_after_alloc);
     JARVIS_TEST_PASS();
 }
 

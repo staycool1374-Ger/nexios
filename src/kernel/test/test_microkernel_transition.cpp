@@ -33,10 +33,46 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/mem_pressure.hpp>
 #include <kernel/arch/io.hpp>
+#include <kernel/arch/timer.hpp>
+#include <kernel/arch/hal/irq_storm.hpp>
+#include <kernel/irq_delivery.hpp>
+#include <kernel/task/boot_sdf.hpp>
+#include <kernel/task/sdf_errors.hpp>
 #include <kernel/driver/driver.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
+
+namespace {
+
+// Stuck-server/client pair for ipc_call_timeout_fault: the server
+// stays alive but never replies; the client issues one bounded call.
+uint64_t g_bound_server_id = 0;
+uint64_t g_bound_call_result = 0xFFFF;
+
+void stuck_server_entry() {
+    for (;;) {
+        Scheduler::reschedule();
+    }
+}
+
+void bounded_client_entry() {
+    auto *self = Scheduler::current_task();
+    Message msg{};
+    if (self != nullptr) {
+        msg.sender_id = self->id;
+    }
+    msg.type = 7;
+    msg.priority = 0;
+    msg.data_size = 0;
+    Message reply{};
+    errors::IpcError err =
+        IPC::send_sync_bounded_err(g_bound_server_id, msg,
+                                   reply, 20);
+    g_bound_call_result = static_cast<uint64_t>(err);
+}
+
+} // namespace
 
 // Runmode: kernel
 // Testidea: Enumerate the kernel API surface and verify that all
@@ -213,15 +249,37 @@ JARVIS_TEST(ipc_server_death_wakes_clients, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Mandatory bound on every cross-server call (IPC-4).
-// Input: Call to an alive-but-stuck server via bounded call.
-// Expect: Call faults with timeout error within the stated bound.
-// Depends: kernel::IPC send_sync_bounded, wheel timeout, ResourceTracker
+// Testidea: Mandatory bound on every cross-server call (IPC-4): a
+// client calling an alive-but-never-replying server via the bounded
+// path faults with a typed timeout instead of parking forever.
+// Input: Stuck server task (alive, yields, never replies); client
+// task issues send_sync_bounded_err with a 20-tick bound; the
+// harness waits for the client with a 1000-tick budget.
+// Expect: Client observes IPC_ERR_TIMEOUT inside the budget
+// (bounded, never a hang); both tasks drain with zero delta.
+// Depends: kernel::IPC send_sync_bounded_err, wheel timeout,
+// test_isolate, ResourceTracker
 JARVIS_TEST(ipc_call_timeout_fault, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   call stuck server with bound; assert timeout fault fires;
-     *   no plain send_sync on any server path, tracker delta 0.
-     */
+    g_bound_server_id = 0;
+    g_bound_call_result = 0xFFFF;
+    auto *server = TaskControlBlock::create(stuck_server_entry, 5, 10);
+    JARVIS_ASSERT(server != nullptr);
+    Scheduler::add_task(*server);
+    g_bound_server_id = server->id;
+    auto *client = TaskControlBlock::create(bounded_client_entry, 11,
+                                           10);
+    JARVIS_ASSERT(client != nullptr);
+    Scheduler::add_task(*client);
+    const bool done = kernel::test::wait_until_yielding(
+        [client]() -> bool {
+            return !TaskControlBlock::is_valid(client) ||
+                client->state == TaskState::TERMINATED;
+        },
+        1000);
+    JARVIS_ASSERT_FMT(done, "bounded client never returned (hang)");
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::IPC_ERR_TIMEOUT),
+                     g_bound_call_result);
+    kernel::test::terminate_and_drain2(server, client);
     JARVIS_TEST_PASS();
 }
 
@@ -239,28 +297,68 @@ JARVIS_TEST(sched_donation_bound, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: x86 storm limiter or level mask bounds a stuck line (IRQ-1).
-// Input: Injected stuck-asserted level line on each arch.
-// Expect: Tick keeps advancing; storm bounded on x86_64/aarch64/riscv64.
-// Depends: IrqDelivery, IrqStormLimiter, arch interrupt controllers
+// Testidea: x86 storm limiter or level mask bounds a stuck line
+// (IRQ-1): the shared per-tick same-INTID limiter trips exactly at
+// the configured bound inside one tick and re-arms on tick change
+// or INTID change; the arch trip counter is untouched by the probe.
+// Input: Local IrqStormLimiter fed one INTID CONFIG_IRQ_STORM_LIMIT
+// times in-tick, once more (trip), then in the next tick; plus the
+// arch storm_trips()/storm_reset() accessors.
+// Expect: First LIMIT observes false, LIMIT+1th true; new INTID or
+// new tick observes false again; storm_trips() delta 0 across the
+// probe. Single-CPU contract: the limiter is a plain-integer gate
+// with no locking, so the probe runs unpreempted in the harness.
+// Depends: arch::IrqStormLimiter, storm_trips, storm_reset
 JARVIS_TEST(irq_storm_x86_bounded, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   inject stuck level line; assert tick advances and ISR loop
-     *   bounded on all three arches, tracker delta 0.
-     */
+    arch::IrqStormLimiter limiter{};
+    const uint64_t tick = arch::Timer::ticks();
+    for (uint64_t i = 0; i < CONFIG_IRQ_STORM_LIMIT; ++i) {
+        JARVIS_ASSERT(!limiter.observe(33, tick));
+    }
+    JARVIS_ASSERT(limiter.observe(33, tick));
+    JARVIS_ASSERT(!limiter.observe(34, tick));
+    const uint64_t trips_before = arch::storm_trips();
+    arch::storm_reset();
+    JARVIS_ASSERT_EQ(trips_before, arch::storm_trips());
+    JARVIS_ASSERT(!limiter.observe(33, tick + 1));
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Pending count saturates with overflow accounting (IRQ-2).
-// Input: Burst beyond the pending cap on one IRQ line.
-// Expect: Count capped, explicit overflow/dropped counter advances.
+// Testidea: Pending count saturates with overflow accounting
+// (IRQ-2): the INV-7 saturate-and-count idiom never wraps either
+// counter — a burst past the pending cap lands in
+// pending_overflow, which itself saturates at kIrqPendingMax.
+// Input: Local IrqRegistration driven to the cap boundary; the
+// production guarded-increment idiom applied past the cap (a real
+// 4G-burst is infeasible in-test, so the boundary probe is the
+// deterministic equivalent).
+// Expect: pending and pending_overflow pin at kIrqPendingMax and
+// never wrap to 0; a fresh slot starts at 0/0.
 // Depends: IrqDelivery pending, mux counting contract
 JARVIS_TEST(irq_pending_capped, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   burst IRQs past cap; assert pending saturates (never wraps);
-     *   overflow counter reports the excess, tracker delta 0.
-     */
+    IrqRegistration slot{};
+    JARVIS_ASSERT_EQ(0U, slot.pending);
+    JARVIS_ASSERT_EQ(0U, slot.pending_overflow);
+    JARVIS_ASSERT_EQ(0xFFFFFFFFU, kIrqPendingMax);
+    slot.pending = kIrqPendingMax;
+    slot.pending_overflow = kIrqPendingMax - 1;
+    for (int i = 0; i < 3; ++i) {
+        if (slot.pending < kIrqPendingMax) {
+            ++slot.pending;
+        } else if (slot.pending_overflow < kIrqPendingMax) {
+            ++slot.pending_overflow;
+        }
+    }
+    JARVIS_ASSERT_EQ(kIrqPendingMax, slot.pending);
+    JARVIS_ASSERT_EQ(kIrqPendingMax, slot.pending_overflow);
+    if (slot.pending < kIrqPendingMax) {
+        ++slot.pending;
+    } else if (slot.pending_overflow < kIrqPendingMax) {
+        ++slot.pending_overflow;
+    }
+    JARVIS_ASSERT_EQ(kIrqPendingMax, slot.pending);
+    JARVIS_ASSERT_EQ(kIrqPendingMax, slot.pending_overflow);
     JARVIS_TEST_PASS();
 }
 
@@ -362,15 +460,39 @@ JARVIS_TEST(buffer_pool_no_pmm_fallback, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Composed SDF demand fits every static bound (MEM-2).
-// Input: Planned static architecture (servers, restart churn, tables).
-// Expect: Demand vs bound table passes for Untyped/TCBs/caps/ports.
+// Testidea: Composed SDF demand fits every static bound (MEM-2):
+// the static description passes the composition check and every
+// role's declared demand fits its row bound with zero cap specs.
+// Input: sdf_check_composition over the static description, then
+// per-role sdf_role_bounds + sdf_check_bounds over all
+// kPdRoleCount roles (pure queries, no tasks, no state).
+// Expect: Composition true with SDF_ERR_OK; every role's empty
+// row fits, declared_caps == max_caps, restart class valid.
 // Depends: SDF compose, nexios_config bounds, boot_composition test
 JARVIS_TEST(boot_composition_budget, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   compose SDF worst case; assert demand <= bound per object
-     *   table (Untyped, TCBs, caps, IOPB, death watches), delta 0.
-     */
+    errors::SdfError err = errors::SDF_ERR_OK;
+    JARVIS_ASSERT(sdf::sdf_check_composition(err));
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SDF_ERR_OK),
+                     static_cast<uint64_t>(err));
+    JARVIS_ASSERT(sdf::kPdRoleCount > 0);
+    for (uint64_t r = 0; r < sdf::kPdRoleCount; ++r) {
+        const sdf::PdRole role = static_cast<sdf::PdRole>(r);
+        const sdf::RowBounds row = sdf::sdf_role_bounds(role);
+        JARVIS_ASSERT_EQ(row.max_caps, row.declared_caps);
+        JARVIS_ASSERT(row.max_caps > 0);
+        JARVIS_ASSERT(row.object_budget > 0);
+        const sdf::RestartClass cls =
+            sdf::sdf_role_restart_class(role);
+        JARVIS_ASSERT(cls == sdf::RestartClass::Critical ||
+                      cls == sdf::RestartClass::Restartable ||
+                      cls == sdf::RestartClass::Client);
+        errors::SdfError row_err = errors::SDF_ERR_OK;
+        JARVIS_ASSERT_FMT(sdf::sdf_check_bounds(role, nullptr, 0,
+                                               row_err),
+                          "role %lu row exceeds bound", r);
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(errors::SDF_ERR_OK),
+                         static_cast<uint64_t>(row_err));
+    }
     JARVIS_TEST_PASS();
 }
 

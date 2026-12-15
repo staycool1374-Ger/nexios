@@ -27,6 +27,8 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/arch/irq_latency_histogram.hpp>
+#include <kernel/arch/irq_guard.hpp>
+#include <kernel/log/ring_buffer.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -51,6 +53,22 @@ inline bool bench_latency_nonzero(const BenchResult &r) {
 #else
     return r.avg > 0;
 #endif
+}
+
+// Klog text probe: dump() renders through Logger::info, which also
+// feeds the klog ring during test runs, so the dump text is
+// observable in-kernel without touching the histogram state.
+bool has(const char *haystack, const char *needle) {
+    if (!*needle)
+        return true;
+    for (size_t i = 0; haystack[i]; ++i) {
+        size_t j = 0;
+        while (needle[j] && haystack[i + j] == needle[j])
+            ++j;
+        if (!needle[j])
+            return true;
+    }
+    return false;
 }
 
 } // anonymous namespace
@@ -132,11 +150,34 @@ JARVIS_TEST(bench_spinlock_try_lock, "PRE: none | POST: none") {
 
 #if CONFIG_IRQ_LATENCY_HISTOGRAM
 // Runmode: kernel
-// Testidea: Dump IRQ latency histogram collected during boot.
-// Input: none (reads static histogram data).
-// Expect: At least one IRQ recorded (timer tick).
+// Testidea: Dump IRQ latency histogram collected during boot; the dump
+// renders through Logger::info into the klog, so capture it and check
+// the header, the sample count, and bucket-line consistency (zero
+// samples <=> no bucket lines rendered).
+// Input: dump() under IrqGuard with the klog pre-drained (no init:
+// boot samples are preserved).
+// Expect: Non-empty report with the histogram header; "(0 samples"
+// implies no "ns]:" bucket line, otherwise at least one bucket line.
+// Depends: kernel::IrqLatencyHistogram, log::KlogService
 JARVIS_TEST(bench_irq_histogram_dump, "PRE: none | POST: none") {
-    kernel::IrqLatencyHistogram::dump();
+    char report[4096];
+    report[0] = '\0';
+    size_t length = 0;
+    {
+        arch::IrqGuard guard{};
+        kernel::log::KlogService::instance().clear();
+        kernel::IrqLatencyHistogram::dump();
+        length = kernel::log::KlogService::instance().read(
+            report, sizeof(report) - 1);
+    }
+    report[length] = '\0';
+    JARVIS_ASSERT(length > 0);
+    JARVIS_ASSERT(has(report, "IRQ latency histogram"));
+    if (has(report, "(0 samples")) {
+        JARVIS_ASSERT(!has(report, "ns]:"));
+    } else {
+        JARVIS_ASSERT(has(report, "ns]:"));
+    }
     JARVIS_TEST_PASS();
 }
 #endif

@@ -35,6 +35,7 @@
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
 #include <kernel/arch/serial.hpp>
+#include <kernel/arch/timer.hpp>
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/nexios_config.h>
@@ -370,14 +371,23 @@ JARVIS_TEST(driver_server_mmio_via_caps, "PRE: iocd | POST: none") {
 // Runmode: kernel
 // Testidea: FLAW-08 — Serial::puts/putchar return promptly on a live COM1
 //           (the bounded THRE polls must not hang and must emit).
-// Input: Serial::puts with newline + mixed case + digits
-// Expect: returns without hanging
+// Input: Serial::puts with newline + mixed case + digits, then putchars
+// Expect: Serial volume advances by >= 25 (12+11+1+1) and the whole
+//         sequence completes within 100 ticks (bounded, never wedged)
 // Depends: arch::Serial
 JARVIS_TEST(serial_putchar_bounded_ok, "PRE: iocd | POST: none") {
-    arch::Serial::puts("test-driver\n");
-    arch::Serial::puts("ABCabc0129\n");
-    arch::Serial::putchar('X');
-    arch::Serial::putchar('\n');
+    const uint64_t c0 = arch::Serial::write_count();
+    const uint64_t t0 = arch::Timer::ticks();
+    arch::Serial::puts("test-driver\n"); // 12 chars
+    arch::Serial::puts("ABCabc0129\n");  // 11 chars
+    arch::Serial::putchar('X');          // 1 char
+    arch::Serial::putchar('\n');         // 1 char
+    const uint64_t delta = arch::Serial::write_count() - c0;
+    const uint64_t elapsed = arch::Timer::ticks() - t0;
+    JARVIS_ASSERT_FMT(delta >= 25, "serial emitted %lu want >= 25",
+                      delta);
+    JARVIS_ASSERT_FMT(elapsed <= 100, "serial puts took %lu ticks",
+                      elapsed);
     JARVIS_TEST_PASS();
 }
 

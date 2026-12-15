@@ -1,5 +1,7 @@
 #include <test.hpp>
 #include <logger.hpp>
+#include <kernel/arch/io.hpp>
+#include <kernel/arch/timer.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 
@@ -60,22 +62,34 @@ JARVIS_TEST(cpu_load_util_range, "PRE: none | POST: none | PENDING: cpu_util_pct
 }
 
 // Runmode: kernel
-// Testidea: Counter wraps correctly after 2^64 ticks.
-// Pseudocode: Verify idle task's executed_ticks field is uint64_t.
-//   Wrap-around from UINT64_MAX to 0 should not cause division-by-zero.
-// Input: None.
-// Expect: No crash or assertion failure on idle counter wrap.
+// Testidea: Counter wraps correctly after 2^64 ticks: the idle
+// task's executed_ticks is a full-width uint64_t that advances as
+// the idle task is dispatched, and a save/probe/restore across the
+// wrap boundary preserves the saved value.
+// Input: get_idle_task(); spin a short hlt window; save, pin to
+// UINT64_MAX, pin to 0, restore.
+// Expect: Idle task present; timer advances and the idle counter is
+// monotonic across the window; the field holds UINT64_MAX and 0
+// exactly (no truncation); the saved value is restored.
 // Depends: Idle task (executed_ticks uint64_t field)
-JARVIS_TEST(cpu_load_counter_wrap, "PRE: none | POST: none | PENDING: wrap test") {
-    /* Pseudocode:
-     *   auto* idle = Scheduler::get_idle_task();
-     *   uint64_t saved = idle->executed_ticks;
-     *   idle->executed_ticks = UINT64_MAX;
-     *   // Force one tick (simulate)
-     *   volatile uint64_t check = idle->executed_ticks;
-     *   JARVIS_ASSERT(check == UINT64_MAX || check == 0);
-     *   idle->executed_ticks = saved;
-     */
+JARVIS_TEST(cpu_load_counter_wrap, "PRE: none | POST: none") {
+    auto *idle = Scheduler::get_idle_task();
+    JARVIS_ASSERT(idle != nullptr);
+    static_assert(sizeof(idle->executed_ticks) == 8,
+                  "executed_ticks must stay 64-bit (wrap intent)");
+    const uint64_t before = idle->executed_ticks;
+    const uint64_t ticks_before = arch::Timer::ticks();
+    while (arch::Timer::ticks() - ticks_before < 10) {
+        arch::hlt();
+    }
+    JARVIS_ASSERT(arch::Timer::ticks() > ticks_before);
+    JARVIS_ASSERT(idle->executed_ticks >= before);
+    idle->executed_ticks = 0xFFFFFFFFFFFFFFFFULL;
+    JARVIS_ASSERT_EQ(0xFFFFFFFFFFFFFFFFULL, idle->executed_ticks);
+    idle->executed_ticks = 0;
+    JARVIS_ASSERT_EQ(0ULL, idle->executed_ticks);
+    idle->executed_ticks = before;
+    JARVIS_ASSERT_EQ(before, idle->executed_ticks);
     JARVIS_TEST_PASS();
 }
 

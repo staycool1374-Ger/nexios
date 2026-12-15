@@ -18,9 +18,9 @@
 
 /// @file test_smp_verify.cpp
 /// @brief SMP verification tests (issue #85, module 12): CPU census,
-///        AP tick liveness, bounded lock-cycle latency (real);
-///        cross-CPU priority-inversion absence and the 24 h stress are
-///        documented stubs (no PI-over-IPI API; stress infeasible CI).
+///        AP tick liveness, bounded lock-cycle latency, cross-CPU
+///        priority-inversion absence (real, Mutex PIP + affinity); the
+///        24 h stress is a documented stub (infeasible CI).
 
 #if defined(CONFIG_ARCH_X86_64)
 #include <test.hpp>
@@ -29,10 +29,67 @@
 #include <kernel/arch/x86_64/hal/smp.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
+#include <kernel/arch/irq_guard.hpp>
 #include <kernel/sync/spinlock.hpp>
+#include <kernel/sync/mutex.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
 #include <kernel/nexios_config.h>
+#include "test_sched_helpers.hpp"
 
 using namespace kernel;
+
+namespace {
+
+/// @brief Tick-bounded flag poll (hlt body: yields so the AP can run).
+bool poll_flag_ticks_local(volatile uint64_t &flag, uint64_t want,
+                           uint64_t bound_ticks) {
+    const uint64_t t0 = arch::Timer::ticks();
+    while (flag != want) {
+        if (arch::Timer::ticks() - t0 > bound_ticks) {
+            return false;
+        }
+        arch::hlt();
+    }
+    return true;
+}
+
+// ---- no_cross_cpu_inversion state ----
+sync::Mutex g_pi_mutex;
+volatile uint64_t g_pi_held = 0;
+volatile uint64_t g_pi_got = 0;
+volatile uint64_t g_pi_t0 = 0;
+volatile uint64_t g_pi_t1 = 0;
+// Fixed holder hold window: dominates the waiter-measured latency so no
+// BSP reaction latency sits inside the measured window.
+constexpr uint64_t kPiSpinIters = 20000;
+
+void pi_holder_entry() {
+    g_pi_mutex.lock();
+    g_pi_held = 1;
+    for (uint64_t i = 0; i < kPiSpinIters; ++i) {
+        arch::pause();
+    }
+    g_pi_mutex.unlock();
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+void pi_waiter_entry() {
+    g_pi_t0 = arch::rdtsc();
+    g_pi_mutex.lock();
+    g_pi_t1 = arch::rdtsc();
+    g_pi_got = 1;
+    g_pi_mutex.unlock();
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+}  // namespace
 
 // Runmode: kernel
 // Testidea: The boot CPU census is self-consistent: the parked-AP count
@@ -95,15 +152,52 @@ JARVIS_TEST(smp_verify_lock_cycle_bound, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: No priority inversion spans CPUs: a high-priority waiter on
 //           CPU0 is never delayed by a low-priority holder on CPU1
-//           beyond the bounded handoff (PI propagates cross-CPU).
-// Input: Cross-CPU mutex hold + high-priority wait, worst-case trace.
-// Expect: Waiter delay <= bound on every sample.
-// Depends: Cross-CPU PI propagation (not yet implemented)
-JARVIS_TEST(smp_verify_no_cross_cpu_inversion, "PRE: none | POST: none | PENDING: cross-CPU PI") {
-    /* Pseudocode:
-     *   holder = spawn_on_cpu(1, hold_mutex); waiter = spawn_on_cpu(0, wait);
-     *   JARVIS_ASSERT(waiter_delay() <= HANDOFF_BOUND);
-     */
+//           beyond the bounded handoff (PIP propagates cross-CPU).
+// Input: Low holder (prio 10) spins a fixed window under the mutex;
+//        high waiter (prio 20) times lock() entry to return.
+// Expect: got == 1; TSC-measured delay <= 100 ms (typical handoff is
+//         sub-ms, so the bound carries >10x headroom; the fixed holder
+//         spin, not BSP latency, dominates the window). 0 APs: same
+//         cycle clamped to CPU0.
+// Depends: sync::Mutex (PIP), Scheduler::set_affinity
+JARVIS_TEST(smp_verify_no_cross_cpu_inversion, "PRE: none | POST: none") {
+    const bool has_ap = smp::ap_count() > 0;
+    g_pi_mutex.init();
+    g_pi_held = 0;
+    g_pi_got = 0;
+    g_pi_t0 = 0;
+    g_pi_t1 = 0;
+    auto *holder = TaskControlBlock::create(pi_holder_entry, 10, 10);
+    JARVIS_ASSERT(holder != nullptr);
+    auto *waiter = TaskControlBlock::create(pi_waiter_entry, 20, 20);
+    JARVIS_ASSERT(waiter != nullptr);
+    Scheduler::set_affinity(*holder, has_ap ? 0x2 : 0x1);
+    Scheduler::set_affinity(*waiter, 0x1);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*holder);
+    }
+    Scheduler::reschedule();
+    JARVIS_ASSERT_FMT(poll_flag_ticks_local(g_pi_held, 1, 2000),
+                      "holder never took the mutex");
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*waiter);
+    }
+    Scheduler::reschedule();
+    JARVIS_ASSERT_FMT(poll_flag_ticks_local(g_pi_got, 1, 5000),
+                      "waiter never acquired the mutex");
+    kernel::test::wait_for_termination_safe(holder);
+    kernel::test::wait_for_termination_safe(waiter);
+    kernel::test::terminate_and_drain2(holder, waiter);
+    JARVIS_ASSERT_EQ((uint64_t)1, g_pi_got);
+    const uint64_t freq = arch::Timer::tsc_freq_hz();
+    JARVIS_ASSERT(freq > 0);
+    JARVIS_ASSERT(g_pi_t1 >= g_pi_t0);
+    const uint64_t elapsed = g_pi_t1 - g_pi_t0;
+    JARVIS_ASSERT_FMT(elapsed <= freq / 10,
+                      "cross-CPU handoff took %lu tsc (bound %lu)",
+                      elapsed, freq / 10);
     JARVIS_TEST_PASS();
 }
 

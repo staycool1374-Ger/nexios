@@ -142,11 +142,43 @@ JARVIS_TEST(ipc_bench_send_self, "PRE: none | POST: none") {
 // ---------------------------------------------------------------------------
 
 // Runmode: kernel
-// Testidea: STUB - Measures IPC recv-only latency from a pre-filled queue
-// Input: None (stub test)
-// Expect: Passes (stub)
+// Testidea: Verifies the IPC self-receive contract: a NONBLOCK send to
+// the own task is returned by recv with sender, type, and payload
+// intact, and the queue is empty afterwards.
+// Input: Drain; send 8-byte message to self; recv; recv again.
+// Expect: send/recv succeed, fields and payload match, second recv
+// fails, queue empty.
 // Depends: kernel/ipc, kernel/task
 JARVIS_TEST(ipc_bench_recv_self, "PRE: none | POST: none") {
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+
+    Message drain;
+    while (IPC::recv(drain))
+        ;
+    JARVIS_ASSERT(IPC::queue(cur->id).is_empty());
+
+    Message msg{};
+    msg.sender_id = cur->id;
+    msg.type = 7;
+    msg.priority = 0;
+    msg.data_size = 8;
+    for (size_t i = 0; i < msg.data_size; ++i) {
+        msg.data[i] = static_cast<uint8_t>(0xA0 + i);
+    }
+    JARVIS_ASSERT(IPC::send(cur->id, msg, IpcFlags::NONBLOCK));
+    JARVIS_ASSERT(!IPC::queue(cur->id).is_empty());
+
+    Message out{};
+    JARVIS_ASSERT(IPC::recv(out));
+    JARVIS_ASSERT(out.sender_id == cur->id);
+    JARVIS_ASSERT(out.type == msg.type);
+    JARVIS_ASSERT(out.data_size == msg.data_size);
+    for (size_t i = 0; i < msg.data_size; ++i) {
+        JARVIS_ASSERT(out.data[i] == msg.data[i]);
+    }
+    JARVIS_ASSERT(!IPC::recv(drain));
+    JARVIS_ASSERT(IPC::queue(cur->id).is_empty());
     JARVIS_TEST_PASS();
 }
 

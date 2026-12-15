@@ -203,11 +203,36 @@ JARVIS_TEST(multiple_idle_tasks_prevented, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies integrity section markers are intact after boot.
-// Input: None
-// Expect: All section markers (text, rodata, data, bss, stack) read back
-// their expected values, indicating no memory corruption across boundaries.
+// Testidea: Verifies integrity section markers are intact after boot:
+// the ten linker-placed marker words still hold distinct nonzero
+// tags, and the production check survives (it panics on any
+// mismatch, so returning is the intact verdict).
+// Input: The ten _m_* marker words plus check_section_markers().
+// Expect: Every marker nonzero with distinct start/end tags;
+// check_section_markers() returns without panicking, indicating
+// no memory corruption across section boundaries.
+// Depends: kernel::integrity section markers, linker markers
 JARVIS_TEST(idle_task_integrity_markers, "PRE: none | POST: none") {
+    JARVIS_ASSERT(kernel::integrity::_m_text_start != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_text_end != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_rodata_start != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_rodata_end != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_data_start != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_data_end != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_bss_start != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_bss_end != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_stack_before != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_stack_after != 0);
+    JARVIS_ASSERT(kernel::integrity::_m_text_start !=
+                   kernel::integrity::_m_text_end);
+    JARVIS_ASSERT(kernel::integrity::_m_rodata_start !=
+                   kernel::integrity::_m_rodata_end);
+    JARVIS_ASSERT(kernel::integrity::_m_data_start !=
+                   kernel::integrity::_m_data_end);
+    JARVIS_ASSERT(kernel::integrity::_m_bss_start !=
+                   kernel::integrity::_m_bss_end);
+    JARVIS_ASSERT(kernel::integrity::_m_stack_before !=
+                   kernel::integrity::_m_stack_after);
     kernel::integrity::check_section_markers();
     JARVIS_TEST_PASS();
 }
