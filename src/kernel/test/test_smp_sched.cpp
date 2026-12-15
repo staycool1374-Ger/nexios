@@ -1051,15 +1051,24 @@ JARVIS_TEST(smp_quarantine_admit_preserves_blocked_state,
 // Runmode: kernel
 // Testidea: #705 sweep - a user entry naming a frame taken over after the
 //        snapshot is cleared, a live user entry is left untouched.
-// Input: two fresh PMM pages mapped at free user VAs in the current root;
-//        mark only the first frame as taken over; run the sweep hook.
+// Input: two fresh PMM pages mapped at free user VAs in a scratch
+//        (cloned) root; mark only the first frame as taken over; run the
+//        sweep hook.
 // Expect: exactly one entry cleared; the marked VA resolves to no frame;
-//         the unmarked VA still resolves to its frame.
+//         the unmarked VA still resolves to its frame; no resource delta.
 // Depends: #705 skip bitmap + sweep, PMM, VMM.
 JARVIS_TEST(smp_705_sweep_clears_taken_over_user_entry,
             "PRE: none | POST: none") {
-    const uint64_t root = VMM::current_root_phys();
+    // Scratch address space: the sweep clears entries, so running it on the
+    // live root would mutate real mappings and the page-table pages the
+    // test allocates there could never be reclaimed (PMM leak, seen on
+    // KVM).  free_user_pages() reclaims the whole USER-owned subtree.
+    const uint64_t root = VMM::clone_kernel_pml4();
     JARVIS_ASSERT(root != 0);
+    auto teardown = ScopeGuard([&]() {
+        VMM::free_user_pages(root);
+        PMM::free_page(root);
+    });
     // Find two adjacent free user-half pages (2 MiB-granular scan).
     uint64_t probe_va = 0x0000600000000000ULL;
     while (probe_va < 0x0000700000000000ULL &&
