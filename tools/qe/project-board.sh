@@ -114,6 +114,27 @@ issue_node() {
         --json id --jq .id 2>/dev/null || die "issue #$1 not found"
 }
 
+# board_gate <number> <status> — quality gate for moves into Waiting-DEV.
+# An error issue there must carry a severity:S1|S2|S3 label; feature
+# requests (label "feature") are exempt. NEXIOS_BOARD_FORCE=1 overrides
+# with a warning (documented, never silent).
+board_gate() {
+    local num="$1" st="$2" labels
+    [ "$st" = "Waiting-DEV" ] || return 0
+    command -v gh >/dev/null 2>&1 || return 0
+    labels="$(GH_TOKEN="$(token)" gh issue view "$num" -R staycool1374-Ger/nexios \
+        --json labels --jq '.labels[].name' 2>/dev/null | tr '\n' ' ')" || return 0
+    case " $labels " in
+        *" feature "*) return 0 ;;
+        *" severity:S1 "*|*" severity:S2 "*|*" severity:S3 "*) return 0 ;;
+    esac
+    if [ "${NEXIOS_BOARD_FORCE:-0}" = "1" ]; then
+        echo "project-board: WARN: gate bypassed (NEXIOS_BOARD_FORCE=1): #$num has no severity label" >&2
+        return 0
+    fi
+    die "refusing to move #$num to Waiting-DEV: no severity:S1|S2|S3 label (add one, or set NEXIOS_BOARD_FORCE=1)"
+}
+
 # add_item <content-id> — print the project item ID (idempotent).
 add_item() {
     local qf out
@@ -198,6 +219,7 @@ cmd_add() {
     [ $# -ge 1 ] || die "usage: add <issue-number> [STATUS]"
     local st="Todo" iid
     if [ $# -ge 2 ]; then st="$(need_status "$2")" || exit 1; fi
+    board_gate "$1" "$st"
     iid="$(add_item "$(issue_node "$1")")"
     if [ "$st" != "Todo" ]; then
         set_status "$iid" "$(option_id "$st")"
@@ -209,6 +231,7 @@ cmd_set() {
     [ $# -ge 2 ] || die "usage: set <issue-number> STATUS"
     local st iid
     st="$(need_status "$2")" || exit 1
+    board_gate "$1" "$st"
     iid="$(cmd_get "$1" | cut -f3)"
     [ -n "$iid" ] || die "issue #$1 is not on the board (use add)"
     set_status "$iid" "$(option_id "$st")"

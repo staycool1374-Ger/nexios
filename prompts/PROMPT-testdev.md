@@ -185,6 +185,12 @@ issue that only says "class X failed N times".
   finished - even if tests that cannot assert anything without a hook remain
   as documented stubs. Those stubs are the hook issue's problem, not this
   issue's.
+- **Enforced (use it):** file findings with `tools/qe/file_finding.sh`
+  (refuses a body without a fenced verbatim artifact, a reproduction, a
+  `Ruled out` section and a normative `Verdict:` line, and demands a
+  `severity:S1|S2|S3` label); `tools/qe/project-board.sh` refuses a
+  `Waiting-DEV` move for a non-feature issue without a severity label.
+  `NEXIOS_BOARD_FORCE=1` is a documented override - never silent.
 - **Verified handling:** post the evidence comment and report
   `yes issue is closeable` - set no status (the owner closes it, §2d).
   Report `no issue not closeable` with the reason and set `Waiting-DEV`
