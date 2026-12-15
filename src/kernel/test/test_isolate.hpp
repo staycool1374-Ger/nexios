@@ -69,6 +69,8 @@ uint64_t snapshot_foreign_quarantined_count();
 
 /// @brief Issue #705 test hook: mark a physical frame as "taken over after
 ///        the snapshot" for the next sweep (skip bitmap + bounded list).
+///        Resets the set first - the sweep state is per-boundary, so a mark
+///        never inherits entries from an earlier snapshot_restore().
 ///        No-op beyond the bitmap capacity.
 void snapshot_mark_taken_over_for_test(uint64_t page_index);
 

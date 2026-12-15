@@ -635,6 +635,14 @@ uint64_t snapshot_foreign_quarantined_count() {
 }
 
 void snapshot_mark_taken_over_for_test(uint64_t page_index) {
+    // Start from an empty set: the sampler resets the skip state at every
+    // boundary (sample_user_page_skips), so a hook that appended to the
+    // previous boundary's entries would let the sweep clear frames it never
+    // marked - seen on KVM as the shared page table itself matching a stale
+    // entry (smp_705_sweep_clears_taken_over_user_entry, #705).
+    __builtin_memset(g_user_page_skip, 0, sizeof(g_user_page_skip));
+    g_user_page_skip_list_count = 0;
+    g_user_page_skip_overflow = false;
     if (page_index >= kUserPageSkipBits)
         return;
     g_user_page_skip[page_index / 8] |= static_cast<uint8_t>(1U << (page_index % 8));
