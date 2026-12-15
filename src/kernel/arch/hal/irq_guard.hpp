@@ -160,7 +160,8 @@ inline uint64_t irq_guard_owner_own() noexcept {
 ///        before the ISR returns (balanced, never observed by the
 ///        predicate); the IsrContext arm guards real ISRs separately.
 inline uint64_t irq_guard_owner_token() noexcept {
-    return reinterpret_cast<uint64_t>(kernel::current_cpu().current);
+    return reinterpret_cast<uint64_t>(__atomic_load_n(
+        &kernel::current_cpu().current, __ATOMIC_ACQUIRE));
 }
 
 /// @brief RAII guard that disables interrupts on construction and restores
@@ -178,8 +179,9 @@ class [[nodiscard]] IrqGuard {
         const uint64_t slot = irq_guard_trace_idx[cpu]++ & 31U;
         irq_guard_trace_depth[cpu][slot] = irq_guard_depth[cpu];
         irq_guard_trace_owner[cpu][slot] = irq_guard_owner[cpu];
-        irq_guard_trace_cur[cpu][slot] =
-            reinterpret_cast<uint64_t>(kernel::current_cpu().current);
+        irq_guard_trace_cur[cpu][slot] = reinterpret_cast<uint64_t>(
+            __atomic_load_n(&kernel::current_cpu().current,
+                            __ATOMIC_ACQUIRE));
         irq_guard_trace_site[cpu][slot] =
             reinterpret_cast<uint64_t>(__builtin_return_address(0));
         cli();
@@ -202,8 +204,9 @@ class [[nodiscard]] IrqGuard {
         irq_guard_trace_depth[cpu][slot] =
             irq_guard_depth[cpu] != 0 ? irq_guard_depth[cpu] - 1 : 0;
         irq_guard_trace_owner[cpu][slot] = irq_guard_owner[cpu];
-        irq_guard_trace_cur[cpu][slot] =
-            reinterpret_cast<uint64_t>(kernel::current_cpu().current);
+        irq_guard_trace_cur[cpu][slot] = reinterpret_cast<uint64_t>(
+            __atomic_load_n(&kernel::current_cpu().current,
+                            __ATOMIC_ACQUIRE));
         irq_guard_trace_site[cpu][slot] =
             reinterpret_cast<uint64_t>(__builtin_return_address(0));
         if (irq_guard_depth[cpu] != 0)

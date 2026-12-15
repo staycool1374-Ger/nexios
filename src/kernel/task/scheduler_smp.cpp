@@ -23,8 +23,10 @@
 
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_integrity.hpp>   // issue #369 T1c validate_task_ptr
+#include <kernel/task/scheduler_switch_internal.hpp> // current_sp (#706)
 #include <kernel/kernel.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
+#include <kernel/arch/hal/ipi.hpp>              // send_resched_ipi (#706)
 #include <kernel/arch/hal/tpr_guard.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/arch/apic.hpp>
@@ -36,8 +38,34 @@
 namespace kernel {
 using sched_verify::validate_task_ptr;
 
+/// @brief #706 lost-dispatch latch (INV-1a), one byte per CPU.
+///        Set by the BSP inside cancel_pending_switch_cpu() when a NON-EMPTY
+///        deferred-switch arm is cancelled on an AP; cleared only by that AP
+///        on its next tick.  Deliberately TU-static: it is not a TCB field,
+///        not part of SchedPerCpuPod and not in the snapshot buffer, so
+///        capture/restore can never rewind it or resurrect a stale loss.
+///        Per-boot lifetime; carries no arm payload (never re-arms a target).
+static constinit uint8_t sched_ap_arm_lost_[CONFIG_MAX_CPUS] = {};
+
 void Scheduler::cancel_pending_switch_cpu(uint64_t cpu) noexcept {
     cpu %= CONFIG_MAX_CPUS;
+    // #706: a due arm cancelled on an AP is a LOST dispatch - the AP keeps
+    // executing the blocked/terminated task's context with its published
+    // current unchanged.  Latch it BEFORE the slots are cleared (an AP that
+    // races and observes the pre-cancel arm is covered; the generation bump
+    // below still makes that apply fail its re-check).  Setters are the
+    // cancelling contexts (the BSP quiesce path AND invalidate_pending_switch_to
+    // on task removal, which may run on either CPU); only the owning AP clears.
+    if (cpu != 0) {
+        const bool armed =
+            __atomic_load_n(&scheduler_save_rsp_to[cpu], __ATOMIC_ACQUIRE) !=
+                nullptr ||
+            __atomic_load_n(&scheduler_next_task_id[cpu],
+                            __ATOMIC_RELAXED) != UINT64_MAX;
+        if (armed) {
+            __atomic_store_n(&sched_ap_arm_lost_[cpu], 1, __ATOMIC_RELEASE);
+        }
+    }
     __atomic_store_n(&scheduler_load_rsp_from[cpu], (uint64_t)0,
                      __ATOMIC_RELEASE);
     __atomic_store_n(&scheduler_load_cr3_from[cpu], (uint64_t)0,
@@ -80,8 +108,25 @@ void Scheduler::quiesce_exit() noexcept {
     uint64_t depth =
         __atomic_load_n(&sched_quiesce_depth_, __ATOMIC_RELAXED);
     ENSURE(depth > 0 && "quiesce_exit without matching enter");
-    if (__atomic_sub_fetch(&sched_quiesce_depth_, 1, __ATOMIC_RELEASE) == 0)
+    if (__atomic_sub_fetch(&sched_quiesce_depth_, 1, __ATOMIC_RELEASE) == 0) {
         __atomic_store_n(&sched_quiesced_, false, __ATOMIC_RELEASE);
+        // #706: re-drive every AP whose due arm the window cancelled.  The
+        // kick takes NO lock and publishes no mailbox payload, so the
+        // global->leaf order is untouched even on callers that still hold
+        // scheduler_lock_ across quiesce_exit (set_affinity_err's refusal
+        // path); the IPI handler drains the empty mailbox and sets
+        // need_resched.  Best-effort: a refused send or an AP that cannot
+        // take the IPI defers to its next tick - both need_resched and the
+        // latch persist.  Never waits (SMP-RESTORE-6).
+        for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+            if (__atomic_load_n(&sched_ap_arm_lost_[c], __ATOMIC_ACQUIRE) !=
+                0) {
+                __atomic_store_n(&scheduler_need_resched[c], true,
+                                 __ATOMIC_RELEASE);
+                (void)arch::send_resched_ipi(c);
+            }
+        }
+    }
     // Same re-assert on the way out: teardown paths must not leak a
     // raised class into the resumed world.
     arch::tpr_reassert_accept_all();
@@ -164,6 +209,14 @@ void Scheduler::ap_tick() noexcept {
     // loser retries next tick). No accounting/deadlines/watchdogs.
     if (__atomic_load_n(&sched_quiesced_, __ATOMIC_ACQUIRE))
         return;
+    // #706 INV-1a: this CPU repairs its OWN published current after a
+    // quiesce-cancelled arm, using its own live RSP (the INV-1 authority).
+    // Cleared only here, by the owning CPU; the BSP never clears an AP slot.
+    const uint64_t own = sched_cpu() % CONFIG_MAX_CPUS;
+    if (__atomic_exchange_n(&sched_ap_arm_lost_[own], 0, __ATOMIC_ACQ_REL) !=
+        0) {
+        reconcile_own_current_from_rsp();
+    }
     rate_monotonic_schedule();
 }
 

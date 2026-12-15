@@ -1516,7 +1516,9 @@ class Scheduler {
         if (!t)
             return false;
         for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-            if (kernel::cpu_ctx(c).current == t)
+            // INV-1/§11.6: every access to the cache is atomic.
+            if (__atomic_load_n(&kernel::cpu_ctx(c).current,
+                                __ATOMIC_ACQUIRE) == t)
                 return true;
         }
         return false;
@@ -1541,7 +1543,8 @@ class Scheduler {
     /// @brief Current task on CPU c (issue #25 C1 test accessor).
     ///        No validation (test compares against known pointers).
     static TaskControlBlock *current_on_cpu(uint64_t cpu) noexcept {
-        return kernel::cpu_ctx(cpu % CONFIG_MAX_CPUS).current;
+        return __atomic_load_n(&kernel::cpu_ctx(cpu % CONFIG_MAX_CPUS).current,
+                               __ATOMIC_ACQUIRE);
     }
 
     /// @name Test-isolation seam (#704): foreign-task admission
@@ -1555,6 +1558,10 @@ class Scheduler {
     ///        stay VALID (append() rewrites them against the restored list)
     ///        so a later remove() takes the normal path; only runq/edf
     ///        membership is neutralised.  Idempotent.
+    ///        #706 INV-1b: the task's live scheduling label is PRESERVED
+    ///        (RUNNING/READY/BLOCKED/TERMINATED accepted, anything else is
+    ///        refused) - admission never launders a blocked/terminated task
+    ///        into RUNNING, which would block the AP's idle dispatch.
     /// @return false = fail closed (the caller panics).
     static bool admit_foreign_task(TaskControlBlock &t) noexcept;
     /// @brief Exact inverse: all_tasks_ remove + id-table tombstone.  No
@@ -1627,6 +1634,14 @@ struct SwSlots {
     ///        rate_monotonic_schedule() on the AP's own state.  No
     ///        accounting/deadlines/watchdogs/zombies/sporadic (BSP-only).
     static void ap_tick() noexcept;
+    /// @brief #706 INV-1a: repair THIS CPU's published current cache from
+    ///        its own live RSP (the INV-1 authority).  Called only by the
+    ///        owning CPU after a quiesce-cancelled arm; repoints only to the
+    ///        true stack owner, or to own idle when the cached task
+    ///        provably does not hold the live SP.  Never repoints away from
+    ///        a task whose stack holds the live SP (INV-197).  No lock, no
+    ///        allocation, bounded scan (≤ task_count()).
+    static void reconcile_own_current_from_rsp() noexcept;
 
   private:
     static constexpr uint64_t MAX_TASKS = CONFIG_MAX_TASKS;
@@ -1650,7 +1665,9 @@ struct SwSlots {
     ///        writes use set_current_ptr().  INV-1: the RSP-ownership scan in
     ///        switch_to_task remains authoritative.
     static void set_current_ptr(TaskControlBlock *t) noexcept {
-        current_cpu().current = t;
+        // INV-1/§11.6: the cache is read atomically everywhere (AP ISRs run
+        // under quiesce), so every write is a RELEASE store.
+        __atomic_store_n(&current_cpu().current, t, __ATOMIC_RELEASE);
     }
     static constinit TaskControlBlock *id_table_[ID_TABLE_SIZE];
     static constinit uint64_t next_task_id_;

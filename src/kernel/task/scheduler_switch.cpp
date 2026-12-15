@@ -177,6 +177,48 @@ void Scheduler::set_current_task(TaskControlBlock *t) noexcept {
     }
 }
 
+/// #706 INV-1a: repair THIS CPU's published current from its own live RSP.
+/// Runs only on the owning CPU (AP tick, timer-ISR context), before the RMS
+/// try_lock - no lock, no allocation, bounded scan.
+void Scheduler::reconcile_own_current_from_rsp() noexcept {
+    const uint64_t live_rsp = sched_switch::current_sp();
+    TaskControlBlock *owner = nullptr;
+    for (uint64_t ti = 0; ti < Scheduler::task_count(); ++ti) {
+        auto *candidate = Scheduler::task_at(ti);
+        if (candidate == nullptr ||
+            candidate->magic != TaskControlBlock::TCB_MAGIC)
+            continue;
+        const uint64_t stack_base =
+            reinterpret_cast<uint64_t>(candidate->kernel_stack);
+        if (candidate->kernel_stack != nullptr &&
+            candidate->kernel_stack_top != 0 && live_rsp >= stack_base &&
+            live_rsp < candidate->kernel_stack_top) {
+            owner = candidate;
+            break;
+        }
+    }
+    auto *const cached = current_task();
+    if (owner != nullptr) {
+        // The RSP owner is the physical runner: adopt it if the cache
+        // drifted. Never repoint away from it (INV-197).
+        if (owner != cached) {
+            set_current_task(owner);
+        }
+        return;
+    }
+    // No TCB owns the live RSP.  Only then may the cache be dropped to own
+    // idle - and only when the cached task provably does not hold the live
+    // RSP either (a boot-stack runner keeps its cache).
+    const bool cached_holds_rsp =
+        cached != nullptr && cached->magic == TaskControlBlock::TCB_MAGIC &&
+        cached->kernel_stack != nullptr && cached->kernel_stack_top != 0 &&
+        live_rsp >= reinterpret_cast<uint64_t>(cached->kernel_stack) &&
+        live_rsp < cached->kernel_stack_top;
+    if (!cached_holds_rsp) {
+        set_current_task(own_idle());
+    }
+}
+
 /// @brief Republish the trap-entry kstack slot for the current task
 ///        (issue #513 M1 writer-table closure). See scheduler.hpp.
 ///        Only the no-arm case publishes: with an arm in flight the slots

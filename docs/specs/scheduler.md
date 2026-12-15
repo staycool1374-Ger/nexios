@@ -100,6 +100,7 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
 | Inv | Rule | Status |
 |---|---|---|
 | INV-1 | `current_task()` is RSP-authoritative (cache only) | binding |
+| INV-1a | After the outermost `quiesce_exit()`, an AP whose due deferred switch was cancelled by the boundary reconciles its own `current` cache from its live RSP on its next tick (repoint only to the true stack owner, or to own idle when the cached task does not hold the live RSP), then dispatches normally. Only the owning CPU writes its own `current`; the BSP writes another CPU's only via `publish_carry_live`/`restore_percpu`. A BSP-side `REMOTE_CURRENT` refusal during that transient is legal and is consumed by the bounded join helper (#706) | [IMPLEMENTED] |
 | INV-2 | Single deferred-switch slot; exactly one writer (`switch_to_task`), exactly one applier (ISR epilogue) | binding |
 | INV-3 | ISR epilogue applies the switch gated on nesting depth ≤ 2 | binding |
 | INV-4 | Runnable set derived from `state`; ready queue is a **cache, not authority**. `next_task()` = `peek_highest()` + commit-dequeue | [IMPLEMENTED] |
@@ -119,6 +120,15 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
 | INV-5 | State-transition coherence: leaving runnable states ⇒ dequeue. `send_sync` is the historical exception (BLOCKED-in-runq, healed by the peek loop) | [PARTIALLY CHANGED] — see §5 |
 | INV-6 | Every priority change must re-index the ready queue via `move_priority()` | [IMPLEMENTED] |
 | INV-7 | Reaper/termination invariants (a-f): full unlink from RQ / AllTasks / DeadlineList / id_table / blocked_senders / current before free | binding |
+
+**Atomic accessor contract (#706, CODING_STYLE §11.6):** every access to the
+per-CPU `current` cache is atomic and all-or-nothing per index - publishes
+(`set_current_ptr`, `set_current_task`, `restore_percpu`) are RELEASE
+stores, reads (`current_task()`, `current_on_cpu()`,
+`is_current_on_any_cpu()`, `capture_percpu`, the IRQ-context
+classification) are ACQUIRE loads.  AP ISRs run while the BSP reads
+cross-CPU, so a plain access is a data race even when one side is "the only
+writer".
 
 ### INV-4 — peek-based `next_task()` [IMPLEMENTED]
 
@@ -488,6 +498,17 @@ See `zombie-list-spec.md` for the zombie/reaper lifecycle detail.
   `kElfAuthKillExitCode` (0xDB0C). No new lifecycle state; `FAILED`
   latching blocks any later `VERIFIED` transition even if the kill is
   refused/deferred.
+
+- **AP-current repair edge (issue #706, INV-1a):** the boundary quiesce
+  cancels every pending arm; an AP that was about to leave a
+  blocked/terminated task keeps executing that context with its published
+  `current` unchanged.  The lost arm is latched per-CPU (TU-static, outside
+  the snapshot) and the AP re-drives itself on its next tick: it reconciles
+  its own `current` from its live RSP (never from another CPU's guess) and
+  then dispatches normally.  Until the AP leaves, `terminate`/drain keep
+  sparing the task fail-closed (no use-after-free) - the refusal is
+  transient, never a correctness failure.  Admission of a quarantined
+  foreign task preserves its live scheduling label (no RUNNING laundering).
 
 - **Late-corpse edge (issue #672):** a registered `TERMINATED` corpse
   (`sys_exit` marked it but never released it) is released by the

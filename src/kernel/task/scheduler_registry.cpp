@@ -691,7 +691,21 @@ bool Scheduler::admit_foreign_task(TaskControlBlock &t) noexcept {
     }
     if (t.id >= next_task_id_)
         reset_next_task_id(t.id + 1);
-    t.state = TaskState::RUNNING;
+    // #706 INV-1b: preserve the task's LIVE scheduling label - never launder
+    // a blocked/terminated foreign task into RUNNING (that labelled a task
+    // the AP was not running as RUNNING and blocked the idle dispatch).
+    // Fail closed on anything outside the lifecycle enum's live set.
+    switch (t.state) {
+    case TaskState::RUNNING:
+    case TaskState::READY:
+    case TaskState::BLOCKED:
+    case TaskState::TERMINATED:
+        break;
+    default:
+        all_tasks_.remove(t);
+        id_table_remove(&t);
+        return false;
+    }
     // Only runq/edf membership is neutralised: those links point into
     // pre-restore queue nodes that no longer exist, and the flags must match.
     t.in_ready_queue_ = false;
@@ -873,7 +887,9 @@ bool Scheduler::unregister_task(TaskControlBlock &task) noexcept {
 // ---------------------------------------------------------------------------
 
 TaskControlBlock *Scheduler::current_task() noexcept {
-    return current_cpu().current;
+    // INV-1/§11.6: ACQUIRE load - the cache is written by this CPU's ISR
+    // paths and read cross-CPU (is_current_on_any_cpu).
+    return __atomic_load_n(&current_cpu().current, __ATOMIC_ACQUIRE);
 }
 
 uint64_t Scheduler::task_count() noexcept {

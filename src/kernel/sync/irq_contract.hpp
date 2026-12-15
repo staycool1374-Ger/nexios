@@ -41,7 +41,8 @@ inline ExecCtx classify() noexcept {
     if (arch::in_syscall_trap_level()) {
         return ExecCtx::SyscallTrap;
     }
-    if (current_cpu().current != nullptr) {
+    if (__atomic_load_n(&current_cpu().current, __ATOMIC_ACQUIRE) !=
+        nullptr) {
         return ExecCtx::Task;
     }
     return ExecCtx::Boot;
