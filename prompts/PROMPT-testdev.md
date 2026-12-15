@@ -173,7 +173,7 @@ issue that only says "class X failed N times".
   RECOMMENDATION: your pick + what it unblocks. NOT VIABLE: ruled-out options + one-line why.
 - Never invent the decision.
 ### Tool & Session Discipline (standing order — violations stall the lane and get the session recreated)
-- ONE tool call per message, all parameters complete. NEVER batch calls; on SchemaError/missing-key, re-issue singly — never loop retries.
+- Independent tool calls run in parallel, all parameters complete; a SchemaError/missing-key is re-issued singly — never loop retries.
 - Read tool for reads, Grep tool for searches, Glob for file lists. NEVER use bash for file reads; bash is for builds, QEMU runs, and git only, one simple command at a time, no pipes or `;` chains.
 - Permission modals mean NO: treat every approval dialog as denied. Route around, record uncheckable items as explicit gaps, never halt, never ask for more permissions.
 
