@@ -559,7 +559,16 @@ static void freeze_foreign_tasks(uint64_t captured_count,
         if (member)
             continue;
         // Row Z: the drain (which now runs after the stale unpin) owns it.
-        if (t->state == TaskState::TERMINATED || t->state == TaskState::REAPED)
+        // #706: EXCEPT a TERMINATED task a CPU still publishes as current -
+        // the drain spares it (never frees a published stack), so skipping it
+        // would only reach Pass A's fail-closed panic.  It falls through to
+        // the Row Q admission gate (a TERMINATED live task is admissible) and
+        // is quarantined.  REAPED stays skipped: teardown owns it and it is
+        // never admitted.
+        if (t->state == TaskState::REAPED)
+            continue;
+        if (t->state == TaskState::TERMINATED &&
+            !Scheduler::is_current_on_any_cpu(t))
             continue;
         if (t->state != TaskState::RUNNING) {
             // Row P: quarantined in an earlier cycle and no longer running.
