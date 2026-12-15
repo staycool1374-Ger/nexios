@@ -489,111 +489,113 @@ static void sample_user_page_skips() noexcept {
     }
 }
 
+// ---- #705 INV-705-3: taken-over-frame entry sweep (all arches) ----
+// Decode rules mirror each arch's own table implementation
+// (src/kernel/arch/<arch>/hal/page_table_impl.hpp); the walk only reads
+// tables and clears entries - it never allocates and never descends into a
+// page that is itself taken over (it may hold stack bytes, not PTEs).
+static constexpr uint64_t kSweepVisitBudget = 1ULL << 21;
+
 #if defined(CONFIG_ARCH_X86_64)
-/// @brief #705 INV-705-3: walk a 4-level page table's user half and clear
-///        every entry naming a frame taken over after the snapshot.
-///        DO-NOT-DESCEND rule: a child table whose frame is itself taken
-///        over is NEVER parsed as a table (it holds stack bytes) - the
-///        parent entry is cleared instead.  Huge leaves (PDPT PS=1 -> 1 GiB,
-///        PD PS=1 -> 2 MiB) are matched by range overlap against the skip
-///        list.  Bounded by a shared hard visit budget (fail closed).
-static uint64_t sweep_taken_over_user_entries(uint64_t *pml4,
-                                              uint64_t &visits) noexcept {
-    constexpr uint64_t kAddrMask = 0x000FFFFFFFFFF000ULL;
-    constexpr uint64_t kAddrMask1G = 0x000FFFFFC0000000ULL;
-    constexpr uint64_t kAddrMask2M = 0x000FFFFFFFE00000ULL;
-    constexpr uint64_t kPresent = 1ULL;
-    constexpr uint64_t kHuge = 1ULL << 7;
-    constexpr uint64_t kVisitBudget = 1ULL << 21;
+static constexpr uint64_t kSweepLevels = 4;
+static constexpr uint64_t kSweepPhysMask = 0x000FFFFFFFFFF000ULL;
+static constexpr uint64_t kSweepHugeBit = 1ULL << 7;
+static bool sweep_entry_present(uint64_t entry, uint64_t) noexcept {
+    return (entry & 1ULL) != 0;
+}
+static bool sweep_entry_is_leaf(uint64_t entry, uint64_t level) noexcept {
+    return level == kSweepLevels - 1 || (entry & kSweepHugeBit) != 0;
+}
+static uint64_t sweep_entry_child(uint64_t entry) noexcept {
+    return entry & kSweepPhysMask;
+}
+static uint64_t sweep_entry_base(uint64_t entry) noexcept {
+    return entry & kSweepPhysMask;
+}
+#elif defined(CONFIG_ARCH_AARCH64)
+static constexpr uint64_t kSweepLevels = 4;
+// Physical address field is bits [47:12]; UXN/PXN sit above it.
+static constexpr uint64_t kSweepPhysMask = ((1ULL << 48) - 1) & ~0xFFFULL;
+static bool sweep_entry_present(uint64_t entry, uint64_t) noexcept {
+    return (entry & 1ULL) != 0;
+}
+static bool sweep_entry_is_leaf(uint64_t entry, uint64_t level) noexcept {
+    // L0-L2: 0b11 = table, 0b01 = block.  L3: 0b11 = page.
+    if (level == kSweepLevels - 1)
+        return (entry & 3ULL) == 3ULL;
+    return (entry & 3ULL) == 1ULL;
+}
+static uint64_t sweep_entry_child(uint64_t entry) noexcept {
+    return entry & kSweepPhysMask;
+}
+static uint64_t sweep_entry_base(uint64_t entry) noexcept {
+    return entry & kSweepPhysMask;
+}
+#elif defined(CONFIG_ARCH_RISCV64)
+static constexpr uint64_t kSweepLevels = 3; // Sv39: root = L2, leaf = L0
+static constexpr uint64_t kSweepLeafBits = (1ULL << 1) | (1ULL << 3); // R | X
+static bool sweep_entry_present(uint64_t entry, uint64_t) noexcept {
+    return (entry & 1ULL) != 0;
+}
+static bool sweep_entry_is_leaf(uint64_t entry, uint64_t level) noexcept {
+    return level == kSweepLevels - 1 || (entry & kSweepLeafBits) != 0;
+}
+static uint64_t sweep_entry_child(uint64_t entry) noexcept {
+    return (entry >> 10) << 12; // PPN -> 4 KiB-aligned physical
+}
+static uint64_t sweep_entry_base(uint64_t entry) noexcept {
+    return (entry >> 10) << 12;
+}
+#endif
+
+/// @brief Size covered by a leaf entry at @p level (9 bits per level).
+static uint64_t sweep_leaf_size(uint64_t level) noexcept {
+    return 1ULL << (12 + 9 * (kSweepLevels - 1 - level));
+}
+
+/// @brief True when any taken-over frame lies in [base, base + size).
+static bool sweep_range_has_skip(uint64_t base, uint64_t size) noexcept {
+    for (uint64_t si = 0; si < g_user_page_skip_list_count; ++si) {
+        const uint64_t phys = g_user_page_skip_list[si] * arch::PAGE_SIZE;
+        if (phys >= base && phys < base + size)
+            return true;
+    }
+    return false;
+}
+
+static uint64_t sweep_table(uint64_t *table, uint64_t level,
+                            uint64_t &visits) noexcept {
     uint64_t cleared = 0;
-    for (uint64_t i4 = 0; i4 < 256; ++i4) {
-        const uint64_t e4 = pml4[i4];
-        if ((e4 & kPresent) == 0)
+    // Root: user half only (VA[63:48] == 0 on every supported arch).
+    const uint64_t entries = (level == 0) ? 256 : 512;
+    for (uint64_t i = 0; i < entries; ++i) {
+        const uint64_t entry = table[i];
+        if (!sweep_entry_present(entry, level))
             continue;
-        const uint64_t t3 = e4 & kAddrMask;
-        if (user_page_skip(t3 / arch::PAGE_SIZE)) {
-            pml4[i4] = 0;
+        if (++visits > kSweepVisitBudget)
+            panic("snapshot_restore: entry sweep budget exceeded");
+        if (sweep_entry_is_leaf(entry, level)) {
+            if (level != kSweepLevels - 1 && g_user_page_skip_overflow)
+                panic("snapshot_restore: huge leaf, skip list overflow");
+            if (sweep_range_has_skip(sweep_entry_base(entry),
+                                    sweep_leaf_size(level))) {
+                table[i] = 0;
+                ++cleared;
+            }
+            continue;
+        }
+        const uint64_t child = sweep_entry_child(entry);
+        if (user_page_skip(child / arch::PAGE_SIZE)) {
+            table[i] = 0;
             ++cleared;
             continue;
         }
-        auto *pdpt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + t3);
-        for (uint64_t i3 = 0; i3 < 512; ++i3) {
-            const uint64_t e3 = pdpt[i3];
-            if ((e3 & kPresent) == 0)
-                continue;
-            if (++visits > kVisitBudget)
-                panic("snapshot_restore: user PML4 sweep budget exceeded");
-            if ((e3 & kHuge) != 0) {
-                if (g_user_page_skip_overflow)
-                    panic("snapshot_restore: huge leaf, skip list overflow");
-                const uint64_t base = e3 & kAddrMask1G;
-                for (uint64_t si = 0; si < g_user_page_skip_list_count;
-                     ++si) {
-                    const uint64_t phys =
-                        g_user_page_skip_list[si] * arch::PAGE_SIZE;
-                    if (phys >= base && phys < base + (1ULL << 30)) {
-                        pdpt[i3] = 0;
-                        ++cleared;
-                        break;
-                    }
-                }
-                continue;
-            }
-            const uint64_t t2 = e3 & kAddrMask;
-            if (user_page_skip(t2 / arch::PAGE_SIZE)) {
-                pdpt[i3] = 0;
-                ++cleared;
-                continue;
-            }
-            auto *pd = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + t2);
-            for (uint64_t i2 = 0; i2 < 512; ++i2) {
-                const uint64_t e2 = pd[i2];
-                if ((e2 & kPresent) == 0)
-                    continue;
-                if (++visits > kVisitBudget)
-                    panic("snapshot_restore: user PML4 sweep budget exceeded");
-                if ((e2 & kHuge) != 0) {
-                    if (g_user_page_skip_overflow)
-                        panic("snapshot_restore: huge leaf, skip list "
-                              "overflow");
-                    const uint64_t base = e2 & kAddrMask2M;
-                    for (uint64_t si = 0; si < g_user_page_skip_list_count;
-                         ++si) {
-                        const uint64_t phys =
-                            g_user_page_skip_list[si] * arch::PAGE_SIZE;
-                        if (phys >= base && phys < base + (1ULL << 21)) {
-                            pd[i2] = 0;
-                            ++cleared;
-                            break;
-                        }
-                    }
-                    continue;
-                }
-                const uint64_t t1 = e2 & kAddrMask;
-                if (user_page_skip(t1 / arch::PAGE_SIZE)) {
-                    pd[i2] = 0;
-                    ++cleared;
-                    continue;
-                }
-                auto *pt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + t1);
-                for (uint64_t i1 = 0; i1 < 512; ++i1) {
-                    const uint64_t e1 = pt[i1];
-                    if ((e1 & kPresent) == 0)
-                        continue;
-                    if (++visits > kVisitBudget)
-                        panic("snapshot_restore: user PML4 sweep budget "
-                              "exceeded");
-                    if (user_page_skip((e1 & kAddrMask) / arch::PAGE_SIZE)) {
-                        pt[i1] = 0;
-                        ++cleared;
-                    }
-                }
-            }
-        }
+        auto *child_table =
+            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
+        cleared += sweep_table(child_table, level + 1, visits);
     }
     return cleared;
 }
-#endif // CONFIG_ARCH_X86_64
 
 /// @brief True when @p t is quarantined this cycle (INV-Q-1 membership).
 static bool quarantined_is(const TaskControlBlock *t) noexcept {
@@ -639,17 +641,12 @@ void snapshot_mark_taken_over_for_test(uint64_t page_index) {
 }
 
 uint64_t snapshot_sweep_user_entries_for_test(uint64_t pml4_phys) {
-#if defined(CONFIG_ARCH_X86_64)
     if (pml4_phys == 0)
         return 0;
-    auto *pml4 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+    auto *root = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                               (pml4_phys & ~0xFFFULL));
     uint64_t visits = 0;
-    return sweep_taken_over_user_entries(pml4, visits);
-#else
-    (void)pml4_phys;
-    return 0;
-#endif
+    return sweep_table(root, 0, visits);
 }
 
 // =====================================================================
@@ -2433,44 +2430,42 @@ void snapshot_restore(const char *test_name) {
         }
     }
 
-#if defined(CONFIG_ARCH_X86_64)
     // Issue #705 INV-705-3: no restored user entry may name a frame that
     // was taken over after the snapshot (the content copy above skipped it).
-    // Every address space is swept: the kernel PML4 user half plus each
-    // task's own page table (a captured user page may belong to either).
-    // TLB: CR3 reload flushes this CPU; an AP can only use these entries
-    // after a context switch into a user task, which loads that task's CR3
+    // Every address space is swept: the kernel root plus each task's own
+    // page table (a captured user page may belong to either).
+    // TLB: the root reload flushes this CPU; an AP can only use these entries
+    // after a context switch into a user task, which loads that task's root
     // (full flush) - the quiesced AP never runs user code in this window.
     {
         uint64_t visits = 0;
         uint64_t cleared = 0;
-        const uint64_t pml4_phys = VMM::get_kernel_pml4();
-        if (pml4_phys) {
-            auto *pml4 = reinterpret_cast<uint64_t *>(
-                arch::HHDM_OFFSET + (pml4_phys & ~0xFFFULL));
-            cleared += sweep_taken_over_user_entries(pml4, visits);
+        const uint64_t root_phys = VMM::get_kernel_pml4();
+        if (root_phys) {
+            auto *root = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + (root_phys & ~0xFFFULL));
+            cleared += sweep_table(root, 0, visits);
         }
         for (uint64_t ti = 0; ti < Scheduler::task_count(); ++ti) {
             auto *t = Scheduler::task_at(ti);
             if (!t || t->magic != TaskControlBlock::TCB_MAGIC)
                 continue;
             const uint64_t table = t->get_page_table();
-            if (table == 0 || table == pml4_phys)
+            if (table == 0 || table == root_phys)
                 continue;
             auto *tp = reinterpret_cast<uint64_t *>(
                 arch::HHDM_OFFSET + (table & ~0xFFFULL));
-            cleared += sweep_taken_over_user_entries(tp, visits);
+            cleared += sweep_table(tp, 0, visits);
         }
         if (cleared != 0) {
             Logger::raw_write(
                 "[SMP-RESTORE] user entries cleared (taken-over frames) n=");
             Logger::print_dec(cleared);
             Logger::raw_write("\n");
-            if (pml4_phys)
-                arch::write_cr3(pml4_phys);
+            if (root_phys)
+                arch::write_cr3(root_phys);
         }
     }
-#endif // CONFIG_ARCH_X86_64
 
     // ---- MemPool ----
     {
