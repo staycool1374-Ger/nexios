@@ -627,3 +627,9 @@ long nexios_sys_mem_pressure_recv(
         SYS_MEM_PRESSURE_RECV, arg0, arg1, arg2, arg3, 0));
 }
 
+long nexios_sys_health_status(
+    long arg0, long arg1, long arg2, long arg3) {
+    return nexios_stub_map_err(__syscall5r(
+        SYS_HEALTH_STATUS, arg0, arg1, arg2, arg3, 0));
+}
+

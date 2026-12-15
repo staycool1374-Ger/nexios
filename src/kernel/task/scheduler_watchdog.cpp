@@ -22,6 +22,7 @@
 
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_watchdog_internal.hpp>
+#include <kernel/health/health_status.hpp> // issue #712 watchdog firing latch
 #include <kernel/ipc/death_notify.hpp>  // issue #516 KILL-arm death causes
 #include <kernel/task/scheduler_integrity.hpp>       // issue #369 T1c validate_task_ptr
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #323 g_diag_* (STALLDUMP beacon)
@@ -411,6 +412,9 @@ void Scheduler::scan_watchdogs_locked(uint64_t now) noexcept {
         ++t->wdog_gen;
         if (t->wdog_gen == 0)
             t->wdog_gen = 1;
+        // INV-3: one increment per consumed expiry; after the disarm+gen
+        // handshake so scan/seam cannot double-count.
+        health::note_watchdog_firing();
         if (kernel::MemPool::is_block_pinned(t)) {
             // Test-isolation baseline (issue #277): pinned TCBs are part
             // of the snapshot (daemons in the test harness). Killing one
@@ -455,6 +459,9 @@ void Scheduler::fire_stall_watchdog(TaskControlBlock &task,
     ++task.wdog_gen;
     if (task.wdog_gen == 0)
         task.wdog_gen = 1;
+    // INV-3: one increment per consumed expiry; after the disarm+gen
+    // handshake so scan/seam cannot double-count.
+    health::note_watchdog_firing();
     if (kernel::MemPool::is_block_pinned(&task)) {
         note_pinned_watchdog_expiry(task, now - task.wdog_expiry_tick);
         return;

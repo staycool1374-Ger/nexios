@@ -46,6 +46,7 @@
 #include <kernel/task/tick_watchdog.hpp>  // M2 §6.2 item 6
 #include <kernel/memory/mem_pressure_notify.hpp> // issue #575 INV-2 poke site
 #include <kernel/task/liveness_ledger.hpp>  // issue #546-D age accounting
+#include <kernel/health/health_status.hpp> // issue #712 recovery latch
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/memory/mempool.hpp>
@@ -673,6 +674,7 @@ void Scheduler::on_tick() noexcept {
                 // valid deferral (same mirror as the FIXED branch below).
                 task->ready_deferred_ = false;
                 const uint64_t edf_rescue_no = ++edf_orphan_rescue_count_;
+                health::note_recovery();
                 if (edf_rescue_no == 1 ||
                     (edf_rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
                     Logger::warn(
@@ -712,6 +714,7 @@ void Scheduler::on_tick() noexcept {
                 // interleaving that produced the desync.
                 rq_task(*task).detach(*task);
                 rescue_no = ++orphan_rescue_count_;
+                health::note_recovery();
                 if (rescue_no == 1 ||
                     (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
                     Logger::warn(
@@ -723,6 +726,7 @@ void Scheduler::on_tick() noexcept {
                 }
             } else {
                 rescue_no = ++stuck_rescue_count_;
+                health::note_recovery();
                 if (rescue_no == 1 ||
                     (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
                     Logger::warn(
@@ -852,6 +856,7 @@ void Scheduler::on_tick() noexcept {
             } else {
                 sweep_cand->ipc_wake_obs_tick16 = 0;
                 const uint64_t rescue_no = ++ipc_wake_rescue_count_;
+                health::note_recovery();
                 if (rescue_no == 1 ||
                     (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
                     Logger::warn("sched: IPC wake rescued (confirmed) #%lx "

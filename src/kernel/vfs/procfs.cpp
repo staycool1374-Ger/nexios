@@ -18,7 +18,7 @@
 
 /// @file procfs.cpp
 /// @brief Process filesystem implementation (meminfo, pci, self, pid
-/// directories).
+/// directories, health).
 
 #include <kernel/vfs/procfs.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -27,6 +27,7 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/test/resource_tracker.hpp>
 #include <kernel/arch/pci.hpp>
+#include <kernel/health/health_status.hpp>
 #include <string.hpp>
 #include <utils.hpp>
 
@@ -254,6 +255,90 @@ static const VnodeOps pci_ops = {
 };
 
 static PciVnode pci_vnode = {};
+
+// ── /proc/health vnode (issue #712) ──
+/// @brief Vnode with cached health metrics content.
+struct HealthVnode {
+    Vnode base;           ///< Base Vnode.
+    char content[192];    ///< Cached health text.
+    uint64_t content_len; ///< Length of cached content.
+};
+
+/// @brief Read from /proc/health (privileged callers only).
+static int64_t health_read(Vnode &self, uint8_t *buf, uint64_t count,
+                           uint64_t offset) {
+    // Sole data-enforcement point: the same predicate as the syscall gate
+    // (INV-6), so the two views cannot diverge.  Fail closed.
+    TaskControlBlock *cur = Scheduler::current_task();
+    if (cur == nullptr || cur->magic != TaskControlBlock::TCB_MAGIC ||
+        !health::task_is_privileged(*cur))
+        return VFS_INVALID;
+    auto *node = static_cast<HealthVnode *>(self.private_data);
+    if (!node)
+        return VFS_INVALID;
+    if (offset >= node->content_len)
+        return 0;
+    uint64_t avail = node->content_len - offset;
+    if (count > avail)
+        count = avail;
+    memcpy(buf, node->content + offset, count);
+    return static_cast<int64_t>(count);
+}
+
+/// @brief Write to /proc/health (not supported).
+static int64_t health_write(Vnode &, const uint8_t *, uint64_t, uint64_t) {
+    return VFS_INVALID;
+}
+/// @brief Open /proc/health.
+static int health_open(Vnode &, uint64_t) {
+    return 0;
+}
+/// @brief Close /proc/health.
+static void health_close(Vnode &) {
+}
+
+/// @brief Seek on /proc/health (POSIX: seeks past EOF are legal;
+/// negative results and overflow past INT64_MAX are rejected).
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+static int64_t health_lseek(Vnode &self, int64_t offset, int whence,
+                            uint64_t *out_pos) {
+    auto *node = static_cast<HealthVnode *>(self.private_data);
+    if (!node)
+        return VFS_INVALID;
+    return proc_content_seek(node->content_len, *out_pos, offset, whence,
+                             *out_pos);
+}
+
+/// @brief Get /proc/health status.
+static int health_fstat(Vnode &self, VfsStat &st) {
+    auto *node = static_cast<HealthVnode *>(self.private_data);
+    if (!node)
+        return VFS_INVALID;
+    st.st_size = node->content_len;
+    st.st_mode = S_IFREG;
+    return 0;
+}
+
+/// @brief I/O control on /proc/health (not supported).
+static int health_ioctl(Vnode &, uint64_t, kernel::CheckedPtr<uint8_t>) {
+    return VFS_INVALID;
+}
+/// @brief Read directory on /proc/health (not supported).
+static int health_readdir(Vnode &, uint64_t &, Dirent &) {
+    return VFS_INVALID;
+}
+/// @brief Look up child in /proc/health (not supported).
+static Vnode *health_lookup(Vnode &, const char *) {
+    return nullptr;
+}
+
+static const VnodeOps health_ops = {
+    health_read,   health_write, health_open,  health_close, health_lseek,
+    health_fstat,  health_ioctl, health_readdir, health_lookup, nullptr,
+    nullptr,       nullptr, // create
+};
+
+static HealthVnode health_vnode = {};
 
 // ── /proc/self vnode ── (redirects to current pid's dir)
 /// @brief Read from /proc/self (not supported).
@@ -734,10 +819,22 @@ static int proc_root_readdir(Vnode &self, uint64_t &pos, Dirent &dent) {
         ++pos;
         return 0;
     }
+    if (position == 3) {
+        const char *n = "health";
+        size_t i = 0;
+        while (n[i] && i < 63) {
+            dent.d_name[i] = n[i];
+            ++i;
+        }
+        dent.d_name[i] = '\0';
+        dent.d_ino = 3;
+        ++pos;
+        return 0;
+    }
     // PID entries
-    // For readdir, skip position-3 entries worth of PIDs
+    // For readdir, skip the four static entries before PID entries.
     uint64_t task_count = Scheduler::task_count();
-    uint64_t pid_idx = position - 3;
+    uint64_t pid_idx = position - 4;
     uint64_t found = 0;
     for (uint64_t task_idx = 0; task_idx < task_count && found <= pid_idx;
          ++task_idx) {
@@ -776,6 +873,10 @@ static Vnode *proc_root_lookup(Vnode &self, const char *name) {
     if (strcmp(name, "pci") == 0) {
         pci_vnode.base.parent = &self;
         return &pci_vnode.base;
+    }
+    if (strcmp(name, "health") == 0) {
+        health_vnode.base.parent = &self;
+        return &health_vnode.base;
     }
 
     // Parse numeric PID
@@ -895,6 +996,19 @@ static Vnode *proc_get_root() {
     pci_vnode.base.mode = S_IFREG;
     pci_vnode.base.private_data = &pci_vnode;
     pci_vnode.base.parent = &proc_root_vnode;
+
+    // Refresh health content (issue #712): bounded render, fail-closed to an
+    // empty file when the buffer would overflow (never truncated data).
+    size_t health_len = 0;
+    (void)health::format_text(health_vnode.content,
+                              sizeof(health_vnode.content), health_len);
+    health_vnode.content_len = health_len;
+    health_vnode.base.ops = &health_ops;
+    health_vnode.base.ino = 3;
+    health_vnode.base.size = health_len;
+    health_vnode.base.mode = S_IFREG;
+    health_vnode.base.private_data = &health_vnode;
+    health_vnode.base.parent = &proc_root_vnode;
 
     return &proc_root_vnode;
 }

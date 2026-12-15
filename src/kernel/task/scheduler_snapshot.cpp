@@ -25,6 +25,7 @@
 #include <kernel/task/scheduler_snapshot_internal.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #582 A1 op-ring
+#include <kernel/health/health_status.hpp> // issue #712 recovery latch
 #include <kernel/sync/spinlock_guard.hpp>
 #include <lib/logger.hpp>
 
@@ -114,6 +115,7 @@ void Scheduler::restore_rqpod(const ReadyQueuePOD &src, uint64_t cpu) noexcept {
             if (!restore_bitmap_absent(*t, cpu))
                 continue;
             ++edf_orphan_rescue_count_;
+            health::note_recovery();
             enqueue_ready(*t);
             continue;
         }
