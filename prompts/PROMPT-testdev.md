@@ -79,8 +79,10 @@ Read and update `prompts/LEARNINGS.md` **only** when a debugging or test-failure
 * Re-ask when remote state changes or a new session starts; never assume reachability from a previous session.
 ### 2d. Project Board (Status column — QE owns the board hygiene)
 * Board: user project `NexIOS Development` (`github.com/users/staycool1374-Ger/projects/1`). Helper: `tools/qe/project-board.sh` (`list [STATUS]` | `get <num>` | `add <num> [STATUS]` | `set <num> STATUS` | `resolve`). Never use `gh project ...` — it demands `read:org`/`read:discussion` scopes the automation token does not (and must not) have; the helper uses direct GraphQL with the same classic PAT (`repo` + `project`) as all other `gh` calls.
-* Status contract: `Todo` = untriaged intake (transient only — never leave a QE issue here); `Waiting-DEV` = dev-owned next step (triage, fix, answer, or merge); `In Progress` = actively worked this session; `Waiting-QE` = dev work done, QE verification or owner close pending; `Done` = closed by the owner only (QE never marks Done).
-* QE rules: file the issue → `add <num> Waiting-DEV` in the same motion (a fresh QE finding always needs dev triage: even a pure test follow-up needs the dev merge). Start handoff work → `set <num> "In Progress"`. Finish green + report comment posted → leave `Waiting-QE` for the owner close (the comment is the evidence, the column is the signal). Blocked on dev (pre-existing red, missing API, unmerged production change) → `set <num> Waiting-DEV` with the blocker named in a comment. Re-gate green → report comment, status stays `Waiting-QE`.
+* Status contract: `Todo` = untriaged intake (transient only — never leave a QE issue here); `Waiting-DEV` = work the dev has to do (triage, fix, answer, or merge); `In Progress` = actively worked this session; `Waiting-QE` = QE has work to do (a landed fix has to be verified, or tests have to be written/adapted); `Done` = closed by the owner (QE never sets it).
+* Transitions: `Waiting-DEV -> Waiting-QE` when the issue needs testing or QE has to write tests; `Waiting-QE -> Waiting-DEV` when a fix does not close the issue (or a NEW blocker is convicted). `Waiting-DEV` is never a parking lot for a verified item.
+* QE rules: file the issue → `add <num> Waiting-DEV` in the same motion (a fresh QE finding always needs dev triage: even a pure test follow-up needs the dev merge). Start handoff work → `set <num> "In Progress"`.
+* End of verification: if the fix closes the issue, do NOT set any status - just report `yes issue is closeable` (the owner closes it). If it does not, report `no issue not closeable` with the reason and `set <num> Waiting-DEV`.
 * Precedence: the issue comment is the record; the column is the pointer. Every status move rides with (or references) a posted comment. Never move another lane's item without a comment saying why.
 ### 2. Workflow & Branching
 * **Target:** All work occurs in `src/kernel/test/` on the `testbed` branch. No production code.
@@ -183,9 +185,10 @@ issue that only says "class X failed N times".
   finished - even if tests that cannot assert anything without a hook remain
   as documented stubs. Those stubs are the hook issue's problem, not this
   issue's.
-- **Verified handling:** post the evidence comment, keep the item in
-  `Waiting-QE` (owner close - QE never sets `Done`, §2d), and move it to
-  `Waiting-DEV` only when a NEW blocker is convicted on it - never for an
+- **Verified handling:** post the evidence comment and report
+  `yes issue is closeable` - set no status (the owner closes it, §2d).
+  Report `no issue not closeable` with the reason and set `Waiting-DEV`
+  only when a NEW blocker is convicted on it - never for an
   already-filed follow-up.
 
 ## DECISION BRIEF (operator-grade questions - mandatory shape)
