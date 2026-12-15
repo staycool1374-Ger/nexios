@@ -67,6 +67,16 @@ bool snapshot_foreign_admissible(const TaskControlBlock *t);
 ///        the last snapshot_restore().
 uint64_t snapshot_foreign_quarantined_count();
 
+/// @brief Issue #705 test hook: mark a physical frame as "taken over after
+///        the snapshot" for the next sweep (skip bitmap + bounded list).
+///        No-op beyond the bitmap capacity.
+void snapshot_mark_taken_over_for_test(uint64_t page_index);
+
+/// @brief Issue #705 test hook: run the taken-over-frame user-entry sweep on
+///        @p pml4_phys exactly as snapshot_restore() does (x86_64; returns 0
+///        elsewhere).  Returns the number of entries cleared.
+uint64_t snapshot_sweep_user_entries_for_test(uint64_t pml4_phys);
+
 /// @brief Terminate old daemon tasks and reload them from initrd.
 ///        Call AFTER snapshot_restore + snapshot_destroy to replace
 ///        corrupted page tables with fresh ones from initrd.

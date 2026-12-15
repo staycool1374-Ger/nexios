@@ -42,6 +42,8 @@
 #include <kernel/core/global_state.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/memory/mempool.hpp>
+#include <kernel/memory/pmm.hpp>
+#include <kernel/memory/vmm.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <scope_guard.hpp>
 #include "test_sched_helpers.hpp"
@@ -1046,6 +1048,49 @@ JARVIS_TEST(smp_quarantine_admit_preserves_blocked_state,
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #705 sweep - a user entry naming a frame taken over after the
+//        snapshot is cleared, a live user entry is left untouched.
+// Input: two fresh PMM pages mapped at free user VAs in the current root;
+//        mark only the first frame as taken over; run the sweep hook.
+// Expect: exactly one entry cleared; the marked VA resolves to no frame;
+//         the unmarked VA still resolves to its frame.
+// Depends: #705 skip bitmap + sweep, PMM, VMM.
+JARVIS_TEST(smp_705_sweep_clears_taken_over_user_entry,
+            "PRE: none | POST: none") {
+    const uint64_t root = VMM::current_root_phys();
+    JARVIS_ASSERT(root != 0);
+    // Find two adjacent free user-half pages (2 MiB-granular scan).
+    uint64_t probe_va = 0x0000600000000000ULL;
+    while (probe_va < 0x0000700000000000ULL &&
+           (VMM::virt_to_phys_in_pml4(probe_va, root) != 0 ||
+            VMM::virt_to_phys_in_pml4(probe_va + arch::PAGE_SIZE, root) != 0)) {
+        probe_va += arch::PAGE_SIZE * 512;
+    }
+    JARVIS_ASSERT(probe_va < 0x0000700000000000ULL);
+    const uint64_t va_taken = probe_va;
+    const uint64_t va_live = probe_va + arch::PAGE_SIZE;
+    const uint64_t phys_taken = PMM::alloc_user_page();
+    const uint64_t phys_live = PMM::alloc_user_page();
+    JARVIS_ASSERT(phys_taken != 0);
+    JARVIS_ASSERT(phys_live != 0);
+    VMM::map_page_in_pml4(va_taken, phys_taken, true, true, root);
+    VMM::map_page_in_pml4(va_live, phys_live, true, true, root);
+    JARVIS_ASSERT_EQ(phys_taken, VMM::virt_to_phys_in_pml4(va_taken, root));
+    JARVIS_ASSERT_EQ(phys_live, VMM::virt_to_phys_in_pml4(va_live, root));
+    kernel::test::snapshot_mark_taken_over_for_test(phys_taken /
+                                                    arch::PAGE_SIZE);
+    const uint64_t cleared =
+        kernel::test::snapshot_sweep_user_entries_for_test(root);
+    JARVIS_ASSERT_EQ(1ULL, cleared);
+    JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(va_taken, root));
+    JARVIS_ASSERT_EQ(phys_live, VMM::virt_to_phys_in_pml4(va_live, root));
+    VMM::unmap_page_in_pml4(va_live, root);
+    PMM::free_page(phys_taken);
+    PMM::free_page(phys_live);
+    JARVIS_TEST_PASS();
+}
+
 void register_smp_sched_tests() {
     Logger::info("Registering smp sched tests");
     JARVIS_REGISTER_TEST(smp_sched_ap_runs_pinned);
@@ -1063,5 +1108,6 @@ void register_smp_sched_tests() {
     JARVIS_REGISTER_TEST(smp_quiesce_nesting_composes);
     JARVIS_REGISTER_TEST(smp_restore_remote_current_survives);
     JARVIS_REGISTER_TEST(smp_quarantine_admit_preserves_blocked_state);
+    JARVIS_REGISTER_TEST(smp_705_sweep_clears_taken_over_user_entry);
 }
 #endif // CONFIG_ARCH_X86_64
