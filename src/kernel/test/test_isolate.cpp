@@ -568,14 +568,21 @@ static void freeze_foreign_tasks(uint64_t captured_count,
                     t, 0, "quarantined task left the RUNNING class");
             // Row S: skip and reclaim (provably safe: the restored id table
             // gates every re-enqueue path through find_task()).
-            static bool reclaimed_logged = false;
-            if (!reclaimed_logged) {
-                reclaimed_logged = true;
-                Logger::raw_write("[SMP-RESTORE] foreign task id=");
-                Logger::print_dec(t->id);
-                Logger::raw_write(" not executing - reclaimed\n");
+            // #706: a task a CPU still publishes as current is executing
+            // there whatever its state label says (BLOCKED/TERMINATED is the
+            // label, not the physical truth) - reclaiming would rewind the
+            // stack the AP runs on. Those fall through to the Row Q gate
+            // (quarantine) instead.
+            if (!Scheduler::is_current_on_any_cpu(t)) {
+                static bool reclaimed_logged = false;
+                if (!reclaimed_logged) {
+                    reclaimed_logged = true;
+                    Logger::raw_write("[SMP-RESTORE] foreign task id=");
+                    Logger::print_dec(t->id);
+                    Logger::raw_write(" not executing - reclaimed\n");
+                }
+                continue;
             }
-            continue;
         }
         // ---- Row Q: the full admission gate, fail closed in order ----
         if (t->id == UINT64_MAX)

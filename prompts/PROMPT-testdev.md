@@ -126,6 +126,30 @@ issue alone. No exception, no "flake" shorthand.
 Never batch repeated runs without per-run artifacts, and never file an
 issue that only says "class X failed N times".
 
+### 2f. Issue separation - never fold a new defect into the gated issue
+
+- A **distinct defect** found while gating an issue is NEVER folded into that
+  issue's criteria or acceptance. File it as its own issue (one issue per
+  problem, §2e) and keep the gate limited to the issue's own contract. Plan
+  acceptance text does not absorb unnamed new defects - if it does, split it
+  and say so on the issue.
+- A **missing hook/export/API** is delivery work, not issue work: file it as a
+  feature request for the hook, set the owning issue to `Waiting-DEV`, and
+  never list it as a QE criterion.
+- **"Declared leak" is not an exemption:** a leaked-resource row still needs
+  the source hunt, the minimal production sequence and its own log. A plan's
+  WARN-only wording never overrides §2e.
+
+### 2g. Issue relationships are fields, not prose
+
+- When issues depend on each other, set the relationship in GitHub's issue
+  fields - parent/sub-issue, blocked by, blocking, relates to - instead of
+  writing "see #N" in body or comment prose.
+- When touching an issue that carries prose-only links, add the missing field
+  relationships too.
+- If the available tooling cannot express a relationship type, say so
+  explicitly on the issue instead of silently falling back to prose.
+
 ## DECISION BRIEF (operator-grade questions - mandatory shape)
 - When blocked on something only the operator can decide (test acceptance wording when the audited APIs do not exist in-tree, e.g. #472 cap::lookup/IRQ-inject items; scope calls on stub coverage): keep working every unblocked part, do NOT stall the lane. Raise it to the operator (GitHub issue comment) with a brief shaped as:
   OPTIONS: every viable option (how it works). Per option: advantages, disadvantages, what it unblocks, reversibility.

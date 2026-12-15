@@ -149,6 +149,25 @@ inline TaskControlBlock *create_forever_task(uint64_t priority,
     return tcb;
 }
 
+/// @brief Bounded, yielding wait until no CPU publishes @p task as its
+///        current.  #706: a REMOTE_CURRENT terminate refusal means another
+///        CPU is still executing the task, so the refusal is only benign
+///        once that CPU has actually left.  The loop never consults task
+///        state (a BLOCKED or even TERMINATED label does not prove the AP
+///        stopped executing it) and only compares the pointer.
+inline bool wait_cpu_leaves_current(const TaskControlBlock *task,
+                                    uint64_t tick_budget = 500) noexcept {
+    const uint64_t ticks0 = arch::Timer::ticks();
+    while (Scheduler::is_current_on_any_cpu(task)) {
+        if (arch::Timer::ticks() - ticks0 >= tick_budget)
+            return false;
+        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+    }
+    return true;
+}
+
 /// @brief Safely terminate a forever-task and drain its zombie.
 ///        Handles the common case where terminate + drain_zombie_list
 ///        is needed.
@@ -165,8 +184,13 @@ inline void terminate_and_drain(TaskControlBlock &task) {
         // stays alive and the drain below simply finds no new zombie.
         // Issue #668: STALE_REF/ZOMBIE refusals are benign here — the task
         // is already gone, which is the teardown outcome the caller wanted.
-        const errors::SchedulerError term_err =
-            Scheduler::terminate_err(task, 0);
+        errors::SchedulerError term_err = Scheduler::terminate_err(task, 0);
+        if (term_err == errors::SCHED_ERR_REMOTE_CURRENT) {
+            // #706: the refusal proves another CPU still runs it. Wait
+            // (bounded, yielding) for that CPU to leave, then retry once.
+            (void)wait_cpu_leaves_current(&task);
+            term_err = Scheduler::terminate_err(task, 0);
+        }
         JARVIS_ASSERT(term_err == errors::SCHED_ERR_OK ||
                       term_err == errors::SCHED_ERR_REMOTE_CURRENT ||
                       term_err == errors::SCHED_ERR_STALE_REF ||
@@ -188,8 +212,13 @@ inline void terminate_if_live(TaskControlBlock *task) {
         // ENSURE or loop on it; the owner CPU reaps via its own path.
         // Issue #668: STALE_REF/ZOMBIE refusals are benign here — the task
         // is already gone, which is the teardown outcome the caller wanted.
-        const errors::SchedulerError term_err =
-            Scheduler::terminate_err(*task, 0);
+        errors::SchedulerError term_err = Scheduler::terminate_err(*task, 0);
+        if (term_err == errors::SCHED_ERR_REMOTE_CURRENT) {
+            // #706: bounded join of the owning CPU, then one retry (see
+            // terminate_and_drain).
+            (void)wait_cpu_leaves_current(task);
+            term_err = Scheduler::terminate_err(*task, 0);
+        }
         JARVIS_ASSERT(term_err == errors::SCHED_ERR_OK ||
                       term_err == errors::SCHED_ERR_REMOTE_CURRENT ||
                       term_err == errors::SCHED_ERR_STALE_REF ||
