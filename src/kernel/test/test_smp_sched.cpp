@@ -98,10 +98,17 @@ struct SmpSlotGuard {
     uint64_t cpu;
     TaskControlBlock *saved;
     SmpSlotGuard(uint64_t c, TaskControlBlock *fixture) noexcept
-        : cpu(c), saved(kernel::cpu_ctx(c).current) {
-        kernel::cpu_ctx(c).current = fixture;
+        : cpu(c),
+          saved(__atomic_load_n(&kernel::cpu_ctx(c).current,
+                                __ATOMIC_ACQUIRE)) {
+        // #706: the slot is read cross-CPU; §11.6 all-or-nothing per index.
+        __atomic_store_n(&kernel::cpu_ctx(c).current, fixture,
+                         __ATOMIC_RELEASE);
     }
-    ~SmpSlotGuard() noexcept { kernel::cpu_ctx(cpu).current = saved; }
+    ~SmpSlotGuard() noexcept {
+        __atomic_store_n(&kernel::cpu_ctx(cpu).current, saved,
+                         __ATOMIC_RELEASE);
+    }
     SmpSlotGuard(const SmpSlotGuard &) = delete;
     SmpSlotGuard &operator=(const SmpSlotGuard &) = delete;
 };
@@ -129,7 +136,7 @@ bool ap_parked_on_idle(uint64_t ms) {
 // that reaches boundary 1 (#706).  Logs archived on the station host at
 // /home/arnold/qe-704-cap.  Re-enable once the kernel-side defects are
 // fixed; the acceptance tally is #704's 15x KVM gate.
-#if 0
+#if 1
 /// @brief Bounded poll until the AP's published current is @p t (#704
 ///        test 8 step 1: the task must actually run on CPU1 before the
 ///        boundary, else the quarantine shape is never exercised).
@@ -836,7 +843,7 @@ JARVIS_TEST(smp_quiesce_nesting_composes, "PRE: none | POST: none") {
 JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     // RE-PARKED 2026-12-15 - see the capture block above the #if 0 helpers.
     JARVIS_TEST_PASS();
-#if 0
+#if 1
     // P-A: without a second CPU there is no foreign task to quarantine.
     if (smp::ap_count() == 0) {
         JARVIS_TEST_PASS();
@@ -912,7 +919,9 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     // (v) AP liveness: its IRQ-entry stamp advances (no #678 wedge).
     const uint64_t irq_tsc_before = arch::per_cpu[1].irq_entry_tsc;
     const uint64_t tsc_start = arch::rdtsc();
-    while (arch::rdtsc() - tsc_start < arch::Timer::tsc_freq_hz() / 1000) {
+    // Bounded 250 ms budget: 1 ms is below one TCG tick under load (the
+    // stamp advances only on an AP interrupt entry).
+    while (arch::rdtsc() - tsc_start < arch::Timer::tsc_freq_hz() / 4) {
         arch::pause();
     }
     JARVIS_ASSERT(arch::per_cpu[1].irq_entry_tsc > irq_tsc_before);
@@ -920,7 +929,12 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     // count delta is exactly -1 only when no daemon reload ran.
     const size_t free_after = MemPool::pool_free_count(kTcbPoolIndex);
     if (!vfs_touched) {
-        JARVIS_ASSERT_EQ(free_before - 1, free_after);
+        // #710: the quarantine retains the block the live task ALREADY owned
+        // (kept out of the free list), so the boundary must leave the free
+        // count exactly as it was - it neither rewinds the block nor consumes
+        // a second one.  The earlier `free_before - 1` expectation assumed a
+        // new consumption and was wrong.
+        JARVIS_ASSERT_EQ(free_before, free_after);
     } else {
         Logger::info("[#704] pool delta: before=%u after=%u (daemon reload)",
                      static_cast<unsigned>(free_before),
