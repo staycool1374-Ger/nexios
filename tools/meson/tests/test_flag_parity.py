@@ -31,6 +31,11 @@ DROP_EXACT = {
     "-fdiagnostics-color=always",
     "-Winvalid-pch",
     "-c",
+    # riscv64 userspace only (packaging/meson.build gates it by arch):
+    # GP-relative small data merges text+rodata+sdata into one RWE PT_LOAD
+    # and the loader's W^X gate rejects the PD (issue #47 step-b2).  The
+    # flag is deliberate, so it is an allowed deviation, not drift.
+    "-msmall-data-limit=0",
 }
 
 
