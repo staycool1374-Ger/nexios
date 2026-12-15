@@ -134,7 +134,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"lockpark_tripwire",      1,   0,       0      },  // s582 tripwire must-panic (issue #608, expected_panic)
     {"smp_bringup",            5,   0,       0      },  // AP bring-up
     {"sched_affinity",         7,   0,       0      },  // CPU affinity
-    {"smp_sched",              14,   0,       0      },  // AP scheduling, admission, drain
+    {"smp_sched",              15,   0,       0      },  // AP scheduling, admission, drain, #706 blocked-admit
     {"smp_waitpid",             1,    0,       0      },  // #590 SMP waitpid timing supplement, x86 -smp 2 only (stubs)
     {"lapic",                6,    0,       0      },  // local APIC
     {"ioapic",               5,    0,       0      },  // I/O APIC
@@ -338,7 +338,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers",             92,   88,      88     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 + #573 F21 failure-budget x5 + #707 restore-reconcile x4 (x86-only class) (measured)
     {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 131,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
-    {"smp",                 81,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
+    {"smp",                 82,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
     {"smp_multicpu",        23,   4,       4      },  // smp_bringup + smp_sched (x86) + census + tlb_shootdown E2E (2-CPU)
     {"tlb_shootdown",          3,   3,       3      },  // cross-CPU shootdown E2E (skips single-CPU)
     {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time

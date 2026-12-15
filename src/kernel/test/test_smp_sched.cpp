@@ -960,6 +960,92 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
 #endif // 0 (#704 test 8 parked)
 }
 
+/// @brief Bounded poll until @p t's scheduling label is @p want (#706).
+bool poll_task_state(TaskControlBlock *t, TaskState want, uint64_t ms) {
+    uint64_t freq = arch::Timer::tsc_freq_hz();
+    uint64_t start = arch::rdtsc();
+    uint64_t budget = (freq / 1000000ULL) * (ms * 1000ULL);
+    while (t->state != want) {
+        if (freq != 0 && arch::rdtsc() - start > budget)
+            return false;
+        asm volatile("pause");
+    }
+    return true;
+}
+
+// Runmode: kernel
+// Testidea: #706 INV-1b/INV-1a - a foreign AP task that BLOCKED just before
+//           a boundary keeps its live label across quarantine admission
+//           (never laundered to RUNNING), and the AP repairs its own
+//           published current on the first post-quiesce tick.
+// Input: x86_64 -smp 2; CPU1-pinned task enters the parked body; the BSP
+//        opens an outer quiesce window (AP dispatch parked, so the block's
+//        arm cannot be applied), tells the body to stop (it blocks),
+//        takes a snapshot boundary, then closes the window.
+// Expect: after the boundary the task is still BLOCKED, registered and
+//         quarantined; after quiesce_exit the AP leaves it for idle; the
+//         BSP terminate then succeeds; the next boundary reclaims it.
+// Depends: #704 quarantine, #706 AP-current repair, admit_foreign_task
+JARVIS_TEST(smp_quarantine_admit_preserves_blocked_state,
+            "PRE: none | POST: none") {
+    if (smp::ap_count() == 0) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    g_restore_stop = 0;
+    g_restore_started = 0;
+    g_restore_canary_bad = 0;
+    g_restore_canary_seed = 0x706B10C000ULL;
+
+    auto *t = TaskControlBlock::create(smp_restore_abandoned_entry, 11, 0);
+    JARVIS_ASSERT(t != nullptr);
+    Scheduler::set_affinity(*t, 0x2);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*t);
+    }
+    const uint64_t t_id = t->id;
+    JARVIS_ASSERT(poll_ap_runs(t, 2000));
+    JARVIS_ASSERT(poll_until(g_restore_started, 1, 2000));
+    // Join is unconditional: an early return must never leave a live AP task.
+    struct BlockedJoinGuard {
+        TaskControlBlock *task;
+        bool armed = true;
+        ~BlockedJoinGuard() {
+            if (!armed)
+                return;
+            g_restore_stop = 1;
+            (void)ap_parked_on_idle(2000);
+            (void)Scheduler::terminate_err(*task, 0);
+        }
+    } join_guard{t};
+
+    {
+        SmpQuiesceGuard quiesce;
+        g_restore_stop = 1; // body leaves the loop and blocks (INV-2 order)
+        JARVIS_ASSERT(poll_task_state(t, TaskState::BLOCKED, 2000));
+        JARVIS_ASSERT(!t->in_ready_queue_);
+        kernel::test::snapshot_restore(
+            "smp_quarantine_admit_preserves_blocked_state#1");
+        // INV-1b: the live label survives admission - never RUNNING.
+        JARVIS_ASSERT(t->state == TaskState::BLOCKED);
+        JARVIS_ASSERT(Scheduler::find_task(t_id) == t);
+        JARVIS_ASSERT(MemPool::is_block_pinned(t));
+        JARVIS_ASSERT(kernel::test::snapshot_foreign_admissible(t));
+    } // quiesce_exit -> kick -> AP reconciles and dispatches away
+    // INV-1a: the AP left the blocked task for an idle without any BSP
+    // write to its current cache.
+    JARVIS_ASSERT(ap_parked_on_idle(2000));
+    JARVIS_ASSERT_EQ(errors::SCHED_ERR_OK, Scheduler::terminate_err(*t, 0));
+    join_guard.armed = false;
+    kernel::test::snapshot_restore(
+        "smp_quarantine_admit_preserves_blocked_state#2");
+    JARVIS_ASSERT(MemPool::is_block_reclaimed(t));
+    JARVIS_ASSERT(Scheduler::find_task(t_id) == nullptr);
+    JARVIS_ASSERT(!MemPool::is_block_pinned(t));
+    JARVIS_TEST_PASS();
+}
+
 void register_smp_sched_tests() {
     Logger::info("Registering smp sched tests");
     JARVIS_REGISTER_TEST(smp_sched_ap_runs_pinned);
@@ -976,5 +1062,6 @@ void register_smp_sched_tests() {
     JARVIS_REGISTER_TEST(smp_terminate_remote_current_refused);
     JARVIS_REGISTER_TEST(smp_quiesce_nesting_composes);
     JARVIS_REGISTER_TEST(smp_restore_remote_current_survives);
+    JARVIS_REGISTER_TEST(smp_quarantine_admit_preserves_blocked_state);
 }
 #endif // CONFIG_ARCH_X86_64
