@@ -285,16 +285,45 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
     for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
         entries_[i] = entries_in[i];
     }
-    num_daemons_ = num_in;
+    num_daemons_ = (num_in > MAX_DAEMONS) ? MAX_DAEMONS : num_in;
+    // I7 snapshot symmetry: zero every restart-policy mask FIRST.  The
+    // reconcile below may arm exactly the entries it clears, so an arm
+    // inherited from the restored world (or from a capture) must be gone
+    // before any new one is set.
     for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
         __atomic_store_n(&g_restart_fail_streak[i], 0ULL,
                          __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
 #if CONFIG_DAEMON_CRASH_RESTART
-    // I7 snapshot symmetry: a round-trip must never resurrect a request.
     __atomic_store_n(&g_restart_wanted_mask, 0ULL, __ATOMIC_RELAXED);
 #endif
+    // Reconcile against the restored live task set (#707): the snapshot
+    // rewinds MemPool/TCB/id_table in lockstep, so a restored pid can only
+    // resolve a snapshot-era task or nothing - a pid that names a
+    // dead/absent task is cleared with the death funnel's single-writer
+    // sequence (proxy cell first, then the table) so the supervisor
+    // re-spawns instead of every later RPC talking to a corpse.  The
+    // post-snapshot replacement TCB is NEVER adopted: its memory was
+    // already rewound.  This deliberately emits no DAEMON+1 dmesg row and
+    // no serial (unlike the notify_death-based path it replaces) - it runs
+    // in the BSP IF=0 quiesce window.
+    for (uint64_t i = 0; i < num_daemons_; ++i) {
+        if (entries_[i].pid != 0 && !daemon_task_live(entries_[i].pid)) {
+            if (entries_[i].set_pid_fn != nullptr) {
+                entries_[i].set_pid_fn(0);
+            }
+            entries_[i].pid = 0;
+#if CONFIG_DAEMON_CRASH_RESTART
+            __atomic_fetch_or(&g_restart_wanted_mask, 1ULL << i,
+                              __ATOMIC_RELAXED);
+#endif
+        } else if (entries_[i].set_pid_fn != nullptr) {
+            // Covers both a live pid (cell re-synced to the restored world)
+            // and a restored pid == 0 (post-snapshot cell residue cleared).
+            entries_[i].set_pid_fn(entries_[i].pid);
+        }
+    }
 }
 
 /// @brief Restart the entry at @p index — the single restart mutator

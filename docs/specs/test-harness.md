@@ -194,7 +194,13 @@ The quiesce window spans steps 0 through 22 and closes immediately before
    unqueued by the validated repair (INV-SMP-RESTORE-3)
 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
    + reload_daemon_tasks; else just rebuild_ready_queue
-21 daemon restore_state; vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
+21 daemon restore_state (copy + clamp; zero the restart-policy masks first;
+   reconcile each active entry against the restored live task set: a dead/
+   absent restored pid is cleared via set_pid_fn(0) then pid=0 and, under
+   CONFIG_DAEMON_CRASH_RESTART, its restart-wanted bit is armed; every
+   remaining active entry re-derives its proxy PID cell through set_pid_fn —
+   the single writer. No TCB adoption/destruction, no log, no dmesg);
+   vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
 22 refresh snapshot (post-reload recapture)
 23 post-check canaries; quiesce_exit(); arch::sti()
 ```
@@ -205,6 +211,18 @@ quarantine right after the kslot restore · L1 MemPool restore carries the
 skip list · L0 re-admission after `rebuild_all_tasks` and re-detach/re-admit
 around the recapture · the quarantine set is rolled back by the next
 boundary's `unpin_stale_exemptions()` before the drain.
+
+**Daemon reconcile at step 21 (issue #707).** The daemon table is restored
+*after* the pool/registry rewind, so a restored pid can only name a
+snapshot-era task or nothing. `daemon::restore_state()` therefore reconciles:
+a dead/absent pid is cleared (proxy cell first, then the table) so the
+supervisor re-spawns instead of an RPC talking to a corpse; a live pid (and
+a restored pid 0 over post-snapshot cell residue) is re-published to the
+proxy cell. Post-snapshot replacement tasks orphaned by the rewind are
+disposed *pre-rewind* by the harness (step 7c block, #515) — the kernel
+restore never adopts or frees them. I7 snapshot symmetry: the restart
+masks are zeroed before the reconcile, which may arm only the entries it
+cleared.
 
 **SMP assumption (binding, #678).** The window stops AP dispatch only.
 Pool/PMM/PML4-user byte safety additionally assumes the AP is
