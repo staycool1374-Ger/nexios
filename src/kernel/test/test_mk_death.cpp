@@ -406,9 +406,15 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
 // shape) is healed by the next restart pass with exactly one respawn.
 // Input: Scratch daemon qe_mk2 ensured; task marked TERMINATED directly
 // (no funnel — simulates the pre-M1 corpse); restart_stale_daemons().
-// Expect: DAEMON+12 delta==1; cell healed (entry.pid live, != stale);
+// Expect: DAEMON+12 delta>=1; cell healed (entry.pid live, != stale);
 // restart_count==1; second pass changes nothing (exactly once).
 // Depends: daemon_task_live, DAEMON+12 heal, restart body
+// Note (#719): the heal is bound-retried. A concurrent restarter (tick poll
+// or supervisor, possibly on the other CPU) may hold this entry's restart
+// claim when the pass runs; restart_index() then skips benignly by design and
+// the next pass retries. The DAEMON+12 row is per restart pass, not per
+// entry, so the delta is >=1; exactly-once for THIS entry is pinned by
+// restart_count==1 plus the second-pass no-op.
 JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
     const char *path = mk_death::vfsd_path();
     JARVIS_ASSERT(path != nullptr);
@@ -428,14 +434,26 @@ JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
         mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                               log::kDmesgBase_DAEMON + 12);
     daemon::restart_stale_daemons();
-    const uint64_t pid2 = mk_death::scratch_pid_of("qe_mk2");
+    // Bound-retry (#719): yield ticks so a concurrent claim holder can finish,
+    // then retry the pass until the cell changes or the bound expires.
+    constexpr uint64_t HEAL_RETRY_TICKS = 50;
+    const uint64_t retry_start = arch::Timer::ticks();
+    uint64_t pid2 = mk_death::scratch_pid_of("qe_mk2");
+    while ((pid2 == pid || mk_death::scratch_restarts_of("qe_mk2") == 0) &&
+           (arch::Timer::ticks() - retry_start) < HEAL_RETRY_TICKS) {
+        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+        daemon::restart_stale_daemons();
+        pid2 = mk_death::scratch_pid_of("qe_mk2");
+    }
     Logger::info("[MK-DEATH] heal stale=%lu new=%lu restarts=%lu d12=%lu",
                  pid, pid2, mk_death::scratch_restarts_of("qe_mk2"),
                  mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                                        log::kDmesgBase_DAEMON + 12) - d12_0);
-    JARVIS_ASSERT_EQ(d12_0 + 1,
-                     mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
-                                           log::kDmesgBase_DAEMON + 12));
+    JARVIS_ASSERT(mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
+                                       log::kDmesgBase_DAEMON + 12) >=
+                  d12_0 + 1);
     JARVIS_ASSERT(pid2 != 0);
     JARVIS_ASSERT(pid2 != pid);
     JARVIS_ASSERT_EQ(1ULL, mk_death::scratch_restarts_of("qe_mk2"));
