@@ -29,6 +29,7 @@ using namespace kernel;
 
 namespace {
 
+#if defined(CONFIG_ARCH_X86_64)
 /// @brief Capture buffer for the FUNC dump frame (default builds emit ~54 B;
 ///        instrumented builds grow 9 B per registered function, so a large
 ///        buffer keeps the success path the common case).
@@ -82,6 +83,7 @@ uint64_t take_u64(FrameCursor &cursor) {
         value |= static_cast<uint64_t>(take_u8(cursor)) << shift;
     return value;
 }
+#endif // CONFIG_ARCH_X86_64
 
 } // namespace
 

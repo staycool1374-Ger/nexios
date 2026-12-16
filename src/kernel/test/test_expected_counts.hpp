@@ -134,7 +134,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"lockpark_tripwire",      1,   0,       0      },  // s582 tripwire must-panic (issue #608, expected_panic)
     {"smp_bringup",            5,   0,       0      },  // AP bring-up
     {"sched_affinity",         7,   0,       0      },  // CPU affinity
-    {"smp_sched",              16,   0,       0      },  // AP scheduling, admission, drain, #706 blocked-admit, #705 sweep
+    {"smp_sched",              17,   0,       0      },  // AP scheduling, admission, drain, #706 blocked-admit, #705 sweep, #720 reason table
     {"smp_waitpid",             1,    0,       0      },  // #590 SMP waitpid timing supplement, x86 -smp 2 only (stubs)
     {"lapic",                6,    0,       0      },  // local APIC
     {"ioapic",               5,    0,       0      },  // I/O APIC
