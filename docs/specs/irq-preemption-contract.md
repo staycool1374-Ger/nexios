@@ -10,7 +10,7 @@
 | aarch64 | Exception vectors mask interrupts on entry (`msr daifset` in the fault/park paths; IRQ entry runs masked). No handler may assume DAIF clear. | `arch/aarch64/vectors.S:112,241` |
 | riscv64 | First trap instruction is `csrci sstatus, 2` ⇒ **SIE=0 on entry**, before any state change. | `arch/riscv64/syscall_entry.S:62,71` |
 
-Rule: no path depends on entry-IF/DAIF/SIE except by declaring it. Interrupts are re-enabled only (a) by `arch::IrqGuard` scoping, or (b) by an explicit `arch::sti()` inside a declared wait loop that owns the IRQ state (syscall/trap entry with no locks held — #513).
+Rule: no path depends on entry-IF/DAIF/SIE except by declaring it. Interrupts are re-enabled only (a) by `arch::IrqGuard` scoping, or (b) by an explicit `arch::sti()` inside a declared wait loop that owns the IRQ state (syscall/trap entry with no locks held — #513), or (c) by a scoped IRQ-save/cli/restore helper that restores the exact sampled entry state, used by the DEBUG spinlock-order bookkeeping only (`sync/spinlock_order.cpp` #716; its scope contains no lock, no logging, no park, no allocation and no `sti`).
 
 Execution contexts are classified by `irq_contract::classify()` into Boot / Task / SyscallTrap / Isr; only Task and SyscallTrap are wait-capable (INV-CTX-1/INV-CTX-2, §9).
 
@@ -27,7 +27,7 @@ Outer → inner: `Sched(1)` → `Queue(2)` → `Leaf(3)`. Unranked locks are inv
 | `g_iopb_lock` | Leaf | `arch/x86_64/hal/iopb.cpp:53` (order already documented there) |
 | `wake_mailbox_lock_[]`, `zombie_lock_`, pager/registry locks | Unranked | Deliberately unchecked in M2; re-audited by M8 x86 IRQ hardening |
 
-Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on depth counter (`spinlock_held_by_current_count`). Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
+Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on depth counter (`spinlock_held_by_current_count`). DEBUG stack access is local-CPU interrupt-atomic: a short save/cli/restore scope on the runtime paths (#716), and the test-only reset keeps its `arch::IrqGuard` - so a same-CPU ISR can never tear a record or fabricate a holder. Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
 
 ## 3. INV-C1: no spinlock across a blocking point
 
