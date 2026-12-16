@@ -37,6 +37,18 @@
 /// @endcode
 /// A capture is only valid when both sentinels and the checksum are intact;
 /// a truncated dump emits "@@COVABORT@@" instead of the end sentinel.
+///
+/// Issue #717 test seam (API in gcov_handler.hpp, docs/specs/coverage.md §3.1):
+/// - `GcovHandler` owns an instrumentation bitmask gating the entry hook, the
+///   FUNC dump, the GCDA registration (`__gcov_init`/`gcov_run_ctors`) and the
+///   GCDA dump.  The default mask is "everything this build supports", so the
+///   behavior above is unchanged unless a test clears a bit.
+/// - A one-shot capture routes dump bytes into a caller buffer instead of
+///   COM1 (no port I/O while armed); a full buffer is a stalled sink and takes
+///   the existing abort path - never a silent truncation.
+/// - Each dump publishes a `GcovFlushStatus`: `ok`/`aborted`/`captured`/
+///   `byte_count` always, plus the wire STAT fields (`checksum`,
+///   `registered`, `dropped`) which are valid iff `ok`.
 
 #include <kernel/gcov/gcov_handler.hpp>
 #include <kernel/arch/io.hpp>
@@ -128,6 +140,11 @@ void __attribute__((no_instrument_function)) __cyg_profile_func_enter(
     void *func, void *caller) { // NOLINT(bugprone-reserved-identifier,
                                 // bugprone-easily-swappable-parameters)
     (void)caller;
+    // #717: the entry hook is the hottest instrumentation path - one relaxed
+    // atomic load gates it, and the default mask keeps it always on.
+    if (!kernel::GcovHandler::instance().instrument_enabled(
+            kernel::GcovHandler::INSTRUMENT_FUNCTION_ENTRY))
+        return;
     // A concurrent entry from IRQ context can only produce a duplicate slot
     // (each claimant gets its own index from the atomic counter); the host
     // unions addresses, so no sample is lost and no entry is corrupted.
@@ -145,15 +162,55 @@ __cyg_profile_func_exit(void *func,
     (void)caller;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #717 test seam: one-shot serial capture + last-dump status.
+// TU-local (static), single-context: a test task arms the capture, or the
+// IF=0 shutdown dump consumes it.  Never touched from an ISR; no allocation.
+// The mask/capture/status API lives on kernel::GcovHandler (header).
+// ---------------------------------------------------------------------------
+static uint8_t *g_capture_buffer = nullptr;
+static size_t g_capture_capacity = 0;
+static size_t g_capture_length = 0;
+static bool g_capture_active = false;
+static uint32_t g_flush_byte_count = 0;
+static kernel::GcovFlushStatus g_func_flush_status{};
+static kernel::GcovFlushStatus g_gcda_flush_status{};
+
+/// @brief Start a dump: reset the byte counter and report whether the
+///        one-shot capture was armed (recorded in the status struct).
+static bool begin_flush_sink() {
+    g_flush_byte_count = 0;
+    return g_capture_active;
+}
+
+/// @brief End a dump: the capture is one-shot, so always consume it (even
+///        when a gate bit skipped the body) - a stale buffer pointer must
+///        never survive its dump.
+static void finish_flush_sink() {
+    if (g_capture_active)
+        kernel::GcovHandler::instance().capture_end();
+}
+
 #if defined(CONFIG_ARCH_X86_64)
 
 /// @brief Emit one byte over COM1 with a bounded wait for TX-ready.
 /// @param byte Byte to transmit.
 /// @return true when the byte was written, false when the UART stalled.
 static bool __attribute__((no_instrument_function)) serial_put(uint8_t byte) {
+    // #717: an armed capture routes the dump into a caller buffer and does
+    // no COM1 port I/O at all (the test asserts the frame without binary
+    // flooding the UART).  A full buffer is a stalled sink, exactly like a
+    // stuck UART: the dump takes its abort path.
+    if (kernel::GcovHandler::instance().capture_active()) {
+        if (!kernel::GcovHandler::instance().capture_append(byte))
+            return false;
+        ++g_flush_byte_count;
+        return true;
+    }
     for (uint32_t poll = 0; poll < SERIAL_POLL_LIMIT; ++poll) {
         if ((arch::inb(arch::COM1 + 5) & 0x20) != 0) {
             arch::outb(arch::COM1, byte);
+            ++g_flush_byte_count;
             return true;
         }
     }
@@ -249,6 +306,10 @@ extern "C" void __attribute__((no_profile_instrument_function))
 __gcov_init(struct gcov_info *info) { // NOLINT(bugprone-reserved-identifier)
     if (!info)
         return;
+    // #717: registration gate (default on; off only when a test clears it).
+    if (!kernel::GcovHandler::instance().instrument_enabled(
+            kernel::GcovHandler::INSTRUMENT_GCDA_REGISTER))
+        return;
     uint32_t slot = __atomic_fetch_add(&gcov_info_count, 1, __ATOMIC_RELAXED);
     if (slot >= MAX_GCOV_TUS) {
         __atomic_fetch_add(&gcov_info_dropped, 1, __ATOMIC_RELAXED);
@@ -274,6 +335,11 @@ extern void (*__ctors_end)();
 /// bounded by its own sentinels.
 extern "C" void __attribute__((no_profile_instrument_function))
 gcov_run_ctors() {
+    // #717: registration gate (default on).  When skipped, the counters are
+    // untouched - nothing was seen or invoked.
+    if (!kernel::GcovHandler::instance().instrument_enabled(
+            kernel::GcovHandler::INSTRUMENT_GCDA_REGISTER))
+        return;
     for (void (**entry)() = &__ctors_start; entry < &__ctors_end; ++entry) {
         ++gcov_ctors_seen;
         if (*entry) {
@@ -306,9 +372,17 @@ struct GcdaContext {
 /// @brief Emit one byte over COM1 with a bounded wait for TX-ready.
 bool __attribute__((no_profile_instrument_function))
 gcda_put(uint8_t byte) {
+    // #717: same capture seam as serial_put (no COM1 I/O while armed).
+    if (kernel::GcovHandler::instance().capture_active()) {
+        if (!kernel::GcovHandler::instance().capture_append(byte))
+            return false;
+        ++g_flush_byte_count;
+        return true;
+    }
     for (uint32_t poll = 0; poll < GCDA_POLL_LIMIT; ++poll) {
         if ((arch::inb(arch::COM1 + 5) & 0x20) != 0) {
             arch::outb(arch::COM1, byte);
+            ++g_flush_byte_count;
             return true;
         }
     }
@@ -392,6 +466,16 @@ gcda_alloc_cb(unsigned length, void *) {
 /// so the measured length is authoritative — a mismatch aborts the capture.
 extern "C" void __attribute__((no_profile_instrument_function))
 gcov_line_dump_to_serial() {
+    // #717: same status/capture discipline as the FUNC dump.  A partial
+    // payload leaves a partial checksum, so checksum/registered/dropped are
+    // authoritative iff ok.
+    g_gcda_flush_status = kernel::GcovFlushStatus{};
+    const bool captured = begin_flush_sink();
+    if (!kernel::GcovHandler::instance().instrument_enabled(
+            kernel::GcovHandler::INSTRUMENT_GCDA_DUMP)) {
+        finish_flush_sink();
+        return;
+    }
     uint32_t count = __atomic_load_n(&gcov_info_count, __ATOMIC_RELAXED);
     if (count > MAX_GCOV_TUS)
         count = MAX_GCOV_TUS;
@@ -436,15 +520,17 @@ gcov_line_dump_to_serial() {
         }
     }
 
+    uint32_t stat_dropped = 0;
     if (ok)
         ok = gcda_puts("STAT:");
     if (ok)
         ok = gcda_put_dec(count);
     if (ok)
         ok = gcda_puts(":");
-    if (ok)
-        ok = gcda_put_dec(
-            __atomic_load_n(&gcov_info_dropped, __ATOMIC_RELAXED));
+    if (ok) {
+        stat_dropped = __atomic_load_n(&gcov_info_dropped, __ATOMIC_RELAXED);
+        ok = gcda_put_dec(stat_dropped);
+    }
     if (ok)
         ok = gcda_puts(":");
     if (ok)
@@ -466,19 +552,54 @@ gcov_line_dump_to_serial() {
         ok = gcda_puts("\n@@GCDAEND@@\n");
     if (!ok)
         (void)gcda_puts("\n@@GCDAABORT@@\n");
+    g_gcda_flush_status.attempted = true;
+    g_gcda_flush_status.captured = captured;
+    g_gcda_flush_status.ok = ok;
+    g_gcda_flush_status.aborted = !ok;
+    g_gcda_flush_status.byte_count = g_flush_byte_count;
+    if (ok) {
+        g_gcda_flush_status.checksum = checksum;
+        g_gcda_flush_status.registered = count;
+        g_gcda_flush_status.dropped = stat_dropped;
+    }
+    finish_flush_sink();
 }
 
+#else // !CONFIG_GCOV_LINE
+// #717: no-op twins keep every configuration and arch link-complete (the
+// real GCDA path needs x86_64 + -fprofile-arcs).
+extern "C" void __attribute__((no_profile_instrument_function))
+gcov_line_dump_to_serial() {
+    g_gcda_flush_status = kernel::GcovFlushStatus{};
+    g_flush_byte_count = 0;
+    finish_flush_sink();
+}
+
+extern "C" void __attribute__((no_profile_instrument_function))
+gcov_run_ctors() {}
 #endif // CONFIG_GCOV_LINE
 
 /// @brief Serialise the executed-function set over COM1 (framed + checksummed).
 /// Never blocks unbounded: a stalled UART emits the abort sentinel instead of
 /// the end sentinel so the host rejects the capture.
 void __attribute__((no_instrument_function)) gcov_flush_to_serial() {
+    // #717: every exit path publishes the status and consumes a one-shot
+    // capture.  checksum/registered/dropped are authoritative iff ok.
+    g_func_flush_status = kernel::GcovFlushStatus{};
+    const bool captured = begin_flush_sink();
+    if (!kernel::GcovHandler::instance().instrument_enabled(
+            kernel::GcovHandler::INSTRUMENT_SERIAL_DUMP)) {
+        finish_flush_sink();
+        return;
+    }
     uint32_t count = __atomic_load_n(&func_count, __ATOMIC_RELAXED);
     if (count > MAX_FUNCS)
         count = MAX_FUNCS;
 
     uint32_t checksum = 0;
+    uint32_t wire_checksum = 0;
+    uint32_t stat_registered = 0;
+    uint32_t stat_dropped = 0;
     bool ok = serial_puts("\n@@COVBEGIN@@\n");
     if (ok)
         ok = serial_puts("FUNC");
@@ -495,31 +616,169 @@ void __attribute__((no_instrument_function)) gcov_flush_to_serial() {
     if (ok)
         ok = serial_puts("STAT");
     if (ok) {
-        uint32_t trailing = __atomic_load_n(&func_count, __ATOMIC_RELAXED);
-        ok = serial_put_u32(trailing, checksum);
+        stat_registered = __atomic_load_n(&func_count, __ATOMIC_RELAXED);
+        ok = serial_put_u32(stat_registered, checksum);
     }
-    if (ok)
-        ok = serial_put_u32(__atomic_load_n(&dropped_funcs, __ATOMIC_RELAXED),
-                            checksum);
-    if (ok)
+    if (ok) {
+        stat_dropped = __atomic_load_n(&dropped_funcs, __ATOMIC_RELAXED);
+        ok = serial_put_u32(stat_dropped, checksum);
+    }
+    if (ok) {
+        // The wire checksum field is the accumulator BEFORE it folds in
+        // itself - the host recomputes the same sum over the payload.
+        wire_checksum = checksum;
         ok = serial_put_u32(checksum, checksum);
+    }
     if (ok)
         ok = serial_puts("END!");
     if (ok)
         ok = serial_puts("\n@@COVEND@@\n");
     if (!ok)
         (void)serial_puts("\n@@COVABORT@@\n");
+    g_func_flush_status.attempted = true;
+    g_func_flush_status.captured = captured;
+    g_func_flush_status.ok = ok;
+    g_func_flush_status.aborted = !ok;
+    g_func_flush_status.byte_count = g_flush_byte_count;
+    if (ok) {
+        g_func_flush_status.checksum = wire_checksum;
+        g_func_flush_status.registered = stat_registered;
+        g_func_flush_status.dropped = stat_dropped;
+    }
+    finish_flush_sink();
 }
 
 #else // !CONFIG_ARCH_X86_64
 
 void __attribute__((no_instrument_function)) gcov_flush_to_serial() {
+    // #717: no serial path off-x86 - publish a zeroed status and consume any
+    // armed capture so a stale buffer pointer never survives its dump.
+    g_func_flush_status = kernel::GcovFlushStatus{};
+    (void)begin_flush_sink();
+    finish_flush_sink();
     (void)func_addrs;
     (void)hash_slots;
     (void)func_count;
     (void)dropped_funcs;
 }
 
+// #717: link-complete no-op twins (the real bodies are x86_64-only).
+extern "C" void __attribute__((no_profile_instrument_function))
+gcov_line_dump_to_serial() {
+    g_gcda_flush_status = kernel::GcovFlushStatus{};
+    g_flush_byte_count = 0;
+    finish_flush_sink();
+}
+
+extern "C" void __attribute__((no_profile_instrument_function))
+gcov_run_ctors() {}
+
 #endif // CONFIG_ARCH_X86_64
 
 } // extern "C"
+
+// ---------------------------------------------------------------------------
+// Issue #717: GcovHandler - instrumentation bitmask + capture/status API.
+// Defined outside the extern "C" block (C++ linkage).  Every accessor is
+// no_instrument_function: the entry hook calls into this object.
+// ---------------------------------------------------------------------------
+namespace kernel {
+
+__attribute__((no_instrument_function)) GcovHandler &
+GcovHandler::instance() noexcept {
+    // Constant-initialized (constexpr ctor): no guard variable, no dynamic
+    // init - safe from the earliest instrumentation hook.
+    static GcovHandler handler{};
+    return handler;
+}
+
+__attribute__((no_instrument_function)) uint32_t
+GcovHandler::instrument_mask() const noexcept {
+    return __atomic_load_n(&instrument_mask_, __ATOMIC_RELAXED);
+}
+
+__attribute__((no_instrument_function)) bool
+GcovHandler::instrument_enabled(uint32_t bit) const noexcept {
+    return (instrument_mask() & bit) != 0;
+}
+
+__attribute__((no_instrument_function)) uint32_t
+GcovHandler::set_instrument(uint32_t mask, bool enabled) noexcept {
+    const uint32_t allowed = mask & supported_instrument_mask();
+    if (enabled)
+        __atomic_fetch_or(&instrument_mask_, allowed, __ATOMIC_RELAXED);
+    else
+        __atomic_fetch_and(&instrument_mask_, ~allowed, __ATOMIC_RELAXED);
+    return instrument_mask();
+}
+
+__attribute__((no_instrument_function)) void
+GcovHandler::capture_begin(uint8_t *buffer, size_t size) noexcept {
+    g_capture_length = 0;
+    if (buffer == nullptr || size == 0) {
+        // Fail closed: a half-valid capture must never stay armed.
+        g_capture_buffer = nullptr;
+        g_capture_capacity = 0;
+        g_capture_active = false;
+        return;
+    }
+    g_capture_buffer = buffer;
+    g_capture_capacity = size;
+    g_capture_active = true;
+}
+
+__attribute__((no_instrument_function)) void
+GcovHandler::capture_end() noexcept {
+    g_capture_buffer = nullptr;
+    g_capture_capacity = 0;
+    g_capture_active = false;
+    // g_capture_length is kept: it is the last capture's result.
+}
+
+__attribute__((no_instrument_function)) bool
+GcovHandler::capture_active() const noexcept {
+    return g_capture_active;
+}
+
+__attribute__((no_instrument_function)) size_t
+GcovHandler::capture_length() const noexcept {
+    return g_capture_length;
+}
+
+__attribute__((no_instrument_function)) bool
+GcovHandler::capture_append(uint8_t byte) noexcept {
+    if (!g_capture_active || g_capture_length >= g_capture_capacity)
+        return false;
+    g_capture_buffer[g_capture_length++] = byte;
+    return true;
+}
+
+GcovFlushStatus GcovHandler::last_func_flush_status() const noexcept {
+    return g_func_flush_status;
+}
+
+GcovFlushStatus GcovHandler::last_gcda_flush_status() const noexcept {
+    return g_gcda_flush_status;
+}
+
+void GcovHandler::snapshot_reset() noexcept {
+    __atomic_store_n(&instrument_mask_, supported_instrument_mask(),
+                     __ATOMIC_RELAXED);
+    g_capture_buffer = nullptr;
+    g_capture_capacity = 0;
+    g_capture_active = false;
+    g_capture_length = 0;
+    g_flush_byte_count = 0;
+    g_func_flush_status = GcovFlushStatus{};
+    g_gcda_flush_status = GcovFlushStatus{};
+}
+
+uint32_t gcov_instrument(uint32_t mask, bool enabled) noexcept {
+    return GcovHandler::instance().set_instrument(mask, enabled);
+}
+
+uint32_t gcov_instrument_mask() noexcept {
+    return GcovHandler::instance().instrument_mask();
+}
+
+} // namespace kernel
