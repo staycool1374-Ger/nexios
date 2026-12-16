@@ -51,6 +51,7 @@
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/posix_time.hpp>
+#include <kernel/gcov/gcov_handler.hpp>
 #include <kernel/arch/gdt.hpp>
 #include <kernel/arch/hal/iopb.hpp>
 #include <kernel/cap/mmio.hpp>
@@ -2020,6 +2021,10 @@ void snapshot_restore(const char *test_name) {
     // leak across snapshot cycles (wheel reset above already disarmed all
     // wheel entries; this rewinds the registry side fail-closed).
     kernel::time::PosixTime::snapshot_reset();
+    // Reset the gcov instrument mask/capture/status (issue #717): a test that
+    // fails while a capture is armed must never leave the stale buffer
+    // pointer armed for the next dump (S1 in the #717 plan).
+    kernel::GcovHandler::instance().snapshot_reset();
     if (corr > 0) {
         Logger::raw_write("[SCHED] corruption_count=");
         Logger::print_dec(corr);
