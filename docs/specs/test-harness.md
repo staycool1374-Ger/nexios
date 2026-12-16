@@ -201,8 +201,9 @@ The quiesce window spans steps 0 through 22 and closes immediately before
    unqueued by the validated repair (INV-SMP-RESTORE-3)
 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
    + reload_daemon_tasks; else just rebuild_ready_queue
-21 daemon restore_state (copy + clamp; zero the restart-policy masks first;
-   reconcile each active entry against the restored live task set: a dead/
+21 daemon restore_state (copy + clamp; zero the restart-policy masks and the
+   per-entry restart claim word first; reconcile each active entry against the
+   restored live task set: a dead/
    absent restored pid is cleared via set_pid_fn(0) then pid=0 and, under
    CONFIG_DAEMON_CRASH_RESTART, its restart-wanted bit is armed; every
    remaining active entry re-derives its proxy PID cell through set_pid_fn —
@@ -230,6 +231,18 @@ disposed *pre-rewind* by the harness (step 7c block, #515) — the kernel
 restore never adopts or frees them. I7 snapshot symmetry: the restart
 masks are zeroed before the reconcile, which may arm only the entries it
 cleared.
+
+**Restart claim at step 21 (issue #719).** `restart_index()` guards
+double-spawn between the tick poll and the supervisor with a per-entry RAII
+claim word (`RestartClaim`, INV-S2). A claim is owned by an executing call
+frame, so a bit set across `snapshot_restore()` belongs to a discarded
+post-snapshot holder: the rewind discards its stack/TCB, its destructor can
+never run, and the entry would stay claim-busy for the rest of the boot.
+`restore_state()` therefore stores 0 to the claim word before the reconcile
+(silent: no serial, no dmesg, inside the IF=0 quiesce window). No holder
+exists in the restored world, so mutual exclusion is intact afterwards.
+`capture_state()` deliberately does not clear it: capture does not discard
+execution and a live holder continues after `quiesce_exit()`.
 
 **SMP assumption (binding, #678).** The window stops AP dispatch only.
 Pool/PMM/PML4-user byte safety additionally assumes the AP is
