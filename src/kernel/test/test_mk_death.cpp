@@ -458,7 +458,7 @@ JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
             arch::Timer::ticks() - retry_start,
             probe ? static_cast<uint64_t>(probe->state) : 999ULL,
             probe ? static_cast<uint64_t>(
-                        Scheduler::is_current_on_any_cpu(*probe))
+                        Scheduler::is_current_on_any_cpu(probe))
                   : 999ULL);
     }
     JARVIS_ASSERT(mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
