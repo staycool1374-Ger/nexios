@@ -289,8 +289,9 @@ class MemPool {
     static void unpin_block(void *ptr);
 
     /// @brief True if the pointer refers to a pinned block.
-    /// @param ptr Pointer to query.
-    static bool is_block_pinned(void *ptr);
+    /// @param ptr Pointer to query (not dereferenced; const-correct since
+    ///        this is a pure query - #720).
+    static bool is_block_pinned(const void *ptr);
 
     /// @brief Lock-free probe: true when @p ptr is a block BASE inside an
     ///        initialised pool class AND that block is currently on its
