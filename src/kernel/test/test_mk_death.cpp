@@ -451,6 +451,16 @@ JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
                  pid, pid2, mk_death::scratch_restarts_of("qe_mk2"),
                  mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                                        log::kDmesgBase_DAEMON + 12) - d12_0);
+    if (pid2 == pid) {
+        auto *probe = Scheduler::find_task(pid);
+        Logger::info(
+            "[MK-DEATH] heal-retry exhausted ticks=%lu state=%lu anycpu=%lu",
+            arch::Timer::ticks() - retry_start,
+            probe ? static_cast<uint64_t>(probe->state) : 999ULL,
+            probe ? static_cast<uint64_t>(
+                        Scheduler::is_current_on_any_cpu(*probe))
+                  : 999ULL);
+    }
     JARVIS_ASSERT(mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                                        log::kDmesgBase_DAEMON + 12) >=
                   d12_0 + 1);
