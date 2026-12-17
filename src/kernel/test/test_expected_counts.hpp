@@ -176,7 +176,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
     {"servers_vfsd_auth",    27,   27,      27     },  // daemon auth, dup/pipe, fs handlers, gates
     {"servers_iocd",          7,   0,       0      },  // IOCD daemon boot/IRQ/MMIO/affinity
-    {"servers_daemon_restart", 20,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5 + #707 restore-reconcile x4
+    {"servers_daemon_restart", 21,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5 + #707 restore-reconcile x4 + #719 claim-clear seam
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
     {"proc_mgr",              3,   3,       3      },  // #564 Stage E (QE): loopback + fault-drill + crash-restart

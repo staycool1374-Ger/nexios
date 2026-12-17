@@ -130,6 +130,17 @@ uint64_t scratch_restarts_of(const char *name) {
     return 0;
 }
 
+uint64_t scratch_index_of(const char *name) {
+    for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+        const auto &entry = daemon::get_entry(i);
+        if (entry.name != nullptr &&
+            __builtin_strcmp(entry.name, name) == 0) {
+            return i;
+        }
+    }
+    return daemon::MAX_DAEMONS;
+}
+
 // Count dmesg records matching (subsystem, code) — deltas only, the
 // ring is global and never cleared by isolation.
 uint64_t count_dmesg(log::ErrorSubsystem subsys, uint64_t code) {
@@ -430,10 +441,23 @@ JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
     // Pre-M1 corpse: TERMINATED without any funnel/cleanup.
     daemon_task->state = TaskState::TERMINATED;
     JARVIS_ASSERT_EQ(pid, mk_death::scratch_pid_of("qe_mk2"));
+    const uint64_t idx = mk_death::scratch_index_of("qe_mk2");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
     const uint64_t d12_0 =
         mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                               log::kDmesgBase_DAEMON + 12);
     daemon::restart_stale_daemons();
+#if defined(CONFIG_DEBUG)
+    // Re-tightened (#719): the restart claim is owned by a call frame and can
+    // never survive a snapshot rewind (restore_state clears the word), so with
+    // the leak fixed the first pass heals. The only legitimate zero is a
+    // concurrent restarter (tick poll / supervisor) holding the claim right
+    // now - that is what the bound-retry below is a guard for.
+    JARVIS_ASSERT(mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
+                                      log::kDmesgBase_DAEMON + 12) >=
+                      d12_0 + 1 ||
+                  daemon::restart_claim_busy_for_test(idx));
+#endif
     // Bound-retry (#719): yield ticks so a concurrent claim holder can finish,
     // then retry the pass until the cell changes or the bound expires.
     constexpr uint64_t HEAL_RETRY_TICKS = 50;
