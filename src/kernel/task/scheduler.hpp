@@ -1233,7 +1233,41 @@ class Scheduler {
         ///        of `context` would make the pair inconsistent (unlike the
         ///        irq_*_save ownership latches, deliberately not rewound).
         uint64_t isr_depth_save;
+        /// @brief #718 identity witness: the TCB generation at capture.
+        ///        Restore requires exact equality - id alone is not an
+        ///        identity (a recycled TCB can reuse the id).  Zero for
+        ///        invalid (skipped) entries.
+        uint32_t generation;
     };
+
+    /// @brief #718: named fail-closed reasons for the snapshot task-field
+    ///        identity match (restore_task_fields).  Any of them aborts the
+    ///        restore with zero TCB writes.
+    enum class SnapshotMatchFailureKind : uint8_t {
+        BadTaskMagic = 1,      ///< live registry entry with no TCB magic
+        NoMatch = 2,           ///< no saved entry with (id, generation)
+        DuplicateMatch = 3,    ///< two saved entries match one live task
+        DuplicateLiveId = 4,   ///< two live tasks matched one saved entry
+        UnmatchedSavedEntry = 5,///< a valid saved entry was never consumed
+        HarnessRspOutOfRange = 6, ///< harness live RSP outside its stack
+        IndexOverflow = 7,     ///< more live tasks than MAX_TASKS
+    };
+    /// @brief #718: one identity-match failure record (bounded dump).
+    struct SnapshotMatchFailure {
+        SnapshotMatchFailureKind kind;
+        uint64_t t_idx;
+        uint64_t task_id;
+        uint64_t task_magic;
+        uint64_t task_gen;
+        uint64_t saved_idx;
+        uint64_t saved_id;
+        uint64_t saved_gen;
+        uint64_t saved_magic;
+    };
+    /// @brief #718 DEBUG latch: fail-closed identity-match count (must read
+    ///        0 in a healthy run; QE asserts it, reset seam for tests).
+    static uint64_t snapshot_match_failure_count() noexcept;
+    static void reset_snapshot_match_failure_count_for_test() noexcept;
     static uint64_t snapshot_task_fields_size() {
         return sizeof(TaskFields) * MAX_TASKS;
     }
@@ -1243,8 +1277,22 @@ class Scheduler {
     static void capture_task_fields(TaskFields *out);
 
     /// @brief Restore per-task plain fields from the snapshot buffer onto
-    ///        existing task objects (matched by ID).  Called from
-    ///        test_isolate's snapshot_restore after restore_state().
+    ///        existing task objects.  Called from test_isolate's
+    ///        snapshot_restore after restore_state().
+    ///
+    /// #718 matching contract (INV-RESTORE-MATCH-1/2): a saved entry is
+    /// accepted for a live task ONLY on proven identity - both magics
+    /// valid AND equal id AND equal generation.  There is NO positional
+    /// fallback: a matching index is never an identity substitute.  A
+    /// no-write validation pass over the whole task set must succeed
+    /// (exactly one saved match per live task, no saved entry consumed
+    /// twice, no valid saved entry left over, harness live RSP inside its
+    /// stack) BEFORE any field or context copy; `context` is copied only
+    /// after that proof, and the harness live-RSP re-apply runs only on the
+    /// matched harness entry.  Any violation performs zero writes, emits a
+    /// bounded `[SNAP-MATCH]` dump, latches the failure counter and fails
+    /// closed (weak snapshot_match_fail_hook() may return true to skip the
+    /// halt in a deterministic test; otherwise panic).
     static void restore_task_fields(const TaskFields *saved);
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     static void capture_state(TaskControlBlock **tasks_out,
@@ -2129,5 +2177,12 @@ wcet_overrun_handler(TaskControlBlock *task,
 __attribute__((weak)) void
 watchdog_expiry_handler(TaskControlBlock &task,
                         uint64_t overdue_by_ticks) noexcept;
+
+/// @brief #718 weak test seam for a fail-closed snapshot identity mismatch.
+///        The default (weak) definition returns false and the restore
+///        panics.  A deterministic QE test may override it, latch the
+///        failure and return true to observe the zero-write outcome.
+__attribute__((weak)) bool
+snapshot_match_fail_hook(const Scheduler::SnapshotMatchFailure &failure) noexcept;
 
 } // namespace kernel

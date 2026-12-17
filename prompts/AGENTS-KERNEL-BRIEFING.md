@@ -185,26 +185,34 @@ Never claim a test failure is "pre-existing" or "not caused by my changes." Ever
 ### Rule C: No Push Suggestions
 Never suggest, ask about, or initiate pushing commits. Only push when explicitly told to.
 
-### Known Trap: `restore_task_fields` Skips TCBs with Bad Magic
+### Known Trap (RESOLVED, #718): `restore_task_fields` identity matching
 
-A common test-isolation failure: `remove_task` logs `magic=0xDDDDDDDDDDDDDDDD`
-with `[CLEANUP] skip poisoned TCB`. The chain:
+Historical trap: `remove_task` logged `magic=0xDDDDDDDDDDDDDDDD` with
+`[CLEANUP] skip poisoned TCB`, because a test had freed a TCB
+(`MemPool::free` fills `0xDD`), the snapshot restored the MemPool bitmap
+(the block was live again with `0xDD` content), and the old magic check
+skipped restoring it.
 
-1. Test frees a TCB → `MemPool::free` fills block with `0xDD` (CONFIG_DEBUG)
-2. `snapshot_restore` restores MemPool bitmap → block allocated again but
-   content is still `0xDD`
-3. `restore_task_fields` (`scheduler.cpp:2129`) checks `t->magic`:
-   ```cpp
-   if (t->magic != TaskControlBlock::TCB_MAGIC)
-       continue;  // skips restore, leaves 0xDD
-   ```
-4. TCB stays in `all_tasks_` with `magic=0xDD` → `remove_task` detects it
-   on the next cycle.
+Two eras followed: a positional fallback (`j == t_idx`) that restored fields
+"regardless of magic", and then - since #718 - **proven identity only**:
 
-**Fix:** Restore TCB fields regardless of magic. The MemPool bitmap restore
-guarantees the block belongs to the TCB. Confirmed via lldb breakpoint at
-`0xFFFF80000024E1B6` (the `jne` skip) — see `docs/investigation-cumulative-corruption.md`
-Attempt 9 for details.
+- `restore_task_fields` accepts a saved entry for a live task only when
+  `saved.magic == TCB_MAGIC && t->magic == TCB_MAGIC && saved.id == t->id &&
+  saved.generation == t->generation`. A matching index is never an identity.
+- A no-write validation pass over the whole task set must succeed before any
+  field or `context` copy; `context` is copied only after that proof, and the
+  harness live-RSP re-apply is range-validated.
+- Any mismatch emits a bounded `[SNAP-MATCH]` dump, latches
+  `snapshot_match_failure_count()` and fails closed
+  (`snapshot_match_fail_hook()` is the deterministic test seam; otherwise
+  `panic("snapshot task-field match failed")`).
+
+The old recovery is now owned by modern invariants: baseline TCBs are pinned
+before MemPool capture, the pinned bitmap survives `restore_pool_meta`,
+`MemPool::free` refuses pinned blocks, and `all_tasks_`/`id_table_` are
+restored from the same snapshot arrays before the field restore. A bad
+magic/id/generation at restore is corruption, never a legal legacy state.
+**Never reintroduce positional or magic-skipping matching.**
 
 ### Rule D: Debugging Escalation
 First attempt: analyze source code and inject targeted instrumentation/logging. If the root cause remains unclear after 3 analysis iterations (going in circles), use GDB batch surveillance (`python3 tools/meson/gdb_run.py debug-test ...`) to gather precise evidence — backtrace, register state, memory values. Do NOT switch back to source speculation once GDB is warranted.

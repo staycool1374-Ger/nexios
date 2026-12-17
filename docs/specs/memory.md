@@ -238,9 +238,13 @@ Restore order (correct, from the HHDM UAF fix):
 Constraints:
 - `map_page` kernel-space guard: test-mode modifications of kernel VAs
   (`pml4_idx >= PML4_USER_COUNT`) set `hhdm_modified_` so the PD restore runs.
-- `restore_task_fields` matches TCBs by `id`; `kernel_stack` is NOT in
-  `TaskFields` (a stray write zeroes it permanently) — see `specs/scheduler.md`
-  gaps.
+- `restore_task_fields` matches TCBs by proven identity
+  (`magic + id + generation`), never by position; a no-write validation pass
+  precedes every copy and `context` is copied only after proof (fail-closed
+  `[SNAP-MATCH]` dump otherwise) — see `specs/scheduler.md`
+  INV-RESTORE-MATCH-1. `TaskFields` does carry `kernel_stack`/
+  `kernel_stack_top` and the full `context`, so restores are identity-mapped,
+  not positional (#718).
 
 ### 6.1 Freeze & handover (M4, #563)
 

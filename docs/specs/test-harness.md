@@ -213,6 +213,22 @@ The quiesce window spans steps 0 through 22 and closes immediately before
 23 post-check canaries; quiesce_exit(); arch::sti()
 ```
 
+**Task-field identity match at step 14 (#718).** `restore_task_fields`
+matches each live TCB to its saved entry only by proven identity
+(`magic + id + generation`); a matching index is never an identity
+substitute and there is no positional or magic-skipping fallback. A
+no-write validation pass over the whole task set must succeed (one saved
+match per live task, every valid saved entry consumed once, harness live
+RSP inside its own kernel stack or the boot stack) before any field or
+`context` copy; `context` is copied only after that proof and the harness
+live-`context.rsp` re-apply runs only on the matched harness entry. Any
+violation emits a bounded `[SNAP-MATCH]` dump, latches
+`snapshot_match_failure_count()` and fails closed (`panic`; the weak
+`snapshot_match_fail_hook()` is the deterministic test seam). The legacy
+`0xDD` bad-magic positional recovery is retired: pinned baseline TCBs, the
+preserved pinned bitmap and the lockstep `all_tasks_`/`id_table_` restore
+own that case.
+
 **Issue #704 layers in the same order (binding):** L3/L4 quarantine right
 after the PtPool restore and before the PMM free-list rebuild · L2 kslot
 quarantine right after the kslot restore · L1 MemPool restore carries the
