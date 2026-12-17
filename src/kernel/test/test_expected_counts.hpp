@@ -50,7 +50,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"synchronization_pi_donation",  5, 0,   0      },  // PI donation mutex + semaphore
 
     // scheduler
-    {"scheduler_core",       44,    44,      44     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624) + #556 F4 direct_seam_waiver_requires_marked
+    {"scheduler_core",       46,    46,      46     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624) + #556 F4 direct_seam_waiver_requires_marked + #718 snapshot identity-match x2
     // Columns verified via `--class dump-counts` on the station (KVM/TCG),
     // schema 2026-12-08 (#677): every row below registers the full x86
     // count on aarch64 and riscv64 too; `sched_affinity` is the only
@@ -176,7 +176,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
     {"servers_vfsd_auth",    27,   27,      27     },  // daemon auth, dup/pipe, fs handlers, gates
     {"servers_iocd",          7,   0,       0      },  // IOCD daemon boot/IRQ/MMIO/affinity
-    {"servers_daemon_restart", 20,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5 + #707 restore-reconcile x4
+    {"servers_daemon_restart", 21,   0,       0      },  // unknown-daemon rejection, terminate/resurrect + M1 death funnel x8 + #593 x1 (stubs) + #573 F21 failure-budget x5 + #707 restore-reconcile x4 + #719 claim-clear seam
     {"servers_health",        5,    0,       0      },  // health status metrics/procfs
     {"supervisor",            8,    8,       8      },  // M5 supervisor skeleton + fail-safe rows (issues #191 sup_* + #634 failsafe_*)
     {"proc_mgr",              3,   3,       3      },  // #564 Stage E (QE): loopback + fault-drill + crash-restart
