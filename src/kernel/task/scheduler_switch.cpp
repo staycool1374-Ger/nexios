@@ -1186,20 +1186,30 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 ///        caller keeps the classic deferred (tick-applied) path.
 ///        Preconditions (all must hold):
 ///        - no arm already in flight (save_rsp_to == 0);
-///        - not in an ISR (own nesting == 0) and no live caller IrqGuard;
+///        - no hardware-ISR context: !direct_switch_isr_context_denied(
+///          entry_if) - task context, an owner-verified own syscall-trap
+///          level (arch::in_syscall_trap_level()) or the IF==1 proof are
+///          admitted (shared #583 predicate, INV-DS-10), and no live
+///          caller IrqGuard;
 ///        - the caller holds no tracked spinlock, no scheduler_lock_
 ///          (INV-C1/INV-4b: the caller is BLOCKED+dequeued here);
 ///        - a READY (or RUNNING) non-current candidate exists.
 ///        The arch-specific apply trigger (self-IPI/SGI/SSIP) is the
 ///        caller's job after a true return; the trap epilogue applies the
-///        arm at depth 2 (INV-MK-5: never applied inline here).
+///        arm at its own depth - depth 1 at the syscall tail, or depth 2 at
+///        a nested timer/self-trigger epilogue (INV-DS-11, INV-MK-5: never
+///        applied inline here).  Note aarch64: its isr_nesting counter is
+///        identically 0 (INV-NEST-2), so own-frame admission is vacuous
+///        there by construction; this predicate aligns x86_64/riscv64 to it.
 ///        Issue #582 INV-APPLY-1: the arm below is published while this
 ///        function's own SchedulerLockGuard is alive (the guard must stay
 ///        taken across switch_to_task's IRQ-off publish — releasing first
 ///        would open the T4b nested-tick overwrite window).  That window is
 ///        legal and counted (note_arm_under_lock); the danger is only an
 ///        ISR applying the arm while the holder is still suspended, which
-///        the epilogue gate refuses (defer, never apply).  Rationale for
+///        the epilogue gate refuses (defer, never apply).  The guard is
+///        released on return, before the caller's sti()/sched_apply_trigger()
+///        (INV-DS-12).  Rationale for
 ///        mark-after-take / clear-before-release: an observer must never
 ///        see a taken-but-unmarked slot (a same-CPU re-take then trips the
 ///        entry ENSUREs deterministically instead of deadlocking).
@@ -1214,6 +1224,13 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 #define DS_NOTE(field) ((void)0)
 #endif
 
+bool Scheduler::direct_switch_isr_context_denied(bool entry_if) noexcept {
+    // Single source of truth for IsrContext (#583): shared with
+    // sync::deny_reason() and resched_park_gate_base(). Do not fork a
+    // local conjunct here (#645 INV-DS-10/INV-DS-12).
+    return arch::isr_context_park_denied(entry_if);
+}
+
 bool Scheduler::try_direct_switch(TaskControlBlock &cur) noexcept {
 #if defined(CONFIG_DEBUG)
     // Issue #556 (INV-DS-4): entry tick; post-decision by construction.
@@ -1223,9 +1240,14 @@ bool Scheduler::try_direct_switch(TaskControlBlock &cur) noexcept {
         DS_NOTE(refused_in_flight);
         return false; // Arm in flight: never publish a second one (H2).
     }
-    if (kernel::isr_nesting_own() != 0) {
+    // #645: hardware-ISR admission is the shared #583 predicate, sampled
+    // once here and never re-read inside.  An own syscall-trap level is
+    // admitted (INV-DS-10): its arm is applied epilogue-only at the trap's
+    // own depth (INV-DS-11).
+    const bool entry_if = arch::interrupts_enabled();
+    if (direct_switch_isr_context_denied(entry_if)) {
         DS_NOTE(refused_isr);
-        return false; // ISR context: the tick owns dispatch.
+        return false; // Hardware ISR (or stale nesting): the tick owns dispatch.
     }
     if (arch::irq_guard_depth_own() != 0) {
         // Issue #556 (INV-DS-2/INV-DS-3): in-harness waiver for the

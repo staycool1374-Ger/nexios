@@ -290,13 +290,36 @@ class Scheduler {
     ///        (M3, F3/Q3: Call/REPLY_RECV fast path).  Arms ONLY via the
     ///        single publisher switch_to_task() (H2 single-writer); never
     ///        publishes slots itself.  Fail-closed: returns false on any
-    ///        unsatisfied precondition (arm in flight, ISR/trap context,
-    ///        live caller guard, held scheduler or tracked lock, no
-    ///        dispatchable candidate) and the caller keeps the tick path.
+    ///        unsatisfied precondition (arm in flight, hardware-ISR
+    ///        context, live caller guard, held scheduler or tracked lock,
+    ///        no dispatchable candidate) and the caller keeps the tick
+    ///        path.  ISR admission is the shared #583 predicate: task
+    ///        context, an owner-verified own syscall-trap level
+    ///        (arch::in_syscall_trap_level()) or the IF==1 proof are
+    ///        admitted; see direct_switch_isr_context_denied().
     ///        The caller (BLOCKED+dequeued, no locks held — INV-C1/INV-4b)
     ///        fires the arch apply trigger after a true return; the trap
-    ///        epilogue applies the arm at depth 2 (INV-MK-5).
+    ///        epilogue applies the arm at its own depth - depth 1 at the
+    ///        syscall tail or depth 2 at a nested timer/self-trigger
+    ///        epilogue (INV-MK-5: never applied inline).
     static bool try_direct_switch(TaskControlBlock &cur) noexcept;
+
+    /// @brief Hardware-ISR-context refusal conjunct for the M3 direct
+    ///        switch (#645, shared with the park gates, #583): forwards the
+    ///        single IsrContext definition
+    ///        arch::isr_context_park_denied(entry_if).  False in task
+    ///        context (own nesting == 0), at a genuine own syscall-trap
+    ///        level (INV-NEST-3: owner+generation+depth matched; x86_64/
+    ///        riscv64 own frame; aarch64 nesting is vacuously 0) and
+    ///        whenever entry_if is true (INV-MK-4).  True for hardware
+    ///        ISRs, nested ISRs inside a syscall trap, and stale nesting
+    ///        with IF=0.
+    /// @param entry_if Single interrupt-enable sample taken by the caller
+    ///        immediately before this check (never re-read inside).
+    /// @return true when the caller must not arm from this context
+    ///         (fail-closed: keep the tick path).
+    [[nodiscard]] static bool
+    direct_switch_isr_context_denied(bool entry_if) noexcept;
 
     /// @brief Direct-switch oracles snapshot (issue #556, M3 hardening).
     ///        One exact counter per try_direct_switch decision site

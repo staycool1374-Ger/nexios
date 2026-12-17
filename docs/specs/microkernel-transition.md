@@ -395,8 +395,14 @@ enforced-priority rule above applies to every SDF row.
   attempts `Scheduler::try_direct_switch` (single publisher
   `switch_to_task`, H2 single-writer; refusal falls through to the tick
   path); the arch trigger (x86_64 self-IPI 0xE1, aarch64 SGI 11, riscv64
-  SSIP) applies the arm at a nested depth-2 epilogue. At-most-once, loss
-  degrades to one tick — never a strand.
+  SSIP) applies the arm at a nested depth-2 epilogue, or the depth-1
+  syscall-tail epilogue applies it when no trigger arrives before the
+  syscall returns. At-most-once, loss degrades to one tick — never a strand.
+  Context admission is the shared #583 predicate (`arch::
+  isr_context_park_denied`, #645): an own syscall-trap level is admitted
+  (x86_64/riscv64 own frame; aarch64 nesting counter vacuously 0, INV-NEST-2;
+  rv64 per-task depth #641/#678), while hardware/nested ISRs and stale
+  nesting with IF==0 keep the tick path.
 - Per-hop bound and end-to-end overhead target (Q3 numbers frozen post-M0,
   TCG-debug record; HW re-ratification required per §7.4 before any
   certification claim): M0 (QE, #570, `docs/specs/ipc-baseline.md` §4)

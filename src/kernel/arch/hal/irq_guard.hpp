@@ -119,10 +119,12 @@ inline bool in_syscall_trap_level() noexcept {
 ///        a hardware ISR cannot observe IF==1.  A stale (unbalanced)
 ///        `isr_nesting` count (rv64 suite baseline) must therefore not deny
 ///        while IF==1; IF==0 keeps the deny (fail-closed direction).
-///        Only callers: `sync::deny_reason()` (passes
-///        `arch::interrupts_enabled()`) and `resched_park_gate_base()`
+///        Callers: `sync::deny_reason()` (passes
+///        `arch::interrupts_enabled()`), `resched_park_gate_base()`
 ///        (passes the already-sampled entry IF, never re-read inside so
-///        the two gates cannot sample different instants).
+///        the gates cannot sample different instants) and
+///        `Scheduler::direct_switch_isr_context_denied()` (forwards the
+///        caller's single pre-guard IF sample; #645).
 inline bool isr_context_park_denied(bool interrupts_on) noexcept {
     return kernel::isr_nesting_own() != 0 && !in_syscall_trap_level() &&
            !interrupts_on;

@@ -356,6 +356,13 @@ AP-allocating test must join before returning or it voids this assumption.
   direct-switch fast path (`try_direct_switch` depth conjunct) is
   unreachable in-harness (only the refused legs are covered). Tests that
   opt in with `TF_DIRECT_DEPTH0` run inside an armed `DirectSeamScope`.
+- `refused_isr` oracle meaning (#645): it counts shared-predicate denials
+  only (`arch::isr_context_park_denied`) — a hardware ISR, a nested ISR
+  inside a syscall trap, or stale nesting/trap-slot state with IF==0. An
+  own syscall-trap level is now admitted (it does not increment the
+  oracle). This does not change the suite depth premise above nor the
+  waiver contract: the waiver still requires depth exactly 1, a non-own
+  owner and "not in a syscall-trap level".
 - Same waiver-not-mutation contract as §5.1. Waiver predicate (single
   definition, `kernel/test/park_seam.hpp::direct_switch_ctx_waivable`):
   `CONFIG_DEBUG` + armed on this CPU + suite active + live non-idle task

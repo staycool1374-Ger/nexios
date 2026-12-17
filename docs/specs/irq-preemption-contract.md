@@ -65,8 +65,9 @@ precondition (all must hold): park enabled, no ISR context
 trap and only while IF==0; the rv64 nesting count is stale by
 construction, normalized at kernel handover (#589), and the IF==1
 carve-out is retained as fail-safe defense-in-depth), no live `IrqGuard`, no held spinlock, current task live,
-non-idle, RUNNING. Both park gates consume this single predicate; a
-divergence between them is a defect (#583). The
+non-idle, RUNNING. Both park gates and the M3 direct-switch admission
+(`Scheduler::direct_switch_isr_context_denied`, #645) consume this single
+predicate; a divergence between consumers is a defect (#583). The
 park wake is the existing level-triggered sleep-expiry scan (no waiter
 registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
 dequeue (INV-L2). The wake-latency instrument is `[PARK-DIAG]`
@@ -87,7 +88,14 @@ outgoing task's `isr_depth_save`, then rebases the live counter to the
 INCOMING task's saved depth (floor 1) so the shared tail dec lands on the
 frames still live on that stack, or 0 for a fresh task.  The rebase is
 legal only there (committed apply, IRQs masked, exactly one tail dec
-follows); never in task context or snapshot_restore (#514).  Per arch:
+follows); never in task context or snapshot_restore (#514).  The seam's
+travel is itself guarded by `!arch::interrupts_enabled()` (an epilogue that
+reaches it with interrupts enabled keeps the live counter), so an
+own-syscall parked frame stores depth 1 (syscall-tail apply) or 2
+(nested timer/self-trigger apply) in the outgoing task's `isr_depth_save`
+and is rebased like any other apply (#645); on riscv64 the tail runs with
+SIE per the arch exit sequence, which the guard treats conservatively.
+Per arch:
 x86_64 `isr_stubs.asm` (seam + saturating tail dec), riscv64
 `syscall_entry.S` (seam + pre-existing saturating dec), aarch64 (no entry
 inc and no tail dec, counter identically 0, the epilogue writes
@@ -107,7 +115,11 @@ depth-1 hardware IRQ from task context matches a stale depth-1 entry;
 rv64: post-#641 collapse leaves depth-0 equality). Single-tag limit: one
 live scope per CPU, owner-checked exit (a superseded scope never clears),
 reaped-in-trap scopes never clear. Consumers: park deny narrows to genuine
-trap context only; the five-term admission discriminator widens correctly.
+trap context only; the five-term admission discriminator widens correctly;
+M3 direct-switch admission (`try_direct_switch`, #645) admits a genuine own
+trap level and refuses everything else. A resumed-in-trap task whose single
+tag was overwritten fails closed at IF==0 (tick path, never a stall); no
+second tag is added (#644).
 
 INV-L1' (wedge hunt, #545): the guard returns with the caller's
 IRQ-enable state restored on **every** exit path (entry snapshot in the

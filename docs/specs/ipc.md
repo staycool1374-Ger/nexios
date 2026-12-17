@@ -213,6 +213,21 @@ the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
 calls, no new preserved registers; riscv64 force is peek-only (the C-side
 clears own the bit on apply/abort/RMS-CLR/AP-reset).
 
+**DIRECT-SWITCH CONTEXT ADMISSION — issue #645 (INV-DS-10/11).**
+`try_direct_switch` admits only contexts the shared #583 IsrContext
+predicate `arch::isr_context_park_denied(entry_if)` does not deny (single
+IF sample taken once before any guard, never re-read inside). An own
+syscall-trap level is admitted: on x86_64 `int 0x80` the pending SYSCALL
+holds own nesting depth 1 (rv64 ECALL likewise); on aarch64 the nesting
+counter is identically 0 (INV-NEST-2). The predicate is true at a
+hardware ISR, at a nested ISR inside a syscall trap, and under stale
+nesting/trap-slot state with IF==0 - those keep the tick path
+(fail-closed). `entry_if == 1` is the INV-MK-4 proof of not-a-hardware-ISR.
+Apply stays epilogue-only (INV-MK-5): depth 1 at the syscall tail, or
+depth 2 for the nested tick/self-trigger epilogue (x86 allowlist vectors
+32, 0xE0, 0xE1; rv64 causes 5/1; aarch64 via `irq_context_switch_common`).
+The `refused_isr` oracle counts these shared-predicate denials.
+
 ## 5. Sync Audit Findings (status ledger)
 
 | ID | Finding | Status |
