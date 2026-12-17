@@ -1,0 +1,122 @@
+diff --git a/docs/specs/test-harness.md b/docs/specs/test-harness.md
+index 45eb78807..45dd4e9ee 100644
+--- a/docs/specs/test-harness.md
++++ b/docs/specs/test-harness.md
+@@ -201,8 +201,9 @@ The quiesce window spans steps 0 through 22 and closes immediately before
+    unqueued by the validated repair (INV-SMP-RESTORE-3)
+ 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
+    + reload_daemon_tasks; else just rebuild_ready_queue
+-21 daemon restore_state (copy + clamp; zero the restart-policy masks first;
+-   reconcile each active entry against the restored live task set: a dead/
++21 daemon restore_state (copy + clamp; zero the restart-policy masks and the
++   per-entry restart claim word first; reconcile each active entry against the
++   restored live task set: a dead/
+    absent restored pid is cleared via set_pid_fn(0) then pid=0 and, under
+    CONFIG_DAEMON_CRASH_RESTART, its restart-wanted bit is armed; every
+    remaining active entry re-derives its proxy PID cell through set_pid_fn —
+@@ -231,6 +232,18 @@ restore never adopts or frees them. I7 snapshot symmetry: the restart
+ masks are zeroed before the reconcile, which may arm only the entries it
+ cleared.
+ 
++**Restart claim at step 21 (issue #719).** `restart_index()` guards
++double-spawn between the tick poll and the supervisor with a per-entry RAII
++claim word (`RestartClaim`, INV-S2). A claim is owned by an executing call
++frame, so a bit set across `snapshot_restore()` belongs to a discarded
++post-snapshot holder: the rewind discards its stack/TCB, its destructor can
++never run, and the entry would stay claim-busy for the rest of the boot.
++`restore_state()` therefore stores 0 to the claim word before the reconcile
++(silent: no serial, no dmesg, inside the IF=0 quiesce window). No holder
++exists in the restored world, so mutual exclusion is intact afterwards.
++`capture_state()` deliberately does not clear it: capture does not discard
++execution and a live holder continues after `quiesce_exit()`.
++
+ **SMP assumption (binding, #678).** The window stops AP dispatch only.
+ Pool/PMM/PML4-user byte safety additionally assumes the AP is
+ non-allocating at the test boundary (poll_ap_idle join discipline); an
+diff --git a/src/kernel/daemon/daemon_mgr.cpp b/src/kernel/daemon/daemon_mgr.cpp
+index 05e5853fe..ead3768f5 100644
+--- a/src/kernel/daemon/daemon_mgr.cpp
++++ b/src/kernel/daemon/daemon_mgr.cpp
+@@ -62,6 +62,10 @@ static uint64_t num_daemons_ = 0;
+ /// answer NOT_STALE (the next pass retries) instead of double-spawning.
+ /// ISR-safe atomics, no lock — the tick path is preemption context. One
+ /// word covers MAX_DAEMONS (checked).
++/// #719: a claim is an in-flight RAII token owned by a call frame, so it
++/// is cleared on snapshot rewind (restore_state): the holder's frame is
++/// discarded and its release can never run. capture_state does NOT clear
++/// it - capture does not discard execution.
+ static uint64_t g_restart_busy_mask = 0;
+ static_assert(MAX_DAEMONS <= 64, "restart claim mask is one word");
+ 
+@@ -295,6 +299,14 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
+                          __ATOMIC_RELAXED);
+     }
+     __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
++    // #719: a restart claim is an in-flight RAII token owned by a call
++    // frame.  Snapshot restore rewinds task stacks/TCBs, so any bit set
++    // here belongs to a discarded post-snapshot holder whose
++    // RestartClaim destructor can never run; clear it silently (the
++    // quiesce window is log-free) so an entry can never stay permanently
++    // claim-busy.  Mutual exclusion inside the restored world is intact:
++    // no holder exists after the rewind.
++    __atomic_store_n(&g_restart_busy_mask, 0ULL, __ATOMIC_RELEASE);
+ #if CONFIG_DAEMON_CRASH_RESTART
+     __atomic_store_n(&g_restart_wanted_mask, 0ULL, __ATOMIC_RELAXED);
+ #endif
+@@ -842,6 +854,23 @@ bool restart_wanted(uint64_t index) {
+ }
+ #endif
+ 
++#if defined(CONFIG_DEBUG)
++void restart_claim_inject_for_test(uint64_t index) noexcept {
++    if (index >= MAX_DAEMONS) {
++        return;
++    }
++    __atomic_fetch_or(&g_restart_busy_mask, 1ULL << index, __ATOMIC_RELAXED);
++}
++
++bool restart_claim_busy_for_test(uint64_t index) noexcept {
++    if (index >= MAX_DAEMONS) {
++        return false;
++    }
++    return (__atomic_load_n(&g_restart_busy_mask, __ATOMIC_RELAXED) &
++            (1ULL << index)) != 0;
++}
++#endif
++
+ bool is_managed(uint64_t pid) {
+     if (pid == 0)
+         return false;
+diff --git a/src/kernel/daemon/daemon_mgr.hpp b/src/kernel/daemon/daemon_mgr.hpp
+index a34b81f85..6a01799e3 100644
+--- a/src/kernel/daemon/daemon_mgr.hpp
++++ b/src/kernel/daemon/daemon_mgr.hpp
+@@ -135,6 +135,15 @@ uint64_t restart_fail_streak(uint64_t index);
+ /// token stream is unchanged).
+ bool restart_wanted(uint64_t index);
+ #endif
++#if defined(CONFIG_DEBUG)
++/// @name QE-only test seam (issue #719)
++/// Inject/query one restart claim bit to simulate a rewind-orphaned
++/// RestartClaim.  Never called by production code; restore_state()
++/// clears an injected bit, so the seam is self-cleaning.
++/// Out-of-range index is a no-op / false.
++void restart_claim_inject_for_test(uint64_t index) noexcept;
++bool restart_claim_busy_for_test(uint64_t index) noexcept;
++#endif
+ /// @brief Number of registered daemon entries.
+ uint64_t entry_count();
+ /// @brief True when @p pid names a live managed daemon task.
+@@ -171,7 +180,11 @@ void capture_state(DaemonEntry *out_entries, uint64_t &num_out);
+ /// @param[in] num_in      Captured count (clamped to MAX_DAEMONS).
+ ///
+ /// Copies the table, clamps the count, zeroes the restart-policy masks
+-/// FIRST, then for every active entry: a nonzero pid naming a dead/absent
++/// and the per-entry restart claim word FIRST (#719: a claim cannot
++/// legitimately survive a rewind - its holder's frame was rewound, so
++/// the restored world starts claim-free; capture_state deliberately does
++/// not clear it, because capture does not discard execution), then for
++/// every active entry: a nonzero pid naming a dead/absent
+ /// task is cleared (proxy cell via set_pid_fn(0), then pid=0; under
+ /// CONFIG_DAEMON_CRASH_RESTART the entry's g_restart_wanted bit is armed so
+ /// the supervisor re-spawns), and every remaining active entry's proxy PID

@@ -1,0 +1,123 @@
+diff --git a/docs/specs/test-harness.md b/docs/specs/test-harness.md
+index 3dcebe6ee..a7f594a0a 100644
+--- a/docs/specs/test-harness.md
++++ b/docs/specs/test-harness.md
+@@ -194,7 +194,13 @@ The quiesce window spans steps 0 through 22 and closes immediately before
+    unqueued by the validated repair (INV-SMP-RESTORE-3)
+ 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
+    + reload_daemon_tasks; else just rebuild_ready_queue
+-21 daemon restore_state; vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
++21 daemon restore_state (copy + clamp; zero the restart-policy masks first;
++   reconcile each active entry against the restored live task set: a dead/
++   absent restored pid is cleared via set_pid_fn(0) then pid=0 and, under
++   CONFIG_DAEMON_CRASH_RESTART, its restart-wanted bit is armed; every
++   remaining active entry re-derives its proxy PID cell through set_pid_fn —
++   the single writer. No TCB adoption/destruction, no log, no dmesg);
++   vfsd/iocd PIDs; reset_scan_requested; TSS rsp0 fixup
+ 22 refresh snapshot (post-reload recapture)
+ 23 post-check canaries; quiesce_exit(); arch::sti()
+ ```
+@@ -206,6 +212,18 @@ skip list · L0 re-admission after `rebuild_all_tasks` and re-detach/re-admit
+ around the recapture · the quarantine set is rolled back by the next
+ boundary's `unpin_stale_exemptions()` before the drain.
+ 
++**Daemon reconcile at step 21 (issue #707).** The daemon table is restored
++*after* the pool/registry rewind, so a restored pid can only name a
++snapshot-era task or nothing. `daemon::restore_state()` therefore reconciles:
++a dead/absent pid is cleared (proxy cell first, then the table) so the
++supervisor re-spawns instead of an RPC talking to a corpse; a live pid (and
++a restored pid 0 over post-snapshot cell residue) is re-published to the
++proxy cell. Post-snapshot replacement tasks orphaned by the rewind are
++disposed *pre-rewind* by the harness (step 7c block, #515) — the kernel
++restore never adopts or frees them. I7 snapshot symmetry: the restart
++masks are zeroed before the reconcile, which may arm only the entries it
++cleared.
++
+ **SMP assumption (binding, #678).** The window stops AP dispatch only.
+ Pool/PMM/PML4-user byte safety additionally assumes the AP is
+ non-allocating at the test boundary (poll_ap_idle join discipline); an
+diff --git a/src/kernel/daemon/daemon_mgr.cpp b/src/kernel/daemon/daemon_mgr.cpp
+index 029205baa..05e5853fe 100644
+--- a/src/kernel/daemon/daemon_mgr.cpp
++++ b/src/kernel/daemon/daemon_mgr.cpp
+@@ -285,16 +285,45 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
+     for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
+         entries_[i] = entries_in[i];
+     }
+-    num_daemons_ = num_in;
++    num_daemons_ = (num_in > MAX_DAEMONS) ? MAX_DAEMONS : num_in;
++    // I7 snapshot symmetry: zero every restart-policy mask FIRST.  The
++    // reconcile below may arm exactly the entries it clears, so an arm
++    // inherited from the restored world (or from a capture) must be gone
++    // before any new one is set.
+     for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
+         __atomic_store_n(&g_restart_fail_streak[i], 0ULL,
+                          __ATOMIC_RELAXED);
+     }
+     __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
+ #if CONFIG_DAEMON_CRASH_RESTART
+-    // I7 snapshot symmetry: a round-trip must never resurrect a request.
+     __atomic_store_n(&g_restart_wanted_mask, 0ULL, __ATOMIC_RELAXED);
+ #endif
++    // Reconcile against the restored live task set (#707): the snapshot
++    // rewinds MemPool/TCB/id_table in lockstep, so a restored pid can only
++    // resolve a snapshot-era task or nothing - a pid that names a
++    // dead/absent task is cleared with the death funnel's single-writer
++    // sequence (proxy cell first, then the table) so the supervisor
++    // re-spawns instead of every later RPC talking to a corpse.  The
++    // post-snapshot replacement TCB is NEVER adopted: its memory was
++    // already rewound.  This deliberately emits no DAEMON+1 dmesg row and
++    // no serial (unlike the notify_death-based path it replaces) - it runs
++    // in the BSP IF=0 quiesce window.
++    for (uint64_t i = 0; i < num_daemons_; ++i) {
++        if (entries_[i].pid != 0 && !daemon_task_live(entries_[i].pid)) {
++            if (entries_[i].set_pid_fn != nullptr) {
++                entries_[i].set_pid_fn(0);
++            }
++            entries_[i].pid = 0;
++#if CONFIG_DAEMON_CRASH_RESTART
++            __atomic_fetch_or(&g_restart_wanted_mask, 1ULL << i,
++                              __ATOMIC_RELAXED);
++#endif
++        } else if (entries_[i].set_pid_fn != nullptr) {
++            // Covers both a live pid (cell re-synced to the restored world)
++            // and a restored pid == 0 (post-snapshot cell residue cleared).
++            entries_[i].set_pid_fn(entries_[i].pid);
++        }
++    }
+ }
+ 
+ /// @brief Restart the entry at @p index — the single restart mutator
+diff --git a/src/kernel/daemon/daemon_mgr.hpp b/src/kernel/daemon/daemon_mgr.hpp
+index ff02833da..a34b81f85 100644
+--- a/src/kernel/daemon/daemon_mgr.hpp
++++ b/src/kernel/daemon/daemon_mgr.hpp
+@@ -165,7 +165,27 @@ bool is_managed(uint64_t pid);
+ /// @name Test-isolation helpers
+ /// @brief Copy all daemon entries and count into @p entries_out / @p num_out.
+ void capture_state(DaemonEntry *out_entries, uint64_t &num_out);
+-/// @brief Restore daemon entries and count from @p entries_in / @p num_in.
++/// @brief Restore daemon entries and count, reconciling against the
++///        restored live task set (issue #707).
++/// @param[in] entries_in  Captured entries (must hold MAX_DAEMONS).
++/// @param[in] num_in      Captured count (clamped to MAX_DAEMONS).
++///
++/// Copies the table, clamps the count, zeroes the restart-policy masks
++/// FIRST, then for every active entry: a nonzero pid naming a dead/absent
++/// task is cleared (proxy cell via set_pid_fn(0), then pid=0; under
++/// CONFIG_DAEMON_CRASH_RESTART the entry's g_restart_wanted bit is armed so
++/// the supervisor re-spawns), and every remaining active entry's proxy PID
++/// cell is re-derived through set_pid_fn (single writer - covers a live
++/// pid and a restored pid==0 over post-snapshot residue).
++///
++/// Never adopts, revives, dereferences or frees a post-snapshot TCB (its
++/// memory was rewound); orphan disposal is the pre-rewind harness step.
++/// Generation safety comes from the restored id table + magic/state
++/// filter, not a stored pointer.  Hard preconditions: single caller
++/// (snapshot_restore, after the pool/registry restore) inside the BSP
++/// IF=0 quiesce window; lock-free, allocation-free, log-free; idempotent.
++/// Deliberate dmesg delta: the clear emits no DAEMON+1 row and no serial
++/// (the notify_death-based harness loop it replaces did).
+ void restore_state(const DaemonEntry *entries_in, uint64_t num_in);
+ 
+ } // namespace daemon

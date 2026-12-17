@@ -1,0 +1,784 @@
+diff --git a/src/kernel/health/health_status.cpp b/src/kernel/health/health_status.cpp
+new file mode 100644
+index 000000000..664015572
+--- /dev/null
++++ b/src/kernel/health/health_status.cpp
+@@ -0,0 +1,151 @@
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++/// @file health_status.cpp
++/// @brief Health metric latches, snapshot and text rendering (issue #712).
++
++#include <kernel/health/health_status.hpp>
++#include <kernel/task/task.hpp>
++
++namespace kernel {
++namespace health {
++
++namespace {
++
++// Monotonic boot-lifetime latches (INV-4): plain .bss words touched only by
++// relaxed atomics.  Never reset, never captured by snapshot/restore, and not
++// part of SchedPerCpuPod / MemPool / PMM state.
++uint64_t g_recovered_count = 0;
++uint64_t g_watchdog_firings = 0;
++
++/// @brief Append a NUL-terminated string to the bounded output buffer.
++/// @param out Destination buffer.
++/// @param cap Capacity of @p out in bytes.
++/// @param len Running length, advanced on success.
++/// @param text Source string.
++/// @return true when every byte fitted; false on overflow (len unchanged
++///         for the overflowing byte).
++bool append_text(char *out, uint64_t cap, uint64_t &len, const char *text) {
++    for (uint64_t idx = 0; text[idx] != '\0'; ++idx) {
++        if (len >= cap)
++            return false;
++        out[len] = text[idx];
++        ++len;
++    }
++    return true;
++}
++
++/// @brief Append an unsigned decimal number to the bounded buffer.
++/// @param out Destination buffer.
++/// @param cap Capacity of @p out in bytes.
++/// @param len Running length, advanced on success.
++/// @param value Number to render.
++/// @return true when every digit fitted; false on overflow.
++bool append_decimal(char *out, uint64_t cap, uint64_t &len, uint64_t value) {
++    char digits[20]; // 2^64 - 1 has 20 decimal digits.
++    uint64_t digit_count = 0;
++    if (value == 0) {
++        digits[digit_count] = '0';
++        ++digit_count;
++    } else {
++        while (value != 0 && digit_count < sizeof(digits)) {
++            digits[digit_count] = static_cast<char>('0' + (value % 10));
++            ++digit_count;
++            value /= 10;
++        }
++    }
++    while (digit_count > 0) {
++        --digit_count;
++        if (len >= cap)
++            return false;
++        out[len] = digits[digit_count];
++        ++len;
++    }
++    return true;
++}
++
++/// @brief Append one `key=<decimal>\n` line to the bounded buffer.
++/// @param out Destination buffer.
++/// @param cap Capacity of @p out in bytes.
++/// @param len Running length, advanced on success.
++/// @param key Literal key including the trailing '='.
++/// @param value Number to render.
++/// @return true when the whole line fitted; false on overflow.
++bool append_line(char *out, uint64_t cap, uint64_t &len, const char *key,
++                 uint64_t value) {
++    if (!append_text(out, cap, len, key))
++        return false;
++    if (!append_decimal(out, cap, len, value))
++        return false;
++    return append_text(out, cap, len, "\n");
++}
++
++} // namespace
++
++HealthMetrics snapshot() noexcept {
++    HealthMetrics metrics{};
++    metrics.version = kHealthMetricsVersion;
++    metrics.struct_size = static_cast<uint32_t>(sizeof(HealthMetrics));
++    // No wait-for-graph detector exists in tree: the ABI field is reserved
++    // and stays 0 until issue #42 lands its producer (never fabricated).
++    metrics.deadlock_count = 0;
++    metrics.recovered_count =
++        __atomic_load_n(&g_recovered_count, __ATOMIC_RELAXED);
++    metrics.watchdog_firings =
++        __atomic_load_n(&g_watchdog_firings, __ATOMIC_RELAXED);
++    metrics.reserved0 = 0;
++    metrics.reserved1 = 0;
++    return metrics;
++}
++
++void note_watchdog_firing() noexcept {
++    (void)__atomic_fetch_add(&g_watchdog_firings, 1ULL, __ATOMIC_RELAXED);
++}
++
++void note_recovery() noexcept {
++    (void)__atomic_fetch_add(&g_recovered_count, 1ULL, __ATOMIC_RELAXED);
++}
++
++bool task_is_privileged(const TaskControlBlock &task) noexcept {
++    return !task.is_user_;
++}
++
++bool format_text(char *out, size_t cap, size_t &len_out) noexcept {
++    len_out = 0;
++    if (out == nullptr)
++        return false;
++    const HealthMetrics metrics = snapshot();
++    uint64_t len = 0;
++    const uint64_t capacity = static_cast<uint64_t>(cap);
++    if (!append_line(out, capacity, len, "version=", metrics.version))
++        return false;
++    if (!append_line(out, capacity, len, "deadlock_count=",
++                     metrics.deadlock_count))
++        return false;
++    if (!append_line(out, capacity, len, "recovered_count=",
++                     metrics.recovered_count))
++        return false;
++    if (!append_line(out, capacity, len, "watchdog_firings=",
++                     metrics.watchdog_firings))
++        return false;
++    len_out = static_cast<size_t>(len);
++    return true;
++}
++
++} // namespace health
++} // namespace kernel
+diff --git a/src/kernel/health/health_status.hpp b/src/kernel/health/health_status.hpp
+new file mode 100644
+index 000000000..222216c4d
+--- /dev/null
++++ b/src/kernel/health/health_status.hpp
+@@ -0,0 +1,109 @@
++#pragma once
++
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++/// @file health_status.hpp
++/// @brief Kernel health metrics snapshot shared by SYS_HEALTH_STATUS and
++///        /proc/health (issue #712).
++
++#include <types.hpp>
++
++namespace kernel {
++
++struct TaskControlBlock;
++
++namespace health {
++
++/// @brief ABI version of HealthMetrics; bumped on any layout change.
++constexpr uint32_t kHealthMetricsVersion = 1u;
++
++/// @brief Versioned fixed-width health snapshot (ABI, 48 bytes).
++/// @details Plain aggregate: no default member initialisers, no methods,
++///          so it stays trivially copyable across the syscall boundary.
++///          Every metric is monotonic for the boot lifetime (INV-4: no
++///          reset seam, never captured by the test snapshot/restore).
++struct HealthMetrics {
++    uint32_t version;          ///< kHealthMetricsVersion.
++    uint32_t struct_size;      ///< sizeof(HealthMetrics).
++    uint64_t deadlock_count;   ///< Wait-for-graph detections; 0 until #42
++                               ///< lands its producer (no detector exists).
++    uint64_t recovered_count;  ///< Scheduler integrity recoveries.
++    uint64_t watchdog_firings; ///< Consumed watchdog expiries.
++    uint64_t reserved0;        ///< 0 (future expansion).
++    uint64_t reserved1;        ///< 0 (future expansion).
++};
++
++static_assert(sizeof(HealthMetrics) == 48,
++              "HealthMetrics ABI is a fixed 48-byte record");
++static_assert(__builtin_offsetof(HealthMetrics, version) == 0,
++              "version must sit at offset 0");
++static_assert(__builtin_offsetof(HealthMetrics, struct_size) == 4,
++              "struct_size must sit at offset 4");
++static_assert(__builtin_offsetof(HealthMetrics, deadlock_count) == 8,
++              "deadlock_count must sit at offset 8");
++static_assert(__builtin_offsetof(HealthMetrics, recovered_count) == 16,
++              "recovered_count must sit at offset 16");
++static_assert(__builtin_offsetof(HealthMetrics, watchdog_firings) == 24,
++              "watchdog_firings must sit at offset 24");
++static_assert(__builtin_offsetof(HealthMetrics, reserved0) == 32,
++              "reserved0 must sit at offset 32");
++static_assert(__builtin_offsetof(HealthMetrics, reserved1) == 40,
++              "reserved1 must sit at offset 40");
++
++/// @brief Snapshot the monotonic health latches.
++/// @return A fully populated HealthMetrics record; deadlock_count is 0
++///         until issue #42 lands the wait-for-graph producer, and both
++///         reserved words are 0.  No lock, no allocation, callable from
++///         task or ISR context.
++HealthMetrics snapshot() noexcept;
++
++/// @brief Record one consumed watchdog expiry (monotonic, never reset).
++/// @details Single relaxed atomic increment on a .bss word; no lock, no
++///          log, no allocation.  One call per consumed expiry, issued
++///          after the disarm + generation handshake so the tick scan and
++///          the idle seam cannot double-count a single arm.
++void note_watchdog_firing() noexcept;
++
++/// @brief Record one scheduler integrity recovery (monotonic, never
++///        reset).
++/// @details Single relaxed atomic increment on a .bss word; called beside
++///          each existing scheduler rescue-oracle increment.  The latch is
++///          deliberately NOT sourced from read_sched_oracles() (those are
++///          test-resettable, docs/specs/schedoracles.md).  The IPC-wake
++///          component inherits CONFIG_IPC_WAKE_SWEEP_ENABLE exactly like
++///          its oracle (audit #712 S3-2).
++void note_recovery() noexcept;
++
++/// @brief Single privilege predicate for health data access.
++/// @param task Resolved current task (never null at call sites).
++/// @return true for kernel tasks (the existing trust boundary,
++///         !is_user_), false for user tasks.
++bool task_is_privileged(const TaskControlBlock &task) noexcept;
++
++/// @brief Render the /proc/health text (four newline-terminated lines:
++///        version, deadlock_count, recovered_count, watchdog_firings).
++/// @param out Destination buffer.
++/// @param cap Capacity of @p out in bytes.
++/// @param len_out Written length on success; 0 on failure.
++/// @return true on success; false when @p cap is insufficient (fail
++///         closed: empty output, never truncated data).
++bool format_text(char *out, size_t cap, size_t &len_out) noexcept;
++
++} // namespace health
++} // namespace kernel
+diff --git a/src/kernel/syscall/syscall.hpp b/src/kernel/syscall/syscall.hpp
+index 3c2e1bcb8..455b40d4d 100644
+--- a/src/kernel/syscall/syscall.hpp
++++ b/src/kernel/syscall/syscall.hpp
+@@ -147,7 +147,8 @@ enum class SyscallNumber : uint8_t {
+     VSPACE_ACTIVATE = 104, ///< N11 bind a carved VSpace root to the TcbCap-named target (F11 Stage C, issue #564): arg0 = VSpace handle (WRITE), arg1 = TcbCap handle (READ), arg2 = flags (0), arg3 = reserved (must be 0)
+     MEM_PRESSURE_WATCH = 105, ///< R-MEM supervisor registration (issue #575): arg0..3 ignored; registers the caller as pressure supervisor, idempotent, fail-closed taken code
+     MEM_PRESSURE_RECV = 106, ///< R-MEM record read (issue #575): arg0 = user pointer to 32-B record; never blocks, never clears the latch
+-    MAX_SYSCALL = 107,
++    HEALTH_STATUS = 107, ///< health metrics snapshot (issue #712)
++    MAX_SYSCALL = 108,
+ };
+ 
+ /// @brief Folds a list of FAST syscall numbers into a single bitmask
+@@ -494,6 +495,11 @@ class Syscall {
+     ///        safe_copy_to_user; never blocks, never clears. FULL path.
+     static uint64_t sys_mem_pressure_recv(uint64_t, uint64_t, uint64_t,
+                                           uint64_t, uint64_t *);
++    /// @brief Health metrics snapshot (issue #712): arg0 = caller buffer,
++    ///        arg1 = sizeof(HealthMetrics), arg2/arg3 = 0; EACCES for user
++    ///        tasks; FULL path (touches a caller buffer).
++    static uint64_t sys_health_status(uint64_t, uint64_t, uint64_t,
++                                      uint64_t, uint64_t *);
+     static uint64_t sys_clock_gettime(uint64_t, uint64_t, uint64_t, uint64_t,
+                                       uint64_t *);
+     static uint64_t sys_nanosleep(uint64_t, uint64_t, uint64_t, uint64_t,
+@@ -624,11 +630,14 @@ class Syscall {
+             &Syscall::sys_vspace_activate, // 104 VSPACE_ACTIVATE (N11, F11 Stage C #564)
+             &Syscall::sys_mem_pressure_watch, // 105 MEM_PRESSURE_WATCH (R-MEM #575)
+             &Syscall::sys_mem_pressure_recv, // 106 MEM_PRESSURE_RECV (R-MEM #575)
++            &Syscall::sys_health_status, // 107 HEALTH_STATUS (issue #712)
+     };
+     static_assert(syscall_table_[105] == &Syscall::sys_mem_pressure_watch,
+                   "slot 105 must serve MEM_PRESSURE_WATCH (issue #575)");
+     static_assert(syscall_table_[106] == &Syscall::sys_mem_pressure_recv,
+                   "slot 106 must serve MEM_PRESSURE_RECV (issue #575)");
++    static_assert(syscall_table_[107] == &Syscall::sys_health_status,
++                  "slot 107 must serve HEALTH_STATUS (issue #712)");
+ };
+ 
+ } // namespace kernel
+diff --git a/src/kernel/syscall/syscall_errors.hpp b/src/kernel/syscall/syscall_errors.hpp
+index 886c9d0dc..5dae309d3 100644
+--- a/src/kernel/syscall/syscall_errors.hpp
++++ b/src/kernel/syscall/syscall_errors.hpp
+@@ -31,6 +31,11 @@ namespace kernel::errors {
+     X(INVALID_NUMBER, 1, "Invalid syscall number")                             \
+     X(INVALID_ARGS, 2, "Invalid syscall arguments")                            \
+     X(FAULT, 3, "Page fault during syscall")                                   \
++    /* §2 errno-shaped low block (issue #712): returned negated, so libc      \
++       maps -13/-14/-22 to EACCES/EFAULT/EINVAL.  Never renumber. */           \
++    X(EACCES, 13, "Permission denied")                                         \
++    X(EFAULT, 14, "Bad address")                                               \
++    X(EINVAL, 22, "Invalid argument")                                          \
+     /* Task subsystem errors (100+) */                                         \
+     X(TASK_OOM, 101, "Task out of memory")                                     \
+     X(TASK_TABLE_FULL, 102, "Task table full")                                 \
+diff --git a/src/kernel/syscall/syscall_handlers_health.cpp b/src/kernel/syscall/syscall_handlers_health.cpp
+new file mode 100644
+index 000000000..6429af1be
+--- /dev/null
++++ b/src/kernel/syscall/syscall_handlers_health.cpp
+@@ -0,0 +1,119 @@
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++/// @file syscall_handlers_health.cpp
++/// @brief SYS_HEALTH_STATUS (107) handler: health metrics snapshot into a
++///        caller-provided HealthMetrics buffer (issue #712).
++/// @details Copy discipline: safe_copy_to_user is NOT used in v1 because it
++///          validates with is_user_range (user half only) and every user
++///          task is denied with EACCES before any buffer access.  The same
++///          discipline is applied to the privileged kernel-half buffer:
++///          range/overflow/kernel-half validation, a present-page probe of
++///          both endpoint pages on the live root, then an in-frame
++///          fault-armed store.  ANY future widening that admits a user
++///          caller MUST route through checked<T>(ptr) + safe_copy_to_user
++///          and return -EFAULT on copy failure (mirror sys_uname).
++///          Privilege predicate: health::task_is_privileged (single source
++///          of truth, shared with /proc/health).  No locks, no allocation,
++///          never blocks.
++
++#include <kernel/syscall/syscall.hpp>
++#include <kernel/syscall/syscall_errors.hpp>
++#include <kernel/syscall/syscall_helpers.hpp>
++#include <kernel/health/health_status.hpp>
++#include <kernel/task/scheduler.hpp>
++#include <kernel/task/task.hpp>
++#include <kernel/memory/vmm.hpp>
++#include <kernel/memory/checked_ptr.hpp>
++#include <kernel/core/global_state.hpp>
++#include <kernel/arch/io.hpp>
++#include <constants.hpp>
++
++namespace kernel {
++
++uint64_t Syscall::sys_health_status(uint64_t arg0, uint64_t arg1, uint64_t arg2,
++                                    uint64_t arg3, uint64_t *regs) {
++    (void)regs;
++    // 1. Current task must resolve to a live TCB.
++    TaskControlBlock *caller = syscall_task();
++    if (caller == nullptr || caller->magic != TaskControlBlock::TCB_MAGIC)
++        return static_cast<uint64_t>(-errors::SYS_ERR_SCHED_NO_CURRENT);
++    // 2. Privilege gate BEFORE any argument inspection: an unprivileged
++    //    caller must not be able to use the syscall as an argument oracle.
++    if (!health::task_is_privileged(*caller))
++        return static_cast<uint64_t>(-errors::SYS_ERR_EACCES);
++    // 3. Reserved words must be zero.
++    if (arg2 != 0 || arg3 != 0)
++        return static_cast<uint64_t>(-errors::SYS_ERR_EINVAL);
++    // 4. The caller's struct size must match this ABI exactly.
++    if (arg1 != sizeof(health::HealthMetrics))
++        return static_cast<uint64_t>(-errors::SYS_ERR_EINVAL);
++    // 5-7. Null, user-half and wrap rejection on the destination range.
++    if (arg0 == 0)
++        return static_cast<uint64_t>(-errors::SYS_ERR_EFAULT);
++    if (arg0 < USER_SPACE_LIMIT)
++        return static_cast<uint64_t>(-errors::SYS_ERR_EFAULT);
++    const uint64_t end = arg0 + sizeof(health::HealthMetrics) - 1;
++    if (end < arg0)
++        return static_cast<uint64_t>(-errors::SYS_ERR_EFAULT);
++    // 8. Live-root present-page probe of both endpoint pages (48 B spans
++    //    at most two pages).  current_root_phys untags the aarch64 TTBR0
++    //    ASID (#171 P6); never pass read_cr3() straight into the walk.
++    const uint64_t root = VMM::current_root_phys();
++    if (VMM::virt_to_phys_in_pml4(arg0, root) == 0)
++        return static_cast<uint64_t>(-errors::SYS_ERR_EFAULT);
++    if (VMM::virt_to_phys_in_pml4(end, root) == 0)
++        return static_cast<uint64_t>(-errors::SYS_ERR_EFAULT);
++    // 9. Snapshot the health record.
++    const health::HealthMetrics metrics = health::snapshot();
++    // 10. Pack all six output words BEFORE arming the recovery latch
++    //     (issue #149: no non-vacuous initialization between the latch set
++    //     and the recovery label).  Layout matches C1 on little-endian
++    //     (all supported arches): [version:32|struct_size:32] then the
++    //     five 64-bit fields.
++    uint64_t words[6] = {0, 0, 0, 0, 0, 0};
++    words[0] = (static_cast<uint64_t>(metrics.struct_size) << 32) |
++               static_cast<uint64_t>(metrics.version);
++    words[1] = metrics.deadlock_count;
++    words[2] = metrics.recovered_count;
++    words[3] = metrics.watchdog_firings;
++    words[4] = metrics.reserved0;
++    words[5] = metrics.reserved1;
++    // Destination is proven kernel-half above, so SMAP (U/S=0) / PAN
++    // (AP[1]=0) cannot fault the supervisor store: no stac/clac needed.
++    // NOLINTNEXTLINE(performance-no-int-to-ptr)
++    volatile uint64_t *const dest = reinterpret_cast<volatile uint64_t *>(arg0);
++    // Sanctioned accessor (global_state consolidation) for the fault-atomic
++    // SMAP latch; same extern "C" symbol the #PF handler consumes.
++    gs::user_access_recover_ip() = reinterpret_cast<uint64_t>(&&recover_health);
++    NEXIOS_FAULT_RECOVERY_KEEP(recover_health);
++    // volatile 0..5 store loop kept in this frame: no memcpy callee (a fault
++    // inside a callee frame could not resume, issue #177).
++    for (uint64_t word_idx = 0; word_idx < 6; ++word_idx)
++        dest[word_idx] = words[word_idx];
++    gs::user_access_recover_ip() = 0;
++    return static_cast<uint64_t>(errors::SYS_ERR_OK);
++
++recover_health:
++    gs::user_access_recover_ip() = 0;
++    // RO/unmapped race on the store; buffer content is unspecified on
++    // EFAULT (all-or-nothing status).
++    return static_cast<uint64_t>(-errors::SYS_ERR_EFAULT);
++}
++
++} // namespace kernel
+diff --git a/src/kernel/task/scheduler_snapshot.cpp b/src/kernel/task/scheduler_snapshot.cpp
+index 2adce85a1..19129501f 100644
+--- a/src/kernel/task/scheduler_snapshot.cpp
++++ b/src/kernel/task/scheduler_snapshot.cpp
+@@ -25,6 +25,7 @@
+ #include <kernel/task/scheduler_snapshot_internal.hpp>
+ #include <kernel/task/scheduler_queue_internal.hpp>
+ #include <kernel/task/scheduler_debug_internal.hpp> // issue #582 A1 op-ring
++#include <kernel/health/health_status.hpp> // issue #712 recovery latch
+ #include <kernel/sync/spinlock_guard.hpp>
+ #include <lib/logger.hpp>
+ 
+@@ -114,6 +115,7 @@ void Scheduler::restore_rqpod(const ReadyQueuePOD &src, uint64_t cpu) noexcept {
+             if (!restore_bitmap_absent(*t, cpu))
+                 continue;
+             ++edf_orphan_rescue_count_;
++            health::note_recovery();
+             enqueue_ready(*t);
+             continue;
+         }
+diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
+index ff47da32c..e294b30f8 100644
+--- a/src/kernel/task/scheduler_tick.cpp
++++ b/src/kernel/task/scheduler_tick.cpp
+@@ -46,6 +46,7 @@
+ #include <kernel/task/tick_watchdog.hpp>  // M2 §6.2 item 6
+ #include <kernel/memory/mem_pressure_notify.hpp> // issue #575 INV-2 poke site
+ #include <kernel/task/liveness_ledger.hpp>  // issue #546-D age accounting
++#include <kernel/health/health_status.hpp> // issue #712 recovery latch
+ #include <kernel/time/timer_wheel.hpp>
+ #include <kernel/memory/tlb_shootdown.hpp>
+ #include <kernel/memory/mempool.hpp>
+@@ -673,6 +674,7 @@ void Scheduler::on_tick() noexcept {
+                 // valid deferral (same mirror as the FIXED branch below).
+                 task->ready_deferred_ = false;
+                 const uint64_t edf_rescue_no = ++edf_orphan_rescue_count_;
++                health::note_recovery();
+                 if (edf_rescue_no == 1 ||
+                     (edf_rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
+                     Logger::warn(
+@@ -712,6 +714,7 @@ void Scheduler::on_tick() noexcept {
+                 // interleaving that produced the desync.
+                 rq_task(*task).detach(*task);
+                 rescue_no = ++orphan_rescue_count_;
++                health::note_recovery();
+                 if (rescue_no == 1 ||
+                     (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
+                     Logger::warn(
+@@ -723,6 +726,7 @@ void Scheduler::on_tick() noexcept {
+                 }
+             } else {
+                 rescue_no = ++stuck_rescue_count_;
++                health::note_recovery();
+                 if (rescue_no == 1 ||
+                     (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
+                     Logger::warn(
+@@ -852,6 +856,7 @@ void Scheduler::on_tick() noexcept {
+             } else {
+                 sweep_cand->ipc_wake_obs_tick16 = 0;
+                 const uint64_t rescue_no = ++ipc_wake_rescue_count_;
++                health::note_recovery();
+                 if (rescue_no == 1 ||
+                     (rescue_no % STRANDED_RESCUE_WARN_EVERY) == 0) {
+                     Logger::warn("sched: IPC wake rescued (confirmed) #%lx "
+diff --git a/src/kernel/task/scheduler_watchdog.cpp b/src/kernel/task/scheduler_watchdog.cpp
+index 1b3fae635..cb01618b2 100644
+--- a/src/kernel/task/scheduler_watchdog.cpp
++++ b/src/kernel/task/scheduler_watchdog.cpp
+@@ -22,6 +22,7 @@
+ 
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/scheduler_watchdog_internal.hpp>
++#include <kernel/health/health_status.hpp> // issue #712 watchdog firing latch
+ #include <kernel/ipc/death_notify.hpp>  // issue #516 KILL-arm death causes
+ #include <kernel/task/scheduler_integrity.hpp>       // issue #369 T1c validate_task_ptr
+ #include <kernel/task/scheduler_debug_internal.hpp> // issue #323 g_diag_* (STALLDUMP beacon)
+@@ -411,6 +412,9 @@ void Scheduler::scan_watchdogs_locked(uint64_t now) noexcept {
+         ++t->wdog_gen;
+         if (t->wdog_gen == 0)
+             t->wdog_gen = 1;
++        // INV-3: one increment per consumed expiry; after the disarm+gen
++        // handshake so scan/seam cannot double-count.
++        health::note_watchdog_firing();
+         if (kernel::MemPool::is_block_pinned(t)) {
+             // Test-isolation baseline (issue #277): pinned TCBs are part
+             // of the snapshot (daemons in the test harness). Killing one
+@@ -455,6 +459,9 @@ void Scheduler::fire_stall_watchdog(TaskControlBlock &task,
+     ++task.wdog_gen;
+     if (task.wdog_gen == 0)
+         task.wdog_gen = 1;
++    // INV-3: one increment per consumed expiry; after the disarm+gen
++    // handshake so scan/seam cannot double-count.
++    health::note_watchdog_firing();
+     if (kernel::MemPool::is_block_pinned(&task)) {
+         note_pinned_watchdog_expiry(task, now - task.wdog_expiry_tick);
+         return;
+diff --git a/src/kernel/vfs/procfs.cpp b/src/kernel/vfs/procfs.cpp
+index 2097c3566..62a09b78d 100644
+--- a/src/kernel/vfs/procfs.cpp
++++ b/src/kernel/vfs/procfs.cpp
+@@ -18,7 +18,7 @@
+ 
+ /// @file procfs.cpp
+ /// @brief Process filesystem implementation (meminfo, pci, self, pid
+-/// directories).
++/// directories, health).
+ 
+ #include <kernel/vfs/procfs.hpp>
+ #include <kernel/task/scheduler.hpp>
+@@ -27,6 +27,7 @@
+ #include <kernel/memory/mempool.hpp>
+ #include <kernel/test/resource_tracker.hpp>
+ #include <kernel/arch/pci.hpp>
++#include <kernel/health/health_status.hpp>
+ #include <string.hpp>
+ #include <utils.hpp>
+ 
+@@ -255,6 +256,90 @@ static const VnodeOps pci_ops = {
+ 
+ static PciVnode pci_vnode = {};
+ 
++// ── /proc/health vnode (issue #712) ──
++/// @brief Vnode with cached health metrics content.
++struct HealthVnode {
++    Vnode base;           ///< Base Vnode.
++    char content[192];    ///< Cached health text.
++    uint64_t content_len; ///< Length of cached content.
++};
++
++/// @brief Read from /proc/health (privileged callers only).
++static int64_t health_read(Vnode &self, uint8_t *buf, uint64_t count,
++                           uint64_t offset) {
++    // Sole data-enforcement point: the same predicate as the syscall gate
++    // (INV-6), so the two views cannot diverge.  Fail closed.
++    TaskControlBlock *cur = Scheduler::current_task();
++    if (cur == nullptr || cur->magic != TaskControlBlock::TCB_MAGIC ||
++        !health::task_is_privileged(*cur))
++        return VFS_INVALID;
++    auto *node = static_cast<HealthVnode *>(self.private_data);
++    if (!node)
++        return VFS_INVALID;
++    if (offset >= node->content_len)
++        return 0;
++    uint64_t avail = node->content_len - offset;
++    if (count > avail)
++        count = avail;
++    memcpy(buf, node->content + offset, count);
++    return static_cast<int64_t>(count);
++}
++
++/// @brief Write to /proc/health (not supported).
++static int64_t health_write(Vnode &, const uint8_t *, uint64_t, uint64_t) {
++    return VFS_INVALID;
++}
++/// @brief Open /proc/health.
++static int health_open(Vnode &, uint64_t) {
++    return 0;
++}
++/// @brief Close /proc/health.
++static void health_close(Vnode &) {
++}
++
++/// @brief Seek on /proc/health (POSIX: seeks past EOF are legal;
++/// negative results and overflow past INT64_MAX are rejected).
++// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
++static int64_t health_lseek(Vnode &self, int64_t offset, int whence,
++                            uint64_t *out_pos) {
++    auto *node = static_cast<HealthVnode *>(self.private_data);
++    if (!node)
++        return VFS_INVALID;
++    return proc_content_seek(node->content_len, *out_pos, offset, whence,
++                             *out_pos);
++}
++
++/// @brief Get /proc/health status.
++static int health_fstat(Vnode &self, VfsStat &st) {
++    auto *node = static_cast<HealthVnode *>(self.private_data);
++    if (!node)
++        return VFS_INVALID;
++    st.st_size = node->content_len;
++    st.st_mode = S_IFREG;
++    return 0;
++}
++
++/// @brief I/O control on /proc/health (not supported).
++static int health_ioctl(Vnode &, uint64_t, kernel::CheckedPtr<uint8_t>) {
++    return VFS_INVALID;
++}
++/// @brief Read directory on /proc/health (not supported).
++static int health_readdir(Vnode &, uint64_t &, Dirent &) {
++    return VFS_INVALID;
++}
++/// @brief Look up child in /proc/health (not supported).
++static Vnode *health_lookup(Vnode &, const char *) {
++    return nullptr;
++}
++
++static const VnodeOps health_ops = {
++    health_read,   health_write, health_open,  health_close, health_lseek,
++    health_fstat,  health_ioctl, health_readdir, health_lookup, nullptr,
++    nullptr,       nullptr, // create
++};
++
++static HealthVnode health_vnode = {};
++
+ // ── /proc/self vnode ── (redirects to current pid's dir)
+ /// @brief Read from /proc/self (not supported).
+ static int64_t self_read(Vnode &, uint8_t *, uint64_t, uint64_t) {
+@@ -734,10 +819,22 @@ static int proc_root_readdir(Vnode &self, uint64_t &pos, Dirent &dent) {
+         ++pos;
+         return 0;
+     }
++    if (position == 3) {
++        const char *n = "health";
++        size_t i = 0;
++        while (n[i] && i < 63) {
++            dent.d_name[i] = n[i];
++            ++i;
++        }
++        dent.d_name[i] = '\0';
++        dent.d_ino = 3;
++        ++pos;
++        return 0;
++    }
+     // PID entries
+-    // For readdir, skip position-3 entries worth of PIDs
++    // For readdir, skip the four static entries before PID entries.
+     uint64_t task_count = Scheduler::task_count();
+-    uint64_t pid_idx = position - 3;
++    uint64_t pid_idx = position - 4;
+     uint64_t found = 0;
+     for (uint64_t task_idx = 0; task_idx < task_count && found <= pid_idx;
+          ++task_idx) {
+@@ -777,6 +874,10 @@ static Vnode *proc_root_lookup(Vnode &self, const char *name) {
+         pci_vnode.base.parent = &self;
+         return &pci_vnode.base;
+     }
++    if (strcmp(name, "health") == 0) {
++        health_vnode.base.parent = &self;
++        return &health_vnode.base;
++    }
+ 
+     // Parse numeric PID
+     uint64_t pid = 0;
+@@ -896,6 +997,19 @@ static Vnode *proc_get_root() {
+     pci_vnode.base.private_data = &pci_vnode;
+     pci_vnode.base.parent = &proc_root_vnode;
+ 
++    // Refresh health content (issue #712): bounded render, fail-closed to an
++    // empty file when the buffer would overflow (never truncated data).
++    size_t health_len = 0;
++    (void)health::format_text(health_vnode.content,
++                              sizeof(health_vnode.content), health_len);
++    health_vnode.content_len = health_len;
++    health_vnode.base.ops = &health_ops;
++    health_vnode.base.ino = 3;
++    health_vnode.base.size = health_len;
++    health_vnode.base.mode = S_IFREG;
++    health_vnode.base.private_data = &health_vnode;
++    health_vnode.base.parent = &proc_root_vnode;
++
+     return &proc_root_vnode;
+ }
+ 
+diff --git a/src/libc/gen/nexios_syscalls.c b/src/libc/gen/nexios_syscalls.c
+index 32401a84c..79886045c 100644
+--- a/src/libc/gen/nexios_syscalls.c
++++ b/src/libc/gen/nexios_syscalls.c
+@@ -627,3 +627,9 @@ long nexios_sys_mem_pressure_recv(
+         SYS_MEM_PRESSURE_RECV, arg0, arg1, arg2, arg3, 0));
+ }
+ 
++long nexios_sys_health_status(
++    long arg0, long arg1, long arg2, long arg3) {
++    return nexios_stub_map_err(__syscall5r(
++        SYS_HEALTH_STATUS, arg0, arg1, arg2, arg3, 0));
++}
++
+diff --git a/src/libc/gen/nexios_syscalls.h b/src/libc/gen/nexios_syscalls.h
+index 57ab67d9e..fa865ab5b 100644
+--- a/src/libc/gen/nexios_syscalls.h
++++ b/src/libc/gen/nexios_syscalls.h
+@@ -815,4 +815,12 @@ long nexios_sys_mem_pressure_watch(
+ /// @return raw success value, or -1 with errno set.
+ long nexios_sys_mem_pressure_recv(
+     long arg0, long arg1, long arg2, long arg3);
++/// @brief Generated stub for SYS_HEALTH_STATUS (107).
++/// @param arg0 first syscall argument.
++/// @param arg1 second syscall argument.
++/// @param arg2 third syscall argument.
++/// @param arg3 fourth syscall argument.
++/// @return raw success value, or -1 with errno set.
++long nexios_sys_health_status(
++    long arg0, long arg1, long arg2, long arg3);
+ 
+diff --git a/src/libc/syscall.h b/src/libc/syscall.h
+index 009a6baed..50731d1a1 100644
+--- a/src/libc/syscall.h
++++ b/src/libc/syscall.h
+@@ -315,6 +315,9 @@ static inline long sys_getrandom(void* buf, unsigned long len, unsigned int flag
+ #define SYS_VSPACE_ACTIVATE 104
+ #define SYS_MEM_PRESSURE_WATCH 105
+ #define SYS_MEM_PRESSURE_RECV 106
++// Issue #712 — health test hook: arg0 = HealthMetrics buffer, arg1 =
++// sizeof(HealthMetrics), arg2/arg3 = 0; kernel tasks only (EACCES).
++#define SYS_HEALTH_STATUS 107
+ 
+ static inline long sys_watchdog_create(unsigned long period_ticks) {
+     return __syscall5(SYS_WATCHDOG_CREATE, (long)period_ticks, 0, 0, 0);
+@@ -412,16 +415,17 @@ static inline long sys_vspace_activate(unsigned long vspace_handle,
+ }
+ 
+ // ABI v1.0 version macros (spec §3/§10, issues #69/#70): SYS_MAX ==
+-// kernel MAX_SYSCALL (107 — certified set 0–106; closes the pre-existing
++// kernel MAX_SYSCALL (108 — certified set 0–107; closes the pre-existing
+ // drift vs the frozen 86, cf. test_syscall.cpp:1052 asserting only > 79);
+ // 80–85 appended by #70 (handlers for 80–83 land with #76, TLS_SET with
+ // #74 — table slots fail-closed until then); 98 is CAP_DELETE (F2 #555);
+ // 99–101 are TCB_CONFIGURE/SUSPEND/RESUME (F4 #557); 102 is VSPACE_MAP
+ // (F5 #558); 103/104 are VSPACE_FRAME_MAP/VSPACE_ACTIVATE (F11 #564);
+-// 105/106 are MEM_PRESSURE_WATCH/RECV (R-MEM #575).
++// 105/106 are MEM_PRESSURE_WATCH/RECV (R-MEM #575); 107 is HEALTH_STATUS
++// (health test hook, issue #712).
+ #define NEXIOS_ABI_MAJOR 1
+ #define NEXIOS_ABI_MINOR 0
+-#define SYS_MAX          107
++#define SYS_MAX          108
+ 
+ // SDK internal versioning macros live in sdk_version.h (spec §14,
+ // issue #171) so kernel test TUs can consume them without libc types.

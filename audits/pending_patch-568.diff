@@ -1,0 +1,1799 @@
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index 4f1ecf4f2..42f22bbba 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -177,7 +177,7 @@ number retired · **RETIRE** number retired without replacement ·
+ | 74 | SEND_FAST | live, register passing | KEEP |
+ | 75 | RECV_FAST | live; arg3 timeout ticks, 0 = forever (`syscall_handlers_ipc.cpp:sys_recv_fast`) | KEEP |
+ | 76 | SEND_SYNC_FAST | live; calls blocking `IPC::send_sync` | KEEP |
+-| 77 | SET_AFFINITY | live (`Scheduler::set_affinity_err`) | KEEP mechanism; placement policy → sched-policy srv |
++| 77 | SET_AFFINITY | live (`Scheduler::set_affinity_err`) | KEEP mechanism; placement policy → sched-policy srv (proxy landed, knob 0; flip at M15) |
+ | 78 | GET_AFFINITY | live | KEEP |
+ | 79 | TIMES | live (`Scheduler::read_times`) | KEEP |
+ | 80–83 | CLOCK_GETTIME, NANOSLEEP, TIMER_CREATE, TIMERFD_CREATE | live in-kernel | MOVE → timer-srv |
+@@ -233,6 +233,16 @@ probe), `Scheduler::queue_target`, `Scheduler::read_times`, and
+ cores are excluded from the balancer. Placement policy moves to the
+ scheduler-policy server (F15). Violations fail with a typed error.
+ 
++F15 (#568) has landed as strangler step a at knob 0
++(`CONFIG_SCHED_POLICY_SRV`, proxy + PD + SDF row, no dispatch move). The
++split is verdict-only (D1/D2): the PD decides cross-family authority, the
++per-class envelope and the per-owner churn budget; the kernel keeps the
++clamp chain, the Liu-Leyland admission arithmetic, the quiesce/lock
++windows and the mutation, and intersects the PD envelope
++(`requested & granted`) before running the unchanged mechanism. A PD
++reply can only remove a placement change, never widen one. See
++`docs/specs/sched-policy-srv.md`.
++
+ ## 4. Kernel object model
+ 
+ ### 4.1 Object types
+@@ -465,10 +475,10 @@ The SDF already exists: `task/boot_sdf.hpp` with `sdf_row` / `sdf_compose`
+ (all-or-nothing with rollback) and cap kinds IRQ, MSIX, MMIO, DMA, FRAME, SHM,
+ DMA_REGION. Roles: SERIAL, KBD, RTC, FB, BLOCK, NET, VFS_SRV, BLOCK_SRV,
+ TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON, PROCFS_SRV, PROC_MGR, TIMER_SRV,
+-SUPERVISOR, SYNC_SRV, SHM_MGR, ENTROPY_SRV (19; timer-srv #194, supervisor #191,
+-sync-srv #565, shm-mgr #567 and entropy-srv #566 landed — knobs 0, flips at M15).
+-REQUIRED additions: rows for mem-mgr, irq-mux,
+-sched-policy; per row a
++SUPERVISOR, SYNC_SRV, SHM_MGR, ENTROPY_SRV, SCHED_POLICY_SRV (20; timer-srv
++#194, supervisor #191, sync-srv #565, shm-mgr #567, entropy-srv #566 and
++sched-policy #568 landed — knobs 0, flips at M15).
++REQUIRED additions: rows for mem-mgr, irq-mux; per row a
+ priority, a budget/period, an Untyped quota, its channels, and its restart
+ class (§9.3). `sdf_compose` SHALL reject a description whose demand exceeds
+ any bound in §7.3 (INV-MK-2: `sdf_check_composition`, issue #191 — the
+@@ -965,7 +975,10 @@ Each subsection gives: (1) current vs end state and syscall mapping,
+ 
+ proc-mgr (F11), sync-srv (F12), entropy-srv (F13), SHM-manager (F14),
+ scheduler-policy server (F15). Each SHALL get an SDF row, a restart class and
+-a test class before its MOVE rows in T-1 take effect.
++a test class before its MOVE rows in T-1 take effect. F15 (#568) has landed
++its row (`PdRole::SCHED_POLICY_SRV`, policy-only empty set, Restartable,
++fail-safe bit declared) plus the kernel proxy and the PD at knob 0; the
++dispatch MOVE and the flip follow at M15.
+ 
+ ## 9. Failure, supervision and death semantics
+ 
+@@ -1160,6 +1173,7 @@ Only these are valid:
+ | `mk_irq_slot_death_drain` | D3 |
+ | `cap_schedctx`, `mm_usermgr`, `irq_mux`, `srv_supervisor`, `srv_timer` | §8.1–§8.4, §8.7 |
+ | `srv_sync` | §8.10, T-1 29/30 (F12 #565; flips at M15) |
++| `srv_sched_policy` | §8.10, T-1 77 (F15 #568; placement verdict only — the clamp chain and admission stay kernel mechanism; flips at M15) |
+ | `revoke_cascade`, `stale_use_fails`, `death_drain` | #50 |
+ | `core_footprint`, `no_kernel_fs` | #49 kernel minimality (#89 tracker) |
+ | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
+@@ -1172,6 +1186,8 @@ Only these are valid:
+ `core_sched`, `core_sync`, `ipc`, `capability`, `servers`, `cap_broker`,
+ `cap_broker_live` (QE-owned, #515 contract above), `shm_mgr`,
+ `shm_mgr_live` (QE-owned, #567 contract above),
++`sched_policy_srv`, `sched_policy_live` (QE-owned, #568 contract in
++`audits/plan-568.md`),
+ `block_srv_live`, `vfs_srv_live`, `storage`, `drivers`, `ui`,
+ `logging_debug`, `deadline`, `proc_elf`, `bench`, `smp` / `smp_multicpu` (x86_64
+ only, per `tools/test-policy.tsv`).
+@@ -1200,7 +1216,7 @@ before every kernel deletion.
+ | M12 | mem-mgr policy: retype-only creation; retire FRAME_CREATE; supervisor switches to the full §8.7 item 3 restart protocol | M4, M5, M11 | `core_memory`, `capability`, `servers` |
+ | M13 | SchedContext donation or enforced priority rule (#190, Q1) | M3, M11 | `cap_schedctx`, `core_sched` |
+ | M14 | proc-mgr | M11, M12 | `proc_elf`, `core_task` |
+-| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv flipped, debug 1) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) + `entropy_srv`/`entropy_live` (entropy-srv landed knob 0; flip at M15) |
++| M15 | sync-srv, entropy-srv, SHM-manager, sched-policy | M11 | `srv_sync` (sync-srv flipped, debug 1) + `shm_mgr` (shm-mgr landed step-a knob 0; flip at M15) + `entropy_srv`/`entropy_live` (entropy-srv landed knob 0; flip at M15) + `srv_sched_policy` (sched-policy landed step-a knob 0; flip at M15) |
+ | M16 | Per-subsystem kernel deletion after its gate, then 2×3 matrix | each flip | 2×3 matrix |
+ 
+ Rationale: mem-mgr is bootstrap-early and policy-late because every server
+@@ -1225,7 +1241,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
+ | F12 | #565 | sync-srv PD | landed, knob 0 (flip at M15) |
+ | F13 | #566 | entropy-srv PD | landed, knob 0 (flip at M15) |
+ | F14 | #567 | SHM-manager PD + ring epoch | landed step-a (knobs 0, flip at M15) |
+-| F15 | #568 | Scheduler-policy server | new |
++| F15 | #568 | Scheduler-policy server | landed step-a (knob 0, flip at M15) — verdict-only proxy on syscall 77, PD `userspace/sched-policy.c`, `docs/specs/sched-policy-srv.md` |
+ | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |
+ | F17 | #570 | IPC baseline and overhead harness | `bench` |
+ | F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
+diff --git a/docs/specs/sched-policy-srv.md b/docs/specs/sched-policy-srv.md
+new file mode 100644
+index 000000000..e0cc40cef
+--- /dev/null
++++ b/docs/specs/sched-policy-srv.md
+@@ -0,0 +1,211 @@
++# sched-policy-srv — Scheduler Placement-Policy PD (issue #568, F15)
++
++Kernel proxy: `src/kernel/task/sched_policy_srv.{hpp,cpp}` (whole TU
++`#if CONFIG_SCHED_POLICY_SRV`). PD: `userspace/sched-policy.c`. Knob
++`CONFIG_SCHED_POLICY_SRV` (default 0; OFF leg is the current in-kernel
++SET_AFFINITY path verbatim). Flip at M15 (needs `sched_policy_srv` /
++`sched_policy_live` green + the Q6 closed list).
++
++## Scope and non-goals
++
++- In scope: the placement *policy* behind syscall 77 `SET_AFFINITY`
++  (T-1 row 77).
++- Non-goals (explicitly not externalized): 78 `GET_AFFINITY`,
++  79 `TIMES`, 99 `TCB_CONFIGURE`, the balancer, and every mechanism step
++  of `Scheduler::set_affinity_err` (the up-mask clamp, the user→CPU0 rule,
++  the running-on-another-CPU refusal, the Liu-Leyland admission probe,
++  quiesce/lock and the dequeue/enqueue). T-1 rows 77/78/79 stay KEEP:
++  F15 moves the *verdict*, not the dispatcher.
++
++## The split (D1/D2)
++
++The PD owns:
++
++- **cross-family placement authority** (may a non-family owner move a
++  target at all),
++- the **per-class placement envelope** (the mask ceiling for a target
++  class; the hook #167 pinning will reuse),
++- the **per-owner churn budget** (affinity churn costs a dequeue +
++  enqueue + migration + admission recompute per move).
++
++The kernel keeps the clamp chain, the admission arithmetic and the
++mutation. The verdict is a **prefix** to `Scheduler::set_affinity_err`,
++never a replacement: the kernel computes `effective = requested &
++granted_mask` and then runs the unchanged mechanism. This is
++**restrictive-only**: a hostile or buggy PD can only remove a placement
++change, never widen a mask, place a user task off CPU0 or skip the
++admission probe.
++
++Why the admission gate stays in the kernel: `admission_check_cpu_locked`
++runs inside `scheduler_lock_` with IRQs off and is also called by
++`add_task_err` (boot) and `balancer_tick`; a blocking IPC there is a
++deadlock, and a PD that could raise the bound would break schedulability
++by construction.
++
++## Wire
++
++`struct SchedPolicyRpc` (48 B, `CONFIG_IPC_MAX_MSG_SIZE` = 64; queue path
++only):
++
++| Offset | Field            | Width | Meaning                                   |
++|--------|------------------|-------|-------------------------------------------|
++| 0      | `op`             | u8    | op code (also the IPC message type)        |
++| 1      | `flags`          | u8    | reserved (zero)                           |
++| 2      | `rsvd`           | u16   | reserved (zero)                           |
++| 4      | `epoch`          | u32   | proxy epoch (server purges on increase)    |
++| 8      | `owner_id`       | u32   | calling task id (kernel-stamped)           |
++| 12     | `owner_gen`      | u32   | calling task generation                   |
++| 16     | `target_id`      | u32   | target task id                            |
++| 20     | `target_gen`     | u32   | target task generation                    |
++| 24     | `target_parent`  | u32   | target parent id (0 when unknown/wide)     |
++| 28     | `target_class`   | u8    | `SchedPolicyClass` (kernel-derived)        |
++| 29     | `deny_reason`    | u8    | reply: `SchedPolicyReason`                 |
++| 30     | `status`         | i16   | reply: negated errno (0 = ok)               |
++| 32     | `requested_mask` | u64   | caller-requested affinity mask             |
++| 40     | `granted_mask`   | u64   | reply: envelope the PD grants              |
++
++The kernel pins `sizeof == 48`, `requested_mask` at 32 and
++`granted_mask` at 40 with `static_assert`s; the PD mirrors the struct
++byte-for-byte and pins the size with a compile-time shape check. The PD
++never sees a kernel pointer (ids, generations, class and masks only).
++
++Field reuse per op (the struct has no separate argument word):
++
++- `PLACE`: request owner/target id+gen, `target_parent`,
++  `target_class`, `requested_mask`; reply `status`, `deny_reason`,
++  `granted_mask`.
++- `BIND`: `requested_mask` carries the wire version, `granted_mask`
++  echoes the server version.
++- `LOOPBACK`: `requested_mask` is echoed in `granted_mask`.
++- `QUERY`: `target_class` selects the class, `granted_mask` returns its
++  envelope.
++- `OWNER_DEAD`: `owner_id`/`owner_gen` only, one-way (no reply).
++
++## Ops
++
++- `BIND` (0): version handshake. Mismatch answers `-EPROTO`.
++- `LOOPBACK` (1): echo probe for the wire/liveness self test.
++- `PLACE` (2): find/create the `(owner_id, owner_gen)` churn row; deny
++  cross-family (`-EDQUOT`, `CROSS_FAMILY`); deny past the move budget
++  (`-EDQUOT`, `BUDGET`); else `moves++` and grant the class envelope.
++- `OWNER_DEAD` (3): one-way; purge the owner's churn row.
++- `QUERY` (4): envelope probe per class.
++- Unknown op or a class outside the table: typed error, never silence.
++
++## Bounds
++
++- One bounded RPC per `SET_AFFINITY`
++  (`CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS`, 5000 ticks, Q5 interim
++  guard), single attempt, fail-closed past it.
++- Owner table 64 (`CONFIG_MAX_TASKS`); 4 classes; churn budget 64 moves
++  per owner per epoch; tombstone ring 64.
++- Reply identity is fully validated: `sender_id == pid`,
++  `data_size == sizeof(SchedPolicyRpc)`, `epoch` (against the request's
++  epoch, so an in-flight restart reply is rejected too), `owner_id`,
++  `owner_gen`, `target_id`, `target_gen`, `op` echo. A mismatch is
++  dropped, never consumed as a verdict.
++- No RPC is issued under the scheduler lock, inside a quiesce window or
++  with IRQs disabled: the seam sits above `set_affinity_err`.
++
++## Failure and the tri-state contract (FALLBACK)
++
++1. `ENFORCE=0`: a deny, an empty intersection, an RPC bound expiry, an
++   unreachable PD or a reply that fails identity validation all fall back
++   to the kernel leg verbatim, counted (`DAEMON+32`).
++2. `ENFORCE=1` with the PD live: a deny fails the call with the frozen
++   `SYS_ERR_GENERIC_FAIL`, counted (`DAEMON+33`).
++3. `ENFORCE=1` with the PD unreachable still falls back to the kernel
++   leg - `SET_AFFINITY` may never brick.
++
++An identity mismatch is fail-open to the certified mechanism even at
++`ENFORCE=1` (`DAEMON+32`): a forged or stale reply is never a verdict.
++
++## Owner death / restart / epoch
++
++- `note_dead_owner(id, gen)` runs inside `TaskControlBlock::cleanup()`:
++  atomic ring reservation + payload store, no lock, no IPC, no dmesg.
++  The drain is piggybacked as one-way `NONBLOCK` `OWNER_DEAD` messages on
++  the next `place()`.
++- The drain advances the ring head only over the accepted prefix: a
++  refused send leaves the remainder latched for the next drain
++  (`owner_dead_refused`, `DAEMON+34`) - a notice is never lost.
++- A dead owner's churn row returns to the pool; the next place for a
++  recycled id starts from a clean budget.
++- Restart (`on_restart(pid)`) records the new pid + generation and bumps
++  the epoch; the server purges every row on an epoch increase (never
++  rewinds).
++- The PID cell is generation-tagged: a recycled id can never be
++  addressed, and a stale cell fails closed to the kernel leg.
++- The `uint32_t` id cast into the wire/tombstone is the wire field width
++  (ids are monotonic u64 with no reuse, `scheduler_id_table.cpp:73-95`);
++  a wide id fails closed at the guard in `place()` before it reaches the
++  proxy, and with no reuse a truncated record can never name a recycled
++  live owner.
++
++## Class derivation
++
++Kernel-side and pointer-free, before the RPC: `is_user_` → `USER`;
++else `period_ticks != 0` → `KERNEL_RT`; else `KERNEL`. `PD` is reserved
++for a future daemon/role refinement and is not produced today (the
++envelope table still carries it).
++
++## Policy today
++
++Cross-family deny + per-owner churn budget + the per-class envelope hook
++for #167. The shipped envelope grants `~0ULL` for in-family placements and
++`0x1` for USER, and cross-family is denied; under `ENFORCE=0` the ON leg
++is **syscall-result-identical** to the kernel leg (same return values,
++same `cpu_affinity` transitions) while the proxy counters and the
++rate-limited `DAEMON+32` advance by design.
++
++Non-claim (S3-1): the pre-existing cross-task authority gap (any user
++task may re-pin any task id) is *masked* by this policy under
++`ENFORCE=1`, not closed in the kernel - closing it would change OFF-leg
++behaviour. Tracked as a follow-up issue.
++
++## Parity table (OFF leg = comparator)
++
++| Case                            | OFF leg                        | ON leg (ENFORCE=0)              |
++|---------------------------------|--------------------------------|---------------------------------|
++| kernel-context caller           | mechanism, unchanged          | mechanism, no RPC               |
++| PD itself                       | n/a                            | `KERNEL` (self leg), no RPC     |
++| in-family placement admitted    | mechanism, returns mask result | PD admits, mechanism unchanged |
++| cross-family placement          | mechanism (no authority check) | PD denies → kernel leg runs    |
++| PD unreachable / RPC bound      | n/a                            | kernel leg, `DAEMON+31/32`     |
++| reply identity mismatch         | n/a                            | kernel leg (even ENFORCE=1)    |
++| churn budget crossed            | n/a                            | kernel leg (ENFORCE=0)         |
++| target died across the RPC      | n/a                            | frozen failure, no mutation    |
++
++## Knobs
++
++- `CONFIG_SCHED_POLICY_SRV` (master, `#if`-only),
++  `CONFIG_SCHED_POLICY_SRV_ENFORCE`,
++  `CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS`,
++  `CONFIG_SCHED_POLICY_SRV_MAX_OWNERS`,
++  `CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET`,
++  `CONFIG_SCHED_POLICY_SRV_MAX_CLASSES`,
++  `CONFIG_SCHED_POLICY_SRV_FAULT_INJECT`.
++- ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
++  `meson setup build/meson-<arch>-schedpol --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_SCHED_POLICY_SRV=1"`
++  (ENFORCE leg adds `-DCONFIG_SCHED_POLICY_SRV_ENFORCE=1`; fault-drill
++  leg adds `-DCONFIG_SCHED_POLICY_SRV_FAULT_INJECT=1`).
++
++## Fault drill
++
++`schedfault` shell command (double-guarded
++`CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV`,
++verbatim `syncfault` shape): terminates the sched-policy PD so the
++supervisor path (death-notify → restart → cap re-derive → rebind → epoch
++bump) can be demonstrated. Diagnostic only; absent from default
++builddirs.
++
++## Pre-flip status
++
++Knob 0 in both builds: the kernel SET_AFFINITY path is live and
++byte-identical, the PD is staged but not spawned, the SDF row is present
++(policy-only, empty set) and the proxy is an empty TU.
++
++## Step b (future)
++
++Retiring the kernel placement path and #167 pinning consuming the
++per-class envelope. Not built here.
+diff --git a/src/kernel/log/dmesg_catalog.hpp b/src/kernel/log/dmesg_catalog.hpp
+index 3dcdf2cbb..9b2853319 100644
+--- a/src/kernel/log/dmesg_catalog.hpp
++++ b/src/kernel/log/dmesg_catalog.hpp
+@@ -99,6 +99,14 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
+      "Entropy-srv: draw fallback (kernel CSPRNG)"},
+     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 30, LogSeverity::WARN,
+      "Entropy-srv: draw denied (budget)"},
++    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 31, LogSeverity::WARN,
++     "Sched-policy: place RPC bound expired"},
++    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 32, LogSeverity::WARN,
++     "Sched-policy: placement fallback (kernel mechanism)"},
++    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 33, LogSeverity::WARN,
++     "Sched-policy: placement denied"},
++    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 34, LogSeverity::WARN,
++     "Sched-policy: owner-death notice refused (retained)"},
+ };
+ 
+ /// @brief ELF loader records (canonical base kDmesgBase_ELF).
+diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
+index f712442e5..598392e72 100644
+--- a/src/kernel/nexios_config.h
++++ b/src/kernel/nexios_config.h
+@@ -795,6 +795,61 @@
+ #define CONFIG_ENTROPY_SRV_FAULT_INJECT 0
+ #endif
+ 
++/// Sched-policy-srv PD externalization (issue #568, F15, strangler step a).
++/// 0 = kernel placement path (shipped default; bit-identical behaviour).
++/// 1 = sched-policy PD serves the placement verdict; the kernel keeps the
++/// clamp chain, the admission arithmetic and the mutation. All sched-policy
++/// kernel code is `#if CONFIG_SCHED_POLICY_SRV`-guarded (empty TUs when 0);
++/// no runtime `if` on this knob.
++/// ON leg (separate builddir; never reconfigure `build/meson-<arch>`):
++/// `meson setup build/meson-<arch>-schedpol --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_SCHED_POLICY_SRV=1"`
++/// (ENFORCE leg adds `-DCONFIG_SCHED_POLICY_SRV_ENFORCE=1`).
++#ifndef CONFIG_SCHED_POLICY_SRV
++#define CONFIG_SCHED_POLICY_SRV 0
++#endif
++
++/// Sched-policy enforcement (issue #568): 0 = advisory (a PD deny still
++/// runs the kernel mechanism, counted); 1 = a PD deny fails the call with
++/// the frozen SYS_ERR_GENERIC_FAIL. An unreachable PD or an invalid reply
++/// always falls back to the kernel mechanism (even at 1). Requires
++/// CONFIG_SCHED_POLICY_SRV.
++#ifndef CONFIG_SCHED_POLICY_SRV_ENFORCE
++#define CONFIG_SCHED_POLICY_SRV_ENFORCE 0
++#endif
++
++/// Sched-policy RPC bound (issue #568; Q5 interim uniform guard): every
++/// kernel->server call is bounded by this many ticks, fail-closed past it.
++#ifndef CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS
++#define CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS 5000
++#endif
++
++/// Sched-policy owner-table bound (issue #568): one churn-budget row per
++/// task, so a kill burst can never overflow the tombstone ring.
++#ifndef CONFIG_SCHED_POLICY_SRV_MAX_OWNERS
++#define CONFIG_SCHED_POLICY_SRV_MAX_OWNERS CONFIG_MAX_TASKS
++#endif
++
++/// Sched-policy per-owner churn budget per epoch (issue #568): placement
++/// moves one owner may request before the PD crosses its budget.
++#ifndef CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET
++#define CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET 64
++#endif
++
++/// Sched-policy placement classes (issue #568): USER/KERNEL_RT/KERNEL/PD.
++/// Pinned at 4 - the wire enum carries the class in one byte and the PD's
++/// compiled-in envelope table is indexed by it.
++#ifndef CONFIG_SCHED_POLICY_SRV_MAX_CLASSES
++#define CONFIG_SCHED_POLICY_SRV_MAX_CLASSES 4
++#endif
++
++/// Sched-policy fault-injection surface (issue #568).
++/// 1 = compile the diagnostic `schedfault` shell command (terminate the
++/// sched-policy PD) plus the forced-target seams. Debug-only; never
++/// shipped. Default: 0.
++#ifndef CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
++#define CONFIG_SCHED_POLICY_SRV_FAULT_INJECT 0
++#endif
++
+ /// Driver PD externalization (issue #48, strangler step a). One knob per
+ /// role so each PD flips independently; 0 = in-kernel driver (shipped
+ /// default, bit-identical behavior). All driver-PD kernel code is
+@@ -1758,6 +1813,35 @@ extern "C" void panic(const char *msg);
+ #if CONFIG_ENTROPY_SRV_FAULT_INJECT && !CONFIG_ENTROPY_SRV
+ #error "CONFIG_ENTROPY_SRV_FAULT_INJECT requires CONFIG_ENTROPY_SRV=1"
+ #endif
++#if CONFIG_SCHED_POLICY_SRV != 0 && CONFIG_SCHED_POLICY_SRV != 1
++#error "CONFIG_SCHED_POLICY_SRV must be 0 or 1 (default 0)"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_ENFORCE != 0 && CONFIG_SCHED_POLICY_SRV_ENFORCE != 1
++#error "CONFIG_SCHED_POLICY_SRV_ENFORCE must be 0 or 1 (default 0)"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_ENFORCE && !CONFIG_SCHED_POLICY_SRV
++#error "CONFIG_SCHED_POLICY_SRV_ENFORCE requires CONFIG_SCHED_POLICY_SRV=1"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS < 1
++#error "CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS must be >= 1 (default 5000, Q5 interim guard)"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_MAX_OWNERS < CONFIG_MAX_TASKS
++#error "CONFIG_SCHED_POLICY_SRV_MAX_OWNERS must be >= CONFIG_MAX_TASKS"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET < 1 ||                              \
++    CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET > 65535
++#error "CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET must be in [1, 65535]"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_MAX_CLASSES != 4
++#error "CONFIG_SCHED_POLICY_SRV_MAX_CLASSES must be 4 (the wire enum is pinned)"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT != 0 &&                                  \
++    CONFIG_SCHED_POLICY_SRV_FAULT_INJECT != 1
++#error "CONFIG_SCHED_POLICY_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
++#endif
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && !CONFIG_SCHED_POLICY_SRV
++#error "CONFIG_SCHED_POLICY_SRV_FAULT_INJECT requires CONFIG_SCHED_POLICY_SRV=1"
++#endif
+ #if CONFIG_TIMER_SRV_MAX_TIMERS < 1
+ #error "CONFIG_TIMER_SRV_MAX_TIMERS must be >= 1 (default 50)"
+ #endif
+diff --git a/src/kernel/syscall/syscall_handlers_process.cpp b/src/kernel/syscall/syscall_handlers_process.cpp
+index f029c7816..cdb42b320 100644
+--- a/src/kernel/syscall/syscall_handlers_process.cpp
++++ b/src/kernel/syscall/syscall_handlers_process.cpp
+@@ -31,6 +31,9 @@
+ #include <kernel/syscall/syscall_helpers.hpp>
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/task.hpp>
++#if CONFIG_SCHED_POLICY_SRV
++#include <kernel/task/sched_policy_srv.hpp>
++#endif
+ #include <kernel/vfs/vfs.hpp>
+ #include <kernel/elf/elf.hpp>
+ #include <kernel/memory/pmm.hpp>
+@@ -87,8 +90,35 @@ uint64_t Syscall::sys_set_affinity(uint64_t arg0, uint64_t arg1, uint64_t,
+         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+     // Issue #23: destination-CPU admission denial propagates as -1
+     // (fail-closed); clamp/no-op paths still succeed with 0.
++#if CONFIG_SCHED_POLICY_SRV
++    // F15 (#568): the placement *policy* verdict is a prefix to the
++    // mechanism, asked only for user-task callers that are not the PD
++    // itself. The mechanism below stays untouched (D1/D2, §3.5).
++    const uint32_t target_generation = t->generation;
++    uint64_t effective_mask = arg1;
++    if (syscall_is_user_task() &&
++        !kernel::sched::sched_policy_srv::is_self()) {
++        const auto verdict = kernel::sched::sched_policy_srv::place(
++            *t, arg1, effective_mask);
++        if (verdict == kernel::sched::sched_policy_srv::PlaceVerdict::DENY)
++            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
++        if (verdict == kernel::sched::sched_policy_srv::PlaceVerdict::KERNEL)
++            effective_mask = arg1;
++        // S5: the RPC parked this task; the target may have died and been
++        // reaped. Re-resolve and require the FULL S7 liveness predicate
++        // (null, TERMINATED, REAPED or generation mismatch all fail).
++        t = (arg0 == 0) ? syscall_task() : Scheduler::find_task(arg0);
++        if (!kernel::sched::sched_policy_srv::target_live(t,
++                                                          target_generation))
++            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
++    }
++    if (Scheduler::set_affinity_err(*t, effective_mask) !=
++        errors::SCHED_ERR_OK)
++        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
++#else
+     if (Scheduler::set_affinity_err(*t, arg1) != errors::SCHED_ERR_OK)
+         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
++#endif
+     return static_cast<uint64_t>(errors::SYS_ERR_OK);
+ }
+ 
+diff --git a/src/kernel/task/boot_sdf.cpp b/src/kernel/task/boot_sdf.cpp
+index 965872f34..5373e4da4 100644
+--- a/src/kernel/task/boot_sdf.cpp
++++ b/src/kernel/task/boot_sdf.cpp
+@@ -10,7 +10,7 @@
+     CONFIG_TERM_SRV || CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                 \
+     CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
+     CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV ||            \
+-    CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV)
++    CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV)
+ 
+ // Row-metadata includes (unconditional: sdf_row and friends compile in
+ // every build, issue #655).
+@@ -741,6 +741,13 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+         // user copy are kernel mechanism. No device caps ever; the row
+         // is the empty set by structural rule.
+         return 0;
++    case PdRole::SCHED_POLICY_SRV:
++        // Placement-verdict policy only (issue #568, F15): envelope +
++        // cross-family authority + churn budget live in the PD static
++        // tables; the clamp chain, the admission arithmetic and the
++        // mutation are kernel mechanism (§3.5). No device caps ever; the
++        // row is the empty set by structural rule.
++        return 0;
+     }
+     return 0;
+ }
+@@ -748,29 +755,30 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+ bool sdf_zero_caps_allowed(PdRole role) {
+     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
+     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
+-    // + SHM_MGR + ENTROPY_SRV (empty sets by design) and degraded BLOCK_SRV (no controller/IOMMU
+-    // captured) may start capless. Every other zero-cap row is a compose
+-    // failure.
++    // + SHM_MGR + ENTROPY_SRV + SCHED_POLICY_SRV (empty sets by design) and
++    // degraded BLOCK_SRV (no controller/IOMMU captured) may start capless.
++    // Every other zero-cap row is a compose failure.
+     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
+            role == PdRole::LOG_SRV || role == PdRole::BLOCK_SRV ||
+            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
+            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
+            role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||
+            role == PdRole::SYNC_SRV || role == PdRole::SHM_MGR ||
+-           role == PdRole::ENTROPY_SRV;
++           role == PdRole::ENTROPY_SRV || role == PdRole::SCHED_POLICY_SRV;
+ }
+ 
+ bool sdf_policy_only(PdRole role) {
+     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
+-    // #54, #564, #194, #191, #565, #567, #566): policy-only roles must never hold
+-    // device caps. The #48 SDF boundary test consumes this predicate
+-    // directly.
++    // #54, #564, #194, #191, #565, #567, #566, #568): policy-only roles must
++    // never hold device caps. The #48 SDF boundary test consumes this
++    // predicate directly.
+     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
+            role == PdRole::LOG_SRV || role == PdRole::CAP_BROKER ||
+            role == PdRole::WDOG_MON || role == PdRole::PROCFS_SRV ||
+            role == PdRole::PROC_MGR || role == PdRole::TIMER_SRV ||
+            role == PdRole::SUPERVISOR || role == PdRole::SYNC_SRV ||
+-           role == PdRole::SHM_MGR || role == PdRole::ENTROPY_SRV;
++           role == PdRole::SHM_MGR || role == PdRole::ENTROPY_SRV ||
++           role == PdRole::SCHED_POLICY_SRV;
+ }
+ 
+ bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
+@@ -980,6 +988,7 @@ bool pd_owns_device(PdRole role) {
+     case PdRole::SYNC_SRV:
+     case PdRole::SHM_MGR:
+     case PdRole::ENTROPY_SRV:
++    case PdRole::SCHED_POLICY_SRV:
+         // Policy-only PDs never own devices (structural rule).
+         return false;
+     }
+@@ -1093,6 +1102,11 @@ RestartClass sdf_role_restart_class(PdRole role) {
+         // Draw-authority PD (issue #566, F13): restartable — the Q12
+         // critical set is supervisor + mem-mgr only.
+         return RestartClass::Restartable;
++    case PdRole::SCHED_POLICY_SRV:
++        // Placement-verdict PD (issue #568, F15): restartable — the Q12
++        // critical set is supervisor + mem-mgr only (a policy PD must
++        // never be Critical; D6-3 keeps SET_AFFINITY alive without it).
++        return RestartClass::Restartable;
+     }
+     return RestartClass::Critical;
+ }
+@@ -1125,6 +1139,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
+     case PdRole::SYNC_SRV:
+     case PdRole::SHM_MGR:
+     case PdRole::ENTROPY_SRV:
++    case PdRole::SCHED_POLICY_SRV:
+         bit_out = 1;
+         return true;
+     }
+diff --git a/src/kernel/task/boot_sdf.hpp b/src/kernel/task/boot_sdf.hpp
+index b962cf9ca..0b84c3cb1 100644
+--- a/src/kernel/task/boot_sdf.hpp
++++ b/src/kernel/task/boot_sdf.hpp
+@@ -96,6 +96,8 @@ enum class PdRole : uint8_t {
+     SYNC_SRV = 16, ///< Sync-server PD (issue #565, F12; EVENT_SET/EVENT_WAIT).
+     SHM_MGR = 17,  ///< SHM-manager PD (issue #567, F14; BUF_* authority).
+     ENTROPY_SRV = 18, ///< Entropy-server PD (issue #566, F13; GETRANDOM).
++    SCHED_POLICY_SRV = 19, ///< Placement-policy PD (issue #568, F15; verdict
++                          ///< only - §3.5 keeps the mechanism in the kernel).
+ };
+ 
+ /// @brief Maximum CapSpecs per role row (== CONFIG_DRIVER_PD_MAX_CAPS).
+@@ -130,12 +132,14 @@ static_assert(kConsoleMaxScanoutChunks == 4,
+ /// appends SUPERVISOR as the 16th (M5 skeleton, in-kernel task); F12
+ /// (#565) appends SYNC_SRV as the 17th (message-only sync PD); F14
+ /// (#567) appends SHM_MGR as the 18th (SHM-manager PD); F13 (#566)
+-/// appends ENTROPY_SRV as the 19th (entropy PD).
+-/// Appending last keeps kPdRoleCount = ENTROPY_SRV + 1 a truncation-safe
+-/// single point of change (S2-6: unknown roles fail closed downstream).
++/// appends ENTROPY_SRV as the 19th (entropy PD); F15 (#568) appends
++/// SCHED_POLICY_SRV as the 20th (placement-policy PD).
++/// Appending last keeps kPdRoleCount = SCHED_POLICY_SRV + 1 a
++/// truncation-safe single point of change (S2-6: unknown roles fail
++/// closed downstream).
+ inline constexpr uint64_t kPdRoleCount =
+-    static_cast<uint64_t>(PdRole::ENTROPY_SRV) + 1;
+-static_assert(kPdRoleCount == 19, "PdRole grew — revisit role tables");
++    static_cast<uint64_t>(PdRole::SCHED_POLICY_SRV) + 1;
++static_assert(kPdRoleCount == 20, "PdRole grew — revisit role tables");
+ 
+ /// @brief Restart class per SDF row (§9.3, issue #191): who restarts a
+ /// dead member and how. Client is declared for completeness; applications
+diff --git a/src/kernel/task/sched_policy_srv.cpp b/src/kernel/task/sched_policy_srv.cpp
+new file mode 100644
+index 000000000..b58000931
+--- /dev/null
++++ b/src/kernel/task/sched_policy_srv.cpp
+@@ -0,0 +1,477 @@
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++/// @file sched_policy_srv.cpp
++/// @brief Scheduler-policy externalization proxy (issue #568, F15).
++///        Whole TU is `#if CONFIG_SCHED_POLICY_SRV`: the OFF build has no
++///        symbols here at all (empty TU), so the shipped kernel path is
++///        untouched by construction. State is file-owned (no
++///        global_state.cpp entry), mirroring sync_srv/shm_mgr/entropy_srv.
++///
++///        Concurrency (S3): this TU takes no lock and must never be called
++///        from under the scheduler lock, a quiesce window or an IRQ-off
++///        region - the placement RPC is issued by the SET_AFFINITY syscall
++///        handler *above* Scheduler::set_affinity_err. Every index and
++///        counter is `__atomic_*` on every side (release/acquire on
++///        publish). The teardown latch (`note_dead_owner`) runs inside
++///        TaskControlBlock::cleanup(): atomic ring reservation + payload
++///        store + counter, no lock, no IPC, no dmesg.
++
++#include <kernel/task/sched_policy_srv.hpp>
++
++#if CONFIG_SCHED_POLICY_SRV
++
++#include <kernel/ipc/ipc.hpp>
++#include <kernel/log/dmesg.hpp>
++#include <kernel/task/scheduler.hpp>
++#include <kernel/task/task.hpp>
++#include <string.hpp>
++
++namespace kernel::sched::sched_policy_srv {
++namespace {
++
++/// @brief PID of the sched-policy daemon task (0 = unset).
++uint64_t g_pid = 0;
++/// @brief TCB generation captured with g_pid (recycled-id guard).
++uint32_t g_generation = 0;
++/// @brief Proxy epoch (bumped on restart; server purges on increase).
++uint32_t g_epoch = 1;
++
++/// @brief Dead-owner record for the piggyback tombstone drain.
++struct Tombstone {
++    uint32_t owner_id;
++    uint32_t owner_gen;
++};
++
++/// @brief Pending dead owners, one slot per task (a kill burst can never
++///        overflow the ring - the drain, not the ring, is the bound).
++Tombstone g_tombstones[CONFIG_SCHED_POLICY_SRV_MAX_OWNERS] = {};
++/// @brief Drain cursor (index of the oldest undelivered record).
++uint64_t g_tombstone_head = 0;
++/// @brief Reservation counter (index one past the newest record).
++uint64_t g_tombstone_tail = 0;
++/// @brief Single-drainer claim (a second concurrent drain returns: the
++///        active drainer or the next place delivers the records).
++bool g_drain_busy = false;
++/// @brief Lifetime tombstone drops past the ring (evidence counter).
++uint64_t g_tombstone_drops = 0;
++/// @brief Tombstone drops already reported via dmesg (report-once seam).
++uint64_t g_tombstone_drops_reported = 0;
++/// @brief Lifetime OWNER_DEAD messages drained (evidence counter).
++uint64_t g_owner_dead_sent = 0;
++/// @brief Lifetime OWNER_DEAD sends refused (notices retained).
++uint64_t g_owner_dead_refused = 0;
++
++/// @brief Evidence counters.
++PlaceStats g_stats = {};
++/// @brief Shared one-in-64 rate limiter for the WARN rows.
++uint64_t g_warn_count = 0;
++
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
++/// @brief TEST-ONLY forced generation-conjunct failure.
++bool g_force_stale_target = false;
++/// @brief TEST-ONLY forced state-conjunct failure.
++bool g_force_dead_target = false;
++#endif
++
++/// @brief One-in-64 rate limiter for WARN rows (shared counter).
++bool rate_limit_hit(uint64_t &counter) noexcept {
++    return (__atomic_fetch_add(&counter, 1ULL, __ATOMIC_RELAXED) % 64) == 0;
++}
++
++/// @brief The single liveness predicate (S7): present, not
++///        TERMINATED/REAPED, generation match. Both the PID cell and the
++///        post-RPC target use it - no second definition.
++bool liveness_ok(const TaskControlBlock *target, uint32_t generation) {
++    return target != nullptr && target->state != TaskState::TERMINATED &&
++           target->state != TaskState::REAPED &&
++           target->generation == generation;
++}
++
++/// @brief Derive the target class (pointer-free data only).
++SchedPolicyClass class_of(const TaskControlBlock &target) {
++    if (target.is_user_) {
++        return SchedPolicyClass::USER;
++    }
++    if (target.period_ticks != 0) {
++        return SchedPolicyClass::KERNEL_RT;
++    }
++    return SchedPolicyClass::KERNEL;
++}
++
++/// @brief Validated-reply core: epoch + owner (id+gen) + target (id+gen)
++///        + op echo. The epoch is compared against the *request's* epoch,
++///        so a reply carrying a newer epoch (in-flight PD restart) is
++///        rejected too, never consumed as a verdict (F4).
++bool check_reply(const SchedPolicyRpc &req, const SchedPolicyRpc &reply) {
++    return reply.epoch == req.epoch && reply.owner_id == req.owner_id &&
++           reply.owner_gen == req.owner_gen &&
++           reply.target_id == req.target_id &&
++           reply.target_gen == req.target_gen && reply.op == req.op;
++}
++
++/// @brief Single validated RPC round (bounded, INV-MK-3).
++bool rpc(const SchedPolicyRpc &req, SchedPolicyRpc &reply) {
++    const uint64_t pid = get_pid();
++    if (pid == 0 || !alive()) {
++        return false;
++    }
++    auto *cur = Scheduler::current_task();
++    if (cur == nullptr) {
++        return false;
++    }
++    // The server must never call its own proxy: it would spend the full
++    // CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS waiting on itself.
++    if (cur->id == pid) {
++        return false;
++    }
++    Message msg{};
++    msg.type = static_cast<uint64_t>(req.op);
++    __builtin_memcpy(msg.data, &req, sizeof(req));
++    msg.data_size = sizeof(req);
++    Message raw{};
++    const auto err =
++        IPC::send_sync_bounded_err(pid, msg, raw,
++                                   CONFIG_SCHED_POLICY_SRV_RPC_TIMEOUT_TICKS);
++    if (err != errors::IPC_ERR_OK) {
++        if (err == errors::IPC_ERR_TIMEOUT) {
++            __atomic_fetch_add(&g_stats.rpc_timeout, 1ULL, __ATOMIC_RELAXED);
++            if (rate_limit_hit(g_warn_count)) {
++                log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
++                                    log::kDmesgBase_DAEMON + 31,
++                                    log::LogSeverity::WARN,
++                                    "Sched-policy: place RPC bound expired", 0);
++            }
++        }
++        return false;
++    }
++    if (raw.sender_id != pid || raw.data_size != sizeof(reply)) {
++        return false;
++    }
++    __builtin_memcpy(&reply, raw.data, sizeof(reply));
++    return check_reply(req, reply);
++}
++
++/// @brief One-way OWNER_DEAD drain (no reply, so no guard is burned).
++///        A refused send stops the drain and advances the head only over
++///        the accepted prefix: the remainder stays latched for the next
++///        place (F3 - a notice is never lost silently).
++void drain_tombstones() {
++    const uint64_t pid = get_pid();
++    if (pid == 0 || !alive()) {
++        // Without a live server the records cannot be delivered; keep
++        // them for the next live drain rather than dropping silently.
++        return;
++    }
++    // One drainer at a time: two concurrent drains would advance the head
++    // twice for the same records and skip notices. A second drainer
++    // returns - the active one (or the next place) delivers.
++    if (__atomic_exchange_n(&g_drain_busy, true, __ATOMIC_ACQ_REL)) {
++        return;
++    }
++    const uint64_t head =
++        __atomic_load_n(&g_tombstone_head, __ATOMIC_ACQUIRE);
++    const uint64_t tail =
++        __atomic_load_n(&g_tombstone_tail, __ATOMIC_ACQUIRE);
++    uint64_t pending = tail - head;
++    if (pending > CONFIG_SCHED_POLICY_SRV_MAX_OWNERS) {
++        pending = CONFIG_SCHED_POLICY_SRV_MAX_OWNERS;
++    }
++    uint64_t accepted = 0;
++    for (; accepted < pending; ++accepted) {
++        const uint64_t slot =
++            (head + accepted) % CONFIG_SCHED_POLICY_SRV_MAX_OWNERS;
++        SchedPolicyRpc req{};
++        req.op = static_cast<uint8_t>(SchedPolicyOp::OWNER_DEAD);
++        req.owner_id = __atomic_load_n(&g_tombstones[slot].owner_id,
++                                       __ATOMIC_RELAXED);
++        req.owner_gen = __atomic_load_n(&g_tombstones[slot].owner_gen,
++                                        __ATOMIC_RELAXED);
++        Message msg{};
++        msg.type = static_cast<uint64_t>(req.op);
++        __builtin_memcpy(msg.data, &req, sizeof(req));
++        msg.data_size = sizeof(req);
++        if (!IPC::send(pid, msg, IpcFlags::NONBLOCK)) {
++            break;
++        }
++        __atomic_fetch_add(&g_owner_dead_sent, 1ULL, __ATOMIC_RELAXED);
++    }
++    if (accepted != 0) {
++        __atomic_fetch_add(&g_tombstone_head, accepted, __ATOMIC_ACQ_REL);
++    }
++    if (accepted < pending) {
++        __atomic_fetch_add(&g_owner_dead_refused, 1ULL, __ATOMIC_RELAXED);
++        if (rate_limit_hit(g_warn_count)) {
++            log::dmesg_push_sev(
++                log::ErrorSubsystem::DAEMON, log::kDmesgBase_DAEMON + 34,
++                log::LogSeverity::WARN,
++                "Sched-policy: owner-death notice refused (retained)", 0);
++        }
++    }
++    __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
++}
++
++} // namespace
++
++void set_pid(uint64_t pid) {
++    uint32_t gen = 0;
++    if (pid != 0) {
++        auto *task = Scheduler::find_task(pid);
++        if (task != nullptr) {
++            gen = task->generation;
++        }
++    }
++    __atomic_store_n(&g_generation, gen, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_pid, pid, __ATOMIC_RELEASE);
++}
++
++uint64_t get_pid() {
++    return __atomic_load_n(&g_pid, __ATOMIC_ACQUIRE);
++}
++
++uint32_t get_generation() {
++    return __atomic_load_n(&g_generation, __ATOMIC_ACQUIRE);
++}
++
++bool alive() {
++    const uint64_t pid = get_pid();
++    if (pid == 0) {
++        return false;
++    }
++    return liveness_ok(Scheduler::find_task(pid), get_generation());
++}
++
++uint32_t epoch() {
++    return __atomic_load_n(&g_epoch, __ATOMIC_ACQUIRE);
++}
++
++bool is_self() {
++    auto *cur = Scheduler::current_task();
++    if (cur == nullptr || get_pid() == 0) {
++        return false;
++    }
++    // Generation-tagged: a recycled id in the death->restart window must
++    // not be mistaken for the PD (same discipline as entropy_srv).
++    return cur->id == get_pid() && cur->generation == get_generation();
++}
++
++void note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
++    // Reservation first: a load-then-store would race two concurrent
++    // cleanups into one slot (lost tombstone -> stale budget row). The
++    // drainer advances the head, so a reserved-but-unfilled payload is
++    // best-effort: the PD validates (id, gen) and discards a torn record.
++    const uint64_t slot =
++        __atomic_fetch_add(&g_tombstone_tail, 1ULL, __ATOMIC_ACQ_REL);
++    const uint64_t head =
++        __atomic_load_n(&g_tombstone_head, __ATOMIC_ACQUIRE);
++    if (slot - head >= CONFIG_SCHED_POLICY_SRV_MAX_OWNERS) {
++        __atomic_fetch_add(&g_tombstone_drops, 1ULL, __ATOMIC_RELAXED);
++        return;
++    }
++    const uint64_t index = slot % CONFIG_SCHED_POLICY_SRV_MAX_OWNERS;
++    __atomic_store_n(&g_tombstones[index].owner_id, owner_id,
++                     __ATOMIC_RELAXED);
++    __atomic_store_n(&g_tombstones[index].owner_gen, owner_gen,
++                     __ATOMIC_RELAXED);
++}
++
++void on_restart(uint64_t pid) {
++    set_pid(pid);
++    __atomic_fetch_add(&g_epoch, 1U, __ATOMIC_ACQ_REL);
++    __atomic_store_n(&g_tombstone_tail, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_tombstone_head, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
++}
++
++PlaceVerdict place(TaskControlBlock &target, uint64_t requested_mask,
++                   uint64_t &mask_out) {
++    auto *cur = Scheduler::current_task();
++    if (cur == nullptr) {
++        return PlaceVerdict::KERNEL;
++    }
++    const uint64_t pid = get_pid();
++    if (pid == 0 || !alive()) {
++        __atomic_fetch_add(&g_stats.fallback, 1ULL, __ATOMIC_RELAXED);
++        if (rate_limit_hit(g_warn_count)) {
++            log::dmesg_push_sev(
++                log::ErrorSubsystem::DAEMON, log::kDmesgBase_DAEMON + 32,
++                log::LogSeverity::WARN,
++                "Sched-policy: placement fallback (kernel mechanism)", 0);
++        }
++        return PlaceVerdict::KERNEL;
++    }
++    if (is_self()) {
++        // Self leg: the PD's own placement request is served by the
++        // kernel mechanism directly - never an RPC to itself.
++        __atomic_fetch_add(&g_stats.self_leg, 1ULL, __ATOMIC_RELAXED);
++        return PlaceVerdict::KERNEL;
++    }
++    // S11: the wire carries 32-bit ids. A wide id fails closed to the
++    // kernel leg instead of truncating into the wire.
++    if (cur->id > 0xFFFFFFFFULL || target.id > 0xFFFFFFFFULL) {
++        __atomic_fetch_add(&g_stats.fallback, 1ULL, __ATOMIC_RELAXED);
++        return PlaceVerdict::KERNEL;
++    }
++    SchedPolicyRpc req{};
++    req.op = static_cast<uint8_t>(SchedPolicyOp::PLACE);
++    req.epoch = epoch();
++    req.owner_id = static_cast<uint32_t>(cur->id);
++    req.owner_gen = cur->generation;
++    req.target_id = static_cast<uint32_t>(target.id);
++    req.target_gen = target.generation;
++    // A wide parent id is sent as 0 (never a truncated false family
++    // match): 0 matches no owner id, so the PD still treats it as
++    // cross-family and denies.
++    req.target_parent = target.parent_id > 0xFFFFFFFFULL
++                            ? 0U
++                            : static_cast<uint32_t>(target.parent_id);
++    req.target_class = static_cast<uint8_t>(class_of(target));
++    req.requested_mask = requested_mask;
++    drain_tombstones();
++    __atomic_fetch_add(&g_stats.place_rpc, 1ULL, __ATOMIC_RELAXED);
++    SchedPolicyRpc reply{};
++    if (!rpc(req, reply)) {
++        // No server, bound expiry or identity mismatch: never a verdict,
++        // fail-open to the certified mechanism even at ENFORCE=1 (F4).
++        __atomic_fetch_add(&g_stats.fallback, 1ULL, __ATOMIC_RELAXED);
++        if (rate_limit_hit(g_warn_count)) {
++            log::dmesg_push_sev(
++                log::ErrorSubsystem::DAEMON, log::kDmesgBase_DAEMON + 32,
++                log::LogSeverity::WARN,
++                "Sched-policy: placement fallback (kernel mechanism)", 0);
++        }
++        return PlaceVerdict::KERNEL;
++    }
++    if (reply.status != 0) {
++        __atomic_fetch_add(&g_stats.deny, 1ULL, __ATOMIC_RELAXED);
++        if (rate_limit_hit(g_warn_count)) {
++            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
++                                log::kDmesgBase_DAEMON + 33,
++                                log::LogSeverity::WARN,
++                                "Sched-policy: placement denied", 0);
++        }
++        return CONFIG_SCHED_POLICY_SRV_ENFORCE ? PlaceVerdict::DENY
++                                               : PlaceVerdict::KERNEL;
++    }
++    const uint64_t admitted_mask = requested_mask & reply.granted_mask;
++    if (admitted_mask == 0) {
++        __atomic_fetch_add(&g_stats.deny, 1ULL, __ATOMIC_RELAXED);
++        if (rate_limit_hit(g_warn_count)) {
++            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
++                                log::kDmesgBase_DAEMON + 33,
++                                log::LogSeverity::WARN,
++                                "Sched-policy: placement denied", 0);
++        }
++        return CONFIG_SCHED_POLICY_SRV_ENFORCE ? PlaceVerdict::DENY
++                                               : PlaceVerdict::KERNEL;
++    }
++    if (admitted_mask == requested_mask) {
++        __atomic_fetch_add(&g_stats.admitted, 1ULL, __ATOMIC_RELAXED);
++    } else {
++        __atomic_fetch_add(&g_stats.narrowed, 1ULL, __ATOMIC_RELAXED);
++    }
++    mask_out = admitted_mask;
++    return PlaceVerdict::ADMIT;
++}
++
++bool target_live(const TaskControlBlock *target, uint32_t generation) {
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
++    if (__atomic_load_n(&g_force_stale_target, __ATOMIC_ACQUIRE) ||
++        __atomic_load_n(&g_force_dead_target, __ATOMIC_ACQUIRE)) {
++        __atomic_fetch_add(&g_stats.stale_target, 1ULL, __ATOMIC_RELAXED);
++        return false;
++    }
++#endif
++    if (!liveness_ok(target, generation)) {
++        __atomic_fetch_add(&g_stats.stale_target, 1ULL, __ATOMIC_RELAXED);
++        return false;
++    }
++    return true;
++}
++
++void snapshot_reset() {
++    __atomic_store_n(&g_pid, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_generation, 0U, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_epoch, 1U, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_tombstone_tail, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_tombstone_head, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_drain_busy, false, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_tombstone_drops, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_tombstone_drops_reported, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_owner_dead_sent, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_owner_dead_refused, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_warn_count, 0ULL, __ATOMIC_RELEASE);
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
++    __atomic_store_n(&g_force_stale_target, false, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_force_dead_target, false, __ATOMIC_RELEASE);
++#endif
++    stats_reset();
++}
++
++PlaceStats stats() {
++    PlaceStats out{};
++    out.place_rpc = __atomic_load_n(&g_stats.place_rpc, __ATOMIC_RELAXED);
++    out.admitted = __atomic_load_n(&g_stats.admitted, __ATOMIC_RELAXED);
++    out.narrowed = __atomic_load_n(&g_stats.narrowed, __ATOMIC_RELAXED);
++    out.deny = __atomic_load_n(&g_stats.deny, __ATOMIC_RELAXED);
++    out.fallback = __atomic_load_n(&g_stats.fallback, __ATOMIC_RELAXED);
++    out.rpc_timeout = __atomic_load_n(&g_stats.rpc_timeout, __ATOMIC_RELAXED);
++    out.self_leg = __atomic_load_n(&g_stats.self_leg, __ATOMIC_RELAXED);
++    out.stale_target =
++        __atomic_load_n(&g_stats.stale_target, __ATOMIC_RELAXED);
++    out.owner_dead_sent =
++        __atomic_load_n(&g_owner_dead_sent, __ATOMIC_RELAXED);
++    out.owner_dead_refused =
++        __atomic_load_n(&g_owner_dead_refused, __ATOMIC_RELAXED);
++    out.tombstone_drops =
++        __atomic_load_n(&g_tombstone_drops, __ATOMIC_RELAXED);
++    return out;
++}
++
++void stats_reset() {
++    __atomic_store_n(&g_stats.place_rpc, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.admitted, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.narrowed, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.deny, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.fallback, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.rpc_timeout, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.self_leg, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_stats.stale_target, 0ULL, __ATOMIC_RELAXED);
++}
++
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
++void force_stale_target(bool enabled) {
++    __atomic_store_n(&g_force_stale_target, enabled, __ATOMIC_RELEASE);
++}
++
++void force_dead_target(bool enabled) {
++    __atomic_store_n(&g_force_dead_target, enabled, __ATOMIC_RELEASE);
++}
++
++bool stale_target_forced() {
++    return __atomic_load_n(&g_force_stale_target, __ATOMIC_ACQUIRE);
++}
++
++bool dead_target_forced() {
++    return __atomic_load_n(&g_force_dead_target, __ATOMIC_ACQUIRE);
++}
++#endif
++
++} // namespace kernel::sched::sched_policy_srv
++
++#endif // CONFIG_SCHED_POLICY_SRV
+diff --git a/src/kernel/task/sched_policy_srv.hpp b/src/kernel/task/sched_policy_srv.hpp
+new file mode 100644
+index 000000000..057b00bcf
+--- /dev/null
++++ b/src/kernel/task/sched_policy_srv.hpp
+@@ -0,0 +1,204 @@
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++/// @file sched_policy_srv.hpp
++/// @brief Scheduler-policy externalization proxy (issue #568, F15 strangler
++///        step a). Kernel-side contract for the userspace sched-policy PD:
++///        48 B wire RPC, generation-tagged PID cell, epoch/liveness,
++///        tombstone drain and the placement-verdict entry point used by the
++///        SET_AFFINITY handler when `CONFIG_SCHED_POLICY_SRV=1`.
++///        Everything here is declaration-only; definitions live in
++///        sched_policy_srv.cpp inside `#if CONFIG_SCHED_POLICY_SRV`, so the
++///        OFF build (`CONFIG_SCHED_POLICY_SRV=0`, shipped default) is
++///        byte-identical to the pre-#568 tree.
++///
++///        Split (D1/D2): the PD owns the placement *verdict* - cross-family
++///        placement authority, the per-class envelope and the per-owner
++///        churn budget. The kernel keeps the clamp chain, the Liu-Leyland
++///        admission arithmetic, the lock/quiesce windows and the mutation;
++///        §3.5 keeps SET_AFFINITY a KEEP mechanism. The verdict is a prefix
++///        to `Scheduler::set_affinity_err`, never a replacement.
++///
++///        Fail contract (FALLBACK, D6):
++///        1. ENFORCE=0: a deny, an empty intersection, an RPC bound expiry,
++///           an unreachable PD or a reply that fails identity validation
++///           all fall back to the kernel leg verbatim, counted (DAEMON+32).
++///        2. ENFORCE=1 with the PD live: a deny fails the call with the
++///           frozen SYS_ERR_GENERIC_FAIL, counted (DAEMON+33).
++///        3. ENFORCE=1 with the PD unreachable still falls back to the
++///           kernel leg - SET_AFFINITY may never brick.
++///        A reply that fails identity validation is fail-open to the kernel
++///        mechanism even at ENFORCE=1 (it is never consumed as a verdict).
++
++#pragma once
++
++#include <types.hpp>
++#include <kernel/nexios_config.h>
++
++#if CONFIG_SCHED_POLICY_SRV
++
++namespace kernel {
++struct TaskControlBlock;
++}
++
++namespace kernel::sched::sched_policy_srv {
++
++/// @brief Wire ops carried in SchedPolicyRpc::op (server dispatch switch).
++enum class SchedPolicyOp : uint8_t {
++    BIND = 0,       ///< server announce / version handshake
++    LOOPBACK = 1,   ///< echo probe (wire/liveness self test)
++    PLACE = 2,      ///< placement verdict for a requested affinity mask
++    OWNER_DEAD = 3, ///< piggybacked tombstone drain (one-way, no reply)
++    QUERY = 4,      ///< envelope probe (per class)
++};
++
++/// @brief Wire version (kernel stamps BIND, the server rejects a
++///        mismatched version with a typed error instead of guessing).
++inline constexpr uint32_t kSchedPolicyWireVersion = 1;
++
++/// @brief Target class the kernel derives (pointer-free) before the RPC.
++enum class SchedPolicyClass : uint8_t {
++    USER = 0,     ///< user task
++    KERNEL_RT = 1,///< kernel task with a period (RT)
++    KERNEL = 2,   ///< kernel task without a period
++    PD = 3,       ///< reserved: PD role refinement (unused for now)
++};
++
++/// @brief Typed deny reason carried in the reply.
++enum class SchedPolicyReason : uint8_t {
++    NONE = 0,
++    CROSS_FAMILY = 1,
++    BUDGET = 2,
++    ENVELOPE = 3,
++    WIRE = 4,
++};
++
++/// @brief 48 B wire struct (fits CONFIG_IPC_MAX_MSG_SIZE = 64; the queue
++///        path is used - SEND_FAST/RECV_FAST are not).
++///
++///        Field reuse per op (pinned contract):
++///        - PLACE request: owner/target id+gen, target_parent,
++///          target_class, requested_mask; reply: status, deny_reason,
++///          granted_mask.
++///        - OWNER_DEAD: owner_id/owner_gen only (one-way).
++///        - BIND request/reply: requested_mask/granted_mask carry the
++///          wire version (the struct has no separate argument word).
++///        - LOOPBACK request/reply: requested_mask/granted_mask echo.
++///        - QUERY request: target_class; reply: granted_mask envelope.
++///        Every reply echoes op, epoch, owner id+gen and target id+gen.
++struct SchedPolicyRpc {
++    uint8_t op;            ///< SchedPolicyOp
++    uint8_t flags;         ///< reserved (zero)
++    uint16_t rsvd;         ///< reserved (zero)
++    uint32_t epoch;        ///< proxy epoch (server purges on increase)
++    uint32_t owner_id;     ///< calling task id (kernel-stamped; reply target)
++    uint32_t owner_gen;    ///< calling task generation (kernel-stamped)
++    uint32_t target_id;    ///< target task id (kernel-stamped)
++    uint32_t target_gen;   ///< target task generation (kernel-stamped)
++    uint32_t target_parent;///< target parent id (0 when unknown/wide)
++    uint8_t target_class;  ///< SchedPolicyClass (kernel-derived)
++    uint8_t deny_reason;   ///< reply: SchedPolicyReason
++    int16_t status;        ///< reply: negated errno (0 = ok)
++    uint64_t requested_mask; ///< caller-requested affinity mask
++    uint64_t granted_mask;   ///< reply: envelope the PD grants
++};
++
++static_assert(sizeof(SchedPolicyRpc) == 48,
++              "SchedPolicyRpc layout is pinned by the wire contract");
++static_assert(__builtin_offsetof(SchedPolicyRpc, requested_mask) == 32,
++              "SchedPolicyRpc::requested_mask offset is pinned by the wire");
++static_assert(__builtin_offsetof(SchedPolicyRpc, granted_mask) == 40,
++              "SchedPolicyRpc::granted_mask offset is pinned by the wire");
++static_assert(sizeof(SchedPolicyRpc) <= CONFIG_IPC_MAX_MSG_SIZE,
++              "SchedPolicyRpc must fit the IPC payload ceiling");
++
++/// @brief Placement verdict from the proxy.
++enum class PlaceVerdict : uint8_t {
++    ADMIT = 0, ///< PD admitted: run the mechanism with mask_out
++    KERNEL = 1,///< kernel leg: run the mechanism with the requested mask
++    DENY = 2,  ///< ENFORCE=1 and the PD refused: frozen generic failure
++};
++
++/// @brief Proxy evidence counters (snapshot-safe).
++struct PlaceStats {
++    uint64_t place_rpc;        ///< PLACE RPCs attempted
++    uint64_t admitted;         ///< verdicts granting the full request
++    uint64_t narrowed;         ///< verdicts granting a strict subset
++    uint64_t deny;             ///< verdicts refusing the placement
++    uint64_t fallback;         ///< placements served by the kernel leg
++    uint64_t rpc_timeout;      ///< RPCs that hit the tick bound
++    uint64_t self_leg;         ///< placements requested by the PD itself
++    uint64_t stale_target;     ///< post-RPC target liveness failures
++    uint64_t owner_dead_sent;  ///< OWNER_DEAD messages drained
++    uint64_t owner_dead_refused; ///< OWNER_DEAD sends refused (retained)
++    uint64_t tombstone_drops;  ///< dead-owner records lost past the ring
++};
++
++/// @brief Record the PID of the sched-policy daemon task (captures the TCB
++///        generation; a recycled id can never be addressed).
++void set_pid(uint64_t pid);
++/// @brief Get the recorded sched-policy PID (0 when unset).
++uint64_t get_pid();
++/// @brief Get the recorded TCB generation (0 when unset).
++uint32_t get_generation();
++/// @brief True when the server task is live (present, not
++///        TERMINATED/REAPED, generation match).
++bool alive();
++/// @brief Proxy epoch (bumped on restart / snapshot reset).
++uint32_t epoch();
++/// @brief Supervisor hook: record a restart (store pid, bump epoch).
++void on_restart(uint64_t pid);
++/// @brief Teardown hook: latch a dead owner's id+generation (lock-free,
++///        no IPC - runs inside TCB cleanup).
++void note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
++/// @brief True when the caller is the sched-policy PD itself (self leg:
++///        its own placement request must never RPC itself).
++bool is_self();
++/// @brief Ask the PD for a placement verdict.
++/// @param target Target task (already resolved by the caller).
++/// @param requested_mask Caller-requested affinity mask.
++/// @param mask_out Effective mask on ADMIT (requested & granted).
++PlaceVerdict place(TaskControlBlock &target, uint64_t requested_mask,
++                   uint64_t &mask_out);
++/// @brief Post-RPC target liveness (S5/S7): present, not
++///        TERMINATED/REAPED, generation match. Counts stale_target on a
++///        failure (the one predicate, second call site).
++bool target_live(const TaskControlBlock *target, uint32_t generation);
++/// @brief Reset all proxy state (test isolation).
++void snapshot_reset();
++/// @brief Read the evidence counters.
++PlaceStats stats();
++/// @brief Zero the evidence counters.
++void stats_reset();
++
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT
++/// @brief TEST-ONLY seam: make the next target-liveness check fail on the
++///        generation conjunct (drives sps_stale_target_forced).
++void force_stale_target(bool on);
++/// @brief TEST-ONLY seam: make the next target-liveness check fail on the
++///        state conjunct (drives sps_dead_target_zombie).
++void force_dead_target(bool on);
++/// @brief Read back the forced generation-conjunct seam.
++bool stale_target_forced();
++/// @brief Read back the forced state-conjunct seam.
++bool dead_target_forced();
++#endif
++
++} // namespace kernel::sched::sched_policy_srv
++
++#endif // CONFIG_SCHED_POLICY_SRV
+diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
+index 8dff73342..e4fa7bea3 100644
+--- a/src/kernel/task/task.cpp
++++ b/src/kernel/task/task.cpp
+@@ -57,6 +57,7 @@
+ #include <kernel/sync/sync_srv.hpp>
+ #include <kernel/ipc/shm_mgr.hpp>
+ #include <kernel/entropy/entropy_srv.hpp>
++#include <kernel/task/sched_policy_srv.hpp>
+ #include <kernel/sync/semaphore.hpp>
+ #include <kernel/sync/mutex.hpp>
+ #include <kernel/sync/queue.hpp>
+@@ -3104,6 +3105,22 @@ void TaskControlBlock::complete_teardown() noexcept {
+     // (same discipline as the latches above).
+     entropy::entropy_srv::note_dead_owner(static_cast<uint32_t>(id),
+                                          generation);
++#endif
++#if CONFIG_SCHED_POLICY_SRV
++    // Issue #568 F15: latch the dead owner for the sched-policy churn-budget
++    // tombstone ring. A dead owner's churn-budget row returns to the pool,
++    // so the next place for a recycled id starts from a clean budget.
++    // Lock-free, no IPC, no dmesg - cleanup holds no scheduler lock (same
++    // discipline as the latches above).
++    //
++    // The uint32_t cast is the wire field width (SchedPolicyRpc carries u32
++    // ids, the proc_wire precedent), NOT a task-table index: task ids are
++    // monotonic u64 with no reuse (scheduler_id_table.cpp:73-95). A wide id
++    // fails closed at the S11 guard in place() before it can reach the
++    // proxy, and because ids are never reused a truncated record can never
++    // name a recycled live owner.
++    sched::sched_policy_srv::note_dead_owner(static_cast<uint32_t>(id),
++                                            generation);
+ #endif
+     kernel::task_step(kernel::TaskCleanupSteps::TimerDrain); // issue #347 Slice C
+ 
+diff --git a/src/kernel/task/taskdefs.cpp b/src/kernel/task/taskdefs.cpp
+index 431dd654a..c55162ddd 100644
+--- a/src/kernel/task/taskdefs.cpp
++++ b/src/kernel/task/taskdefs.cpp
+@@ -34,6 +34,9 @@
+ #include <kernel/sync/sync_srv.hpp>
+ #include <kernel/ipc/shm_mgr.hpp>
+ #include <kernel/entropy/entropy_srv.hpp>
++#if CONFIG_SCHED_POLICY_SRV
++#include <kernel/task/sched_policy_srv.hpp>
++#endif
+ #include <kernel/vfs/vfs_srv.hpp>
+ #include <kernel/driver/block_srv.hpp>
+ #include <kernel/term/term_srv.hpp>
+@@ -90,7 +93,7 @@ namespace {
+ #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+     CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||     \
+-    CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV
++    CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV
+ void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
+     auto *t = kernel::Scheduler::find_task(pid);
+     if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
+@@ -185,6 +188,15 @@ void pd_restart_entropy_srv(uint64_t pid) {
+     kernel::entropy::entropy_srv::on_restart(pid);
+ }
+ #endif
++#if CONFIG_SCHED_POLICY_SRV
++// sched-policy: placement-policy PD (issue #568, F15 strangler a).
++// Restart rebinds the role row, then the proxy records the pid and bumps
++// the epoch (a restart voids every outstanding churn-budget row).
++void pd_restart_sched_policy_srv(uint64_t pid) {
++    pd_rebind_role(kernel::sdf::PdRole::SCHED_POLICY_SRV, pid);
++    kernel::sched::sched_policy_srv::on_restart(pid);
++}
++#endif
+ #if CONFIG_DRIVER_PD_FB
+ void pd_restart_fb(uint64_t pid) {
+     pd_rebind_role(kernel::sdf::PdRole::FB, pid);
+@@ -577,6 +589,21 @@ constexpr TaskDef g_task_defs[] = {
+      ServerMode::SPORADIC, pd_restart_entropy_srv,
+      static_cast<uint64_t>(sdf::PdRole::ENTROPY_SRV)},
+ #endif
++#if CONFIG_SCHED_POLICY_SRV
++    // sched-policy: placement-policy PD (issue #568, F15 strangler a).
++    // Sporadic server SS(1,10,0); placement verdict only (envelope +
++    // cross-family authority + churn budget), no device caps (SDF row is
++    // the empty set by structural rule). Guarded row: absent at OFF
++    // (shipped default), so the boot table is unchanged when 0. Appended
++    // after entropy-srv and before supervisor so earlier PIDs stay stable
++    // and the daemon set is complete when the supervisor first reconciles.
++    {"sched-policy", TaskType::SPORADIC_SERVER, true, nullptr,
++     "bin/sched-policy.c.elf", 20, 10, 0, 1, 10, 0, "sched-policy",
++     kernel::sched::sched_policy_srv::set_pid,
++     kernel::sched::sched_policy_srv::get_pid, 1, 0, false,
++     ServerMode::SPORADIC, pd_restart_sched_policy_srv,
++     static_cast<uint64_t>(sdf::PdRole::SCHED_POLICY_SRV)},
++#endif
+ #if CONFIG_SUPERVISOR
+     // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
+     // after every SPORADIC_SERVER row so the daemon set is complete when
+@@ -652,7 +679,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
+         if (d.on_restart_fn == nullptr)
+             return false;
+         if (d.sdf_role >
+-            static_cast<uint64_t>(sdf::PdRole::ENTROPY_SRV))
++            static_cast<uint64_t>(sdf::PdRole::SCHED_POLICY_SRV))
+             return false;
+     }
+     return true;
+@@ -1024,7 +1051,8 @@ void reboot_from_table() {
+     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
+     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
+-    CONFIG_SYNC_SRV || CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV
++    CONFIG_SYNC_SRV || CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV ||               \
++    CONFIG_SCHED_POLICY_SRV
+             if (def.sdf_role != 0xFF) {
+                 // SDF compose (issues #47/#48/#51/#240/#390/#54): mint the
+                 // role caps into the fresh task. Fail-closed: compose failure
+diff --git a/src/kernel/task/tcb_control.cpp b/src/kernel/task/tcb_control.cpp
+index 2d7ecb67f..7e6149451 100644
+--- a/src/kernel/task/tcb_control.cpp
++++ b/src/kernel/task/tcb_control.cpp
+@@ -55,13 +55,17 @@ namespace kernel::tcb_control {
+ // #566 revisit, recorded here: entropy-srv is draw-authority-only
+ // (zero-cap SDF row, no Untyped possession, no SUPERVISOR scope) and adds
+ // no exclusion either — the gate stays property-based, never a role list.
++// #568 revisit, recorded here: sched-policy is placement-verdict-only
++// (zero-cap SDF row, no Untyped possession, no SUPERVISOR scope) and adds
++// no exclusion either — the gate stays property-based, never a role list.
+ static_assert(
+-    static_cast<uint64_t>(sdf::PdRole::ENTROPY_SRV) + 1 == sdf::kPdRoleCount,
++    static_cast<uint64_t>(sdf::PdRole::SCHED_POLICY_SRV) + 1 ==
++        sdf::kPdRoleCount,
+     "INV-ADM-15(c): PdRole grew — revisit tcb_control_role_protected");
+ 
+-// INV-ADM-15(c), second anchor: the count literal itself (19 today).
++// INV-ADM-15(c), second anchor: the count literal itself (20 today).
+ // A row addition moves this number and breaks the build here too.
+-static_assert(sdf::kPdRoleCount == 19,
++static_assert(sdf::kPdRoleCount == 20,
+               "INV-ADM-15(c): kPdRoleCount moved — revisit the gate");
+ 
+ // File-static mem-mgr pid cell (M4/F10 hook).  0 today: no user-space
+diff --git a/src/services/shell.cpp b/src/services/shell.cpp
+index a6f68d79f..417709c4f 100644
+--- a/src/services/shell.cpp
++++ b/src/services/shell.cpp
+@@ -396,6 +396,9 @@ void Shell::init() {
+ #if CONFIG_ENTROPY_SRV_FAULT_INJECT && CONFIG_ENTROPY_SRV
+     register_command("entropyfault", "Terminate entropy-srv PD (fault drill)", cmd_entropyfault);
+ #endif
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV
++    register_command("schedfault", "Terminate sched-policy PD (fault drill)", cmd_schedfault);
++#endif
+ #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                           \
+     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+      CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                           \
+@@ -2693,6 +2696,22 @@ void Shell::cmd_entropyfault(int, const char**) {
+ }
+ #endif
+ 
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV
++/// @brief Diagnostic fault drill (issue #568, strangler step c).
++/// Terminates the sched-policy PD so the supervisor path (death-notify →
++/// restart → cap re-derive → rebind → epoch bump) can be demonstrated.
++/// Diagnostic only; compiled out by default (never shipped).
++void Shell::cmd_schedfault(int, const char**) {
++    const uint64_t pid = kernel::sched::sched_policy_srv::get_pid();
++    if (pid == 0) {
++        Terminal::write("schedfault: sched-policy not running\n");
++        return;
++    }
++    kernel::daemon::terminate("sched-policy");
++    Terminal::write("S SCHED-POLICY fault kill issued\n");
++}
++#endif
++
+ #if CONFIG_DRIVER_PD_FAULT_INJECT &&                                         \
+     (CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+      CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                           \
+diff --git a/src/services/shell.hpp b/src/services/shell.hpp
+index 84e7b992f..497cf2399 100644
+--- a/src/services/shell.hpp
++++ b/src/services/shell.hpp
+@@ -135,6 +135,10 @@ private:
+     /// @brief Diagnostic: terminate entropy-srv PD (issue #566 fault drill).
+     static void cmd_entropyfault(int argc, const char** argv);
+ #endif
++#if CONFIG_SCHED_POLICY_SRV_FAULT_INJECT && CONFIG_SCHED_POLICY_SRV
++    /// @brief Diagnostic: terminate sched-policy PD (issue #568 fault drill).
++    static void cmd_schedfault(int argc, const char** argv);
++#endif
+ #if CONFIG_TERM_SRV
+     /// @brief Probe term-srv PD liveness (issue #51 parity harness).
+     static void cmd_termprobe(int argc, const char** argv);
+diff --git a/userspace/sched-policy.c b/userspace/sched-policy.c
+new file mode 100644
+index 000000000..33b55a46a
+--- /dev/null
++++ b/userspace/sched-policy.c
+@@ -0,0 +1,301 @@
++/* Placement-policy PD (issue #568, F15 strangler step a).
++ *
++ * Single-threaded verdict server: one churn-budget row per owner task, a
++ * compiled-in per-class envelope table and a static owner table (INV: no
++ * allocation on RT paths). No locks (single loop). No deadlines, so the
++ * main loop blocks forever (timeout 0) and is purely message-woken.
++ *
++ * Split (D1/D2, mirrors docs/specs/sched-policy-srv.md): this PD owns the
++ * placement verdict only - cross-family placement authority, the per-class
++ * mask envelope and the per-owner churn budget. The kernel keeps the
++ * up-mask clamp, the user->CPU0 rule, the running-on-another-CPU refusal,
++ * the Liu-Leyland admission arithmetic and the actual mutation. The PD is
++ * verdict-only: it never sees a kernel pointer or a caller address, and a
++ * hostile reply can only remove a placement change, never add authority.
++ *
++ * Protocol (mirrors docs/specs/sched-policy-srv.md):
++ * - BIND: validate the wire version (requested_mask), echo it
++ *   (granted_mask).
++ * - LOOPBACK: echo requested_mask.
++ * - PLACE: find/create the (owner_id, owner_gen) budget row, deny
++ *   cross-family placement, deny past the move budget, else grant the
++ *   class envelope as granted_mask.
++ * - OWNER_DEAD: one-way (no reply), purge the owner's budget row.
++ * - QUERY: return the envelope of target_class in granted_mask.
++ * - Unknown op or a bad class: typed error, never silence (the kernel
++ *   burns its RPC guard waiting).
++ *
++ * Every reply is sent to req.owner_id (never PID 1) and echoes op, epoch,
++ * owner id+gen and target id+gen so the kernel can validate the identity.
++ */
++
++#include <stdint.h>
++#include <unistd.h>
++#include <string.h>
++#include <syscall.h>
++#include <ipc.h>
++
++#define MSG_DAEMON_READY 0xF0000001
++#define MSG_TYPE_REPLY 0xF0000002
++
++/* Wire version (mirrors kernel kSchedPolicyWireVersion). */
++#define SCHED_POLICY_WIRE_VERSION 1
++
++/* Owner table bound (mirrors kernel CONFIG_SCHED_POLICY_SRV_MAX_OWNERS,
++ * itself CONFIG_MAX_TASKS (64); the kernel `#error`s if the two diverge, so
++ * this pin must move in lockstep - the assert below traps a silent edit). */
++#define SCHED_POLICY_MAX_OWNERS 64
++
++/* Placement classes (mirrors kernel SchedPolicyClass). */
++#define SCHED_POLICY_MAX_CLASSES 4
++
++/* Per-owner churn budget per epoch (mirrors kernel
++ * CONFIG_SCHED_POLICY_SRV_OWNER_MOVE_BUDGET). */
++#define SCHED_POLICY_OWNER_MOVE_BUDGET 64
++
++#define SCHED_POLICY_CLASS_USER 0
++#define SCHED_POLICY_CLASS_KERNEL_RT 1
++#define SCHED_POLICY_CLASS_KERNEL 2
++#define SCHED_POLICY_CLASS_PD 3
++
++#define SCHED_POLICY_OP_BIND 0
++#define SCHED_POLICY_OP_LOOPBACK 1
++#define SCHED_POLICY_OP_PLACE 2
++#define SCHED_POLICY_OP_OWNER_DEAD 3
++#define SCHED_POLICY_OP_QUERY 4
++
++#define SCHED_POLICY_REASON_NONE 0
++#define SCHED_POLICY_REASON_CROSS_FAMILY 1
++#define SCHED_POLICY_REASON_BUDGET 2
++#define SCHED_POLICY_REASON_ENVELOPE 3
++#define SCHED_POLICY_REASON_WIRE 4
++
++/* Negative errno values used on the wire. */
++#define SCHED_POLICY_EAGAIN 11
++#define SCHED_POLICY_EINVAL 22
++#define SCHED_POLICY_ENOSYS 38
++#define SCHED_POLICY_EPROTO 71
++#define SCHED_POLICY_EDQUOT 122
++#define SCHED_POLICY_EIO 5
++
++/* Byte-identical to the kernel SchedPolicyRpc (same order/widths, 48 B;
++ * the kernel pins offsets 32/40 with static_asserts). */
++struct sched_policy_rpc {
++    uint8_t op;
++    uint8_t flags;
++    uint16_t rsvd;
++    uint32_t epoch;
++    uint32_t owner_id;
++    uint32_t owner_gen;
++    uint32_t target_id;
++    uint32_t target_gen;
++    uint32_t target_parent;
++    uint8_t target_class;
++    uint8_t deny_reason;
++    int16_t status;
++    uint64_t requested_mask;
++    uint64_t granted_mask;
++};
++
++struct sched_policy_owner {
++    uint32_t used;
++    uint32_t owner_id;
++    uint32_t owner_gen;
++    uint32_t moves;
++};
++
++/* Class envelope: the mask ceiling the class may be placed within.
++ * USER = CPU0 only (mirrors the shared-TSS rule the kernel also enforces;
++ * declaring it here makes the policy explicit and lets a future policy
++ * narrow it further). */
++static const unsigned long long kEnvelope[SCHED_POLICY_MAX_CLASSES] = {
++    0x1ULL, /* USER      */
++    ~0ULL,  /* KERNEL_RT */
++    ~0ULL,  /* KERNEL    */
++    ~0ULL   /* PD        */
++};
++
++/* Cross-family placement (owner != target && owner != target parent) is
++ * denied outright: today any user task may re-pin any task id. */
++#define SCHED_POLICY_CROSS_ALLOWED 0
++
++static struct sched_policy_owner g_owners[SCHED_POLICY_MAX_OWNERS];
++static uint32_t g_epoch = 1;
++
++static void sched_policy_assert_shape(void) {
++    char check_wire[sizeof(struct sched_policy_rpc) == 48 ? 1 : -1];
++    (void)check_wire;
++    char check_wire_ceiling[sizeof(struct sched_policy_rpc) <= 64 ? 1 : -1];
++    (void)check_wire_ceiling;
++    char check_owners[SCHED_POLICY_MAX_OWNERS == 64 ? 1 : -1];
++    (void)check_owners;
++    char check_classes[SCHED_POLICY_MAX_CLASSES == 4 ? 1 : -1];
++    (void)check_classes;
++    char check_budget[SCHED_POLICY_OWNER_MOVE_BUDGET == 64 ? 1 : -1];
++    (void)check_budget;
++    char check_version[SCHED_POLICY_WIRE_VERSION == 1 ? 1 : -1];
++    (void)check_version;
++}
++
++static void sched_policy_purge_all(void) {
++    int i;
++    for (i = 0; i < SCHED_POLICY_MAX_OWNERS; ++i)
++        g_owners[i].used = 0;
++}
++
++static int sched_policy_owner_index(uint32_t owner_id, uint32_t owner_gen) {
++    int i;
++    for (i = 0; i < SCHED_POLICY_MAX_OWNERS; ++i) {
++        if (g_owners[i].used && g_owners[i].owner_id == owner_id &&
++            g_owners[i].owner_gen == owner_gen)
++            return i;
++    }
++    return -1;
++}
++
++static int sched_policy_owner_acquire(uint32_t owner_id,
++                                      uint32_t owner_gen) {
++    int idx = sched_policy_owner_index(owner_id, owner_gen);
++    int i;
++    if (idx >= 0)
++        return idx;
++    for (i = 0; i < SCHED_POLICY_MAX_OWNERS; ++i) {
++        if (!g_owners[i].used) {
++            g_owners[i].used = 1;
++            g_owners[i].owner_id = owner_id;
++            g_owners[i].owner_gen = owner_gen;
++            g_owners[i].moves = 0;
++            return i;
++        }
++    }
++    return -1;
++}
++
++/* Purge every row owned by (owner_id, owner_gen). */
++static void sched_policy_purge_owner(uint32_t owner_id, uint32_t owner_gen) {
++    int i;
++    for (i = 0; i < SCHED_POLICY_MAX_OWNERS; ++i) {
++        if (g_owners[i].used && g_owners[i].owner_id == owner_id &&
++            g_owners[i].owner_gen == owner_gen) {
++            g_owners[i].used = 0;
++        }
++    }
++}
++
++static void sched_policy_reply(uint32_t dest, struct sched_policy_rpc *rep) {
++    ipc_send(dest, MSG_TYPE_REPLY, rep, sizeof(*rep), 0);
++}
++
++int main(void) {
++    int i;
++    sched_policy_assert_shape();
++    for (i = 0; i < SCHED_POLICY_MAX_OWNERS; ++i)
++        g_owners[i].used = 0;
++    ipc_send(1, MSG_DAEMON_READY, 0, 0, 0);
++
++    static unsigned char rbuf[64];
++    for (;;) {
++        int rc = ipc_recv_timeout(rbuf, sizeof(rbuf), 0);
++        if (rc < 0)
++            continue; /* fail-closed: no reply on transport error */
++        {
++            struct sched_policy_rpc req;
++            struct sched_policy_rpc rep;
++            memset(&req, 0, sizeof(req));
++            {
++                unsigned long copy = sizeof(req) < sizeof(rbuf)
++                                         ? sizeof(req)
++                                         : sizeof(rbuf);
++                memcpy(&req, rbuf, copy);
++            }
++            if ((unsigned long)rc != req.op)
++                continue; /* torn/stale payload: type must match body op */
++            if (req.epoch > g_epoch) {
++                /* Epoch increase: purge everything (never rewind). */
++                sched_policy_purge_all();
++                g_epoch = req.epoch;
++            }
++            memset(&rep, 0, sizeof(rep));
++            rep.op = req.op;
++            rep.epoch = g_epoch;
++            rep.owner_id = req.owner_id;
++            rep.owner_gen = req.owner_gen;
++            rep.target_id = req.target_id;
++            rep.target_gen = req.target_gen;
++            rep.deny_reason = SCHED_POLICY_REASON_NONE;
++            rep.status = 0;
++            switch (req.op) {
++            case SCHED_POLICY_OP_BIND:
++                if (req.requested_mask != SCHED_POLICY_WIRE_VERSION) {
++                    rep.status = -(int16_t)SCHED_POLICY_EPROTO;
++                }
++                rep.granted_mask = SCHED_POLICY_WIRE_VERSION;
++                sched_policy_reply(req.owner_id, &rep);
++                break;
++            case SCHED_POLICY_OP_LOOPBACK:
++                rep.granted_mask = req.requested_mask;
++                sched_policy_reply(req.owner_id, &rep);
++                break;
++            case SCHED_POLICY_OP_PLACE: {
++                int idx;
++                if (req.target_class >= SCHED_POLICY_MAX_CLASSES) {
++                    rep.status = -(int16_t)SCHED_POLICY_EPROTO;
++                    rep.deny_reason = SCHED_POLICY_REASON_WIRE;
++                    rep.granted_mask = 0;
++                    sched_policy_reply(req.owner_id, &rep);
++                    break;
++                }
++                idx = sched_policy_owner_acquire(req.owner_id,
++                                                 req.owner_gen);
++                if (idx < 0) {
++                    rep.status = -(int16_t)SCHED_POLICY_EAGAIN;
++                    rep.granted_mask = 0;
++                    sched_policy_reply(req.owner_id, &rep);
++                    break;
++                }
++                if (!SCHED_POLICY_CROSS_ALLOWED &&
++                    req.owner_id != req.target_id &&
++                    req.owner_id != req.target_parent) {
++                    rep.status = -(int16_t)SCHED_POLICY_EDQUOT;
++                    rep.deny_reason = SCHED_POLICY_REASON_CROSS_FAMILY;
++                    rep.granted_mask = 0;
++                    sched_policy_reply(req.owner_id, &rep);
++                    break;
++                }
++                if (g_owners[idx].moves + 1 >
++                    SCHED_POLICY_OWNER_MOVE_BUDGET) {
++                    rep.status = -(int16_t)SCHED_POLICY_EDQUOT;
++                    rep.deny_reason = SCHED_POLICY_REASON_BUDGET;
++                    rep.granted_mask = 0;
++                    sched_policy_reply(req.owner_id, &rep);
++                    break;
++                }
++                g_owners[idx].moves++;
++                rep.granted_mask = kEnvelope[req.target_class];
++                rep.deny_reason = SCHED_POLICY_REASON_NONE;
++                sched_policy_reply(req.owner_id, &rep);
++                break;
++            }
++            case SCHED_POLICY_OP_OWNER_DEAD:
++                /* One-way tombstone: purge, no reply. Unknown owner is a
++                 * no-op (already purged by epoch or a prior drain). */
++                sched_policy_purge_owner(req.owner_id, req.owner_gen);
++                break;
++            case SCHED_POLICY_OP_QUERY:
++                rep.granted_mask =
++                    kEnvelope[req.target_class < SCHED_POLICY_MAX_CLASSES
++                                  ? req.target_class
++                                  : 0];
++                sched_policy_reply(req.owner_id, &rep);
++                break;
++            default:
++                /* Unknown op on a reply path: typed error, never
++                 * silence (the kernel burns its RPC guard waiting). */
++                rep.status = -(int16_t)SCHED_POLICY_ENOSYS;
++                sched_policy_reply(req.owner_id, &rep);
++                break;
++            }
++        }
++    }
++    return 0;
++}
