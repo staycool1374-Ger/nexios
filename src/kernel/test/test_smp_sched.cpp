@@ -738,6 +738,17 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
     // experiment and the AP's real current task.
     auto *runner = TaskControlBlock::create(smp_forever_entry, 11, 0);
     JARVIS_ASSERT(runner != nullptr);
+    // Boundary join (#718 run-5): a previous test's teardown can leave a
+    // just-terminated task published as an AP's current for a few
+    // instructions. Freezing first would spare it forever and fail the
+    // solitude assert below, so let the AP leave it (bounded, yielding)
+    // before the frozen window starts.
+    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+        TaskControlBlock *cur = Scheduler::current_on_cpu(c);
+        if (cur != nullptr && TaskControlBlock::is_valid(cur) &&
+            cur->state == TaskState::TERMINATED)
+            (void)kernel::test::wait_cpu_leaves_current(cur);
+    }
     arch::IrqGuard frozen_world;
     SmpQuiesceGuard parked_ap;
     // Establish zombie-list solitude first: a stale zombie from an earlier
