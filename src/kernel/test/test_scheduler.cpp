@@ -1123,7 +1123,7 @@ bool snapshot_match_fail_hook(
 // Input: capture all TaskFields; plant the harness entry at a non-harness
 //        task's index; restore with the fail hook consuming the halt.
 // Expect: exactly one latched failure; zero writes (victim context, state,
-//        priority and the harness context.rsp unchanged).
+//        priority and the harness stack pointer unchanged).
 // Depends: Scheduler::capture/restore_task_fields, snapshot_match_* seams
 #if defined(CONFIG_DEBUG)
 JARVIS_TEST(snapshot_restore_rejects_positional_context_cross_copy,
@@ -1146,10 +1146,10 @@ JARVIS_TEST(snapshot_restore_rejects_positional_context_cross_copy,
     JARVIS_ASSERT(victim_slot != CONFIG_MAX_TASKS);
     auto *victim = Scheduler::find_task(saved[victim_slot].id);
     JARVIS_ASSERT(victim != nullptr);
-    const TaskContext victim_ctx_before = victim->context;
+    const uint64_t victim_sp_before = sched_verify::task_stack_ptr(victim);
     const TaskState victim_state_before = victim->state;
     const uint64_t victim_prio_before = victim->priority;
-    const uint64_t harness_rsp_before = harness->context.rsp;
+    const uint64_t harness_rsp_before = sched_verify::task_stack_ptr(harness);
     saved[victim_slot] = saved[harness_slot]; // foreign identity in place
     const uint64_t fails_before = Scheduler::snapshot_match_failure_count();
     {
@@ -1160,12 +1160,10 @@ JARVIS_TEST(snapshot_restore_rejects_positional_context_cross_copy,
     }
     JARVIS_ASSERT_EQ(fails_before + 1,
                      Scheduler::snapshot_match_failure_count());
-    JARVIS_ASSERT_EQ(fails_before + 1,
-                     Scheduler::snapshot_match_failure_count());
-    JARVIS_ASSERT_EQ(victim_ctx_before.rsp, victim->context.rsp);
+    JARVIS_ASSERT_EQ(victim_sp_before, sched_verify::task_stack_ptr(victim));
     JARVIS_ASSERT(victim->state == victim_state_before);
     JARVIS_ASSERT_EQ(victim_prio_before, victim->priority);
-    JARVIS_ASSERT_EQ(harness_rsp_before, harness->context.rsp);
+    JARVIS_ASSERT_EQ(harness_rsp_before, sched_verify::task_stack_ptr(harness));
     // Positive control: a clean capture restores without latching.
     Scheduler::capture_task_fields(saved);
     const uint64_t fails_after = Scheduler::snapshot_match_failure_count();
@@ -1203,7 +1201,7 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
     JARVIS_ASSERT(victim != nullptr);
     // (a) Same id, stale generation.
     saved[victim_slot].generation = victim->generation + 1;
-    const TaskContext ctx_before = victim->context;
+    const uint64_t ctx_sp_before = sched_verify::task_stack_ptr(victim);
     const TaskState state_before = victim->state;
     uint64_t fails_before = Scheduler::snapshot_match_failure_count();
     {
@@ -1214,7 +1212,7 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
     }
     JARVIS_ASSERT_EQ(fails_before + 1,
                      Scheduler::snapshot_match_failure_count());
-    JARVIS_ASSERT_EQ(ctx_before.rsp, victim->context.rsp);
+    JARVIS_ASSERT_EQ(ctx_sp_before, sched_verify::task_stack_ptr(victim));
     JARVIS_ASSERT(victim->state == state_before);
     // (b) Poisoned saved magic at the same index.
     Scheduler::capture_task_fields(saved);
@@ -1228,7 +1226,7 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
     }
     JARVIS_ASSERT_EQ(fails_before + 1,
                      Scheduler::snapshot_match_failure_count());
-    JARVIS_ASSERT_EQ(ctx_before.rsp, victim->context.rsp);
+    JARVIS_ASSERT_EQ(ctx_sp_before, sched_verify::task_stack_ptr(victim));
     // Positive control: a clean capture restores without latching.
     Scheduler::capture_task_fields(saved);
     const uint64_t fails_after = Scheduler::snapshot_match_failure_count();
