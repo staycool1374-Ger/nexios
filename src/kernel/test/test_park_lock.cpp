@@ -122,6 +122,40 @@ void contender_entry() {
     }
 }
 
+// #647: bounded-wake variant - the holder sleeps 5 ticks under the lock and
+// records the arm->wake tick span; the contender is equal priority.
+volatile uint64_t g_holder_arm_tick = 0;
+volatile uint64_t g_holder_wake_tick = 0;
+
+void holder_entry_short_sleep() {
+    auto *self = Scheduler::current_task();
+    sync::ParkLockGuard hold(g_lock, "test_holder5");
+    if (!hold.owned())
+        return;
+    g_holder_has_lock = true;
+    const uint64_t ns =
+        5ULL * 1000000000ULL / static_cast<uint64_t>(CONFIG_TICK_HZ);
+    if (time::PosixTime::sleep_arm(*self, ns)) {
+        g_holder_armed = true;
+        g_holder_arm_tick = arch::Timer::ticks();
+        {
+            arch::IrqGuard irq_guard{};
+            Scheduler::dequeue_ready(*self);
+            self->state = TaskState::BLOCKED;
+        }
+        Scheduler::reschedule();
+        for (;;) {
+            arch::sti();
+            arch::hlt();
+            arch::cli();
+            if (self->state != TaskState::BLOCKED)
+                break;
+        }
+        g_holder_wake_tick = arch::Timer::ticks();
+        time::PosixTime::sleep_cancel(*self);
+    }
+}
+
 } // namespace park_test
 
 // Runmode: kernel
@@ -189,6 +223,120 @@ JARVIS_TEST(lock_park_taken_under_contention, "PRE: none | POST: none") {
     test::terminate_and_drain2(holder, contender);
     sync::park_lock_reset_for_test();
     sync::spinlock_order_reset_for_test();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #647 C4/C5 falsifier - the holder's 5-tick sleep wake stays
+//        bounded while an equal-priority contender parks on the lock.
+// Input: Holder (equal priority) holds the lock across a 5-tick wheel
+//        sleep; contender parks with the default 2-tick budget.
+// Expect: contender acquires; holder arm->wake span <= 8 ticks (5-tick
+//        sleep + one 2-tick park attempt before the holder can be
+//        dispatched + 1 dispatch tick; the plan's 6 assumed immediate
+//        dispatch and was observed 7 twice); park exhaustion counter
+//        unchanged; both tasks terminate.
+// Depends: ParkLockGuard park path, sleep wheel wake
+JARVIS_TEST(park_holder_wake_bounded, "PRE: none | POST: none") {
+    sync::park_lock_reset_for_test();
+    sync::spinlock_order_reset_for_test();
+    park_test::g_holder_has_lock = false;
+    park_test::g_holder_armed = false;
+    park_test::g_contender_acquired = false;
+    park_test::g_contender_park_delta = 0;
+    park_test::g_holder_arm_tick = 0;
+    park_test::g_holder_wake_tick = 0;
+    const uint64_t exhausted0 = sync::lock_park_exhausted_count();
+    auto *holder = TaskControlBlock::create(
+        park_test::holder_entry_short_sleep, 10, 10);
+    JARVIS_ASSERT(holder != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*holder, SchedPolicy::FIXED));
+    auto *contender =
+        TaskControlBlock::create(park_test::contender_entry, 10, 10);
+    JARVIS_ASSERT(contender != nullptr);
+    JARVIS_ASSERT(
+        Scheduler::set_sched_policy(*contender, SchedPolicy::FIXED));
+    {
+        arch::IrqGuard irq_guard{};
+        Scheduler::add_task(*holder);
+        Scheduler::add_task(*contender);
+    }
+    Scheduler::reschedule();
+    test::wait_for_termination_safe(holder);
+    test::wait_for_termination_safe(contender);
+    const uint64_t arm_tick = park_test::g_holder_arm_tick;
+    const uint64_t wake_tick = park_test::g_holder_wake_tick;
+    const bool armed = park_test::g_holder_armed;
+    const bool acquired = park_test::g_contender_acquired;
+    const uint64_t exhausted_delta =
+        sync::lock_park_exhausted_count() - exhausted0;
+    Logger::info("[PARK-TEST] wake-bounded armed=%lu arm=%lu wake=%lu "
+                 "got=%lu",
+                 static_cast<uint64_t>(armed), arm_tick, wake_tick,
+                 static_cast<uint64_t>(acquired));
+    test::terminate_and_drain2(holder, contender);
+    sync::park_lock_reset_for_test();
+    sync::spinlock_order_reset_for_test();
+    JARVIS_ASSERT(armed);
+    JARVIS_ASSERT(acquired);
+    JARVIS_ASSERT(wake_tick >= arm_tick);
+    JARVIS_ASSERT(wake_tick - arm_tick <= 8ULL);
+    JARVIS_ASSERT_EQ(0ULL, exhausted_delta);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #647 C1 structural falsifier - a park entry never resumes
+//        without a matching wakeup observation (resume requires dispatch).
+// Input: the bounded-wake contention cycle (holder sleeps under the lock,
+//        contender parks), reading the F1 park counters across it.
+// Expect: entries > 0, and wakeups >= entries - denied (every park that
+//        was not denied ended by observing a wakeup).
+// Depends: resched_park_{entries,wakeups,denied}_count
+JARVIS_TEST(park_window_resume_requires_dispatch, "PRE: none | POST: none") {
+    sync::park_lock_reset_for_test();
+    sync::spinlock_order_reset_for_test();
+    park_test::g_holder_has_lock = false;
+    park_test::g_holder_armed = false;
+    park_test::g_contender_acquired = false;
+    park_test::g_contender_park_delta = 0;
+    park_test::g_holder_arm_tick = 0;
+    park_test::g_holder_wake_tick = 0;
+    const uint64_t entries0 = Scheduler::resched_park_entries_count();
+    const uint64_t wakeups0 = Scheduler::resched_park_wakeups_count();
+    const uint64_t denied0 = Scheduler::resched_park_denied_count();
+    auto *holder = TaskControlBlock::create(
+        park_test::holder_entry_short_sleep, 10, 10);
+    JARVIS_ASSERT(holder != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*holder, SchedPolicy::FIXED));
+    auto *contender =
+        TaskControlBlock::create(park_test::contender_entry, 10, 10);
+    JARVIS_ASSERT(contender != nullptr);
+    JARVIS_ASSERT(
+        Scheduler::set_sched_policy(*contender, SchedPolicy::FIXED));
+    {
+        arch::IrqGuard irq_guard{};
+        Scheduler::add_task(*holder);
+        Scheduler::add_task(*contender);
+    }
+    Scheduler::reschedule();
+    test::wait_for_termination_safe(holder);
+    test::wait_for_termination_safe(contender);
+    const uint64_t entries =
+        Scheduler::resched_park_entries_count() - entries0;
+    const uint64_t wakeups =
+        Scheduler::resched_park_wakeups_count() - wakeups0;
+    const uint64_t denied = Scheduler::resched_park_denied_count() - denied0;
+    Logger::info("[PARK-TEST] resume-dispatch entries=%lu wakeups=%lu "
+                 "denied=%lu",
+                 entries, wakeups, denied);
+    const bool acquired = park_test::g_contender_acquired;
+    test::terminate_and_drain2(holder, contender);
+    sync::park_lock_reset_for_test();
+    sync::spinlock_order_reset_for_test();
+    JARVIS_ASSERT(acquired);
+    JARVIS_ASSERT(entries > 0);
+    JARVIS_ASSERT(wakeups + denied >= entries);
     JARVIS_TEST_PASS();
 }
 
@@ -828,6 +976,8 @@ JARVIS_TEST(lock_park_at0_arm_block_wake_retry, "PRE: none | POST: none") {
 void register_park_lock_tests() {
     JARVIS_REGISTER_TEST(lock_park_fast_path_no_park);
     JARVIS_REGISTER_TEST(lock_park_taken_under_contention);
+    JARVIS_REGISTER_TEST(park_holder_wake_bounded);
+    JARVIS_REGISTER_TEST(park_window_resume_requires_dispatch);
     JARVIS_REGISTER_TEST(lock_park_denied_in_irq);
     JARVIS_REGISTER_TEST(lock_park_denied_inside_irqguard);
     JARVIS_REGISTER_TEST(irq_contract_no_spinlock_at_reschedule);
