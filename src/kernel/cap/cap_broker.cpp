@@ -69,7 +69,10 @@ uint64_t g_miss_count = 0;
 uint64_t g_refresh_ok_count = 0;
 uint64_t g_refresh_fail_count = 0;
 uint64_t g_deny_count = 0;
-uint64_t g_fallback_count = 0;
+// #656 DENY-1: unreachable-broker consults that denied (delegation bits
+// only; the FALLBACK-3 VFS advisory allow is not counted).
+uint64_t g_unreachable_deny_count = 0;
+// #656 SELF-1: self-call consults where self-RPC is skipped (deny-closed).
 uint64_t g_self_skip_count = 0;
 
 /// @brief One-in-64 rate limiter for consult WARN rows (shared counter).
@@ -220,26 +223,18 @@ bool policy_gate(uint64_t target_id, uint32_t target_gen,
         __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
-    const uint64_t broker_pid = get_cap_broker_pid();
-    if (broker_pid != 0 && cur->id == broker_pid) {
-        __atomic_fetch_add(&g_self_skip_count, 1ULL, __ATOMIC_RELAXED);
-        return true;
-    }
     if (policy_allows(target_id, target_gen, bit)) {
         __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
         return true;
     }
-    if (!cap_broker_alive()) {
-        __atomic_fetch_add(&g_fallback_count, 1ULL, __ATOMIC_RELAXED);
-        if (rate_limit_hit(g_consult_warn_count)) {
-            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
-                                log::kDmesgBase_DAEMON + 23,
-                                log::LogSeverity::WARN,
-                                "cap-broker consult fallback", target_id);
-        }
-        return true;
-    }
-    if (policy_refresh(target_id, target_gen)) {
+    const uint64_t broker_pid = get_cap_broker_pid();
+    const bool self_call = broker_pid != 0 && cur->id == broker_pid;
+    const bool broker_unreachable = !cap_broker_alive();
+    // DENY-1 / no-self-RPC (#656): an unreachable broker or a self-call
+    // obtains no answer - never allow, and never attempt an RPC (a
+    // self-RPC would enqueue on the broker's own queue and stall).
+    if (!broker_unreachable && !self_call &&
+        policy_refresh(target_id, target_gen)) {
         if (policy_allows(target_id, target_gen, bit)) {
             __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
             return true;
@@ -247,6 +242,9 @@ bool policy_gate(uint64_t target_id, uint32_t target_gen,
     }
     __atomic_fetch_add(&g_miss_count, 1ULL, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
+    if (self_call) {
+        __atomic_fetch_add(&g_self_skip_count, 1ULL, __ATOMIC_RELAXED);
+    }
     if (rate_limit_hit(g_consult_warn_count)) {
         log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
                             log::kDmesgBase_DAEMON + 24,
@@ -254,7 +252,13 @@ bool policy_gate(uint64_t target_id, uint32_t target_gen,
                             "cap-broker consult deny/timeout", target_id);
     }
     if (bit == kCapBrokerAllowVfs) {
-        return true;
+        return true; // FALLBACK-3 advisory tail: not counted as a deny.
+    }
+    if (broker_unreachable) {
+        // Counts actual delegation denials only - never the VFS
+        // advisory allow above.
+        __atomic_fetch_add(&g_unreachable_deny_count, 1ULL,
+                           __ATOMIC_RELAXED);
     }
     return false;
 }
@@ -270,8 +274,8 @@ PolicyStats policy_stats() noexcept {
     out.refresh_fail =
         __atomic_load_n(&g_refresh_fail_count, __ATOMIC_RELAXED);
     out.deny = __atomic_load_n(&g_deny_count, __ATOMIC_RELAXED);
-    out.fallback =
-        __atomic_load_n(&g_fallback_count, __ATOMIC_RELAXED);
+    out.unreachable_deny =
+        __atomic_load_n(&g_unreachable_deny_count, __ATOMIC_RELAXED);
     out.self_rpc_skip =
         __atomic_load_n(&g_self_skip_count, __ATOMIC_RELAXED);
     return out;
@@ -284,7 +288,7 @@ void policy_stats_reset() noexcept {
     __atomic_store_n(&g_refresh_ok_count, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_refresh_fail_count, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_deny_count, 0ULL, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_fallback_count, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_unreachable_deny_count, 0ULL, __ATOMIC_RELAXED);
     __atomic_store_n(&g_self_skip_count, 0ULL, __ATOMIC_RELAXED);
 }
 

@@ -83,8 +83,8 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
      "Supervisor: dead, legacy poll resumed"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 22, LogSeverity::WARN,
      "Cap-broker: policy consult failed (fail-closed)"},
-    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 23, LogSeverity::WARN,
-     "Cap-broker: policy consult fallback"},
+    // DAEMON+23 retired with FALLBACK-2 (#656); the number is a permanent
+    // hole and is not reused.
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 24, LogSeverity::WARN,
      "Cap-broker: policy consult deny/timeout"},
     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 25, LogSeverity::WARN,

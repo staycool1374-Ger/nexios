@@ -2012,6 +2012,10 @@ extern "C" void panic(const char *msg);
 /// meson setup build/meson-<arch>-cbon --cross-file cross/<arch>-elf.txt
 /// -Darch=<arch> -Dconfig_defs=-DCONFIG_CAP_BROKER=1 (and append
 /// -DCONFIG_CAP_BROKER_ENFORCE=1 for the enforce leg).
+/// FALLBACK-2 was deleted (#656): an unreachable broker now DENIES
+/// (delegation bits; the VFS bit keeps its advisory tail). That is safe
+/// only with a restart guarantee (CONFIG_DAEMON_CRASH_RESTART=1 or the
+/// M12 supervisor). Defaults remain 0/0.
 #ifndef CONFIG_CAP_BROKER_ENFORCE
 #define CONFIG_CAP_BROKER_ENFORCE 0
 #endif
