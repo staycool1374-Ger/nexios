@@ -370,8 +370,11 @@ message between servers SHALL fit 48 B (`BlockRpc` is `static_assert`ed
 - Passive server initialisation: a passive server SHALL be started on a
   temporary SchedContext, reach its receive point, and then unbind (N8). The
   same sequence is mandatory after every restart (§9.3).
-- The external-pager inversion acceptance (`external-pager.md` B9) SHALL be
-  replaced by this rule or by the Q1 alternative (F18).
+- IMPLEMENTED (F18, #571): the external-pager inversion acceptance
+  (`external-pager.md` B9) is replaced by this rule - B9 now states the
+  donated-context end state (transitive donation, depth bound 4, returned
+  exactly once) and the enforced-priority interim checked by
+  `sdf_compose`, with no inversion accepted.
 
 If Q1 selects "no donation", the alternative is normative: every server's
 priority SHALL be at least the highest priority of any client that calls it,
@@ -1268,7 +1271,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F15 | #568 | Scheduler-policy server | landed step-a (knob 0, flip at M15) — verdict-only proxy on syscall 77, PD `userspace/sched-policy.c`, `docs/specs/sched-policy-srv.md` |
 | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |
 | F17 | #570 | IPC baseline and overhead harness | `bench` |
-| F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
+| F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec — landed: B9 states donation (M13) + enforced-priority interim (sdf_compose), no inversion accepted |
 | F19 | done (file deleted) | Retire `docs/specs/microkernel-transition-udpate.md` (superseded; owner approval required to delete) | doc |
 | F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` (audit: audits/f20-libc-syscall-audit-572.md; PAUSE retired, 34/80–83 parked on #194) |
 | F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out); harness verdict recovery hardened, atomic-summary root fix QE-owned (this cycle) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |
