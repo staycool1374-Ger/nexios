@@ -127,6 +127,32 @@ void contender_entry() {
 volatile uint64_t g_holder_arm_tick = 0;
 volatile uint64_t g_holder_wake_tick = 0;
 
+// #647 C3: a sleeper that holds NO lock - safe to terminate while blocked.
+void sleeper_entry() {
+    auto *self = Scheduler::current_task();
+    const uint64_t ns =
+        5ULL * 1000000000ULL / static_cast<uint64_t>(CONFIG_TICK_HZ);
+    if (time::PosixTime::sleep_arm(*self, ns)) {
+        g_holder_armed = true;
+        g_holder_arm_tick = arch::Timer::ticks();
+        {
+            arch::IrqGuard irq_guard{};
+            Scheduler::dequeue_ready(*self);
+            self->state = TaskState::BLOCKED;
+        }
+        Scheduler::reschedule();
+        for (;;) {
+            arch::sti();
+            arch::hlt();
+            arch::cli();
+            if (self->state != TaskState::BLOCKED)
+                break;
+        }
+        g_holder_wake_tick = arch::Timer::ticks();
+        time::PosixTime::sleep_cancel(*self);
+    }
+}
+
 void holder_entry_short_sleep() {
     auto *self = Scheduler::current_task();
     sync::ParkLockGuard hold(g_lock, "test_holder5");
@@ -337,6 +363,71 @@ JARVIS_TEST(park_window_resume_requires_dispatch, "PRE: none | POST: none") {
     JARVIS_ASSERT(acquired);
     JARVIS_ASSERT(entries > 0);
     JARVIS_ASSERT(wakeups + denied >= entries);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #647 C3 falsifier - the sleep wake scan is generation-gated:
+//        a sleep armed by an earlier incarnation (sleep_gen mismatch) can
+//        never wake the reused task, not even after the gate reads equal
+//        again (no stale re-apply - the expiry is dropped, fail closed).
+// Input: Holder sleeps 5 ticks under the lock; the harness forces
+//        sleep_gen = generation + 1 while armed, waits past expiry, then
+//        restores sleep_gen and waits again.
+// Expect: no wake while mismatched NOR after restoring (still BLOCKED);
+//        the task is then terminated by the harness.
+// Depends: scheduler tick sleep scan, sleep_armed/sleep_expired
+JARVIS_TEST(sleep_gen_gate_level_triggered, "PRE: none | POST: none") {
+    sync::park_lock_reset_for_test();
+    sync::spinlock_order_reset_for_test();
+    park_test::g_holder_has_lock = false;
+    park_test::g_holder_armed = false;
+    park_test::g_holder_wake_tick = 0;
+    auto *holder =
+        TaskControlBlock::create(park_test::sleeper_entry, 10, 10);
+    JARVIS_ASSERT(holder != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*holder, SchedPolicy::FIXED));
+    {
+        arch::IrqGuard irq_guard{};
+        Scheduler::add_task(*holder);
+    }
+    Scheduler::reschedule();
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return park_test::g_holder_armed != 0; }, 20));
+    // Close the generation gate while the sleep is armed: the expiry must
+    // be withheld past the nominal 5-tick budget.
+    {
+        arch::IrqGuard irq_guard{};
+        holder->sleep_gen = holder->generation + 1;
+    }
+    uint64_t t0 = arch::Timer::ticks();
+    (void)kernel::test::wait_until_yielding(
+        [&] { return arch::Timer::ticks() - t0 >= 8; }, 20);
+    const bool woke_while_gated = park_test::g_holder_wake_tick != 0;
+    const TaskState gated_state = holder->state;
+    // Level the gate again: the stale expiry must NOT be re-applied.
+    {
+        arch::IrqGuard irq_guard{};
+        holder->sleep_gen = holder->generation;
+    }
+    t0 = arch::Timer::ticks();
+    (void)kernel::test::wait_until_yielding(
+        [&] { return arch::Timer::ticks() - t0 >= 8; }, 20);
+    const bool woke_after_restore = park_test::g_holder_wake_tick != 0;
+    const TaskState restored_state = holder->state;
+    Logger::info("[PARK-TEST] sleep-gen gated_woke=%lu gated_state=%lu "
+                 "woke_after=%lu state_after=%lu",
+                 static_cast<uint64_t>(woke_while_gated),
+                 static_cast<uint64_t>(gated_state),
+                 static_cast<uint64_t>(woke_after_restore),
+                 static_cast<uint64_t>(restored_state));
+    // The holder never wakes in this test: terminate it directly.
+    test::terminate_and_drain(*holder);
+    sync::park_lock_reset_for_test();
+    sync::spinlock_order_reset_for_test();
+    JARVIS_ASSERT(!woke_while_gated);
+    JARVIS_ASSERT(gated_state == TaskState::BLOCKED);
+    JARVIS_ASSERT(!woke_after_restore);
     JARVIS_TEST_PASS();
 }
 
@@ -978,6 +1069,7 @@ void register_park_lock_tests() {
     JARVIS_REGISTER_TEST(lock_park_taken_under_contention);
     JARVIS_REGISTER_TEST(park_holder_wake_bounded);
     JARVIS_REGISTER_TEST(park_window_resume_requires_dispatch);
+    JARVIS_REGISTER_TEST(sleep_gen_gate_level_triggered);
     JARVIS_REGISTER_TEST(lock_park_denied_in_irq);
     JARVIS_REGISTER_TEST(lock_park_denied_inside_irqguard);
     JARVIS_REGISTER_TEST(irq_contract_no_spinlock_at_reschedule);
