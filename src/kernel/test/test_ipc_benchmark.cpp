@@ -24,6 +24,7 @@
 #include <kernel/arch/io.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
+#include "bench_gates.hpp"
 
 using namespace kernel;
 
@@ -95,7 +96,8 @@ JARVIS_TEST(ipc_bench_rdtsc_overhead, "PRE: none | POST: none") {
     auto r = measure(bench_rdtsc_overhead);
     Logger::info("RDTSC overhead: min=%d, avg=%d, max=%d (iters=%d)", r.min,
                  r.avg, r.max, r.count);
-    JARVIS_ASSERT(r.avg < 100);
+    test::bench_numeric_gate(r.avg < 100, "ipc_bench_rdtsc_overhead",
+                             r.avg, 100, "653", __FILE__, __LINE__);
     JARVIS_TEST_PASS();
 }
 
