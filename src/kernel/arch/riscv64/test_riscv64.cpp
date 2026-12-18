@@ -43,6 +43,8 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/arch/irq_guard.hpp>
+#include <kernel/arch/cpu_context.hpp>
+#include <lib/scope_guard.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <lib/string.hpp>
 #include <constants.hpp>
@@ -1397,10 +1399,37 @@ JARVIS_TEST(riscv64_kernel_exception_raw_frame, "PRE: none | POST: none") {
 }
 #endif // CONFIG_DEBUG (first-chance seam test)
 
+// Runmode: kernel
+// Testidea: #645 arch parity - on riscv64 the nesting count is the live
+//        per-task frame count, so an own trap scope entered AT depth 1 is
+//        admitted while a bare depth-1 and a released scope are denied.
+// Input: nesting driven through the writable reference (ScopeGuard
+//        restored), SyscallTrapScope entered at depth 1.
+// Expect: deny for bare depth 1 at IF=0; admit inside the scope; deny
+//        again after the scope exits (stale count, fail closed).
+// Depends: arch::isr_context_park_denied, SyscallTrapScope
+JARVIS_TEST(riscv64_direct_switch_predicate_own_scope,
+            "PRE: none | POST: none") {
+    uint64_t &nesting = kernel::isr_nesting_own();
+    const uint64_t nesting0 = nesting;
+    auto restore_nesting = ScopeGuard([&]() { nesting = nesting0; });
+    nesting = 1;
+    JARVIS_ASSERT(!arch::in_syscall_trap_level());
+    JARVIS_ASSERT(Scheduler::direct_switch_isr_context_denied(false));
+    {
+        arch::SyscallTrapScope trap{};
+        JARVIS_ASSERT(arch::in_syscall_trap_level());
+        JARVIS_ASSERT(!Scheduler::direct_switch_isr_context_denied(false));
+    }
+    JARVIS_ASSERT(Scheduler::direct_switch_isr_context_denied(false));
+    JARVIS_TEST_PASS();
+}
+
 void register_riscv64_tests() {
     Logger::info("Registering riscv64 architecture tests");
 
     JARVIS_REGISTER_TEST(riscv64_sv39_3level_walk);
+    JARVIS_REGISTER_TEST(riscv64_direct_switch_predicate_own_scope);
     // Issue #206: re-enabled — Sv39 backend fixed (shift codec); these two
     // are the proof (were #205-deferred to #152).
     JARVIS_REGISTER_TEST(riscv64_sv39_map_unmap);

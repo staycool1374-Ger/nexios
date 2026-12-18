@@ -1569,10 +1569,34 @@ JARVIS_TEST(aarch64_kslot_snapshot_restore_safe) {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #645 arch parity (INV-PRED-1) - aarch64 ISR nesting is
+//        identically 0, so the shared predicate never denies; a syscall
+//        trap scope still tags this task as the owner.
+// Input: baseline nesting, then a SyscallTrapScope.
+// Expect: nesting 0; predicate false for IF=0/1; in_syscall_trap_level
+//        true inside the scope, false after.
+// Depends: arch::isr_context_park_denied, SyscallTrapScope
+JARVIS_TEST(aarch64_direct_switch_predicate_vacuity,
+            "PRE: none | POST: none") {
+    JARVIS_ASSERT_EQ(0ULL, kernel::isr_nesting_own());
+    JARVIS_ASSERT(!arch::in_syscall_trap_level());
+    JARVIS_ASSERT(!Scheduler::direct_switch_isr_context_denied(false));
+    JARVIS_ASSERT(!Scheduler::direct_switch_isr_context_denied(true));
+    {
+        arch::SyscallTrapScope trap{};
+        JARVIS_ASSERT(arch::in_syscall_trap_level());
+        JARVIS_ASSERT(!Scheduler::direct_switch_isr_context_denied(false));
+    }
+    JARVIS_ASSERT(!arch::in_syscall_trap_level());
+    JARVIS_TEST_PASS();
+}
+
 void register_aarch64_tests() {
     Logger::info("Registering aarch64 architecture tests");
 
     JARVIS_REGISTER_TEST(aarch64_page_table_4level_walk);
+    JARVIS_REGISTER_TEST(aarch64_direct_switch_predicate_vacuity);
     JARVIS_REGISTER_TEST(aarch64_page_table_map_leaf);
     JARVIS_REGISTER_TEST(aarch64_page_table_block_split);
     JARVIS_REGISTER_TEST(aarch64_context_save_restore);
