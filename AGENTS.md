@@ -100,6 +100,7 @@ each file read in the first response.
   - Post progress notes on the issue (audit decision, test results with counts) instead of editing local files.
   - Reference issues in commits: include `#<n>` in the commit message; `fixes #<n>` / `closes #<n>` auto-closes the issue on push to main.
   - Only close an issue when: implementation done + relevant test classes pass 0 failures (+ audit APPROVED for production changes; test-only changes close without audit).
+  - Board status discipline: when your lane's work on an issue is finished (verified or handed over), set the project status accordingly with `tools/qe/project-board.sh set <n> <STATUS>`. `Done` is a status change only — never `gh issue close` on completion; the owner closes the issue.
 - Labels taxonomy: `bug`, `feature`, `kernel:<subsystem>`, `severity:S1|S2|S3`, `sil3-relevant`.
 - Issue templates live in `.github/ISSUE_TEMPLATE/` — new bugs/features reported by the user are filed via these schemas.
 - **Roadmap handling:** `prompts/ROADMAP.md` contains pointers only (guardrails, issue
