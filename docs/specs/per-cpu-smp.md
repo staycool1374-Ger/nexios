@@ -236,7 +236,13 @@ No manual first-switch is needed on either CPU.
   work → unlock → clear. An epilogue that already passed its
   generation check applies onto still-live targets (nothing is freed
   before the lock is held); one that runs after cancel sees the
-  bumped generation and skips. The AP tick checks the flag before
+  bumped generation and skips. Issue #718: both cross-CPU clears
+  (`cancel_pending_switch_cpu` from the quiesce loop and from
+  `invalidate_pending_switch_to` on task removal) go through the shared
+  helper, which clears save-first and bumps the generation LAST while
+  masking only the CALLING CPU; the target stays parked/quiesced by this
+  contract, and the #706 lost-arm latch is taken before the clear. The AP
+  tick checks the flag before
   `try_lock` and parks (no dispatch, no queue touch) while set.
   Deadlock-freedom: the AP never blocks on the BSP (try-only), and
   its in-flight tick body is bounded, so the BSP's blocking take

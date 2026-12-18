@@ -66,27 +66,13 @@ void Scheduler::cancel_pending_switch_cpu(uint64_t cpu) noexcept {
             __atomic_store_n(&sched_ap_arm_lost_[cpu], 1, __ATOMIC_RELEASE);
         }
     }
-    __atomic_store_n(&scheduler_load_rsp_from[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_load_cr3_from[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_load_tls_from[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_next_task_id[cpu], UINT64_MAX,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_save_rsp_to[cpu], (uint64_t *)nullptr,
-                     __ATOMIC_RELEASE);
-    // Issue #221 (audit): the one-shot force flag belongs to the arm.
-    // Clearing the arm without clearing the flag lets a later trap epilogue
-    // bypass the depth/source gate for an unrelated fresh arm.
-    __atomic_store_n(&scheduler_force_apply[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    // Bump the generation LAST (release): an ISR epilogue that captured
-    // the pre-cancel generation fails its re-check and skips the apply.
-    uint64_t gen = __atomic_load_n(&scheduler_switch_generation[cpu],
-                                   __ATOMIC_RELAXED);
-    __atomic_store_n(&scheduler_switch_generation[cpu], gen + 1,
-                     __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: single runtime clear path.  Save-first
+    // fail-closed order, generation bump last, own-CPU IRQ masking inside
+    // the helper (cross-CPU targets keep the quiesce/parked contract: a
+    // target epilogue that captured the pre-cancel generation skips, and
+    // an already-applying one may still apply onto a live target because
+    // nothing is freed before scheduler_lock_ is held).
+    sched_switch::clear_pending_switch_atoms(cpu);
 }
 
 void Scheduler::quiesce_enter() noexcept {

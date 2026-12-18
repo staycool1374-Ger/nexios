@@ -320,7 +320,17 @@ Scheduler::set_tls_base_err(TaskControlBlock &task, uint64_t base) noexcept {
         // the slot, and a stale slot would leak into the next trap's
         // epilogue on this hart (single-hart, SIE-clear: no other
         // publisher can interleave a genuine trap's arm).
-        if (isr_nesting_own() != 0) {
+        // Issue #718: an arm-free slot owns this non-arm deferred update.
+        // While an arm is pending, its TLS must never be overwritten by
+        // this publication - fail closed (skip) when save_rsp_to != 0 or
+        // next_task_id != UINT64_MAX; the arm's own committed apply
+        // publishes the correct base.  The rv64 no-arm exit consumes the
+        // slot only under the same predicate (save-first clear order).
+        if (isr_nesting_own() != 0 &&
+            __atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                            __ATOMIC_ACQUIRE) == nullptr &&
+            __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                            __ATOMIC_ACQUIRE) == UINT64_MAX) {
             __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), base,
                              __ATOMIC_RELEASE);
         }
@@ -848,10 +858,9 @@ void Scheduler::remove_task(TaskControlBlock &task) {
     id_table_remove(&task);
     dequeue_ready(task);
 
-    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), nullptr, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: single runtime clear path (save-first order,
+    // generation bump last, own-CPU IRQ masking inside the helper).
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
 
     // Issue #542: no track_task_* calls in registration or removal.
     // Tasks are counted at TCB birth (factories) and removed once in
@@ -874,10 +883,8 @@ bool Scheduler::unregister_task(TaskControlBlock &task) noexcept {
     id_table_remove(&task);
     dequeue_ready(task);
 
-    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), nullptr, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: single runtime clear path.
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
 
     return true;
 }
@@ -995,10 +1002,8 @@ SchedulerError Scheduler::remove_task_err(TaskControlBlock &task) {
     id_table_remove(&task);
     dequeue_ready(task);
 
-    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), nullptr, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: single runtime clear path.
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
 
     // Issue #542: no track_task_* calls here (see Scheduler::remove_task).
     return SCHED_ERR_OK;

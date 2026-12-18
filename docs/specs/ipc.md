@@ -213,6 +213,29 @@ the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
 calls, no new preserved registers; riscv64 force is peek-only (the C-side
 clears own the bit on apply/abort/RMS-CLR/AP-reset).
 
+**CLEAR/PUBLISH NORMALIZATION + APPLY REVALIDATION — issue #718
+(INV-CLR-1/2, INV-APPLY-4).** Every runtime arm clear now routes through one
+helper, `sched_switch::clear_pending_switch_atoms(cpu)`: it masks the calling
+CPU (`IrqGuard`, nested-safe, not a lock rank), stores `save_rsp_to=nullptr`
+FIRST (release), then a release fence, then `load_rsp/cr3/tls=0`,
+`next_task_id=UINT64_MAX`, `force_apply=0`, and bumps
+`scheduler_switch_generation` LAST as a release RMW. An epilogue that still
+sees a non-null `save_rsp_to` therefore never observes the later field clears
+(x86 TSO FIFO; weak arches pair with acquire fences), and one that sees
+`save_rsp_to==0` skips at its first check. Publishers bump the generation with
+the same release RMW and store the arm TLS FIRST inside the IRQ-masked publish
+block, using a value captured under `scheduler_lock_` (never a post-unlock TCB
+read). The armed target is detached from the bitmap ready queue and the EDF
+list at publication (RUNNING + unqueued) and re-enqueued behind a both-flag
+guard on every abandon path. The apply validator takes the epilogue-captured
+generation and returns 0 (no arm / abort with state-symmetry drop), 1 (apply),
+2 (defer) or 3 (non-destructive skip); every arch epilogue rechecks
+generation, `save_rsp_to` and the candidate RSP before loading (aarch64 now
+has generation parity too). riscv64 consumes the TLS slot on a no-arm exit
+only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
+(`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
+never consumed by a skip/defer/abort path.
+
 **DIRECT-SWITCH CONTEXT ADMISSION — issue #645 (INV-DS-10/11).**
 `try_direct_switch` admits only contexts the shared #583 IsrContext
 predicate `arch::isr_context_park_denied(entry_if)` does not deny (single

@@ -129,6 +129,16 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build release --class selftest 
   - call `scheduler_on_context_switch` → updates `current_index_` via `scheduler_next_task_id`
   - optional CR3 load (userspace task switch)
 - `.restore`: pop rax–r15 → `add rsp, 16` (pop vector+error) → dec nesting → `iretq`
+- **Issue #718 (INV-CLR-1/2, INV-APPLY-4):** every runtime arm clear goes through
+  `sched_switch::clear_pending_switch_atoms(cpu)` (IrqGuard inside, save-first,
+  generation release-RMW last); publishers bump the generation by fetch-add and
+  store TLS first inside the masked block from a lock-captured value; the target
+  is detached from bitmap/EDF queues at arm and re-enqueued (both-flag guarded) on
+  abandon; the validator takes the epilogue-captured generation and returns
+  0/1/2/3, with post-validation gen/save/RSP rechecks in all three arches
+  (aarch64 gained generation parity). rv64 consumes TLS on a no-arm exit only at
+  depth 1 with `save==0 && next_id==MAX` (set_tls_base_err's publication), never a
+  pending arm's TLS. The legacy no-arg validator wrapper is test-compat only.
 
 ## 10. Kernel Boot Sequence
 - `arch_init()` → `memory_init()` → `kernel_init()`
@@ -173,6 +183,7 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build release --class selftest 
 20. **Off-x86 IRQ/timer contracts (issue #349)** — PLIC S-mode context is 1 (`0x0C002080` enable / `0x0C201000` threshold; M-context 0 belongs to OpenSBI, never program it); GICv2 SPIs need ITARGETSR=CPU0 (reset targets are not CPU0) and ICFGR edge only for virtio-mmio (48–79); version from GICD_PIDR2, never TYPER[15:11]. Timer `oneshot`/`periodic` args are coarse ticks at `BootParams::timer_hz` (absolute CVAL/SBI deadlines internally); `remaining()` is coarse ceil gated on the enable bit; riscv64 `remaining*` are hard 0 by S-mode hardware constraint.
 21. **Console/RTC/input parity (issue #355)** — riscv RTC is goldfish (`google,goldfish-rtc`) when the DTB provides it, mtime uptime fallback (epoch 1970) otherwise — check `RTC::source_name()`; `L0[0]` on riscv is explicit leaves plus one 4 KiB RTC page, **not** a blanket identity map (VA 0 still faults); console input on aarch64/riscv flows decoder-first (`Keyboard::pump_serial` + ring) then raw Serial; PL011 has no loopback mode (riscv MCR bit 4 only, debug-only, restore unconditionally). **No RX reset on the prompt path** (#545 follow-up: the per-prompt `Keyboard::flush()` destroyed coalesced type-ahead — queued bytes vanish with healthy prompts/ticks and silent counters; type-ahead survives the prompt by POSIX line discipline, `flush`/`reset` are boot-time/test hygiene QUIESCENT-ONLY).
 22. **aarch64 barriers are build-gated (issue #309b)** — `CONFIG_TCG_BARRIERS=1` (default) makes `arch::system_barrier()` emit `dmb sy` for QEMU; `=0` emits `dsb sy` for silicon (proof: #397). `dsb_sy()` is unconditional `dsb sy` and was never substituted. Never flip the default without #397's RPi4 evidence; the macro is rejected unless 0/1.
+23. **Deferred-switch clear/publish is one protocol (#718)** — never write arm atoms ad hoc: every clear goes through `sched_switch::clear_pending_switch_atoms(cpu)` (save-first, generation release-RMW last), every publisher bump is a fetch-add and stores TLS first in the masked block, the armed target is detached from bitmap/EDF before arming, and the apply validator is generation-carrying (`_gen`, return 0/1/2/3) with post-validation rechecks in every arch epilogue. The no-arg validator is a deprecated test-compat wrapper. A "quick" ad-hoc clear re-opens the H2 partial-clear window this protocol exists to close.
 
 ## 13. Enforcement Rules (MANDATORY — violations halt and require human input)
 

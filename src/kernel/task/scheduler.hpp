@@ -1649,6 +1649,20 @@ class Scheduler {
         return __atomic_load_n(&sched_quiesce_depth_, __ATOMIC_RELAXED);
     }
 struct SwSlots {
+    // Per-CPU deferred-switch arm slots (issue #718 protocol, INV-CLR-1/2,
+    // INV-APPLY-4):
+    // - NEVER clear these ad hoc.  Every runtime clear goes through
+    //   sched_switch::clear_pending_switch_atoms(cpu) - save-first
+    //   (save_rsp_to release, fence, fields, next_task_id=MAX, force=0) and
+    //   the generation release-RMW LAST.  Writers of the generation use
+    //   fetch-add (publishers and the helper), never load+store.
+    // - A publisher stores load_tls_from FIRST inside the IRQ-masked block,
+    //   from a value captured under scheduler_lock_.
+    // - The apply validator (scheduler_validate_pending_switch_gen) is
+    //   generation-carrying; the no-arg legacy wrapper is test-compat only.
+    // - riscv64: a no-arm exit consumes load_tls_from only at depth 1 and
+    //   only when save_rsp_to==0 && next_task_id==UINT64_MAX.
+    //
     // Writer table (issue #513 M1 closure; mirrors #369 T4 do-not-move):
     // the trap-entry slot is trap-consumed, so it is published ONLY at
     // actual resumption: (a) the apply path republishes next via

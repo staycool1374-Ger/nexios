@@ -1437,21 +1437,9 @@ void Scheduler::rate_monotonic_schedule() noexcept {
         uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
                                          __ATOMIC_RELAXED);
         H2_REC(H2_EV_CLR_RMS, armed, 0, 0);
-        __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0,
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0,
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::next_task_id(), (uint64_t)-1,
-                         __ATOMIC_RELEASE);
-        // Issue #221 (audit): a cleared arm must not leave a standing
-        // force-apply behind (see cancel_pending_switch_cpu) — otherwise a
-        // terminate-era force survives onto the next published normal arm.
-        __atomic_store_n(&Scheduler::SwSlots::force_apply(), (uint64_t)0,
-                         __ATOMIC_RELEASE);
+        // Issue #718 INV-CLR-1: the single runtime clear path (save-first
+        // fail-closed order, generation bump last, IRQ-guarded internally).
+        sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
         restore_preempted_current(current, armed);
     }
 

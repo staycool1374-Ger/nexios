@@ -46,6 +46,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_errors.hpp>
 #include <kernel/task/scheduler_integrity.hpp> // issue #368: task_stack_ptr
+#include <kernel/task/scheduler_switch_internal.hpp> // #718 clear helper
 #include <lib/constants.hpp>
 
 // Boot stack bounds (linker symbols).
@@ -1140,13 +1141,34 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
     __builtin_unreachable();
 }
 
-/// @return 1 = apply the switch, 0 = abort it (atoms already invalidated).
+/// @return 0/1/2/3: 0 = no arm or abort (atoms already invalidated),
+///         1 = apply, 2 = defer (arm + force retained), 3 = non-destructive
+///         skip (save/gen mismatch; epilogue leaves the arm to the RMS clear).
 /// @note Runs with IRQs disabled (interrupt gate); must not re-enable IRQs.
-extern "C" int scheduler_validate_pending_switch() noexcept {
+extern "C" int
+scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
     uint64_t id =
         __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
     if (id == UINT64_MAX)
         return 0;
+
+    // Issue #718 INV-APPLY-4: load the CURRENT generation before any skip
+    // tag is emitted, then fail closed (return 3, non-destructive) when the
+    // arm was cleared or republished since the epilogue captured its
+    // generation.  A concurrent clear stores save_rsp_to first, so
+    // observing save_rsp_to==0 with an old generation is the mid-clear
+    // shape - never apply it.
+    const uint64_t current_gen =
+        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) ==
+        nullptr) {
+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_SAVE_ZERO);
+        return 3;
+    }
+    if (current_gen != captured_gen) {
+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_GEN_ENTRY);
+        return 3;
+    }
 
     // Abort path shared by every drop reason below: cancel the arm AND undo
     // switch_to_task's current-task side effects.  switch_to_task set the
@@ -1203,7 +1225,9 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
         if (target && !kernel::Scheduler::is_idle_task(target) &&
             target != cur &&
             (target->state == kernel::TaskState::READY ||
-             target->state == kernel::TaskState::RUNNING)) {
+             target->state == kernel::TaskState::RUNNING) &&
+            // Issue #718 INV-CLR-2: no double insert (bitmap or EDF).
+            !target->in_ready_queue_ && !target->in_edf_queue_) {
             H2_REC(H2_EV_REENQ, target->id,
                    static_cast<uint64_t>(target->state),
                    target->in_ready_queue_ ? 1u : 0u);
@@ -1299,6 +1323,30 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
         kernel::Logger::raw_write("\n");
         drop_arm(t);
         return 0;
+    }
+
+    // Issue #718 INV-APPLY-4 step 6: the normalized target must be RUNNING
+    // and detached from BOTH queues (INV-CLR-2).  A queued RUNNING target
+    // means a publisher skipped normalization - never apply onto it.
+    if (t->state != kernel::TaskState::RUNNING || t->in_ready_queue_ ||
+        t->in_edf_queue_) {
+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_STATE);
+        drop_arm(t);
+        return 0;
+    }
+
+    // Issue #718 INV-APPLY-4 step 7: final pre-mutation recheck.  No atom,
+    // TCB, queue, streak or force state may be touched when the arm changed
+    // under us (the ring record is debug memory only).
+    {
+        const uint64_t final_gen =
+            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+        uint64_t *const final_save = __atomic_load_n(
+            &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
+        if (final_save == nullptr || final_gen != captured_gen) {
+            H2_REC(H2_EV_SKIP, captured_gen, final_gen, H2_SKIP_FINAL);
+            return 3;
+        }
     }
 
     // Issue #582 INV-APPLY-1/2/3: the interrupted context must hold no
@@ -1404,6 +1452,33 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
     }
 
     return 1;
+}
+
+/// @brief LEGACY no-arg wrapper (deprecated, test-compat only): forwards the
+///        CURRENT generation to the `_gen` validator.  Sole caller
+///        test_kernel_top.cpp:853.  Production/assembly must use the `_gen`
+///        form - never inherit this weaker gate.
+extern "C" int scheduler_validate_pending_switch() noexcept {
+    const uint64_t gen =
+        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+    return scheduler_validate_pending_switch_gen(gen);
+}
+
+/// @brief Apply-side abort with full state symmetry (issue #718,
+///        INV-APPLY-4/INV-2/INV-4): called from isr_stubs.asm `.abort_arm`
+///        under IF=0 with no scheduler lock held.  Captures the armed target
+///        id and the preempted current BEFORE clearing, clears via the single
+///        helper, then restores the preempted current (dequeue +
+///        READY->RUNNING) and re-enqueues the target once (both-flag guarded
+///        inside restore_preempted_current).  No lock, no allocation, no
+///        logging.
+extern "C" void scheduler_abort_switch_clear_arm() noexcept {
+    const uint64_t cpu = Scheduler::SwSlots::this_cpu() % CONFIG_MAX_CPUS;
+    const uint64_t armed =
+        __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
+    auto *cur = Scheduler::current_task();
+    sched_switch::clear_pending_switch_atoms(cpu);
+    restore_preempted_current(cur, armed);
 }
 
 /// @brief ISR-epilogue callback for the `.abort_switch` path

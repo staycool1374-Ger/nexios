@@ -257,7 +257,7 @@ check_depth:
     li t2, 1
     beq t1, t2, apply
     li t2, 2
-    blt t1, t2, 7f
+    blt t1, t2, 8f
 nested_timer:
     # Depth >= 2: allow the s_timer nested tick (scause[63]=1, cause 5)
     # and the M3 self-triggered SSIP apply (cause 1); all other nested
@@ -265,12 +265,12 @@ nested_timer:
     # handler before this point (level-like until cleared), so a
     # self-trigger reaches here exactly once per arm.
     ld t0, OFF_SCAUSE(sp)
-    bge t0, zero, 7f
+    bge t0, zero, 8f
     andi t0, t0, 0x7ff
     li t1, 5
     beq t0, t1, apply
     li t1, 1
-    bne t0, t1, 7f
+    bne t0, t1, 8f
 apply:
     # H2 generation-lock (mirrors x86_64 isr_stubs .depth_ok): capture the
     # publishing generation BEFORE touching the arm. A concurrent publisher
@@ -294,6 +294,9 @@ apply:
     # Revisit if APs ever run user tasks (post-C1 SMP).
     li t2, 0
 99: slli t2, t2, 3
+    # Issue #718: acquire fence before reading the arm pair (pairs with
+    # the publisher/clear release stores on this weak-memory arch).
+    fence r, rw
     la t3, scheduler_switch_generation
     add t3, t3, t2
     ld t3, 0(t3)
@@ -301,7 +304,7 @@ apply:
     la t0, scheduler_save_rsp_to
     add t0, t0, t2
     ld t0, 0(t0)
-    beqz t0, 7f
+    beqz t0, tls_only
     # Verify the generation is unchanged per-hart
     la t1, scheduler_switch_generation
     add t1, t1, t2
@@ -325,18 +328,25 @@ apply:
     # call convention used further down.
     addi sp, sp, -64
     sd ra, 0(sp)
-    call scheduler_validate_pending_switch
+    sd t3, 8(sp)
+    mv a0, t3
+    call scheduler_validate_pending_switch_gen
+    ld t3, 8(sp)
     ld ra, 0(sp)
     addi sp, sp, 64
-    # a0 = 1 apply / 0 abort / 2 defer (the validator already invalidated
-    # the atoms on abort; on defer the arm AND the force bit are untouched).
+    # a0 = 1 apply / 0 abort / 2 defer / 3 non-destructive skip (the
+    # validator already invalidated the atoms on abort; on defer or skip
+    # the arm AND the force bit are untouched).
     # Issue #582 INV-APPLY-1: widen the branch — a defer (2) must take 8f
     # (depth-dec) ONLY, leaving the arm pending. NOT gen_skip (t3/a0 are
     # clobbered by the C call — garbage scheduler_record_skip args) and
-    # NOT 7f (~:420 steals the pending arm's TLS slot into OFF_TP).
+    # NOT 7f (~:438 steals the pending arm's TLS slot into OFF_TP).
+    # Issue #718: same for return 3 (save/gen mismatch) - fail-defer.
     # t1 is freshly loaded below after the C call, so clobbering it here
     # is safe; ra stays stashed as today.
     li t1, 2
+    beq a0, t1, 8f
+    li t1, 3
     beq a0, t1, 8f
     beqz a0, abort_switch
 
@@ -354,10 +364,26 @@ apply:
     # (tp is unchanged by the C call above — reserved, never clobbered).
     li t2, 0
 98: slli t2, t2, 3
-    # Load new SP per-hart (points to save area of next task)
+    # Issue #718 INV-APPLY-4: post-validator rechecks before loading RSP.
+    # The generation must still equal the captured t3 and the arm must
+    # still be published; otherwise fail-defer to 8f (the RMS tick clear
+    # owns the arm within one tick, no repeated loop).
+    fence r, rw
+    la t1, scheduler_switch_generation
+    add t1, t1, t2
+    ld t0, 0(t1)
+    bne t3, t0, 8f
+    la t1, scheduler_save_rsp_to
+    add t1, t1, t2
+    ld t0, 0(t1)
+    beqz t0, 8f
+    # Load new SP per-hart (points to save area of next task); a zero
+    # candidate is the same fail-defer.
     la t1, scheduler_load_rsp_from
     add t1, t1, t2
-    ld sp, 0(t1)
+    ld t0, 0(t1)
+    beqz t0, 8f
+    mv sp, t0
 
     # Clear scheduler_save_rsp_to per-hart
     la t1, scheduler_save_rsp_to
@@ -422,17 +448,43 @@ gen_skip:
     j 8f
 
 abort_switch:
-    # The validator refused the arm (stale target or foreign RSP) and
-    # already invalidated the atoms + undid the publish side effects.
+    # The validator refused the arm (stale target, foreign RSP or bad
+    # target state) and already invalidated the atoms + undid the publish
+    # side effects (BSP drop_arm) or left them for the AP RMS tick.
     # Rebind anything the arm side redirected, then return to the
     # current task. sp still points at the current frame (nothing was
-    # loaded). The TLS slot was cleared by the validator, so falling
-    # into the shared consume is a no-op.
+    # loaded). Issue #718: the tail goes to 8f, never 7f - an abort must
+    # not consume the pending arm's TLS slot.
     addi sp, sp, -64
     sd ra, 0(sp)
     call scheduler_abort_switch_fixup
     ld ra, 0(sp)
     addi sp, sp, 64
+    j 8f
+
+tls_only:
+    # Issue #718: depth-1 no-arm TLS-only consume (out of line, no
+    # fallthrough; t2 still holds the slot byte offset from the apply gate
+    # above - no call happened in between).  A legitimate non-arm deferred
+    # TLS update (set_tls_base_err) publishes load_tls_from with
+    # save_rsp_to==0 and next_task_id==UINT64_MAX; consume it into this
+    # frame's OFF_TP only under that exact predicate.  A mid-clear observer
+    # (save already 0, next_id still old) must NOT consume, and nested
+    # (depth>=2) exits never consume here - the outer depth-1 exit owns it.
+    la t0, isr_nesting_depth
+    ld t1, 0(t0)
+    li t0, 1
+    bne t1, t0, 8f
+    fence r, rw
+    la t1, scheduler_save_rsp_to
+    add t1, t1, t2
+    ld t0, 0(t1)
+    bnez t0, 8f
+    la t1, scheduler_next_task_id
+    add t1, t1, t2
+    ld t0, 0(t1)
+    li t1, -1
+    bne t0, t1, 8f
     j 7f
 
 7:  # Issue #74: consume the TLS slot into the trap-frame TP save area.

@@ -136,6 +136,16 @@ starves the tick that would dispatch the holder (observed:
 A dead timer degrades to an entry-IF-preserving bounded loud spin
 (`ArmFailed` bridge), never to an unbounded IF=0 spin.
 
+Issue #718 (INV-CLR-1) adds one more IF=0 window worth stating here: the
+deferred-switch clear helper `sched_switch::clear_pending_switch_atoms(cpu)`
+takes `arch::IrqGuard` internally. That is NOT a lock-rank take (no spinlock,
+same precedent as `republish_entry_kstack`) - it only masks the calling CPU
+for a handful of release stores (save-first, generation last). It is
+nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
+neither a WCET concern (§8) nor a park interaction: the park predicate's
+`no live IrqGuard` term sees a guard only for the duration of the clear, and
+the clear never calls into park or reschedule code.
+
 ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
 
 - INV-LOCK-1 (bounded acquisition): every failed first exchange spins at
