@@ -33,6 +33,19 @@
 namespace kernel {
 namespace test {
 
+/// @brief True when wall-clock bench bounds are telemetry only on this
+///        run: a virtualized x86 guest (#653).  False (bounds enforced)
+///        on bare-metal x86 and on every other arch.  Shared by
+///        bench_numeric_gate() and call sites that also hard-assert the
+///        same bound, so the sensor decision cannot be bypassed.
+inline bool bench_bounds_are_telemetry() {
+#if defined(CONFIG_ARCH_X86_64)
+    return (arch::cpuid(1).ecx & (1U << 31)) != 0;
+#else
+    return false;
+#endif
+}
+
 /// @brief Numeric bound verdict with a virtualization sensor.
 /// @param ok True when the measured value is inside the bound.
 /// @param leg Test-leg name (recorded + warned, identifies the site).
@@ -50,7 +63,7 @@ inline void bench_numeric_gate(bool ok, const char *leg, uint64_t measured,
         return;
     }
 #if defined(CONFIG_ARCH_X86_64)
-    if ((arch::cpuid(1).ecx & (1U << 31)) != 0) {
+    if (bench_bounds_are_telemetry()) {
         Logger::warn("%s measured=%lu bound=%lu telemetry only on "
                      "virtualized x86 (#%s)",
                      leg, measured, bound, issue);
