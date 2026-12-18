@@ -38,6 +38,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/log/dmesg.hpp>
+#include <lib/scope_guard.hpp>
 #include <string.hpp>
 #endif
 #include <kernel/test/test_sched_helpers.hpp>
@@ -535,14 +536,15 @@ JARVIS_TEST(cbl_crash_restart, "PRE: none | POST: none") {
 // Testidea: #515 fault_drill (Admin stop never restarts) —
 // daemon::terminate("cap-broker") pins the dead cell (bind -38,
 // enforce unavailable, exactly one died row, zero restarted rows
-// over a bounded window, one FALLBACK-2 consult), then
+// over a bounded window, one DENY-1 consult), then
 // ensure_running restores a live PD for the rest of the class.
-// Input: ON leg: terminate + 2000-tick window + FALLBACK-2 gated
+// Input: ON leg: terminate + 2000-tick window + DENY-1 gated
 // op + ensure_running restore.
 // Expect: still dead after the window; bind -38; enforce false;
-// fallback delta +1 with no hang; restore: bind 0. Tracker delta 0.
+// unreachable_deny/deny delta +1, refresh_fail/self_rpc_skip flat,
+// no hang; restore: bind 0. Tracker delta 0.
 // Depends: daemon terminate/ensure_running, death funnel,
-// policy_stats fallback counter. dmesg tripwire counts ctx != 0
+// policy_stats DENY-1 counters. dmesg tripwire counts ctx != 0
 // rows only (knob-0 spurious PID=0x0 wildcard row excluded, #515).
 JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
 #if CONFIG_CAP_BROKER
@@ -551,31 +553,50 @@ JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
     // Precondition is self-established: a previous test's restart does
     // not survive the snapshot boundary (see ensure_broker_serving).
     JARVIS_ASSERT(ensure_broker_serving());
+    // Explicit cold cache + zeroed counters (#656): the deltas below must
+    // not inherit a previous test's warm word or tally.
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
     const uint64_t died0 =
         broker_row_count(log::kDmesgBase_DAEMON + 1);
     const uint64_t restarted0 =
         broker_row_count(log::kDmesgBase_DAEMON + 2);
-    daemon::terminate("cap-broker");
-    JARVIS_ASSERT(kernel::test::wait_until_yielding(
-        [] { return !cap_broker::cap_broker_alive(); }, 500));
-    JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
-    JARVIS_ASSERT(!cap_broker::enforce_available());
-    const uint64_t fallback0 = cap_broker::policy_stats().fallback;
-    (void)cap_broker::policy_gate(cur->id, cur->generation, 1U);
-    JARVIS_ASSERT_EQ(fallback0 + 1, cap_broker::policy_stats().fallback);
-    (void)kernel::test::wait_until_yielding(
-        [] { return cap_broker::cap_broker_alive(); }, 2000);
-    JARVIS_ASSERT(!cap_broker::cap_broker_alive());
-    JARVIS_ASSERT_EQ(died0 + 1, broker_row_count(
-                                    log::kDmesgBase_DAEMON + 1));
-    JARVIS_ASSERT_EQ(restarted0, broker_row_count(
-                                     log::kDmesgBase_DAEMON + 2));
-    daemon::ensure_running("cap-broker");
+    {
+        // Any assertion failure inside the kill window still leaves a
+        // serving broker for the rest of the class.
+        auto restore_broker = ScopeGuard([&]() {
+            daemon::ensure_running("cap-broker");
+            (void)await_broker_ready(
+                cap_broker::get_cap_broker_pid());
+        });
+        daemon::terminate("cap-broker");
+        JARVIS_ASSERT(kernel::test::wait_until_yielding(
+            [] { return !cap_broker::cap_broker_alive(); }, 500));
+        JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
+        JARVIS_ASSERT(!cap_broker::enforce_available());
+        const cap_broker::PolicyStats s0 =
+            cap_broker::policy_stats();
+        JARVIS_ASSERT(
+            !cap_broker::policy_gate(cur->id, cur->generation, 1U));
+        const cap_broker::PolicyStats s1 =
+            cap_broker::policy_stats();
+        JARVIS_ASSERT_EQ(s0.unreachable_deny + 1, s1.unreachable_deny);
+        JARVIS_ASSERT_EQ(s0.deny + 1, s1.deny);
+        JARVIS_ASSERT_EQ(s0.refresh_fail, s1.refresh_fail);
+        JARVIS_ASSERT_EQ(s0.self_rpc_skip, s1.self_rpc_skip);
+        // Deliberate timeout soak: no restart past an explicit Admin
+        // terminate, so this waits the full window and stays dead.
+        (void)kernel::test::wait_until_yielding(
+            [] { return cap_broker::cap_broker_alive(); }, 2000);
+        JARVIS_ASSERT(!cap_broker::cap_broker_alive());
+        JARVIS_ASSERT_EQ(died0 + 1, broker_row_count(
+                                        log::kDmesgBase_DAEMON + 1));
+        JARVIS_ASSERT_EQ(restarted0, broker_row_count(
+                                         log::kDmesgBase_DAEMON + 2));
+    }
     // Reload-announcement gate (see await_broker_ready): the restored
     // broker's READY pulse would otherwise be eaten as the first
     // broker_serving probe's reply.
-    JARVIS_ASSERT(
-        await_broker_ready(cap_broker::get_cap_broker_pid()));
     JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
 #else
     /* Pseudocode: PD absent (CONFIG_CAP_BROKER=0) => terminate/ensure
@@ -586,7 +607,183 @@ JARVIS_TEST(cbl_fault_drill, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: #515 PD-restart fallback (FALLBACK-2/3): fault-killing the
+// Testidea: #656 FALLBACK-4/DENY-1 - a valid cached word still answers
+// while the broker is unreachable; an epoch bump invalidates it and the
+// next consult denies with unreachable_deny.
+// Input: ON leg: warm a cached allow for self (SET + refresh), Admin-stop
+// the broker without restart, consult (expect cached hit), bump epoch,
+// consult again (expect deny).
+// Expect: hit +1 and allow on the cached word; after the bump false with
+// unreachable_deny/deny +1, refresh_fail flat. ScopeGuard restores the
+// broker.
+// Depends: policy_refresh/SET seam, cap_broker_bump_epoch, daemon
+// terminate/ensure_running.
+JARVIS_TEST(cbl_unreachable_denies_hot_cache, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(ensure_broker_serving());
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
+    JARVIS_ASSERT_EQ(0, cap_broker::cap_broker_probe_set_policy(
+                           cur->id, cap_broker::kCapBrokerMaskKnown));
+    {
+        auto restore_broker = ScopeGuard([&]() {
+            daemon::ensure_running("cap-broker");
+            (void)await_broker_ready(
+                cap_broker::get_cap_broker_pid());
+        });
+        JARVIS_ASSERT(
+            cap_broker::policy_refresh(cur->id, cur->generation));
+        daemon::terminate("cap-broker");
+        JARVIS_ASSERT(kernel::test::wait_until_yielding(
+            [] { return !cap_broker::cap_broker_alive(); }, 500));
+        // A valid cached word is an answer (FALLBACK-4): allow, hit +1,
+        // no unreachable deny.
+        const cap_broker::PolicyStats h0 = cap_broker::policy_stats();
+        JARVIS_ASSERT(
+            cap_broker::policy_gate(cur->id, cur->generation, 1U));
+        const cap_broker::PolicyStats h1 = cap_broker::policy_stats();
+        JARVIS_ASSERT_EQ(h0.hit + 1, h1.hit);
+        JARVIS_ASSERT_EQ(h0.unreachable_deny, h1.unreachable_deny);
+        // Epoch bump invalidates every entry: the next consult has no
+        // answer and must deny closed.
+        cap_broker::cap_broker_bump_epoch();
+        const cap_broker::PolicyStats d0 = cap_broker::policy_stats();
+        JARVIS_ASSERT(
+            !cap_broker::policy_gate(cur->id, cur->generation, 1U));
+        const cap_broker::PolicyStats d1 = cap_broker::policy_stats();
+        JARVIS_ASSERT_EQ(d0.unreachable_deny + 1, d1.unreachable_deny);
+        JARVIS_ASSERT_EQ(d0.deny + 1, d1.deny);
+        JARVIS_ASSERT_EQ(d0.refresh_fail, d1.refresh_fail);
+    }
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
+#else
+    /* Pseudocode: OFF => no consult code; PASS by absence. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #656 DENY-1 - with the broker unreachable, 100 delegation
+// consults from a cold cache all deny without any RPC wait (no
+// refresh_fail, no kRpcGuardTicks stall).
+// Input: ON leg: Admin-stop the broker, loop 100 policy_gate(GRANT).
+// Expect: every consult false; consult/deny/unreachable_deny +100;
+// refresh_fail flat; class budget respected. ScopeGuard restores.
+// Depends: policy_gate DENY-1 leg, daemon terminate/ensure_running.
+JARVIS_TEST(cbl_unreachable_no_rpc_bound, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(ensure_broker_serving());
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
+    {
+        auto restore_broker = ScopeGuard([&]() {
+            daemon::ensure_running("cap-broker");
+            (void)await_broker_ready(
+                cap_broker::get_cap_broker_pid());
+        });
+        daemon::terminate("cap-broker");
+        JARVIS_ASSERT(kernel::test::wait_until_yielding(
+            [] { return !cap_broker::cap_broker_alive(); }, 500));
+        const cap_broker::PolicyStats r0 = cap_broker::policy_stats();
+        for (uint64_t i = 0; i < 100; ++i) {
+            JARVIS_ASSERT(
+                !cap_broker::policy_gate(cur->id, cur->generation, 1U));
+        }
+        const cap_broker::PolicyStats r1 = cap_broker::policy_stats();
+        JARVIS_ASSERT_EQ(r0.consult + 100, r1.consult);
+        JARVIS_ASSERT_EQ(r0.deny + 100, r1.deny);
+        JARVIS_ASSERT_EQ(r0.unreachable_deny + 100, r1.unreachable_deny);
+        JARVIS_ASSERT_EQ(r0.refresh_fail, r1.refresh_fail);
+    }
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
+#else
+    /* Pseudocode: OFF => no consult code; PASS by absence. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #656 SELF-1 - the broker's own consult has no ambient allow
+// and no self-RPC: cache-only, deny-closed, self_rpc_skip counted.
+// Input: ON leg: rebind the broker pid cell to this task (public seam,
+// ScopeGuard-restored), consult a delegation bit from a cold cache.
+// Expect: false; self_rpc_skip/deny +1; unreachable_deny and refresh_fail
+// flat; no hang. The broker PD itself is never killed.
+// Depends: set_cap_broker_pid seam, policy_gate SELF-1 leg.
+JARVIS_TEST(cbl_self_call_no_ambient_allow, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(ensure_broker_serving());
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
+    const uint64_t old_pid = cap_broker::get_cap_broker_pid();
+    JARVIS_ASSERT(old_pid != 0);
+    {
+        auto restore_pid = ScopeGuard(
+            [&]() { cap_broker::set_cap_broker_pid(old_pid); });
+        cap_broker::set_cap_broker_pid(cur->id);
+        const cap_broker::PolicyStats s0 = cap_broker::policy_stats();
+        JARVIS_ASSERT(
+            !cap_broker::policy_gate(cur->id, cur->generation, 1U));
+        const cap_broker::PolicyStats s1 = cap_broker::policy_stats();
+        JARVIS_ASSERT_EQ(s0.self_rpc_skip + 1, s1.self_rpc_skip);
+        JARVIS_ASSERT_EQ(s0.deny + 1, s1.deny);
+        JARVIS_ASSERT_EQ(s0.unreachable_deny, s1.unreachable_deny);
+        JARVIS_ASSERT_EQ(s0.refresh_fail, s1.refresh_fail);
+    }
+#else
+    /* Pseudocode: OFF => no consult code; PASS by absence. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #656 FALLBACK-3 - the VFS advisory bit still allows with the
+// broker unreachable, and that allow is NOT counted as an
+// unreachable deny (the counter contract matches its name).
+// Input: ON leg: Admin-stop the broker, consult kCapBrokerAllowVfs.
+// Expect: true; miss/deny +1; unreachable_deny flat; refresh_fail flat.
+// ScopeGuard restores the broker.
+// Depends: policy_gate VFS advisory tail, daemon terminate/ensure_running.
+JARVIS_TEST(cbl_vfs_advisory_unreachable, "PRE: none | POST: none") {
+#if CONFIG_CAP_BROKER
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    JARVIS_ASSERT(ensure_broker_serving());
+    cap_broker::policy_stats_reset();
+    cap_broker::policy_invalidate_all();
+    {
+        auto restore_broker = ScopeGuard([&]() {
+            daemon::ensure_running("cap-broker");
+            (void)await_broker_ready(
+                cap_broker::get_cap_broker_pid());
+        });
+        daemon::terminate("cap-broker");
+        JARVIS_ASSERT(kernel::test::wait_until_yielding(
+            [] { return !cap_broker::cap_broker_alive(); }, 500));
+        const cap_broker::PolicyStats v0 = cap_broker::policy_stats();
+        JARVIS_ASSERT(cap_broker::policy_gate(
+            cur->id, cur->generation, cap_broker::kCapBrokerAllowVfs));
+        const cap_broker::PolicyStats v1 = cap_broker::policy_stats();
+        JARVIS_ASSERT_EQ(v0.miss + 1, v1.miss);
+        JARVIS_ASSERT_EQ(v0.deny + 1, v1.deny);
+        JARVIS_ASSERT_EQ(v0.unreachable_deny, v1.unreachable_deny);
+        JARVIS_ASSERT_EQ(v0.refresh_fail, v1.refresh_fail);
+    }
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(broker_serving, 2000));
+#else
+    /* Pseudocode: OFF => no consult code; PASS by absence. */
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #515 PD-restart fallback (FALLBACK-3/4): fault-killing the
 // broker PD makes probes fail closed (-ENOSYS) and enforcement unavailable
 // with no hang. Shipped default (knob 0): the supervisor does NOT
 // auto-restart past an explicit terminate_err — same shape as the #564
@@ -629,6 +826,13 @@ JARVIS_TEST(cbl_pd_restart_fallback, "PRE: none | POST: none") {
         [] { return cap_broker::cap_broker_alive(); }, 2000);
     JARVIS_ASSERT(!cap_broker::cap_broker_alive());
     JARVIS_ASSERT_EQ(-kEnosys, cap_broker::cap_broker_probe_bind());
+    // Guaranteed still dead here (knob 0), so the DENY-1 delta is
+    // deterministic: one delegation consult denies without RPC.
+    const cap_broker::PolicyStats d0 = cap_broker::policy_stats();
+    JARVIS_ASSERT(!cap_broker::policy_gate(cur->id, cur->generation, 1U));
+    const cap_broker::PolicyStats d1 = cap_broker::policy_stats();
+    JARVIS_ASSERT_EQ(d0.unreachable_deny + 1, d1.unreachable_deny);
+    JARVIS_ASSERT_EQ(d0.refresh_fail, d1.refresh_fail);
 #else
     // Knob-ON: terminate_err(Fault) arms exactly one restart — the
     // full tripwire lives in cbl_crash_restart; here pin the rebound
@@ -667,5 +871,9 @@ void register_cap_broker_live_tests() {
     JARVIS_REGISTER_TEST(cbl_rpc_bound);
     JARVIS_REGISTER_TEST(cbl_crash_restart);
     JARVIS_REGISTER_TEST(cbl_fault_drill);
+    JARVIS_REGISTER_TEST(cbl_unreachable_no_rpc_bound);
+    JARVIS_REGISTER_TEST(cbl_unreachable_denies_hot_cache);
+    JARVIS_REGISTER_TEST(cbl_vfs_advisory_unreachable);
+    JARVIS_REGISTER_TEST(cbl_self_call_no_ambient_allow);
     JARVIS_REGISTER_TEST(cbl_pd_restart_fallback);
 }

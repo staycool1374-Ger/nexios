@@ -115,7 +115,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_death",            12,    0,       0      },  // async task-death notifications + #665 INV-665-1 x3
     {"cap_pager",             16,   0,       0      },  // external pager protocol (+1 unaliased-probe premise)
     {"cap_broker",             7,   7,       7      },  // broker pins: ENFORCE-off parity, consult-deny, SET/GET round-trip, invalidate+epoch, SDF row + live BIND/LOOPBACK, refresh echo-gap tripwire (b5 isolation stays stub)
-    {"cap_broker_live",       13,  13,      13     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, PD-restart fallback
+    {"cap_broker_live",       17,  17,      17     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, unreachable deny/no-RPC/hot-cache/VFS-advisory/self-call (#656), PD-restart fallback
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
     {"vfs_procfs",             9,   0,       0      },  // procfs nodes
