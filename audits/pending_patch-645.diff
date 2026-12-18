@@ -25,7 +25,7 @@ index 708ad8bc0..72da23f16 100644
  
  | ID | Finding | Status |
 diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
-index a61521e7e..6f28d915f 100644
+index a61521e7e..928c4629e 100644
 --- a/docs/specs/irq-preemption-contract.md
 +++ b/docs/specs/irq-preemption-contract.md
 @@ -65,8 +65,9 @@ precondition (all must hold): park enabled, no ISR context
@@ -40,7 +40,7 @@ index a61521e7e..6f28d915f 100644
  park wake is the existing level-triggered sleep-expiry scan (no waiter
  registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
  dequeue (INV-L2). The wake-latency instrument is `[PARK-DIAG]`
-@@ -87,7 +88,14 @@ outgoing task's `isr_depth_save`, then rebases the live counter to the
+@@ -87,7 +88,15 @@ outgoing task's `isr_depth_save`, then rebases the live counter to the
  INCOMING task's saved depth (floor 1) so the shared tail dec lands on the
  frames still live on that stack, or 0 for a fresh task.  The rebase is
  legal only there (committed apply, IRQs masked, exactly one tail dec
@@ -50,13 +50,14 @@ index a61521e7e..6f28d915f 100644
 +reaches it with interrupts enabled keeps the live counter), so an
 +own-syscall parked frame stores depth 1 (syscall-tail apply) or 2
 +(nested timer/self-trigger apply) in the outgoing task's `isr_depth_save`
-+and is rebased like any other apply (#645); on riscv64 the tail runs with
-+SIE per the arch exit sequence, which the guard treats conservatively.
++and is rebased like any other apply (#645); on riscv64 the whole return
++path runs with SIE=0 until `sret` (Issue #219), so the guard holds there
++as well.
 +Per arch:
  x86_64 `isr_stubs.asm` (seam + saturating tail dec), riscv64
  `syscall_entry.S` (seam + pre-existing saturating dec), aarch64 (no entry
  inc and no tail dec, counter identically 0, the epilogue writes
-@@ -107,7 +115,11 @@ depth-1 hardware IRQ from task context matches a stale depth-1 entry;
+@@ -107,7 +116,11 @@ depth-1 hardware IRQ from task context matches a stale depth-1 entry;
  rv64: post-#641 collapse leaves depth-0 equality). Single-tag limit: one
  live scope per CPU, owner-checked exit (a superseded scope never clears),
  reaped-in-trap scopes never clear. Consumers: park deny narrows to genuine
@@ -91,15 +92,16 @@ index b6963ea29..fb2d65e44 100644
    TCG-debug record; HW re-ratification required per §7.4 before any
    certification claim): M0 (QE, #570, `docs/specs/ipc-baseline.md` §4)
 diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
-index b5f422678..232d59ccd 100644
+index b5f422678..11cf150b9 100644
 --- a/docs/specs/scheduler.md
 +++ b/docs/specs/scheduler.md
-@@ -109,6 +109,8 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
+@@ -109,6 +109,9 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
  | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
  | INV-APPLY-2 | Deferral is non-destructive and tick-deadline bounded: >=1 tick warns once, >=8 ticks with the lock held fails closed (dump + panic), >=8 ticks with the lock free re-arms (SCHED+19). No arm is ever cancelled on a deferral streak (#582) | [IMPLEMENTED] |
  | INV-APPLY-3 | Deny is absolute; `force_apply` (terminate-driven) is a selector to attempt an apply, never an override. On deny the arm AND the force bit are retained (deny-and-rearm) (#582) | [IMPLEMENTED] |
 +| INV-DS-10 | Direct-switch context admission is the single shared #583 predicate: `try_direct_switch` refuses only via `Scheduler::direct_switch_isr_context_denied(entry_if)` = `arch::isr_context_park_denied(entry_if)` with one pre-guard IF sample. Admitted: task context, owner+generation+depth-matched own syscall-trap level (`in_syscall_trap_level()`), or `entry_if == 1`. Refused fail-closed (tick path): hardware ISR, nested ISR inside a syscall, stale nesting/trap slot with IF==0. A local copy of the predicate is forbidden; the other conjuncts stay hard-first (#583/#645) | [IMPLEMENTED] |
 +| INV-DS-11 | Apply-point preservation (INV-MK-5): the arm is never applied inline; it is applied only at a trap epilogue at its own depth - depth 1 at the syscall tail, or depth 2 at the nested timer/self-trigger epilogue. On every committed apply the #678 seam (guarded by `!interrupts_enabled()`) stores the outgoing live depth (1 or 2) in `isr_depth_save` and rebases to the incoming task's parked depth for the single tail dec (#645) | [IMPLEMENTED] |
++| INV-DS-12 | Arm publication contract unchanged: the only publisher is `switch_to_task` via `try_direct_switch`, under its `SchedulerLockGuard`; the guard is released on return before the caller's `sti()`/`sched_apply_trigger()`, so a lock-held apply defers (INV-APPLY-1/2/3) and the arm-side/apply-side re-checks (generation, `scheduler_validate_pending_switch`, RSP owner) are untouched. No new lock, allocation or formatted logging on the path; DEBUG oracle notes stay post-decision and release-inert (#582/#645) | [IMPLEMENTED] |
  | INV-PARK-2 | No context owning a `scheduler_lock_` take may enter either park; a BLOCKED runner that was not parked is latched (`SelfLock` = holds the lock, `ExternalDenial` otherwise — class is diagnostic-only). Service is hook-at-release for SelfLock in plain task context, tick-only otherwise; uncovered 8 consecutive instants fail closed (SCHED+17) (#582) | [IMPLEMENTED] |
  | INV-RQ-1 | `in_ready_queue_`, `runq_next_`, `runq_prev_` and `rq_priority_` are written only inside `TaskQueue`, each mutation one IRQ-atomic unit. At every ISR boundary each TCB is physically linked in exactly one level queue, except the documented `ready_deferred_` current-task deferral (#582) | [IMPLEMENTED] |
  | INV-RQ-2 | Every enqueue refusal is typed (`Linked`/`AlreadyQueued`/`RefusedInvalid`) and reported; the TCB is byte-identical. No caller sets `in_ready_queue_`/`rq_priority_` itself (#582) | [IMPLEMENTED] |
