@@ -122,9 +122,11 @@ inline bool in_syscall_trap_level() noexcept {
 ///        Callers: `sync::deny_reason()` (passes
 ///        `arch::interrupts_enabled()`), `resched_park_gate_base()`
 ///        (passes the already-sampled entry IF, never re-read inside so
-///        the gates cannot sample different instants) and
+///        the gates cannot sample different instants),
 ///        `Scheduler::direct_switch_isr_context_denied()` (forwards the
-///        caller's single pre-guard IF sample; #645).
+///        caller's single pre-guard IF sample; #645) and
+///        `sync::spin_contended_hook()` (`park_lock.cpp`, self-race
+///        classification).
 inline bool isr_context_park_denied(bool interrupts_on) noexcept {
     return kernel::isr_nesting_own() != 0 && !in_syscall_trap_level() &&
            !interrupts_on;

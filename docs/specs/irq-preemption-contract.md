@@ -93,9 +93,12 @@ travel is itself guarded by `!arch::interrupts_enabled()` (an epilogue that
 reaches it with interrupts enabled keeps the live counter), so an
 own-syscall parked frame stores depth 1 (syscall-tail apply) or 2
 (nested timer/self-trigger apply) in the outgoing task's `isr_depth_save`
-and is rebased like any other apply (#645); on riscv64 the whole return
-path runs with SIE=0 until `sret` (Issue #219), so the guard holds there
-as well.
+and is rebased like any other apply (#645). On riscv64 the C syscall/IPC
+wait loops may enable SIE before returning (`arch::sti()`), so the seam
+can run with SIE inherited from the handler even though the final return
+clears it again before `sret` (Issue #219); the guard then skips the depth
+travel (fail-closed) and the pre-existing saturating tail dec still owns
+the accounting.
 Per arch:
 x86_64 `isr_stubs.asm` (seam + saturating tail dec), riscv64
 `syscall_entry.S` (seam + pre-existing saturating dec), aarch64 (no entry
