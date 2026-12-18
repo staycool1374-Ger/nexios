@@ -86,8 +86,11 @@ JARVIS_TEST(bench_path_trace_step_overhead, "PRE: none | POST: none") {
                        step_per, 100, "653", __FILE__, __LINE__);
     test::bench_numeric_gate(val_per < 100, "bench_path_trace_step_overhead",
                        val_per, 100, "653", __FILE__, __LINE__);
-    JARVIS_ASSERT(step_per < 100);
-    JARVIS_ASSERT(val_per < 100);
+    // Mirror the gate: the same bound is telemetry only on a virtualized
+    // x86 guest (#653), so the hard assert cannot bypass the sensor.
+    const bool telemetry_only = test::bench_bounds_are_telemetry();
+    JARVIS_ASSERT(step_per < 100 || telemetry_only);
+    JARVIS_ASSERT(val_per < 100 || telemetry_only);
     path_reset();
     JARVIS_TEST_PASS();
 }

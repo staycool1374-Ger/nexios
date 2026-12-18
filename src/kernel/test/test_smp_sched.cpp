@@ -738,6 +738,17 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
     // experiment and the AP's real current task.
     auto *runner = TaskControlBlock::create(smp_forever_entry, 11, 0);
     JARVIS_ASSERT(runner != nullptr);
+    // Boundary join (#718 run-5): a previous test's teardown can leave a
+    // just-terminated task published as an AP's current for a few
+    // instructions. Freezing first would spare it forever and fail the
+    // solitude assert below, so let the AP leave it (bounded, yielding)
+    // before the frozen window starts.
+    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+        TaskControlBlock *cur = Scheduler::current_on_cpu(c);
+        if (cur != nullptr && TaskControlBlock::is_valid(cur) &&
+            cur->state == TaskState::TERMINATED)
+            (void)kernel::test::wait_cpu_leaves_current(cur);
+    }
     arch::IrqGuard frozen_world;
     SmpQuiesceGuard parked_ap;
     // Establish zombie-list solitude first: a stale zombie from an earlier
@@ -745,13 +756,20 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
     // asserts below (each test's own boundary check owns attributing its
     // leak; this test only needs a known starting state).
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(0ULL, Scheduler::zombie_count());
+    // A drain may legitimately leave a zombie that cannot be reaped now:
+    // published as current on a CPU (#197: never free a live stack), a
+    // pinned baseline TCB, or a wait-collect retained corpse. The frozen
+    // window cannot resolve any of them, so the survivors form the
+    // baseline; the runner spare/reap deltas below stay exact.
+    TaskControlBlock *leftover_tcb[CONFIG_MAX_TASKS] = {};
+    const uint64_t leftover =
+        Scheduler::snapshot_zombies(leftover_tcb, CONFIG_MAX_TASKS);
     // Force the zombie state directly (bypasses terminate_err: this test
     // targets the DRAIN gate, not the terminate gate).
     runner->state = TaskState::TERMINATED;
     Scheduler::release_zombie(*runner);
     const uint64_t zombies_before = Scheduler::zombie_count();
-    JARVIS_ASSERT_EQ(1ULL, zombies_before);
+    JARVIS_ASSERT_EQ(leftover + 1, zombies_before);
     // Simulate AP-current: the drain must spare (never free a live stack).
     // Slot restores via RAII even on early return (see SmpSlotGuard).
     {
@@ -765,9 +783,9 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
         JARVIS_ASSERT(runner->magic == TaskControlBlock::TCB_MAGIC);
     }
     // AP leaves (slot restored by the guard): the re-drain must free
-    // exactly the runner.
+    // exactly the runner, leaving only the baseline spares.
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(zombies_before - 1, Scheduler::zombie_count());
+    JARVIS_ASSERT_EQ(leftover, Scheduler::zombie_count());
     JARVIS_TEST_PASS();
 }
 

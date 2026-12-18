@@ -43,6 +43,8 @@
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/irq_guard.hpp>
+#include <kernel/arch/cpu_context.hpp>
+#include <lib/scope_guard.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -897,6 +899,97 @@ JARVIS_TEST(fast_hybrid_mixed_queue, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #645 INV-DS-12 - the scheduler forwarder is exactly the shared
+//        #583 predicate, and the admission table matches the contract
+//        (own trap level admitted at IF=0; nested/stale/foreign denied).
+// Input: nesting driven through the writable reference inside a
+//        ScopeGuard; a SyscallTrapScope entered AT nesting=1 for the
+//        own-trap legs; both IF samples passed explicitly (the predicate
+//        takes the caller's sample and never reads IF itself).
+// Expect: forwarder == arch predicate in every state; nesting=0 never
+//        denied; nesting=1 without a trap level denied at IF=0; own trap
+//        level admitted at IF=0; nesting=2 over a depth-1 scope denied;
+//        a released scope (stale count) denied. IF=1 is always admitted.
+// Depends: Scheduler::direct_switch_isr_context_denied,
+//        arch::isr_context_park_denied, arch::in_syscall_trap_level
+JARVIS_TEST(direct_switch_predicate_truth_table, "PRE: none | POST: none") {
+    uint64_t &nesting = kernel::isr_nesting_own();
+    const uint64_t nesting0 = nesting;
+    auto restore_nesting = ScopeGuard([&]() { nesting = nesting0; });
+    // Single-source proof: the forwarder forwards the shared predicate for
+    // both IF samples in every state below (checked per state).
+    auto check_state = [](bool expect_denied_at_if0) {
+        JARVIS_ASSERT_EQ(
+            arch::isr_context_park_denied(false),
+            Scheduler::direct_switch_isr_context_denied(false));
+        JARVIS_ASSERT_EQ(
+            arch::isr_context_park_denied(true),
+            Scheduler::direct_switch_isr_context_denied(true));
+        JARVIS_ASSERT_EQ(
+            expect_denied_at_if0,
+            Scheduler::direct_switch_isr_context_denied(false));
+        JARVIS_ASSERT(
+            !Scheduler::direct_switch_isr_context_denied(true));
+    };
+    // (a) task context: IF is irrelevant, never denied.
+    nesting = 0;
+    check_state(false);
+    // (b) hardware-ISR shape, no trap level: IF=0 denies (fail closed).
+    nesting = 1;
+    JARVIS_ASSERT(!arch::in_syscall_trap_level());
+    check_state(true);
+    {
+        // (c) own syscall trap entered AT the current nesting: admitted at
+        // IF=0 - the #645 carve-out.
+        arch::SyscallTrapScope trap{};
+        JARVIS_ASSERT(arch::in_syscall_trap_level());
+        check_state(false);
+        // (d) nested hardware ISR inside the trap (depth mismatch).
+        nesting = 2;
+        JARVIS_ASSERT(!arch::in_syscall_trap_level());
+        check_state(true);
+        nesting = 1;
+    }
+    // (e) released scope with the count still raised: stale, fail closed.
+    JARVIS_ASSERT(!arch::in_syscall_trap_level());
+    check_state(true);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #645 oracle split - a shared-predicate refusal is counted as
+//        refused_isr and can never arm.
+// Input: nesting=1 without a trap level and IF=0 (IrqGuard): the ISR
+//        conjunct refuses before the candidate/lock checks, so the call is
+//        refusal-only by construction.
+// Expect: try_direct_switch returns false; refused_isr +1; armed flat.
+// Depends: try_direct_switch, read/reset_direct_switch_oracles_for_test
+JARVIS_TEST(direct_switch_predicate_refusal_oracle, "PRE: none | POST: none") {
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    Scheduler::reset_direct_switch_oracles_for_test();
+    const Scheduler::DirectSwitchOracles o0 =
+        Scheduler::read_direct_switch_oracles();
+    uint64_t &nesting = kernel::isr_nesting_own();
+    const uint64_t nesting0 = nesting;
+    bool armed = true;
+    {
+        arch::IrqGuard irq{};
+        auto restore_nesting = ScopeGuard([&]() { nesting = nesting0; });
+        nesting = 1;
+        JARVIS_ASSERT(!arch::in_syscall_trap_level());
+        armed = Scheduler::try_direct_switch(*cur);
+    }
+    JARVIS_ASSERT(!armed);
+    const Scheduler::DirectSwitchOracles o1 =
+        Scheduler::read_direct_switch_oracles();
+    JARVIS_ASSERT_EQ(o0.refused_isr + 1, o1.refused_isr);
+    JARVIS_ASSERT_EQ(o0.armed, o1.armed);
+    Scheduler::reset_direct_switch_oracles_for_test();
+    JARVIS_TEST_PASS();
+}
+
 void register_ipc_fastpath_tests() {
     Logger::info("Registering IPC fastpath tests");
     JARVIS_REGISTER_TEST(fast_mask_membership);
@@ -913,6 +1006,8 @@ void register_ipc_fastpath_tests() {
     JARVIS_REGISTER_TEST(fast_no_user_deref_canary);
     JARVIS_REGISTER_TEST(fast_latency_vs_full);
     JARVIS_REGISTER_TEST(fast_hybrid_mixed_queue);
+    JARVIS_REGISTER_TEST(direct_switch_predicate_truth_table);
+    JARVIS_REGISTER_TEST(direct_switch_predicate_refusal_oracle);
 }
 #ifndef __clang__
 #pragma GCC diagnostic pop

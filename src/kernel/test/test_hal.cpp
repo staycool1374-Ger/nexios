@@ -588,6 +588,46 @@ JARVIS_TEST(hal_irq_storm_gate_bounded, "PRE: iocd | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #718 an ISR-context I/O-port bitmap access can never spin on a
+//        lock a task owns (the captured wedge: the timer ISR latched in
+//        service with no EOI while a context spun on g_iopb_lock).
+// Input: [STUB - awaits the dev instrumentation below]
+// Expect: the violation detector fires within a bounded try (never a hang)
+//        and the ISR-side path performs zero blocking acquisitions.
+// Depends: arch::iopb_lock_violation_count,
+//          arch::iopb_lock_reset_for_test, arch::iopb_lock_try_for_test,
+//          arch::iopb_lock_release_for_test
+//
+// Instrumentation contract for the dev lane (DEBUG-only, x86_64):
+//   uint64_t arch::iopb_lock_violation_count();
+//       +1 whenever g_iopb_lock is acquired (lock() or try_lock()) while
+//       kernel::isr_nesting_own() != 0 AND the lock is already held by a
+//       task context.  Diagnostics only, never a gate input.
+//   void arch::iopb_lock_reset_for_test();
+//   bool arch::iopb_lock_try_for_test();   // bounded, never spins forever
+//   void arch::iopb_lock_release_for_test(); // release if this CPU holds it
+//
+// Detection test (this one): acquire the lock in task context, raise
+// isr_nesting_own() by one (IrqGuard + ScopeGuard restore), try-acquire:
+// must be false and the violation count +1.  The try is bounded by
+// construction, so a regression is an assert, not a 220 s watchdog.
+// Wedge-proof test (iopb_isr_serial_lock_free): force the real ISR-side
+// serial path under nesting and assert the acquisition counter delta is 0
+// (the fix shape: the ISR side never takes the lock).
+#if defined(CONFIG_ARCH_X86_64) && defined(CONFIG_DEBUG)
+JARVIS_TEST(iopb_lock_isr_owner_violation_detected,
+            "PRE: none | POST: none") {
+    // STUB: seam not in the tree yet (dev instrumentation).
+    JARVIS_TEST_PASS();
+}
+
+JARVIS_TEST(iopb_isr_serial_lock_free, "PRE: none | POST: none") {
+    // STUB: seam not in the tree yet (dev instrumentation).
+    JARVIS_TEST_PASS();
+}
+#endif
+
 void register_hal_tests() {
     Logger::info("Registering HAL tests");
 
@@ -608,6 +648,8 @@ void register_hal_tests() {
     JARVIS_REGISTER_TEST(hal_delegates_to_x86_64);
     JARVIS_REGISTER_TEST(hal_cpuid_features);
     JARVIS_REGISTER_TEST(hal_interrupt_snapshot_restore_cycle);
+    JARVIS_REGISTER_TEST(iopb_lock_isr_owner_violation_detected);
+    JARVIS_REGISTER_TEST(iopb_isr_serial_lock_free);
 #endif
     JARVIS_REGISTER_TEST(hal_irq_storm_gate_bounded);
 }
