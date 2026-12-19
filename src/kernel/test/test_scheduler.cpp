@@ -1237,6 +1237,123 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// #722 scheduler-discipline stub contracts (see the issue comment
+// "QE stub contracts for the #722 slices").  Stub-first: the production
+// slices A-C live on fix/722-scheduler-discipline and Slice D needs a TSS
+// rsp0 read seam, so none of the four can assert on this tree yet.  Each
+// stub carries the exact contract; replace the body when the slice lands.
+// ---------------------------------------------------------------------------
+
+// Runmode: kernel
+// Testidea: #722 Slice A - execution accounting bills the PHYSICAL RSP
+//        owner, not the current_task() cache.  A drifted cache must never
+//        receive the quantum's ns.
+// Input: two registered BLOCKED kernel tasks P (drifted current cache) and R
+//        (the task whose stack the CPU actually runs on); snapshot
+//        exec_ns_total(P)/exec_ns_total(R); drift the cache to P via
+//        ScopedCurrentTask; drive one switch whose RSP-owner resolution
+//        corrects current back to R; read both again.
+// Expect: R.exec_ns_total grows; P.exec_ns_total is unchanged.
+// Depends: #722 Slice A (charge_exec/stamp_exec after RSP-owner resolution);
+//        on this tree both run before resolution (scheduler_switch.cpp).
+JARVIS_TEST(sched_charge_physical_runner, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   TaskPtr p = create_test_task();
+     *   TaskPtr r = create_test_task();
+     *   // force a measurable delta: backdate both exec_stamp_ns
+     *   uint64_t p0 = p->exec_ns_total, r0 = r->exec_ns_total;
+     *   {
+     *     ScopedCurrentTask drift(*p);   // cache says P ...
+     *     drive_one_switch();           // ... RSP owner resolves to R
+     *   }
+     *   JARVIS_ASSERT(r->exec_ns_total > r0);  // runner billed
+     *   JARVIS_ASSERT_EQ(p0, p->exec_ns_total); // cache never billed
+     *   teardown(p); teardown(r);
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #722 Slice B / INV-H2-DISCARD-1 - a discard termination that
+//        returns early (an arm is already in flight) must not leave the
+//        discard mode armed for the NEXT termination on this hart.
+// Input: arm a deferred switch (save_rsp_to != 0); call
+//        switch_away_from_terminating_discard(exiting1) and observe the
+//        early return (+ force_apply); clear the arm; then terminate
+//        exiting2 normally and capture the published save target.
+// Expect: the later arm saves into &task_stack_ptr(exiting2), never into
+//        the per-hart discard word; the stale mode is not consumable.
+// Depends: #722 Slice B (invocation-owned discard mode); on this tree
+//        s_discard_armed[hart] stays set after the early return
+//        (scheduler_switch.cpp).
+JARVIS_TEST(sched_discard_mode_not_retained, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   TaskPtr t1 = create_test_task(); TaskPtr t2 = create_test_task();
+     *   uint64_t *prior = SwSlots::save_rsp_to();
+     *   store(save_rsp_to, &dummy);              // arm in flight
+     *   switch_away_from_terminating_discard(*t1); // early return
+     *   JARVIS_ASSERT_EQ(1u, force_apply());
+     *   store(save_rsp_to, prior); clear(force_apply());
+     *   switch_away_from_terminating(*t2);       // plain termination
+     *   JARVIS_ASSERT_EQ(&task_stack_ptr(t2), save_rsp_to());
+     *   restore slots; teardown(t1); teardown(t2);
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #722 Slice C - no interruptible window between the scheduler-lock
+//        release and the termination arm publication.
+// Input: DEBUG sampler seam that records interrupts_enabled() between
+//        SchedulerLockGuard::unlock_defer_hooks() and the save_rsp_to store;
+//        terminate a live task.
+// Expect: IF=0 at every sample; the deferred park/console hooks run only
+//        after the arm is published.
+// Depends: #722 Slice C (unlock_defer_hooks) + a DEBUG sampler seam proposed
+//        in the same PR; neither is in this tree.
+JARVIS_TEST(sched_term_publish_irq_masked, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   install_sampler();                // records (IF, hook, arm) tuples
+     *   TaskPtr t = create_test_task();
+     *   switch_away_from_terminating(*t); // real publish
+     *   for (sample : samples())
+     *     JARVIS_ASSERT(!sample.irq_enabled);
+     *   JARVIS_ASSERT(hooks_after_arm());
+     *   uninstall_sampler(); teardown(t);
+     */
+    JARVIS_TEST_PASS();
+}
+
+#if defined(CONFIG_ARCH_X86_64)
+// Runmode: kernel
+// Testidea: #722 Slice D - TSS rsp0 follows the documented page-table
+//        contract: updated for a target with a page table (kernel or user),
+//        untouched for a kernel target without one, CPU0 only.
+// Input: x86_64 CPU0; dispatch (a) a kernel task with page_table_ == 0,
+//        (b) a kernel task with a page table, (c) a user task; read
+//        TSS.rsp0 before/after each dispatch.
+// Expect: (a) unchanged; (b) and (c) == target kernel_stack_top.
+// Depends: CONFIG_ARCH_X86_64; a TSS rsp0 read seam
+//        (arch::GDT::tss_rsp0_for_test) proposed with the slice - this tree
+//        has only the setter.
+JARVIS_TEST(sched_tss_rsp0_contract, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   TaskPtr k0 = create_test_task();  k0->page_table_ = 0;
+     *   TaskPtr k1 = create_test_task();  k1->page_table_ = kernel_root;
+     *   TaskPtr u  = create_user_task();
+     *   uint64_t r0 = GDT::tss_rsp0_for_test();
+     *   dispatch(k0); JARVIS_ASSERT_EQ(r0, GDT::tss_rsp0_for_test());
+     *   dispatch(k1); JARVIS_ASSERT_EQ(k1->kernel_stack_top,
+     *                                  GDT::tss_rsp0_for_test());
+     *   dispatch(u);  JARVIS_ASSERT_EQ(u->kernel_stack_top,
+     *                                  GDT::tss_rsp0_for_test());
+     *   teardown(k0); teardown(k1); teardown(u);
+     */
+    JARVIS_TEST_PASS();
+}
+#endif
+
 void register_scheduler_tests() {
     Logger::info("Registering scheduler tests");
     JARVIS_REGISTER_TEST(scheduler_task_count);
@@ -1267,5 +1384,12 @@ void register_scheduler_tests() {
 #if defined(CONFIG_DEBUG)
     JARVIS_REGISTER_TEST(snapshot_restore_rejects_positional_context_cross_copy);
     JARVIS_REGISTER_TEST(snapshot_restore_requires_id_and_generation);
+#endif
+    // #722 stub contracts (see the doc-blocks above).
+    JARVIS_REGISTER_TEST(sched_charge_physical_runner);
+    JARVIS_REGISTER_TEST(sched_discard_mode_not_retained);
+    JARVIS_REGISTER_TEST(sched_term_publish_irq_masked);
+#if defined(CONFIG_ARCH_X86_64)
+    JARVIS_REGISTER_TEST(sched_tss_rsp0_contract);
 #endif
 }
