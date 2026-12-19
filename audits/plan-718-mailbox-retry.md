@@ -1,6 +1,6 @@
 # PLAN #718 - contended wake-mailbox retry
 
-Status: r3 after audit. Proposal for audit.
+Status: r4 after audit. Proposal for audit.
 Issue: #718. Branch: `fix/722-scheduler-discipline`.
 
 ## r2 AUDIT FINDINGS - RESOLUTION (r3)
@@ -121,24 +121,44 @@ contended-drain strand; the boundary clear remains documented semantics.
 ## AFFECTED FILES
 
 - `src/kernel/task/scheduler_smp.cpp` - `ap_tick` retry call (one guarded
-  block) + atomic count stores in publish/drain.
+  block); atomic count conversion at :130/:136/:152/:160; DEBUG seam
+  `mailbox_publish_for_test`.
 - `src/kernel/task/scheduler_snapshot.cpp` - atomic count load/store in
-  capture/restore.
+  capture/restore (:150/:202).
+- `src/kernel/task/scheduler.hpp` - DEBUG seam `scheduler_lock_for_test()`.
 - `docs/specs/per-cpu-smp.md` §3.4.5 - one sentence: a contended drain is
   retried by the owning CPU's tick.
 
 ## STEP-BY-STEP CHANGES
 
-1. In `ap_tick`, after the `sched_ap_arm_lost_` reconciliation and before
+1. `src/kernel/task/scheduler_smp.cpp` - make every `wake_mailbox_count_`
+   access atomic, all under the existing `wake_mailbox_lock_[c]`:
+   - `:130` publish: `n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED)`
+   - `:136` publish: `__atomic_store_n(&wake_mailbox_count_[cpu], n + 1, __ATOMIC_RELEASE)`
+   - `:152` drain: `n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED)`
+   - `:160` drain: `__atomic_store_n(&wake_mailbox_count_[cpu], n, __ATOMIC_RELEASE)`
+   - `src/kernel/task/scheduler_snapshot.cpp:150` capture:
+     `__atomic_load_n(..., __ATOMIC_ACQUIRE)`; `:202` clear/restore: atomic store.
+2. In `ap_tick`, after the `sched_ap_arm_lost_` reconciliation and before
    `rate_monotonic_schedule()`:
    ```cpp
    if (__atomic_load_n(&wake_mailbox_count_[own], __ATOMIC_ACQUIRE) != 0)
        mailbox_drain();
    ```
-2. Extend the §3.4.5 mailbox paragraph with the retry rule.
-3. QE stub (testbed): publish a wake while the scheduler lock is held on the
-   target CPU, assert the entry stays queued, release, tick, assert it is
-   drained and the task READY.
+3. `src/kernel/task/scheduler.hpp` - DEBUG-only test seams in the existing
+   CONFIG_DEBUG section: `static sync::SpinLock &scheduler_lock_for_test()`
+   returning `scheduler_lock_`.
+4. `src/kernel/task/scheduler_smp.cpp` - DEBUG-only seam
+   `static void mailbox_publish_for_test(uint64_t cpu, TaskControlBlock &t)`
+   forwarding to `mailbox_publish` (legal Sched->Leaf order under a held
+   scheduler lock).
+5. Extend the §3.4.5 mailbox paragraph with the retry rule.
+6. QE stub (testbed): BSP takes `scheduler_lock_for_test()`, publishes a wake
+   to CPU1 with `mailbox_publish_for_test()` (leaf under Sched, legal), the
+   AP's IPI drain try_lock fails and the entry stays queued (observed via the
+   public `capture_percpu().mbox_count[1]`), BSP releases, AP timer tick drains
+   and the task becomes READY. No `Semaphore::post`/`Notify::notify` under the
+   scheduler lock (slot-lock order).
 
 ## ROLLBACK
 
@@ -146,12 +166,15 @@ Single `git revert`; no config or persistent state.
 
 ## TEST STRATEGY
 
-- Local: `smp_sched` (17), then `core_sched`, `ipc`, `selftest`; history rows.
-- Cross-arch: build+link x86_64/aarch64/riscv64, `smp_sched` on each (the AP
-  timer path exists on all three; the code is arch-neutral C++).
+- Local (x86_64 debug): `smp_sched` (17), then `scheduler_core`,
+  `core_sched`, `ipc`, `selftest`; history rows after each run.
+- Cross-arch: debug AND release build/link on x86_64, aarch64 and riscv64;
+  run `arch_aarch64` and `arch_riscv64`. `smp_sched` is x86-only by
+  registration, so off-x86 AP-tick execution remains the #525 hole - it is
+  not claimed as covered.
 - Station: `smp_sched` repeats, then the 45+45 acceptance
   (`run_718_station.sh` + `wait_station.sh 718`).
-- QE stub per step 3.
+- QE stub per step 6.
 
 ## SIL 3 RISKS
 
