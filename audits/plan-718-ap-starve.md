@@ -1,6 +1,6 @@
 # PLAN #718 - AP-progress instrument I3 (poll-timeout shape)
 
-Status: r2 after audit. Instrumentation only; reverted before any fix.
+Status: r4 after audit. Instrumentation only; reverted before any fix.
 Issue: #718. Related: audits/plan-718-bsp-tick.md (I2 covers the silent
 stall shape only).
 
@@ -62,6 +62,36 @@ r2 audit: `audits/report-20261219T125804Z-718-ap-starve-plan-r2.md` (REJECTED,
   field under the mailbox lock - a debug-only torn decision is still
   avoided by the ACQUIRE read of the word).
 
+## r3 AUDIT FINDINGS - RESOLUTION (r4)
+
+r3 audit: `audits/report-20261219T130121Z-718-ap-starve-plan-r3.md` (REJECTED,
+1x S2 + 3x S3).
+
+- **[S2-1] r3 edits only in the narrative; operative sections stale; trigger
+  still not discriminating.** RESOLVED: the whole INSTRUMENT and STEP
+  sections are rewritten below (16-field struct, no `selected`/`dispatched`
+  argument, counters wired). Trigger (b) is now **unconditional in test
+  mode**: one dump per 500-tick window, capped at 3 dumps on x86_64 and 1
+  on Serial arches. Rationale: in the poll-timeout shape the awaited task
+  is BLOCKED, so neither ready-work nor dispatch-based predicates can see
+  it; only a periodic dump is guaranteed not to miss it, and the mailbox
+  contents in the dump name what the BSP asked the AP to run. Test globals
+  (`g_ap_ipi`) are NOT read from kernel code.
+- **[S3-1] no byte arithmetic / truncation for the 1 KB Serial cap.**
+  RESOLVED: budget below with an explicit per-line cap and a record-count
+  truncation step.
+- **[S3-2] mailbox_pending racy read.** RESOLVED: the instrument reads the
+  mailbox slots through `__atomic_load_n(..., ACQUIRE)` and marks the value
+  `~` in the dump; debug-only tolerance is stated in the plan.
+
+### Byte budget (CONFIG_MAX_CPUS = 8)
+
+- Summary line: ~40 B x 8 = 320 B.
+- Record line: ~64 B; 4 records = 256 B.
+- Header: ~64 B. Total x86_64 <= 640 B (cap 2 KB, hard).
+- Serial arches: summary-only (no full records) = ~384 B (cap 1 KB,
+  hard); the dump function stops emitting once the cap is reached.
+
 ## RETRIEVAL ARTIFACTS
 
 - `graphify query "AP IPI wake mailbox poll_until AP not running task
@@ -92,35 +122,39 @@ selected (starvation / lost dequeue), or the AP task that was expected to run
 is blocked and never woken (mailbox/IPI wake lost). Both leave
 `ap_tick_seq` advancing while `done` never becomes 1.
 
-## INSTRUMENT I3 (r2)
+## INSTRUMENT I3 (r4)
 
 Non-blocking, bounded, per-CPU own rings (the #678 lesson: never a shared
 ring for per-CPU records).
 
-- Record at the end of every tick on the recording CPU (BSP: `on_tick` tail
-  after the RMS clear/restore block; AP: `ap_tick` after its RMS call), while
-  the scheduler lock is held:
-  exactly 16 fields: `{tick, current_id, current_state, in_rq, in_edf,
-  rq_head_id, edf_head_id, scheduler_lock_depth, save_rsp_to_set,
-  next_task_id, generation, i3_tick_seq, ipi_recv_seq, ap_dispatch_seq,
-  mailbox_pending, flags (IF | isr_depth)}`.
-- Counters (all `__atomic`, ACQUIRE on read): `i3_tick_seq[cpu]` at each
-  tick entry; `ipi_recv_seq[cpu]` at each timer-vector ISR entry and mailbox
-  drain; `ap_dispatch_seq[cpu]` in `switch_to_task` only when the target is
-  not idle.
-- Triggers (one-shot latch, single winner via atomic exchange):
-  (a) ready-no-dispatch streak reaches 64;
-  (b) window: while `is_test_active()` and `i3_tick_seq` advanced by 500
-  with `ap_dispatch_seq` unchanged, or `mailbox_pending>0`.
-- The locked site only records and latches. The dump runs at the lock-free
-  point (AP: after `ap_tick` returns with `scheduler_lock_depth_own()==0`;
-  BSP: after the RMS guard scope) and is bounded: a one-line summary per
-  CPU plus at most 4 full records for the triggering CPU - hard cap 2 KB on
-  x86_64 debugcon, 1 KB on Serial. Foreign rings are read with ACQUIRE
-  indices and a before/after equality check (torn records dropped).
-  Output: `QemuDebugcon::write` on the x86_64 test build,
-  `arch::Serial::puts` otherwise - never while the lock is held, never
-  through `Logger` (it defers), never a host debugger attach.
+Record struct, exactly 16 fields:
+`{tick, current_id, current_state, in_rq, in_edf, rq_head_id, edf_head_id,
+scheduler_lock_depth, save_rsp_to_set, next_task_id, generation,
+i3_tick_seq, ipi_recv_seq, ap_dispatch_seq, mailbox_pending, flags (IF |
+isr_depth)}`.
+
+Counters (`__atomic`, ACQUIRE on read, RELAXED/RELEASE increments):
+- `i3_tick_seq[cpu]` - top of each CPU tick (`ap_tick`, BSP `on_tick`).
+- `ipi_recv_seq[cpu]` - timer-vector ISR entry and mailbox drain.
+- `ap_dispatch_seq[cpu]` - in `switch_to_task`, only when
+  `!is_idle_task(&next)` (idle dispatch cannot mask a starved real task).
+
+Triggers (single-winner latch via `__atomic_exchange_n`):
+(a) ready-no-dispatch streak reaches 64 (ready/EDF head non-null and no
+dispatching arm this tick);
+(b) test-mode window: every 500 ticks while `Scheduler::is_test_active()`,
+unconditionally, capped at 3 dumps on x86_64 and 1 on Serial arches - the
+only predicate that cannot miss a BLOCKED-but-awaited task.
+
+The locked site only writes its own ring and latches. The dump runs at the
+lock-free point: AP side after `ap_tick` returns with
+`scheduler_lock_depth_own()==0`; BSP side after the RMS guard scope. It is
+read-only: foreign rings via ACQUIRE indices with a before/after equality
+check (torn records dropped), mailbox slots via ACQUIRE loads (marked `~`).
+Output: `QemuDebugcon::write` on the x86_64 test build, `arch::Serial::puts`
+otherwise - never while the lock is held, never via `Logger`, never a host
+debugger attach. Byte budget as in the r4 section above, enforced by
+stopping emission at the cap.
 
 ## AFFECTED FILES (instrument only)
 
@@ -129,6 +163,7 @@ ring for per-CPU records).
 - `src/kernel/task/scheduler_debug.cpp` - ring storage, record, dump.
 - `src/kernel/task/scheduler_smp.cpp` - `ap_tick` record + streak.
 - `src/kernel/task/scheduler_tick.cpp` - BSP `on_tick` tail record + streak.
+- `src/kernel/task/scheduler_switch.cpp` - non-idle dispatch counter.
 
 ## INVARIANTS & CONCURRENCY BOUNDARIES
 
@@ -143,28 +178,30 @@ ring for per-CPU records).
 - Debug/release behavioral parity: all code under `CONFIG_DEBUG`, no
   control-flow change in release.
 
-## STEP-BY-STEP CHANGES
+## STEP-BY-STEP CHANGES (r4)
 
-1. Header: `struct ApStarveEv` (12 fields), `extern ApStarveEv
-   g_ap_starve_ring[CONFIG_MAX_CPUS][64]`, per-CPU index/streak/latch,
-   `void ap_starve_record(uint64_t dispatched) noexcept;`,
-   `void ap_starve_dump() noexcept;`.
-2. `scheduler_debug.cpp`: ring storage, array-write record (release index),
-   bounded dump with direct output helper (same pattern as the I2 dump).
-3. `ap_tick`: after RMS, `ap_starve_record(selected ? 1 : 0);` where
-   `selected` is whether this tick armed/selected a task.
-4. `on_tick` tail: same for the BSP.
-5. Capture on the station until the poll timeout reproduces; read the dump.
-   Every station run records its mandatory per-prefix history row
-   (`src/kernel/test/smp-testhistory.txt`) via the normal `qemu_test.py` path.
-6. Revert the instrument (exact list):
-   `git checkout -- src/kernel/task/scheduler_debug_internal.hpp
+1. Header: `struct ApStarveEv` (16 fields), `extern ApStarveEv
+   g_ap_starve_ring[CONFIG_MAX_CPUS][64]`, `extern uint64_t
+   g_i3_tick_seq[], g_ipi_recv_seq[], g_ap_dispatch_seq[]`, per-CPU index,
+   streak and latch, `void ap_starve_note() noexcept;` (reads the counters,
+   records, latches) and `void ap_starve_dump_if_latched() noexcept;`.
+2. `scheduler_debug.cpp`: ring storage, bounded record write (release index),
+   dump with the byte budget and truncation, arch-gated output helper.
+3. `ap_tick`: `++i3_tick_seq[own]` at entry; `ap_starve_note()` after RMS;
+   `ap_starve_dump_if_latched()` after the lock is released.
+4. BSP `on_tick`: same three calls; the dump runs after the RMS guard scope.
+5. `switch_to_task`: `if (!is_idle_task(&next)) ++ap_dispatch_seq[sched_cpu()];`
+   and `++ipi_recv_seq[cpu]` at timer-vector entry / mailbox drain.
+6. Capture on the station until the poll timeout reproduces; every station
+   run records its mandatory per-prefix history row (`smp-testhistory.txt`).
+7. Revert: `git checkout -- src/kernel/task/scheduler_debug_internal.hpp
    src/kernel/task/scheduler_debug.cpp src/kernel/task/scheduler_smp.cpp
-   src/kernel/task/scheduler_tick.cpp`.
+   src/kernel/task/scheduler_tick.cpp src/kernel/task/scheduler_switch.cpp`.
 
 ## ROLLBACK
 
-Single `git checkout` of the four files; no persistent state, no config.
+Single `git checkout` of the five files listed in step 7; no persistent
+state, no config.
 
 ## TEST STRATEGY
 
