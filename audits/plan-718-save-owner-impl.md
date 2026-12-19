@@ -2,6 +2,46 @@
 
 Design basis: `audits/plan-718-save-owner.md` (r4) — read, not re-derived. Branch `fix/722-scheduler-discipline`. All file:line references are current-tree.
 
+## r1 AUDIT FINDINGS - RESOLUTION (r2)
+
+r1 audit: `audits/report-20261219T171715Z-718-save-owner-impl-plan.md`
+(REJECTED, 2x S2 + 5x S3).
+
+- **[S2-1] harness boot-stack window keyed on the saved context, not the
+  live RSP.** RESOLVED: the save-side helper is
+  `save_window_of(TaskControlBlock &t, uint64_t live_rsp, uint64_t &base,
+  uint64_t &top)`. It selects `[_stack_start,_stack_end)` iff
+  `&t == get_harness_task()` AND `live_rsp` is inside that range; otherwise
+  the TCB window. `publish_x86_kstack_bounds` keeps its LOAD-side predicate
+  (`task_stack_ptr(next)`) unchanged - only the save window uses the live
+  RSP. Call sites pass the arm-time live RSP already captured under the lock
+  (`cur_rsp` in `switch_to_task`, `current_sp()` in the termination path).
+- **[S2-2] hook store can resurrect a concurrently cleared arm.**
+  RESOLVED: the re-point is one
+  `__atomic_compare_exchange_n(&scheduler_save_rsp_to[slot], &observed,
+  discard, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)`; the generation is
+  snapshotted before and rechecked after the base/top reads; count and
+  H2 record only on CAS success and generation equality. Cross-CPU clear
+  (`cancel_pending_switch_cpu`, `invalidate_pending_switch_to`) is documented
+  as the reason a plain store is forbidden.
+- **[S3] H2 record shape.** RESOLVED: `H2_REC(H2_EV_SKIP, captured_gen,
+  current_gen, H2_SKIP_SAVE_OWNER)` - same a/b/c shape as every other skip
+  tag (`scheduler_debug.cpp:174-175`).
+- **[S3] restore_state order.** RESOLVED: the BSP `save_rsp_to`/base/top
+  clear moves BEFORE `set_current_index()` in `restore_state`.
+- **[S3] mixed atomic/plain accesses.** RESOLVED: every new array access in
+  `capture_percpu`/`restore_percpu` is `__atomic_load_n`/`__atomic_store_n`
+  (CODING_STYLE §11.6).
+- **[S3] QE stub wording.** RESOLVED: the stub drives the hook via
+  `set_current_task` only (never the private `set_current_ptr`), and asserts
+  (a) the TCB `context.rsp` is byte-unchanged, (b) the discard word received
+  the save, (c) the generation is unchanged, (d) a live boot-stack RSP case
+  is not redirected.
+- **[S3] affected-file list.** RESOLVED: `scheduler_switch_internal.hpp`
+  (hook/discard declarations), `scheduler_integrity.hpp` include in
+  snapshot.cpp, SwSlots writer-table doc, `arch_aarch64`/`arch_riscv64`
+  class legs, and the test-only `publish_carry_live` writer are added.
+
 ## AFFECTED FILES
 
 - `src/kernel/task/scheduler.hpp` — extern "C" forward decls for the two new per-CPU arrays (45-57, mirrored at 2093-2140); `SchedPerCpuPod` fields (61-76); hook declarations in namespace `sched_switch` before `class Scheduler` (after 95); counter accessor `Scheduler::save_owner_rewrite_count()` next to `apply_defer_count()` (~376); `SwSlots::save_stack_base()/save_stack_top()` accessors (1694-1724); `set_current_ptr` (1759-1763) wraps the current-cache RELEASE store and the hook in one `arch::IrqGuard`; include `<kernel/arch/hal/irq_guard.hpp>` if not transitively present.
