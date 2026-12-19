@@ -1,7 +1,33 @@
 # PLAN #718 - contended wake-mailbox retry
 
-Status: r2 after audit. Proposal for audit.
+Status: r3 after audit. Proposal for audit.
 Issue: #718. Branch: `fix/722-scheduler-discipline`.
+
+## r2 AUDIT FINDINGS - RESOLUTION (r3)
+
+r2 audit: `audits/report-20261219T181933Z-718-mailbox-retry-plan-r2.md`
+(REJECTED, 2x S2 + 2x S3).
+
+- **[S2-1] two plain RMW loads left.** RESOLVED: the conversion list is now
+  complete and explicit - `scheduler_smp.cpp:130` (publish) and `:152`
+  (drain) `n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED)`
+  under `wake_mailbox_lock_`, stores `:136`/`:160` RELEASE, tick probe and
+  snapshot capture ACQUIRE, snapshot clear/restore atomic under the locks.
+  A dedicated STEP-BY-STEP entry lists all six sites.
+- **[S2-2] off-x86 `smp_sched` leg is not executable** (x86-only
+  registration, #525 family off-x86 timeouts). RESOLVED: the test matrix is
+  now 3-arch debug+release build/link plus `arch_aarch64`,
+  `arch_riscv64`, `scheduler_core`, `core_sched` and `selftest`; the off-x86
+  AP-tick execution gap is named as the #525 hole instead of being claimed.
+- **[S3-1] QE stub prerequisite unreachable** (`scheduler_lock_` private;
+  `Semaphore::post` inverts lock order). RESOLVED: the plan adds a
+  DEBUG-only seam `Scheduler::scheduler_lock_for_test()` returning the
+  `SpinLock&` (in the existing CONFIG_DEBUG section), and the stub uses a
+  `Notify` wake (not `Semaphore::post`) to avoid the slot-lock inversion.
+  `capture_percpu().mbox_count[c]` is the public observation point.
+- **[S3-2] PROBLEM overstated the snapshot clear.** RESOLVED: reworded to
+  "removed by a drain or by the boundary clear - the I3 sample timing does
+  not distinguish them".
 
 ## RETRIEVAL ARTIFACTS
 
@@ -51,13 +77,15 @@ I3 capture on the KVM station (`smp_sched`, `smp_sched_ipi_wake` poll timeout):
 `[C1] wp=2 wd=1 mb=~0` - one wake was published to the AP, the AP's IPI
 handler ran `mailbox_drain`, which **skips on `scheduler_lock_.try_lock()`
 contention** and leaves the entry queued; `ap_tick` never drains the
-mailbox, so without a new IPI the entry waits forever. The queued entry was
-later removed without a drain count (`mb=0` while `wp-wd=1`) - the snapshot
-restore clears the mailbox by design (`scheduler_snapshot.cpp`, spec
-§3.4.5 "pending cross-CPU wakes do not cross test boundaries").
+mailbox, so without a new IPI the entry waits forever. The entry was removed
+without a drain count (`mb=0` while `wp-wd=1`) - by a later drain or by the
+snapshot restore's boundary clear (`scheduler_snapshot.cpp`, spec §3.4.5
+"pending cross-CPU wakes do not cross test boundaries"); the I3 sample
+timing does not distinguish the two.
 
 So a published wake can be stranded between a contended drain and the next
-boundary clear, and the awaited task never runs.
+boundary clear, and the awaited task never runs. The retry below closes the
+contended-drain strand; the boundary clear remains documented semantics.
 
 ## DESIGN
 
