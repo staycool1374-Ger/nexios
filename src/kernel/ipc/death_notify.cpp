@@ -29,6 +29,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
 #include <kernel/test/resource_tracker.hpp>
 
 namespace kernel::ipc {
@@ -111,7 +112,7 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
     if (!task_live(watched) || !task_live(supervisor))
         return false;
 
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     // Re-validate under the lock: the tasks may have died between the
     // lock-free resolution and the slot claim (find_task is lock-free).
     // Both resolutions use the lock-time generations below (never the
@@ -177,7 +178,7 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
 
 void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
                           uint64_t watched_pid) {
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     for (size_t i = 0; i < kMaxWatches; ++i) {
         auto &sl = s_slots_[i];
         if (sl.state != SlotState::FREE &&
@@ -192,7 +193,7 @@ void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
 }
 
 int DeathNotify::recv(kernel::TaskControlBlock &supervisor, DeathRecord &out) {
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     for (size_t i = 0; i < kMaxWatches; ++i) {
         auto &sl = s_slots_[i];
         if (sl.state == SlotState::PENDING &&
@@ -219,7 +220,7 @@ void DeathNotify::latch_death(kernel::TaskControlBlock &dead,
     // change, no reschedule; safe under scheduler_lock_ (leaf-only work).
     out.n = 0;
     {
-        SpinLockGuard<sync::SpinLock> guard(s_lock_);
+        sync::IrqSpinLockGuard guard(s_lock_);
         for (size_t i = 0; i < kMaxWatches; ++i) {
             auto &sl = s_slots_[i];
             if (sl.state != SlotState::ACTIVE)
@@ -263,7 +264,7 @@ void DeathNotify::deliver_death(const DeathPokes &pokes) noexcept {
 bool DeathNotify::active_watch_on(uint64_t watched_id,
                                    uint32_t watched_gen) noexcept {
     // Diagnostics only (INV-665-1 witness): bounded ACTIVE scan, no mutation.
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     for (size_t i = 0; i < kMaxWatches; ++i) {
         const auto &sl = s_slots_[i];
         if (sl.state == SlotState::ACTIVE &&
@@ -274,7 +275,7 @@ bool DeathNotify::active_watch_on(uint64_t watched_id,
 }
 
 void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     for (size_t i = 0; i < kMaxWatches; ++i) {
         auto &sl = s_slots_[i];
         if (sl.state != SlotState::FREE &&
@@ -288,7 +289,7 @@ void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {
 }
 
 void DeathNotify::snapshot_reset() {
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     for (size_t i = 0; i < kMaxWatches; ++i) {
         s_slots_[i].state = SlotState::FREE;
         s_slots_[i].watched_id = 0;
@@ -303,7 +304,7 @@ void DeathNotify::snapshot_reset() {
 }
 
 size_t DeathNotify::live_count() {
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     size_t n = 0;
     for (size_t i = 0; i < kMaxWatches; ++i)
         if (s_slots_[i].state != SlotState::FREE)
@@ -313,7 +314,7 @@ size_t DeathNotify::live_count() {
 
 bool DeathNotify::is_watching(kernel::TaskControlBlock &supervisor,
                               uint64_t watched_pid) {
-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
+    sync::IrqSpinLockGuard guard(s_lock_);
     for (size_t i = 0; i < kMaxWatches; ++i) {
         auto &sl = s_slots_[i];
         if (sl.state != SlotState::FREE &&

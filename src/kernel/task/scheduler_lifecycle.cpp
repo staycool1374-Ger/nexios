@@ -40,6 +40,7 @@
 #include <kernel/arch/msr.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
 #include <kernel/test/wait_publish_seam.hpp>
 #include <lib/logger.hpp>
 #include <assert.hpp>
@@ -131,7 +132,7 @@ void Scheduler::release_zombie(TaskControlBlock &task) noexcept {
         // Leaf scope (issue #25 C1: caller holds the global lock
         // (terminate) or runs IF=0 pre-gate (reboot teardown); leaf-last
         // order everywhere, never leaf→global).
-        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
+        sync::IrqSpinLockGuard zguard(zombie_lock_);
         if (zombie_head_ == &task || zombie_tail_ == &task ||
             task.zombie_next_ != nullptr) {
             return;
@@ -155,7 +156,7 @@ uint64_t Scheduler::snapshot_zombies(TaskControlBlock **out,
     // drain_zombie_list precedent: IrqGuard + leaf only (callers hold no
     // lock).  Read-only copy — no list surgery, no free.
     arch::IrqGuard irq_guard{};
-    SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
+    sync::IrqSpinLockGuard zguard(zombie_lock_);
     uint64_t copied = 0;
     for (TaskControlBlock *task = zombie_head_;
          task && copied < max_out; task = task->zombie_next_) {
@@ -196,7 +197,7 @@ void Scheduler::flush_zombies(uint64_t max_flush) noexcept {
     for (uint64_t i = 0; i < max_flush; ++i) {
         TaskControlBlock *task;
         {
-            SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
+            sync::IrqSpinLockGuard zguard(zombie_lock_);
             task = zombie_head_;
             if (!task)
                 break;
@@ -287,7 +288,7 @@ void Scheduler::drain_zombie_list() noexcept {
     // caller that additionally needs band masking wraps the section
     // in TprGuard (which ENSUREs IF=0 at construction).
     arch::IrqGuard irq_guard{};
-            SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
+            sync::IrqSpinLockGuard zguard(zombie_lock_);
             task = zombie_head_;
             if (!task)
                 return;
@@ -387,7 +388,7 @@ bool Scheduler::collect_zombie_child(TaskControlBlock &parent,
     TaskControlBlock *found = nullptr;
     {
         arch::IrqGuard irq_guard{};
-        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
+        sync::IrqSpinLockGuard zguard(zombie_lock_);
         // Bounded walk: count + 1 iterations max (same budget shape as
         // the drain's pass_budget); no allocation, no unbounded loop.
         const uint64_t bound =
@@ -456,7 +457,7 @@ void Scheduler::cleanup_step() noexcept {
     TaskControlBlock *task;
     {
         arch::IrqGuard irq_guard{};
-        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
+        sync::IrqSpinLockGuard zguard(zombie_lock_);
         task = zombie_head_;
         if (!task)
             return;

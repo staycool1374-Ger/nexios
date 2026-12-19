@@ -746,8 +746,9 @@ void PagerRegistry::watchdog_scan(uint64_t now) {
     // while the ISR spins).  Skipping a tick is harmless: the 1000-tick
     // deadline absorbs a skipped scan, and a holder is mid-operation and
     // releases imminently.
-    if (!s_lock_.try_lock())
-        return; // registry lock held by task context — skip this tick
+    // Issue #718: the try-and-skip stays non-blocking, but the winner's hold
+    // is made non-preemptible (a suspended holder under the scheduler lock is
+    // the deadlock this closes); the IrqGuard restores the caller's IF on exit.
     struct Work {
         uint64_t client_id;
         uint32_t client_gen;
@@ -755,6 +756,9 @@ void PagerRegistry::watchdog_scan(uint64_t now) {
     Work work[kMaxClients] = {};
     size_t n = 0;
     {
+        arch::IrqGuard scan_guard{};
+        if (!s_lock_.try_lock())
+            return; // registry lock held by task context - skip this tick
         for (size_t i = 0; i < kMaxClients; ++i) {
             auto &sl = s_slots_[i];
             if (sl.state == SlotState::FREE || !sl.pending)

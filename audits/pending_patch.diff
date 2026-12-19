@@ -1,615 +1,454 @@
-diff --git a/docs/specs/console-urc.md b/docs/specs/console-urc.md
-index 8cb0960ae..ea7c4be6c 100644
---- a/docs/specs/console-urc.md
-+++ b/docs/specs/console-urc.md
-@@ -53,7 +53,11 @@ URC lines are output-only and survive the prompt-time `serial_input::reset()`
- 
- ## Non-goals
- 
--Logger console sink, panic/fault paths (stay immediate), shell capture
--buffer, ANSI handling. Machine record for task death: dmesg `TASK+17`
-+Logger console sink ownership (issue #718: `Logger` wire output is deferred
-+through `kernel::log::console_tx` in unsafe contexts - lock held, IRQ-off,
-+IRQ-guarded or ISR - and drains at safe points; panic/fault paths stay
-+immediate via the per-CPU emergency latch on the panicking CPU only), shell
-+capture buffer, ANSI handling. URC lock/order is unchanged by #718.
-+Machine record for task death: dmesg `TASK+17`
- (`docs/specs/dmesg.md` §4); user-fault (`kernel.cpp`) and integrity-kill
- paths stay immediate by design.
-diff --git a/docs/specs/ipc.md b/docs/specs/ipc.md
-index fc337990f..4939ac248 100644
---- a/docs/specs/ipc.md
-+++ b/docs/specs/ipc.md
-@@ -236,6 +236,19 @@ only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
- (`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
- never consumed by a skip/defer/abort path.
- 
-+**CONSOLE DEFERRAL UNDER THE SCHEDULER LOCK - issue #718.** INV-APPLY-1/2/3/4
-+are unchanged, including the fail-closed escalation. What changed is the
-+critical section: `Logger` wire output now goes through
-+`kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`) and is
-+deferred into a bounded lock-free ring whenever `scheduler_lock_` (own depth
-+or lock word), any spinlock, an `IrqGuard`, IRQs-off or ISR context is
-+active; it drains only at safe points (scheduler-lock release at depth 0,
-+dmesg task loop, a safe Logger call). The station capture that motivated it
-+showed the harness holding `scheduler_lock_` inside a host-chardev `outb`
-+for 3+ ticks until the gate failed closed. `panic()` latches emergency direct
-+output per CPU only - APs are not halted and keep deferring. See
-+`docs/specs/irq-preemption-contract.md` §8.1.
-+
- **DIRECT-SWITCH CONTEXT ADMISSION — issue #645 (INV-DS-10/11).**
- `try_direct_switch` admits only contexts the shared #583 IsrContext
- predicate `arch::isr_context_park_denied(entry_if)` does not deny (single
-diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
-index a242f5668..79defefb3 100644
---- a/docs/specs/irq-preemption-contract.md
-+++ b/docs/specs/irq-preemption-contract.md
-@@ -144,7 +144,8 @@ for a handful of release stores (save-first, generation last). It is
- nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
- neither a WCET concern (§8) nor a park interaction: the park predicate's
- `no live IrqGuard` term sees a guard only for the duration of the clear, and
--the clear never calls into park or reschedule code.
-+the clear never calls into park or reschedule code.  Console wire I/O under
-+locks/IRQ-off/ISR is covered separately by §8.1.
- 
- ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
- 
-@@ -286,6 +287,37 @@ the sampled `IrqGuard` dwell timestamps feed only evidence lines, never
- the bound. A sampled maximum is explicitly non-normative and must never
- be used as a WCET input.
- 
-+### 8.1 No wire/port I/O under a lock, IRQ-off window or ISR (issue #718)
-+
-+Normative: no console wire output (`arch::Serial`, `QemuDebugcon`, any port
-+I/O) may execute while `scheduler_lock_` is held (own per-CPU depth or the
-+lock word), while any `SpinLock` is held, inside an `IrqGuard`, with IRQs
-+disabled, or in ISR context.
-+
-+Enforcement: `kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`)
-+is the single predicate, checked by `Logger::putchar/puts` before the wire
-+sink. While true, bytes go to the bounded lock-free `console_tx` ring
-+(capacity 4096, counted drop-newest on overflow) instead of the wire; the
-+Klog mirror stays lock-free and immediate. Draining happens only at safe
-+points: `SchedulerLockGuard` release at per-CPU depth 0 after `unlock()`, the
-+dmesg task loop, and a safe Logger call (drain ≤512 bytes, then enqueue new
-+bytes behind any remaining backlog - never direct ahead of it). The module
-+takes no lock and has no lock-rank ledger entry.
-+
-+`panic()` latches emergency direct output **per CPU**
-+(`kernel::log::begin_emergency()`): only the panicking CPU bypasses the
-+predicate and reclaims its queued bytes (per-byte CAS on the read position,
-+never waiting for the ordinary drainer); APs are not halted by `panic()` and
-+keep their normal deferral. At most one byte already claimed by a
-+concurrently blocked ordinary drainer may be delayed/lost, and concurrent
-+wire output may interleave (cosmetic, #386/#573).
-+
-+Rationale: the #718 station capture showed the harness holding
-+`scheduler_lock_` inside `arch_outb` (a host-chardev write) for 3+ ticks;
-+the INV-APPLY-2 gate then correctly failed closed
-+(`panic("sched: scheduler_lock_ unreleased")`). Deferral removes the
-+unbounded I/O from the critical section without weakening the gate.
-+
- ## 9. Violation taxonomy and failure policy (issue #546-A)
- 
- New normative invariants (enforcement: `sync/irq_contract.{hpp,cpp}`):
-diff --git a/prompts/AGENTS-KERNEL-BRIEFING.md b/prompts/AGENTS-KERNEL-BRIEFING.md
-index d26c94346..ad5847d5f 100644
---- a/prompts/AGENTS-KERNEL-BRIEFING.md
-+++ b/prompts/AGENTS-KERNEL-BRIEFING.md
-@@ -184,6 +184,7 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build release --class selftest
- 21. **Console/RTC/input parity (issue #355)** — riscv RTC is goldfish (`google,goldfish-rtc`) when the DTB provides it, mtime uptime fallback (epoch 1970) otherwise — check `RTC::source_name()`; `L0[0]` on riscv is explicit leaves plus one 4 KiB RTC page, **not** a blanket identity map (VA 0 still faults); console input on aarch64/riscv flows decoder-first (`Keyboard::pump_serial` + ring) then raw Serial; PL011 has no loopback mode (riscv MCR bit 4 only, debug-only, restore unconditionally). **No RX reset on the prompt path** (#545 follow-up: the per-prompt `Keyboard::flush()` destroyed coalesced type-ahead — queued bytes vanish with healthy prompts/ticks and silent counters; type-ahead survives the prompt by POSIX line discipline, `flush`/`reset` are boot-time/test hygiene QUIESCENT-ONLY).
- 22. **aarch64 barriers are build-gated (issue #309b)** — `CONFIG_TCG_BARRIERS=1` (default) makes `arch::system_barrier()` emit `dmb sy` for QEMU; `=0` emits `dsb sy` for silicon (proof: #397). `dsb_sy()` is unconditional `dsb sy` and was never substituted. Never flip the default without #397's RPi4 evidence; the macro is rejected unless 0/1.
- 23. **Deferred-switch clear/publish is one protocol (#718)** — never write arm atoms ad hoc: every clear goes through `sched_switch::clear_pending_switch_atoms(cpu)` (save-first, generation release-RMW last), every publisher bump is a fetch-add and stores TLS first in the masked block, the armed target is detached from bitmap/EDF before arming, and the apply validator is generation-carrying (`_gen`, return 0/1/2/3) with post-validation rechecks in every arch epilogue. The no-arg validator is a deprecated test-compat wrapper. A "quick" ad-hoc clear re-opens the H2 partial-clear window this protocol exists to close.
-+24. **Never do wire I/O under a lock (#718)** — `Logger` routes through `kernel::log::defer_required()` (`console_tx`): with `scheduler_lock_` (own or word), any spinlock, an `IrqGuard`, IRQs off or in an ISR, bytes go to a bounded lock-free ring and drain only at safe points (scheduler-lock release at depth 0, dmesg task loop, a safe Logger call). A host-chardev `outb` inside `scheduler_lock_` was captured holding the lock for 3+ ticks until the INV-APPLY-2 gate failed closed. `panic()` latches emergency direct output on the panicking CPU only; APs keep deferring. Do not bypass `Logger` with raw `arch::Serial` in locked contexts.
- 
- ## 13. Enforcement Rules (MANDATORY — violations halt and require human input)
- 
-diff --git a/src/kernel/kernel.cpp b/src/kernel/kernel.cpp
-index 509b73837..44ef6d755 100644
---- a/src/kernel/kernel.cpp
-+++ b/src/kernel/kernel.cpp
-@@ -61,6 +61,7 @@
- #include <kernel/watchdog/watchdogd.hpp>
- #include <kernel/ramdisk/ramdiskd.hpp>
- #include <kernel/log/dmesg.hpp>
-+#include <kernel/log/console_tx.hpp> // issue #718 panic emergency latch
- #include <kernel/driver/iocd.hpp>
- #include <kernel/driver/ata_pio.hpp>
- #include <kernel/driver/ahci.hpp>
-@@ -1958,6 +1959,11 @@ extern "C" void panic(const char *msg) {
-     kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::BASE,
-                                 kernel::log::kDmesgPanicCode,
-                                 kernel::log::LogSeverity::FATAL, msg, 0);
-+    // Issue #718: latch emergency direct output for THIS CPU only and reclaim
-+    // its queued console bytes before the panic line.  Other CPUs are not
-+    // halted and keep their normal deferral (their Logger stays non-blocking
-+    // under locks); no lock, no allocation here.
-+    kernel::log::begin_emergency();
-     kernel::Logger::fatal("KERNEL PANIC: %s", msg);
-     if (service::Terminal::instance()) {
-         service::Terminal::set_fg(0xFF0000);
-diff --git a/src/kernel/log/console_tx.cpp b/src/kernel/log/console_tx.cpp
-new file mode 100644
-index 000000000..6b7819be9
---- /dev/null
-+++ b/src/kernel/log/console_tx.cpp
-@@ -0,0 +1,254 @@
-+/*
-+ * NexIOS RTOS — Development Roadmap / Kernel Core
-+ * Copyright (C) 2026 Arnold Hasshold
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
-+ */
-+
-+/// @file console_tx.cpp
-+/// @brief Deferred console wire output (issue #718, INV-CONS-1/2/3/4).
-+
-+#include <kernel/log/console_tx.hpp>
-+
-+#include <kernel/arch/cpu_context.hpp>
-+#include <kernel/arch/hal/io.hpp>
-+#include <kernel/arch/hal/irq_guard.hpp>
-+#include <kernel/arch/qemu_debugcon.hpp>
-+#include <kernel/arch/serial.hpp>
-+#include <kernel/nexios_config.h>
-+#include <kernel/sync/spinlock_order.hpp>
-+#include <kernel/task/scheduler.hpp>
-+
-+namespace kernel::log {
-+
-+namespace {
-+
-+// ---------------------------------------------------------------------------
-+// Storage (INV-CONS-2): plain aligned zero-initialized POD, no volatile.
-+// EVERY access goes through __atomic_* builtins with explicit orderings.
-+// ---------------------------------------------------------------------------
-+uint64_t s_seq[kConsoleTxCapacity] = {};
-+char s_data[kConsoleTxCapacity] = {};
-+uint64_t s_write_pos = 0;
-+uint64_t s_read_pos = 0;
-+uint32_t s_drain_busy = 0;
-+bool s_direct_emergency[CONFIG_MAX_CPUS] = {};
-+uint64_t s_dropped = 0;
-+uint64_t s_wire = 0;
-+
-+/// @brief The single wire sink (moved verbatim from Logger::putchar/puts).
-+///        x86_64 during an active test run: QemuDebugcon (lock-free, no UART
-+///        baud pacing that warps microsecond-scale timing); otherwise the
-+///        UART.  Never re-enters Logger or takes a lock.
-+void wire_putc(char c) noexcept {
-+#if defined(CONFIG_ARCH_X86_64)
-+#if CONFIG_DEADLINE_MONITOR_TASK
-+    if (Scheduler::is_test_active()) {
-+        arch::QemuDebugcon::putc(c);
-+        __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
-+        return;
-+    }
-+#endif
-+    arch::Serial::putchar(c);
-+#else
-+    arch::Serial::putchar(c);
-+#endif
-+    __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
-+}
-+
-+void wire_puts(const char *s) noexcept {
-+    if (!s) return;
-+#if defined(CONFIG_ARCH_X86_64)
-+#if CONFIG_DEADLINE_MONITOR_TASK
-+    if (Scheduler::is_test_active()) {
-+        arch::QemuDebugcon::write(s);
-+        for (const char *p = s; *p; ++p)
-+            __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
-+        return;
-+    }
-+#endif
-+    arch::Serial::puts(s);
-+#else
-+    arch::Serial::puts(s);
-+#endif
-+    for (const char *p = s; *p; ++p)
-+        __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
-+}
-+
-+/// @brief Bounded lock-free push (INV-CONS-2).  At most kPushAttempts CAS
-+///        attempts, then a counted drop-newest.  Never spins or allocates.
-+bool ring_push(char c) noexcept {
-+    for (uint64_t attempt = 0; attempt < kConsoleTxPushAttempts; ++attempt) {
-+        const uint64_t w = __atomic_load_n(&s_write_pos, __ATOMIC_RELAXED);
-+        const uint64_t r = __atomic_load_n(&s_read_pos, __ATOMIC_ACQUIRE);
-+        if (w - r >= kConsoleTxCapacity) break; // full
-+        uint64_t expected = w;
-+        if (__atomic_compare_exchange_n(&s_write_pos, &expected, w + 1, false,
-+                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-+            const uint64_t slot = w % kConsoleTxCapacity;
-+            __atomic_store_n(&s_data[slot], c, __ATOMIC_RELAXED);
-+            __atomic_store_n(&s_seq[slot], w + 1, __ATOMIC_RELEASE);
-+            return true;
-+        }
-+    }
-+    __atomic_fetch_add(&s_dropped, 1ULL, __ATOMIC_RELAXED);
-+    return false;
-+}
-+
-+/// @brief Claim and emit one queued byte (shared by ordinary and emergency
-+///        drains).  Per-byte CAS on s_read_pos makes double-emit impossible
-+///        between concurrent drainers.  Returns false when no complete byte
-+///        is available or the bounded CAS attempts are exhausted.
-+bool drain_one() noexcept {
-+    for (uint64_t attempt = 0; attempt < kConsoleTxPushAttempts; ++attempt) {
-+        const uint64_t r = __atomic_load_n(&s_read_pos, __ATOMIC_RELAXED);
-+        const uint64_t seq =
-+            __atomic_load_n(&s_seq[r % kConsoleTxCapacity], __ATOMIC_ACQUIRE);
-+        if (seq != r + 1) return false; // producer claimed but not published
-+        const char c =
-+            __atomic_load_n(&s_data[r % kConsoleTxCapacity], __ATOMIC_RELAXED);
-+        uint64_t expected = r;
-+        if (__atomic_compare_exchange_n(&s_read_pos, &expected, r + 1, false,
-+                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-+            wire_putc(c);
-+            return true;
-+        }
-+    }
-+    return false;
-+}
-+
-+/// @brief Ordinary bounded drain; single drainer via s_drain_busy (losing
-+///        caller returns immediately, bytes stay for the next safe point).
-+void drain_bounded() noexcept {
-+    uint32_t expected = 0;
-+    if (!__atomic_compare_exchange_n(&s_drain_busy, &expected, 1u, false,
-+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-+        return;
-+    for (uint64_t n = 0; n < kConsoleTxDrainMaxBytes; ++n) {
-+        if (!drain_one()) break;
-+    }
-+    __atomic_store_n(&s_drain_busy, 0u, __ATOMIC_RELEASE);
-+}
-+
-+/// @brief Emergency reclaim (INV-CONS-4): ignores s_drain_busy, bounded by
-+///        the ring capacity.  Every unclaimed queued byte is emitted once.
-+void emergency_drain_reclaim() noexcept {
-+    for (uint64_t n = 0; n < kConsoleTxCapacity; ++n) {
-+        if (!drain_one()) break;
-+    }
-+}
-+
-+/// @brief Ring empty (both positions equal) - the only condition under
-+///        which new bytes may be written directly.
-+bool ring_empty() noexcept {
-+    return __atomic_load_n(&s_read_pos, __ATOMIC_ACQUIRE) ==
-+           __atomic_load_n(&s_write_pos, __ATOMIC_ACQUIRE);
-+}
-+
-+} // namespace
-+
-+bool defer_required() noexcept {
-+    if (!arch::interrupts_enabled()) return true;
-+    if (arch::irq_guard_depth_own() != 0) return true;
-+    if (kernel::isr_nesting_own() != 0) return true;
-+    if (sync::spinlock_held_depth_own() != 0) return true;
-+    if (kernel::scheduler_lock_depth_own() != 0) return true;
-+    if (kernel::Scheduler::scheduler_lock_held()) return true;
-+    return false;
-+}
-+
-+void emit_char(char c) noexcept {
-+    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-+    if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
-+        wire_putc(c);
-+        return;
-+    }
-+    if (defer_required()) {
-+        (void)ring_push(c);
-+        return;
-+    }
-+    drain_bounded();
-+    if (ring_empty()) {
-+        wire_putc(c);
-+    } else {
-+        (void)ring_push(c); // never ahead of the pending backlog
-+    }
-+}
-+
-+void emit_str(const char *s) noexcept {
-+    if (!s) return;
-+    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-+    if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
-+        wire_puts(s);
-+        return;
-+    }
-+    if (defer_required()) {
-+        for (const char *p = s; *p; ++p)
-+            (void)ring_push(*p);
-+        return;
-+    }
-+    drain_bounded();
-+    if (ring_empty()) {
-+        wire_puts(s);
-+    } else {
-+        for (const char *p = s; *p; ++p)
-+            (void)ring_push(*p);
-+    }
-+}
-+
-+void console_flush_safe_point() noexcept {
-+    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-+    if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) return;
-+    if (defer_required()) return;
-+    if (pending_bytes() == 0) return;
-+    drain_bounded();
-+}
-+
-+void begin_emergency() noexcept {
-+    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-+    __atomic_store_n(&s_direct_emergency[cpu], true, __ATOMIC_RELEASE);
-+    emergency_drain_reclaim();
-+}
-+
-+uint64_t pending_bytes() noexcept {
-+    const uint64_t w = __atomic_load_n(&s_write_pos, __ATOMIC_ACQUIRE);
-+    const uint64_t r = __atomic_load_n(&s_read_pos, __ATOMIC_ACQUIRE);
-+    return w - r;
-+}
-+
-+uint64_t dropped_bytes() noexcept {
-+    return __atomic_load_n(&s_dropped, __ATOMIC_RELAXED);
-+}
-+
-+uint64_t wire_bytes() noexcept {
-+    return __atomic_load_n(&s_wire, __ATOMIC_RELAXED);
-+}
-+
-+bool emergency_direct() noexcept {
-+    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-+    return __atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE);
-+}
-+
-+void console_tx_test_reset() noexcept {
-+    __atomic_store_n(&s_write_pos, 0ULL, __ATOMIC_RELEASE);
-+    __atomic_store_n(&s_read_pos, 0ULL, __ATOMIC_RELEASE);
-+    __atomic_store_n(&s_drain_busy, 0u, __ATOMIC_RELEASE);
-+    __atomic_store_n(&s_dropped, 0ULL, __ATOMIC_RELEASE);
-+    for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu)
-+        __atomic_store_n(&s_direct_emergency[cpu], false, __ATOMIC_RELEASE);
-+    for (uint64_t i = 0; i < kConsoleTxCapacity; ++i)
-+        __atomic_store_n(&s_seq[i], 0ULL, __ATOMIC_RELEASE);
-+}
-+
-+} // namespace kernel::log
-diff --git a/src/kernel/log/console_tx.hpp b/src/kernel/log/console_tx.hpp
-new file mode 100644
-index 000000000..d9dd21753
---- /dev/null
-+++ b/src/kernel/log/console_tx.hpp
-@@ -0,0 +1,90 @@
-+#pragma once
-+
-+/*
-+ * NexIOS RTOS — Development Roadmap / Kernel Core
-+ * Copyright (C) 2026 Arnold Hasshold
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
-+ */
-+
-+/// @file console_tx.hpp
-+/// @brief Deferred console wire output (issue #718): the Logger's serial /
-+///        debugcon sink must never block inside a scheduler-lock, spinlock,
-+///        IrqGuard or ISR context.
-+///
-+/// INV-CONS-1: defer_required() is the single predicate; while it is true
-+///             Logger bytes are enqueued into a bounded lock-free ring (or
-+///             counted as dropped) and never reach the wire.
-+/// INV-CONS-2: the ring is fixed static .bss, all accesses are __atomic_*
-+///             builtins with explicit orderings, capacity-bounded, no lock,
-+///             no allocation, no unbounded spin.
-+/// INV-CONS-3: draining happens only at safe points (lock release, dmesg
-+///             task loop, a safe Logger call), never with a lock held.
-+/// INV-CONS-4: panic() latches emergency output per CPU; only the panicking
-+///             CPU bypasses the predicate, and its queued bytes are
-+///             reclaimed without waiting for the ordinary drainer.
-+
-+#include <types.hpp>
-+
-+namespace kernel::log {
-+
-+/// Ring capacity in bytes (power of two not required: monotonic positions
-+/// are taken modulo the capacity).
-+inline constexpr uint64_t kConsoleTxCapacity = 4096;
-+/// Bounded producer/drainer CAS attempts per byte (never an unbounded spin).
-+inline constexpr uint64_t kConsoleTxPushAttempts = 4;
-+/// Maximum bytes an ordinary safe-point drain emits per call.
-+inline constexpr uint64_t kConsoleTxDrainMaxBytes = 512;
-+
-+/// @brief True when wire I/O is unsafe right now: IRQs disabled, inside an
-+///        IrqGuard, an ISR, holding any spinlock, holding scheduler_lock_
-+///        (own depth or the lock word).  Lock-free, constant time, no side
-+///        effects.
-+bool defer_required() noexcept;
-+
-+/// @brief Emit one byte: direct when safe (after draining any backlog),
-+///        deferred into the ring when unsafe, direct on an emergency CPU.
-+void emit_char(char c) noexcept;
-+
-+/// @brief Emit a NUL-terminated string under the same rules as emit_char.
-+///        A null pointer is treated as an empty string.
-+void emit_str(const char *s) noexcept;
-+
-+/// @brief Drain at most kConsoleTxDrainMaxBytes deferred bytes if this is a
-+///        safe point (predicate false, ring non-empty, no emergency latch).
-+///        No-op otherwise.  Takes no lock.
-+void console_flush_safe_point() noexcept;
-+
-+/// @brief Panic/halt path (calling CPU only): latch direct output for this
-+///        CPU and reclaim its queued bytes without waiting for the ordinary
-+///        drainer.  Other CPUs keep their normal deferral behaviour.
-+void begin_emergency() noexcept;
-+
-+/// @brief Bytes currently queued in the ring.
-+uint64_t pending_bytes() noexcept;
-+
-+/// @brief Bytes dropped because the ring was full (drop-newest, counted).
-+uint64_t dropped_bytes() noexcept;
-+
-+/// @brief Bytes actually handed to the wire sink.
-+uint64_t wire_bytes() noexcept;
-+
-+/// @brief True when this CPU is in emergency direct mode.
-+bool emergency_direct() noexcept;
-+
-+/// @brief Test-only reset of the ring, counters and this CPU's emergency
-+///        latch.  Call ONLY when quiescent - no live producer/drainer.
-+void console_tx_test_reset() noexcept;
-+
-+} // namespace kernel::log
-diff --git a/src/kernel/task/dmesg_task.cpp b/src/kernel/task/dmesg_task.cpp
-index 241bef9bb..352db1336 100644
---- a/src/kernel/task/dmesg_task.cpp
-+++ b/src/kernel/task/dmesg_task.cpp
-@@ -17,6 +17,7 @@
- #include <kernel/task/scheduler_errors.hpp>
- #include <kernel/ipc/ipc_errors.hpp>
- #include <kernel/syscall/syscall_errors.hpp>
-+#include <kernel/log/console_tx.hpp> // issue #718 background safe point
- #include <string.hpp>
- #if CONFIG_LOG_SRV
- #include <kernel/log/log_srv.hpp>
-@@ -29,6 +30,9 @@ void dmesg_task_main() {
-     char buf[log::DMESG_RENDER_CAP];
- 
-     while (true) {
-+        // Issue #718: background safe point - drain deferred console bytes
-+        // (no locks held in task context; no-op when empty or unsafe).
-+        log::console_flush_safe_point();
-         arch::pause();
-         while (log::DmesgService::instance().pop(entry)) {
-             // Canonical issue-#234 line format via the single renderer.
-diff --git a/src/kernel/task/scheduler_lock_guard.hpp b/src/kernel/task/scheduler_lock_guard.hpp
-index 8d5b6dea6..16ec0c051 100644
---- a/src/kernel/task/scheduler_lock_guard.hpp
-+++ b/src/kernel/task/scheduler_lock_guard.hpp
-@@ -27,6 +27,12 @@
+diff --git a/src/kernel/arch/x86_64/hal/iopb.cpp b/src/kernel/arch/x86_64/hal/iopb.cpp
+index 8125871b7..390d12070 100644
+--- a/src/kernel/arch/x86_64/hal/iopb.cpp
++++ b/src/kernel/arch/x86_64/hal/iopb.cpp
+@@ -32,6 +32,7 @@
+ #include <kernel/nexios_config.h>
  #include <kernel/sync/spinlock.hpp>
  #include <kernel/sync/spinlock_guard.hpp>
++#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
+ #include <kernel/task/task.hpp>
+ #include <types.hpp>
  
-+// Issue #718: safe-point drain for deferred console bytes (console_tx.hpp).
-+// Forward-declared to avoid an include cycle (console_tx includes scheduler).
-+namespace kernel::log {
-+void console_flush_safe_point() noexcept;
-+}
-+
- namespace kernel {
+@@ -69,7 +70,7 @@ struct IopbGrantEntry {
+ static IopbGrantEntry g_iopb_ledger[CONFIG_IOPB_MAX_GRANTS];
  
- /// @brief Release-hook park service (issue #582 §4.4 S1, INV-PARK-2).
-@@ -97,6 +103,12 @@ class SchedulerLockGuard {
-             // hook re-validates everything; a retained latch is harmless.
-             if (scheduler_lock_depth[arch::cpu_index()] == 0)
-                 scheduler_park_service_latch();
-+            // Issue #718: safe-point drain for deferred console bytes -
-+            // only with the lock released and this CPU's depth at 0.  The
-+            // flush re-checks its own predicate (rejects ISR/IF=0/other
-+            // lock contexts) and takes no lock, so no new rank.
-+            if (scheduler_lock_depth[arch::cpu_index()] == 0)
-+                kernel::log::console_flush_safe_point();
-         }
-     }
-     /// @brief True while this guard holds the lock and will release it.
-@@ -110,6 +122,9 @@ class SchedulerLockGuard {
-             // Issue #582 §4.4 S1: same release hook as the destructor.
-             if (scheduler_lock_depth[arch::cpu_index()] == 0)
-                 scheduler_park_service_latch();
-+            // Issue #718: same safe-point drain as the destructor.
-+            if (scheduler_lock_depth[arch::cpu_index()] == 0)
-+                kernel::log::console_flush_safe_point();
-         }
-     }
-     SchedulerLockGuard(const SchedulerLockGuard &) = delete;
-diff --git a/src/lib/logger.cpp b/src/lib/logger.cpp
-index 42e66a4ab..b7405f54e 100644
---- a/src/lib/logger.cpp
-+++ b/src/lib/logger.cpp
-@@ -17,6 +17,7 @@
-  */
- 
- #include <logger.hpp>
-+#include <kernel/log/console_tx.hpp>
- #include <kernel/arch/qemu_debugcon.hpp>
- #include <kernel/arch/serial.hpp>
- #include <kernel/log/ring_buffer.hpp>
-@@ -40,47 +41,19 @@ void Logger::set_level(LogLevel level) {
+ bool iopb_claim(kernel::TaskControlBlock &t) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     if (t.iopb_slot_ != kernel::TaskControlBlock::IOPB_SLOT_NONE &&
+         (g_iopb_claimed & (1u << t.iopb_slot_)) != 0)
+         return true; // already holds a live slot
+@@ -89,7 +90,7 @@ bool iopb_claim(kernel::TaskControlBlock &t) {
  }
  
- void Logger::putchar(char c) {
--    // Debugcon on x86_64 during TEST runs (lock-free, ~ns per byte — no UART
--    // baud pacing that warps microsecond-scale scheduler/IPC timing).  When
--    // the suite is NOT actively running (interactive shell phase, incl. the
--    // intended post-selftest shell) route to the UART: the QEMU mux chardev
--    // gives input focus to the frontend that last wrote, and constant
--    // debugcon writes steal the keystroke stream away from the shell's COM1
--    // polling (run-release-mode input-dead regression, 2026-08-08).
--#if defined(CONFIG_ARCH_X86_64)
--#if CONFIG_DEADLINE_MONITOR_TASK
--    if (Scheduler::is_test_active()) {
--        arch::QemuDebugcon::putc(c);
--        if (initialized_) {
--            kernel::log::KlogService::instance().putchar(c);
--        }
--        return;
--    }
--#endif
--    arch::Serial::putchar(c);
--#else
--    arch::Serial::putchar(c);
--#endif
-+    // Issue #718: the wire sink (x86_64 test-active debugcon vs UART) now
-+    // lives in kernel::log (console_tx.cpp), which defers output while a
-+    // scheduler lock, spinlock, IrqGuard or ISR context makes direct serial
-+    // I/O unsafe - the host chardev write must never run inside those.
-+    kernel::log::emit_char(c);
-     if (initialized_) {
-         kernel::log::KlogService::instance().putchar(c);
-     }
+ void iopb_release(kernel::TaskControlBlock &t) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE)
+         return;
+ 
+@@ -103,7 +104,7 @@ void iopb_release(kernel::TaskControlBlock &t) {
+ 
+ bool iopb_grant_range(kernel::TaskControlBlock &t, uint16_t start,
+                       uint32_t count) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE ||
+         (g_iopb_claimed & (1u << t.iopb_slot_)) == 0)
+         return false;
+@@ -121,7 +122,7 @@ bool iopb_grant_range(kernel::TaskControlBlock &t, uint16_t start,
  }
  
- void Logger::puts(const char* s) {
--#if defined(CONFIG_ARCH_X86_64)
--#if CONFIG_DEADLINE_MONITOR_TASK
--    if (Scheduler::is_test_active()) {
--        arch::QemuDebugcon::write(s);
--        if (initialized_) {
--            kernel::log::KlogService::instance().puts(s);
--        }
--        return;
--    }
--#endif
--    arch::Serial::puts(s);
--#else
--    arch::Serial::puts(s);
--#endif
-+    // Issue #718: see putchar - the wire routing moved to console_tx.cpp.
-+    kernel::log::emit_str(s);
-     if (initialized_) {
-         kernel::log::KlogService::instance().puts(s);
+ void iopb_switch_to(const kernel::TaskControlBlock &next) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     if (!next.is_user_)
+         return; // CPL0 ignores the bitmap; keep the loaded owner valid
+ 
+@@ -145,7 +146,7 @@ void iopb_switch_to(const kernel::TaskControlBlock &next) {
+ }
+ 
+ void iopb_snapshot_reset() {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     g_iopb_claimed = 0;
+     g_iopb_owner = nullptr;
+     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
+@@ -159,12 +160,12 @@ void iopb_snapshot_reset() {
+ }
+ 
+ const void *iopb_loaded_owner() {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     return g_iopb_owner;
+ }
+ 
+ bool iopb_port_allowed(const kernel::TaskControlBlock &t, uint16_t port) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE ||
+         (g_iopb_claimed & (1u << t.iopb_slot_)) == 0)
+         return false;
+@@ -174,7 +175,7 @@ bool iopb_port_allowed(const kernel::TaskControlBlock &t, uint16_t port) {
+ 
+ bool iopb_ledger_add(kernel::TaskControlBlock &t, const void *cap_ptr,
+                      uint16_t start, uint32_t count) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
+         if (g_iopb_ledger[i].active)
+             continue;
+@@ -189,7 +190,7 @@ bool iopb_ledger_add(kernel::TaskControlBlock &t, const void *cap_ptr,
+ }
+ 
+ void iopb_ledger_clear_cap(const void *cap_ptr) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
+         IopbGrantEntry &e = g_iopb_ledger[i];
+         if (!e.active || e.cap_ptr != cap_ptr)
+@@ -220,7 +221,7 @@ void iopb_ledger_clear_cap(const void *cap_ptr) {
+ }
+ 
+ void iopb_ledger_drop_task(kernel::TaskControlBlock &t) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
+         IopbGrantEntry &e = g_iopb_ledger[i];
+         if (!e.active || e.owner != &t)
+@@ -234,7 +235,7 @@ void iopb_ledger_drop_task(kernel::TaskControlBlock &t) {
+ }
+ 
+ size_t iopb_grant_count(const kernel::TaskControlBlock &t) {
+-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
++    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
+     size_t n = 0;
+     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i)
+         if (g_iopb_ledger[i].active && g_iopb_ledger[i].owner == &t)
+diff --git a/src/kernel/debug/debug_stop.cpp b/src/kernel/debug/debug_stop.cpp
+index 299964ff4..4ecab8447 100644
+--- a/src/kernel/debug/debug_stop.cpp
++++ b/src/kernel/debug/debug_stop.cpp
+@@ -35,6 +35,7 @@
+ #include <kernel/task/task.hpp>
+ #include <kernel/memory/vmm.hpp>
+ #include <kernel/sync/spinlock_guard.hpp>
++#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
+ #include <kernel/arch/page_table.hpp>
+ #include <kernel/nexios_config.h>
+ 
+@@ -200,7 +201,7 @@ bp_insn_len(uint64_t va, const TaskControlBlock &target) noexcept {
+ /// @brief Enqueue helper: caller holds no locks; takes g_stop_lock.
+ ///        Death kind evicts oldest non-death (reserved-slot guarantee).
+ [[maybe_unused]] void stop_enqueue(const StopEvent &event) noexcept {
+-    SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
++    sync::IrqSpinLockGuard guard(g_stop_lock);
+     StopSlot *slot = nullptr;
+     for (size_t i = 0; i < kStopCap; ++i) {
+         if (!g_stops[i].used) {
+@@ -426,7 +427,7 @@ bool debug_poll_event(uint64_t debugger_id, StopEvent &out) noexcept {
+                             kDebugOwnedCap);
+     if (n_owned == 0)
+         return false;
+-    SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
++    sync::IrqSpinLockGuard guard(g_stop_lock);
+     StopSlot *best = nullptr;
+     for (size_t i = 0; i < kStopCap; ++i) {
+         if (!g_stops[i].used)
+@@ -797,7 +798,7 @@ void debug_publish_death(TaskControlBlock &dying) noexcept {
+ 
+ void debug_drop_target(uint64_t target_id, uint32_t target_gen) noexcept {
+     {
+-        SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
++        sync::IrqSpinLockGuard guard(g_stop_lock);
+         for (size_t i = 0; i < kStopCap; ++i) {
+             if (g_stops[i].used &&
+                 g_stops[i].event.target_id == target_id &&
+@@ -820,7 +821,7 @@ void debug_drop_target(uint64_t target_id, uint32_t target_gen) noexcept {
+ 
+ void debug_snapshot_reset() noexcept {
+     {
+-        SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
++        sync::IrqSpinLockGuard guard(g_stop_lock);
+         for (size_t i = 0; i < kStopCap; ++i) {
+             g_stops[i].used = false;
+             g_stops[i].event = StopEvent{};
+diff --git a/src/kernel/ipc/death_notify.cpp b/src/kernel/ipc/death_notify.cpp
+index 7a4b4df02..3505acbc8 100644
+--- a/src/kernel/ipc/death_notify.cpp
++++ b/src/kernel/ipc/death_notify.cpp
+@@ -29,6 +29,7 @@
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/task.hpp>
+ #include <kernel/sync/spinlock_guard.hpp>
++#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
+ #include <kernel/test/resource_tracker.hpp>
+ 
+ namespace kernel::ipc {
+@@ -111,7 +112,7 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
+     if (!task_live(watched) || !task_live(supervisor))
+         return false;
+ 
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     // Re-validate under the lock: the tasks may have died between the
+     // lock-free resolution and the slot claim (find_task is lock-free).
+     // Both resolutions use the lock-time generations below (never the
+@@ -177,7 +178,7 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
+ 
+ void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
+                           uint64_t watched_pid) {
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         auto &sl = s_slots_[i];
+         if (sl.state != SlotState::FREE &&
+@@ -192,7 +193,7 @@ void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
+ }
+ 
+ int DeathNotify::recv(kernel::TaskControlBlock &supervisor, DeathRecord &out) {
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         auto &sl = s_slots_[i];
+         if (sl.state == SlotState::PENDING &&
+@@ -219,7 +220,7 @@ void DeathNotify::latch_death(kernel::TaskControlBlock &dead,
+     // change, no reschedule; safe under scheduler_lock_ (leaf-only work).
+     out.n = 0;
+     {
+-        SpinLockGuard<sync::SpinLock> guard(s_lock_);
++        sync::IrqSpinLockGuard guard(s_lock_);
+         for (size_t i = 0; i < kMaxWatches; ++i) {
+             auto &sl = s_slots_[i];
+             if (sl.state != SlotState::ACTIVE)
+@@ -263,7 +264,7 @@ void DeathNotify::deliver_death(const DeathPokes &pokes) noexcept {
+ bool DeathNotify::active_watch_on(uint64_t watched_id,
+                                    uint32_t watched_gen) noexcept {
+     // Diagnostics only (INV-665-1 witness): bounded ACTIVE scan, no mutation.
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         const auto &sl = s_slots_[i];
+         if (sl.state == SlotState::ACTIVE &&
+@@ -274,7 +275,7 @@ bool DeathNotify::active_watch_on(uint64_t watched_id,
+ }
+ 
+ void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         auto &sl = s_slots_[i];
+         if (sl.state != SlotState::FREE &&
+@@ -288,7 +289,7 @@ void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {
+ }
+ 
+ void DeathNotify::snapshot_reset() {
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         s_slots_[i].state = SlotState::FREE;
+         s_slots_[i].watched_id = 0;
+@@ -303,7 +304,7 @@ void DeathNotify::snapshot_reset() {
+ }
+ 
+ size_t DeathNotify::live_count() {
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     size_t n = 0;
+     for (size_t i = 0; i < kMaxWatches; ++i)
+         if (s_slots_[i].state != SlotState::FREE)
+@@ -313,7 +314,7 @@ size_t DeathNotify::live_count() {
+ 
+ bool DeathNotify::is_watching(kernel::TaskControlBlock &supervisor,
+                               uint64_t watched_pid) {
+-    SpinLockGuard<sync::SpinLock> guard(s_lock_);
++    sync::IrqSpinLockGuard guard(s_lock_);
+     for (size_t i = 0; i < kMaxWatches; ++i) {
+         auto &sl = s_slots_[i];
+         if (sl.state != SlotState::FREE &&
+diff --git a/src/kernel/ipc/pager_registry.cpp b/src/kernel/ipc/pager_registry.cpp
+index 01633cea8..927f98b29 100644
+--- a/src/kernel/ipc/pager_registry.cpp
++++ b/src/kernel/ipc/pager_registry.cpp
+@@ -746,8 +746,9 @@ void PagerRegistry::watchdog_scan(uint64_t now) {
+     // while the ISR spins).  Skipping a tick is harmless: the 1000-tick
+     // deadline absorbs a skipped scan, and a holder is mid-operation and
+     // releases imminently.
+-    if (!s_lock_.try_lock())
+-        return; // registry lock held by task context — skip this tick
++    // Issue #718: the try-and-skip stays non-blocking, but the winner's hold
++    // is made non-preemptible (a suspended holder under the scheduler lock is
++    // the deadlock this closes); the IrqGuard restores the caller's IF on exit.
+     struct Work {
+         uint64_t client_id;
+         uint32_t client_gen;
+@@ -755,6 +756,9 @@ void PagerRegistry::watchdog_scan(uint64_t now) {
+     Work work[kMaxClients] = {};
+     size_t n = 0;
+     {
++        arch::IrqGuard scan_guard{};
++        if (!s_lock_.try_lock())
++            return; // registry lock held by task context - skip this tick
+         for (size_t i = 0; i < kMaxClients; ++i) {
+             auto &sl = s_slots_[i];
+             if (sl.state == SlotState::FREE || !sl.pending)
+diff --git a/src/kernel/sync/notify.cpp b/src/kernel/sync/notify.cpp
+index 054dafec1..2aa54fc12 100644
+--- a/src/kernel/sync/notify.cpp
++++ b/src/kernel/sync/notify.cpp
+@@ -23,6 +23,7 @@
+ #include <kernel/sync/waiter_tag.hpp>
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/sync/spinlock_guard.hpp>
++#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
+ #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
+ #include <kernel/arch/hal/irq_guard.hpp> // IF=0-atomic BLOCKED flip+release
+ #include <kernel/arch/io.hpp>
+@@ -32,7 +33,7 @@ namespace sync {
+ 
+ /// @brief Destructor — wakes any waiter before the object is freed.
+ Notify::~Notify() {
+-    SpinLockGuard<SpinLock> guard(lock_);
++    IrqSpinLockGuard guard(lock_);
+     if (waiter_) {
+         // Wake only a live waiter with a matching generation: a cleaned-up
+         // task is REAPED, not TERMINATED, and a recycled TCB now occupying
+@@ -69,7 +70,7 @@ errors::SyncError Notify::init_err() {
+ 
+ /// @brief Signal a waiter with a value, waking it.
+ void Notify::notify(uint64_t value) {
+-    SpinLockGuard<SpinLock> guard(lock_);
++    IrqSpinLockGuard guard(lock_);
+     notify_value_ = value;
+     if (waiter_) {
+         if (waiter_awakeable(waiter_, waiter_gen_)) {
+@@ -81,6 +82,10 @@ void Notify::notify(uint64_t value) {
+ }
+ 
+ bool Notify::try_notify(uint64_t value) noexcept {
++    // Issue #718: try-and-skip stays non-blocking; the IRQ-off scope makes
++    // the winner's hold non-preemptible (a suspended holder under
++    // scheduler_lock_ is the deadlock this closes).
++    arch::IrqGuard irq_guard{};
+     if (!lock_.try_lock()) {
+         return false;
      }
+@@ -98,7 +103,7 @@ bool Notify::try_notify(uint64_t value) noexcept {
+ 
+ /// @brief Signal a waiter with a value (error-returning overload).
+ errors::SyncError Notify::notify_err(uint64_t value) {
+-    SpinLockGuard<SpinLock> guard(lock_);
++    IrqSpinLockGuard guard(lock_);
+     notify_value_ = value;
+     if (waiter_) {
+         if (waiter_awakeable(waiter_, waiter_gen_)) {
+@@ -118,7 +123,10 @@ errors::SyncError Notify::notify_err(uint64_t value) {
+ /// issue #565 F12): without it the stale self-registration deadlocks
+ /// the next wait().  Mirrors EventGroup::remove_waiter.
+ bool Notify::remove_waiter(TaskControlBlock &task) {
+-    ParkLockGuard guard(lock_, "notify:remove_waiter");
++    // Issue #718: bounded IRQ-off spin instead of a park - this runs under
++    // scheduler_lock_ (terminate path), where parking is forbidden; every
++    // holder is now IRQ-safe and holds the leaf only briefly.
++    IrqSpinLockGuard guard(lock_);
+     if (same_waiter(waiter_, waiter_gen_, task)) {
+         waiter_ = nullptr;
+         waiter_gen_ = 0;
+@@ -186,13 +194,13 @@ uint64_t Notify::wait() {
+         while (task->state == TaskState::BLOCKED) {
+             arch::pause();
+         }
+-        SpinLockGuard<SpinLock> guard(lock_);
++        IrqSpinLockGuard guard(lock_);
+         uint64_t value = notify_value_;
+         notify_value_ = 0;
+         return value;
+     }
+     {
+-        SpinLockGuard<SpinLock> guard(lock_);
++        IrqSpinLockGuard guard(lock_);
+         if (same_waiter(waiter_, waiter_gen_, *task)) {
+             waiter_ = nullptr;
+             waiter_gen_ = 0;
+@@ -246,14 +254,14 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
+         while (task->state == TaskState::BLOCKED) {
+             arch::pause();
+         }
+-        SpinLockGuard<SpinLock> guard(lock_);
++        IrqSpinLockGuard guard(lock_);
+         if (out_value)
+             *out_value = notify_value_;
+         notify_value_ = 0;
+         return errors::SYNC_ERR_OK;
+     }
+     {
+-        SpinLockGuard<SpinLock> guard(lock_);
++        IrqSpinLockGuard guard(lock_);
+         if (same_waiter(waiter_, waiter_gen_, *task)) {
+             waiter_ = nullptr;
+             waiter_gen_ = 0;
+@@ -266,7 +274,7 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
+ 
+ /// @brief Check if notified without blocking.
+ bool Notify::try_wait(uint64_t *value) {
+-    SpinLockGuard<SpinLock> guard(lock_);
++    IrqSpinLockGuard guard(lock_);
+     if (waiter_ == nullptr && value && notify_value_ != 0) {
+         *value = notify_value_;
+         notify_value_ = 0;
+@@ -277,7 +285,7 @@ bool Notify::try_wait(uint64_t *value) {
+ 
+ /// @brief Check if notified without blocking (error-returning overload).
+ errors::SyncError Notify::try_wait_err(uint64_t *value) {
+-    SpinLockGuard<SpinLock> guard(lock_);
++    IrqSpinLockGuard guard(lock_);
+     if (waiter_ == nullptr && value && notify_value_ != 0) {
+         *value = notify_value_;
+         notify_value_ = 0;
+diff --git a/src/kernel/task/scheduler_lifecycle.cpp b/src/kernel/task/scheduler_lifecycle.cpp
+index 02682bf27..ad395f578 100644
+--- a/src/kernel/task/scheduler_lifecycle.cpp
++++ b/src/kernel/task/scheduler_lifecycle.cpp
+@@ -40,6 +40,7 @@
+ #include <kernel/arch/msr.hpp>
+ #include <kernel/arch/hal/irq_guard.hpp>
+ #include <kernel/sync/spinlock_guard.hpp>
++#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
+ #include <kernel/test/wait_publish_seam.hpp>
+ #include <lib/logger.hpp>
+ #include <assert.hpp>
+@@ -131,7 +132,7 @@ void Scheduler::release_zombie(TaskControlBlock &task) noexcept {
+         // Leaf scope (issue #25 C1: caller holds the global lock
+         // (terminate) or runs IF=0 pre-gate (reboot teardown); leaf-last
+         // order everywhere, never leaf→global).
+-        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
++        sync::IrqSpinLockGuard zguard(zombie_lock_);
+         if (zombie_head_ == &task || zombie_tail_ == &task ||
+             task.zombie_next_ != nullptr) {
+             return;
+@@ -155,7 +156,7 @@ uint64_t Scheduler::snapshot_zombies(TaskControlBlock **out,
+     // drain_zombie_list precedent: IrqGuard + leaf only (callers hold no
+     // lock).  Read-only copy — no list surgery, no free.
+     arch::IrqGuard irq_guard{};
+-    SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
++    sync::IrqSpinLockGuard zguard(zombie_lock_);
+     uint64_t copied = 0;
+     for (TaskControlBlock *task = zombie_head_;
+          task && copied < max_out; task = task->zombie_next_) {
+@@ -196,7 +197,7 @@ void Scheduler::flush_zombies(uint64_t max_flush) noexcept {
+     for (uint64_t i = 0; i < max_flush; ++i) {
+         TaskControlBlock *task;
+         {
+-            SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
++            sync::IrqSpinLockGuard zguard(zombie_lock_);
+             task = zombie_head_;
+             if (!task)
+                 break;
+@@ -287,7 +288,7 @@ void Scheduler::drain_zombie_list() noexcept {
+     // caller that additionally needs band masking wraps the section
+     // in TprGuard (which ENSUREs IF=0 at construction).
+     arch::IrqGuard irq_guard{};
+-            SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
++            sync::IrqSpinLockGuard zguard(zombie_lock_);
+             task = zombie_head_;
+             if (!task)
+                 return;
+@@ -387,7 +388,7 @@ bool Scheduler::collect_zombie_child(TaskControlBlock &parent,
+     TaskControlBlock *found = nullptr;
+     {
+         arch::IrqGuard irq_guard{};
+-        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
++        sync::IrqSpinLockGuard zguard(zombie_lock_);
+         // Bounded walk: count + 1 iterations max (same budget shape as
+         // the drain's pass_budget); no allocation, no unbounded loop.
+         const uint64_t bound =
+@@ -456,7 +457,7 @@ void Scheduler::cleanup_step() noexcept {
+     TaskControlBlock *task;
+     {
+         arch::IrqGuard irq_guard{};
+-        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
++        sync::IrqSpinLockGuard zguard(zombie_lock_);
+         task = zombie_head_;
+         if (!task)
+             return;
