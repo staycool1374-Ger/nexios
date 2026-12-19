@@ -1,0 +1,25 @@
+# PLAN AUDIT — issue #718 AP-progress tick mailbox drain
+Artifact: `audits/plan-718-ap-progress.md` | base `2b1210f03` (branch main) | scope: 5 claims only.
+
+## FINDINGS
+
+[S3] F1 — `wake_mailbox_count_` is a plain `uint64_t` (`scheduler.hpp:2032`), written/read non-atomically under `wake_mailbox_lock_` (`scheduler_smp.cpp:131,137,149`, `scheduler_snapshot.cpp:145,182`). The plan's fast-path probes use `__atomic_load_n` on this non-atomic object (`scheduler_tick.cpp` new guard + drain insert; instrument events 2/4/6). WHY: formally a data race / non-atomic-object misuse (UB by the standard), benign on all three arches only because aligned 64-bit accesses are naturally atomic. No correctness loss — the authoritative re-read is under the leaf inside `mailbox_drain_locked`. Tighten the plan: either declare the count `std::atomic`/`constinit uint64_t` with consistent atomic access, or state that the probe is a best-effort optimization and the leaf re-read is authoritative (as INV-MBOX-TICK-1 already implies).
+
+[S3] F2 — INV-MBOX-BOUND-1 (`plan:...` "no formatted logging/wire on the drain path") is overstated. WHY: the drain calls `enqueue_ready` (`scheduler_smp.cpp:180`), whose admin-refusal branches do `Logger::warn` under `CONFIG_DEBUG` (`scheduler_queue.cpp:426,527`). This is pre-existing in the IPI drain and deferred via `console_tx` (non-blocking, bounded), so not a regression — but the invariant wording should say "no *new* formatted logging; any existing `enqueue_ready` logging is console_tx-deferred and bounded" rather than "no formatted logging/wire on the drain path".
+
+## CLAIM-BY-CLAIM
+
+1. TRACE — CONFIRMED. `set_task_ready` remote branch = `mailbox_publish`+`send_resched_ipi`+return, no enqueue (`scheduler_registry.cpp:569-582`); `mailbox_drain` has exactly one caller, `sched_ipi_handler` (`grep`: only `scheduler_smp.cpp:188`; def at `:139`, decl `scheduler.hpp:2067`); `next_task()` selects only `rq_own()` (`scheduler_dispatch.cpp:63-105`); RMS never drains (`scheduler_tick.cpp:1431-1444` clear/restore only); BSP rescue sweep filters `queue_target(*task) != sched_cpu()` (`scheduler_tick.cpp:660`). Minor: plan cites "scheduler_smp.cpp:146-148" for the IPI call; actual caller is `:188` (`:146-148` is the `try_lock` skip). Non-substantive.
+2. PLACEMENT — SOUND. `ap_tick()`→RMS (`scheduler_smp.cpp:207`) and BSP `on_tick()` tail→RMS (`scheduler_tick.cpp:1304`, lock scope already closed at `:1270`) both reach the insert point with `scheduler_lock_` held via adopt (`scheduler_tick.cpp:1327-1329`, guard lives to `:1563`). Leaf is `Unranked` (`irq-preemption-contract.md:28`); `mailbox_publish` takes only the leaf (never `scheduler_lock_`), so no ABBA; drain leaf via `IrqSpinLockGuard` keeps holder IF=0 (`2b1210f03`). Bound = `MAILBOX_SLOTS`=4 (`scheduler.hpp:2024`). `enqueue_ready`/`dequeue_ready` do not re-enter RMS/dispatch.
+3. DEADLOCK/LIVELOCK — NONE NEW. Drain enqueues via `enqueue_ready` (no `set_task_ready`, no `ENSURE(depth==0)` remote branch, no lock re-acquire); identical to the existing IPI drain under the adopted lock. `set_task_ready` only runs earlier in restore (`:1443`), for remote targets publishes to another CPU's mailbox. `need_resched` set by drain is cleared unconditionally at `:1561` in the same tick; dispatch decision uses `next vs current`, not `need_resched`, so no bad interaction. Skip-on-contention + next-tick retry is the intended delivery contract.
+4. INVARIANTS — CONFIRMED. Insert lies strictly after the clear/restore block (`:1431-1444`), so INV-CLR-1/2 and INV-APPLY-4 stay byte-identical to `e8dcebd77`. Scope excludes `global_state.cpp`, `scheduler_switch.cpp`, `scheduler_snapshot.cpp`, asm, ledger. The added `mailbox_count==0` conjunct only makes the `harness_nonpreempt` early-return *more restrictive* (`scheduler_tick.cpp:1420-1428`), so it cannot skip a legitimate apply/drain.
+5. INSTRUMENT — CONFIRMED non-blocking. `record()` = one atomic fetch_add + plain slot stores, ISR/IF=0/lock-safe, no gate/service consumer. `Logger::raw_write`→`puts`→`log::emit_str`→`console_tx` (`logger.cpp:258,48`), `defer_required()` routes to the lock-free ring whenever ISR/IF=0/spinlock/scheduler lock is held (`console_tx.cpp:161-172,196`); no direct UART under a lock. Flush hooks exist (`scheduler_lock_guard.hpp:111,127`, `dmesg_task.cpp:35`). Dump fires at on_tick tail with lock released, one-shot, 2-tick latch, bounded ~2 KB — safe trigger.
+
+## CHECKS SUMMARY
+5/5 claims substantiated by direct source; 0 S1, 0 S2, 2 S3 (documentation/robustness only). All three arches share `rate_monotonic_schedule`/`ap_tick`; no asm/ABI change. Guardrails in plan step 0/8 (trace OFF, no test-tree edits, `graphify update`) appropriate.
+
+## REQUIRED PLAN CHANGES (non-blocking)
+- F1: add one line to INV-MBOX-LOCK-1 / step 6 — state the atomic probe is a best-effort fast-path and the leaf re-read is authoritative (or make the count genuinely atomic).
+- F2: reword INV-MBOX-BOUND-1's logging clause to "no *new* wire/formatting; existing `enqueue_ready` debug logging is console_tx-deferred and bounded".
+
+DECISION: APPROVED
