@@ -392,6 +392,15 @@ class Scheduler {
     static uint64_t apply_defer_count() noexcept;
     /// @brief Arm save-owner re-points since boot (#718 INV-SAVE-OWNER-1).
     static uint64_t save_owner_rewrite_count() noexcept;
+#if defined(CONFIG_DEBUG)
+    /// @brief DEBUG test seam: the scheduler spinlock (#718 mailbox retry).
+    static sync::SpinLock &scheduler_lock_for_test() noexcept {
+        return scheduler_lock_;
+    }
+    /// @brief DEBUG test seam: publish a wake to @p cpu (#718 mailbox retry).
+    static void mailbox_publish_for_test(uint64_t cpu,
+                                         TaskControlBlock &task) noexcept;
+#endif
     /// @brief Post-CAS generation changes (accepted residual window, #718).
     static uint64_t save_owner_postcas_mismatch_count() noexcept;
     /// @brief Apply-gate stuck warnings since boot (one-shot per arm).

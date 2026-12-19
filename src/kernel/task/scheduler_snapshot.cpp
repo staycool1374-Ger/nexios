@@ -147,7 +147,7 @@ void Scheduler::capture_percpu(SchedPerCpuPod &out) noexcept {
         out.switch_generation[c] = scheduler_switch_generation[c];
         out.need_resched[c] = scheduler_need_resched[c] ? 1 : 0;
         SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[c]);
-        out.mbox_count[c] = wake_mailbox_count_[c];
+        out.mbox_count[c] = __atomic_load_n(&wake_mailbox_count_[c], __ATOMIC_ACQUIRE);
         for (uint64_t s = 0; s < MAILBOX_SLOTS; ++s) {
             out.mbox_task[c][s] = wake_mailbox_[c][s].task;
             out.mbox_id[c][s] = wake_mailbox_[c][s].id;
@@ -199,7 +199,7 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
         // not cross test boundaries (a test publishing then snapshotting
         // is a test bug — the wake would target a rewound world).
         SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[c]);
-        wake_mailbox_count_[c] = 0;
+        __atomic_store_n(&wake_mailbox_count_[c], 0, __ATOMIC_RELEASE);
         for (uint64_t s = 0; s < MAILBOX_SLOTS; ++s)
             wake_mailbox_[c][s].task = nullptr;
     }

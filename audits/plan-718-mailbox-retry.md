@@ -19,11 +19,11 @@ r2 audit: `audits/report-20261219T181933Z-718-mailbox-retry-plan-r2.md`
   now 3-arch debug+release build/link plus `arch_aarch64`,
   `arch_riscv64`, `scheduler_core`, `core_sched` and `selftest`; the off-x86
   AP-tick execution gap is named as the #525 hole instead of being claimed.
-- **[S3-1] QE stub prerequisite unreachable** (`scheduler_lock_` private;
-  `Semaphore::post` inverts lock order). RESOLVED: the plan adds a
-  DEBUG-only seam `Scheduler::scheduler_lock_for_test()` returning the
-  `SpinLock&` (in the existing CONFIG_DEBUG section), and the stub uses a
-  `Notify` wake (not `Semaphore::post`) to avoid the slot-lock inversion.
+- **[S3-1] QE stub prerequisite unreachable** (`scheduler_lock_` private).
+  RESOLVED: two DEBUG-only public seams - `Scheduler::scheduler_lock_for_test()`
+  and `Scheduler::mailbox_publish_for_test()` (both declared in the PUBLIC
+  section of `scheduler.hpp`, before `private:`) - and the stub publishes via
+  the leaf mailbox lock (legal Sched->Leaf order, no slot lock).
   `capture_percpu().mbox_count[c]` is the public observation point.
 - **[S3-2] PROBLEM overstated the snapshot clear.** RESOLVED: reworded to
   "removed by a drain or by the boundary clear - the I3 sample timing does

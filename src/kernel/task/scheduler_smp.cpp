@@ -127,14 +127,21 @@ void Scheduler::mailbox_publish(uint64_t cpu, TaskControlBlock &task) noexcept {
     // from both task and ISR context.  Leaf-last order everywhere.
     arch::IrqGuard irq_guard{};
     SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[cpu]);
-    uint64_t n = wake_mailbox_count_[cpu];
+    uint64_t n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED);
     if (n >= MAILBOX_SLOTS)
         panic("sched: wake mailbox overflow (fail-closed bound)");
     wake_mailbox_[cpu][n].task = &task;
     wake_mailbox_[cpu][n].id = task.id;
     wake_mailbox_[cpu][n].generation = task.generation;
-    wake_mailbox_count_[cpu] = n + 1;
+    __atomic_store_n(&wake_mailbox_count_[cpu], n + 1, __ATOMIC_RELEASE);
 }
+
+#if defined(CONFIG_DEBUG)
+void Scheduler::mailbox_publish_for_test(uint64_t cpu,
+                                         TaskControlBlock &task) noexcept {
+    mailbox_publish(cpu, task);
+}
+#endif
 
 void Scheduler::mailbox_drain() noexcept {
     uint64_t cpu = sched_cpu() % CONFIG_MAX_CPUS;
@@ -149,7 +156,7 @@ void Scheduler::mailbox_drain() noexcept {
     ENSURE(scheduler_lock_.holder() != nullptr); // issue #369 T2a: adopted global held before the leaf take below
     SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[cpu]);
     for (;;) {
-        uint64_t n = wake_mailbox_count_[cpu];
+        uint64_t n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED);
         if (n == 0)
             return;
         --n;
@@ -157,7 +164,7 @@ void Scheduler::mailbox_drain() noexcept {
         uint64_t id = wake_mailbox_[cpu][n].id;
         uint64_t generation = wake_mailbox_[cpu][n].generation;
         wake_mailbox_[cpu][n].task = nullptr;
-        wake_mailbox_count_[cpu] = n;
+        __atomic_store_n(&wake_mailbox_count_[cpu], n, __ATOMIC_RELEASE);
         // Generation guard (irq_delivery waiter_gen pattern): a task
         // destroyed + block-reused between publish and drain must never
         // dispatch (UAF). Stale entries are dropped, never retried.
@@ -203,6 +210,11 @@ void Scheduler::ap_tick() noexcept {
         0) {
         reconcile_own_current_from_rsp();
     }
+    // #718: a contended IPI drain leaves entries queued (mailbox_drain
+    // try_locks the scheduler lock); retry on this tick so a published wake
+    // cannot be stranded until the next IPI.
+    if (__atomic_load_n(&wake_mailbox_count_[own], __ATOMIC_ACQUIRE) != 0)
+        mailbox_drain();
     rate_monotonic_schedule();
 }
 
