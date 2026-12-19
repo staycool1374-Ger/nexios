@@ -56,6 +56,7 @@ inline constexpr uint64_t H2_EV_IDLE_ARM = 7;
 //   (3) load_rsp_from / load_cr3_from / load_tls_from = 0
 //       next_task_id = UINT64_MAX, force_apply = 0
 //   (4) scheduler_switch_generation[cpu] fetch_add RELEASE  LAST
+//      (5) save_stack_base/top = 0 (the save window travels with the arm).
 //
 // An epilogue that observes a non-null save_rsp_to therefore cannot observe
 // later field clears (x86 TSO FIFO; weak arches pair with acquire fences),

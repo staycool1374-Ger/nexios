@@ -392,6 +392,8 @@ class Scheduler {
     static uint64_t apply_defer_count() noexcept;
     /// @brief Arm save-owner re-points since boot (#718 INV-SAVE-OWNER-1).
     static uint64_t save_owner_rewrite_count() noexcept;
+    /// @brief Post-CAS generation changes (accepted residual window, #718).
+    static uint64_t save_owner_postcas_mismatch_count() noexcept;
     /// @brief Apply-gate stuck warnings since boot (one-shot per arm).
     static uint64_t apply_defer_warn_count() noexcept;
     /// @brief Apply-gate lock-free re-arms since boot (INV-APPLY-2 r5).
@@ -1685,6 +1687,10 @@ struct SwSlots {
     // the trap-entry slot is trap-consumed, so it is published ONLY at
     // actual resumption: (a) the apply path republishes next via
     // on_context_switch -> set_current_task -> republish_entry_kstack;
+    // #718 INV-SAVE-OWNER-1: the save-side atoms (save_rsp_to and the
+    // save_stack window) are written by switch_to_task / the termination
+    // publish, cleared only by clear_pending_switch_atoms and the
+    // snapshot clears, and re-pointed only by the set_current_ptr hook.
     // (b) no-arm/no-switch transitions republish current via
     // republish_entry_kstack() (publish-if-user, else leave untouched):
     // set_current, set_current_task, set_current_index,

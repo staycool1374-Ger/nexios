@@ -227,6 +227,11 @@ uint64_t Scheduler::save_owner_rewrite_count() noexcept {
     return __atomic_load_n(&s_save_owner_rewrite_count, __ATOMIC_RELAXED);
 }
 
+uint64_t Scheduler::save_owner_postcas_mismatch_count() noexcept {
+    return __atomic_load_n(&s_save_owner_postcas_gen_mismatch,
+                           __ATOMIC_RELAXED);
+}
+
 /// @brief Clear every deferred-switch atom and bump the switch generation.
 ///        Any ISR that captured the pre-clear generation fails its re-check
 ///        (isr_stubs.asm jne .restore); any ISR entering after sees

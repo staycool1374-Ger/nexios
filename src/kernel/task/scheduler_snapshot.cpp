@@ -24,7 +24,6 @@
 #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
 #include <kernel/task/scheduler_snapshot_internal.hpp>
 #include <kernel/task/scheduler_integrity.hpp>      // #718 task_stack_ptr
-#include <kernel/task/scheduler_switch_internal.hpp> // #718 save-owner hook
 #include <kernel/task/scheduler_queue_internal.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #582 A1 op-ring
 #include <kernel/health/health_status.hpp> // issue #712 recovery latch
