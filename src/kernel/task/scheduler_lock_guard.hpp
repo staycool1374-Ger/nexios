@@ -27,6 +27,12 @@
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 
+// Issue #718: safe-point drain for deferred console bytes (console_tx.hpp).
+// Forward-declared to avoid an include cycle (console_tx includes scheduler).
+namespace kernel::log {
+void console_flush_safe_point() noexcept;
+}
+
 namespace kernel {
 
 /// @brief Release-hook park service (issue #582 §4.4 S1, INV-PARK-2).
@@ -97,6 +103,12 @@ class SchedulerLockGuard {
             // hook re-validates everything; a retained latch is harmless.
             if (scheduler_lock_depth[arch::cpu_index()] == 0)
                 scheduler_park_service_latch();
+            // Issue #718: safe-point drain for deferred console bytes -
+            // only with the lock released and this CPU's depth at 0.  The
+            // flush re-checks its own predicate (rejects ISR/IF=0/other
+            // lock contexts) and takes no lock, so no new rank.
+            if (scheduler_lock_depth[arch::cpu_index()] == 0)
+                kernel::log::console_flush_safe_point();
         }
     }
     /// @brief True while this guard holds the lock and will release it.
@@ -110,6 +122,9 @@ class SchedulerLockGuard {
             // Issue #582 §4.4 S1: same release hook as the destructor.
             if (scheduler_lock_depth[arch::cpu_index()] == 0)
                 scheduler_park_service_latch();
+            // Issue #718: same safe-point drain as the destructor.
+            if (scheduler_lock_depth[arch::cpu_index()] == 0)
+                kernel::log::console_flush_safe_point();
         }
     }
     SchedulerLockGuard(const SchedulerLockGuard &) = delete;

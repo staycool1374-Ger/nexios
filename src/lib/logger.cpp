@@ -17,6 +17,7 @@
  */
 
 #include <logger.hpp>
+#include <kernel/log/console_tx.hpp>
 #include <kernel/arch/qemu_debugcon.hpp>
 #include <kernel/arch/serial.hpp>
 #include <kernel/log/ring_buffer.hpp>
@@ -40,47 +41,19 @@ void Logger::set_level(LogLevel level) {
 }
 
 void Logger::putchar(char c) {
-    // Debugcon on x86_64 during TEST runs (lock-free, ~ns per byte — no UART
-    // baud pacing that warps microsecond-scale scheduler/IPC timing).  When
-    // the suite is NOT actively running (interactive shell phase, incl. the
-    // intended post-selftest shell) route to the UART: the QEMU mux chardev
-    // gives input focus to the frontend that last wrote, and constant
-    // debugcon writes steal the keystroke stream away from the shell's COM1
-    // polling (run-release-mode input-dead regression, 2026-08-08).
-#if defined(CONFIG_ARCH_X86_64)
-#if CONFIG_DEADLINE_MONITOR_TASK
-    if (Scheduler::is_test_active()) {
-        arch::QemuDebugcon::putc(c);
-        if (initialized_) {
-            kernel::log::KlogService::instance().putchar(c);
-        }
-        return;
-    }
-#endif
-    arch::Serial::putchar(c);
-#else
-    arch::Serial::putchar(c);
-#endif
+    // Issue #718: the wire sink (x86_64 test-active debugcon vs UART) now
+    // lives in kernel::log (console_tx.cpp), which defers output while a
+    // scheduler lock, spinlock, IrqGuard or ISR context makes direct serial
+    // I/O unsafe - the host chardev write must never run inside those.
+    kernel::log::emit_char(c);
     if (initialized_) {
         kernel::log::KlogService::instance().putchar(c);
     }
 }
 
 void Logger::puts(const char* s) {
-#if defined(CONFIG_ARCH_X86_64)
-#if CONFIG_DEADLINE_MONITOR_TASK
-    if (Scheduler::is_test_active()) {
-        arch::QemuDebugcon::write(s);
-        if (initialized_) {
-            kernel::log::KlogService::instance().puts(s);
-        }
-        return;
-    }
-#endif
-    arch::Serial::puts(s);
-#else
-    arch::Serial::puts(s);
-#endif
+    // Issue #718: see putchar - the wire routing moved to console_tx.cpp.
+    kernel::log::emit_str(s);
     if (initialized_) {
         kernel::log::KlogService::instance().puts(s);
     }

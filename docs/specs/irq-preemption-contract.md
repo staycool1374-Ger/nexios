@@ -144,7 +144,8 @@ for a handful of release stores (save-first, generation last). It is
 nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
 neither a WCET concern (§8) nor a park interaction: the park predicate's
 `no live IrqGuard` term sees a guard only for the duration of the clear, and
-the clear never calls into park or reschedule code.
+the clear never calls into park or reschedule code.  Console wire I/O under
+locks/IRQ-off/ISR is covered separately by §8.1.
 
 ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
 
@@ -285,6 +286,37 @@ high-water of (delta − expected period) in cycles (`tick_max` family);
 the sampled `IrqGuard` dwell timestamps feed only evidence lines, never
 the bound. A sampled maximum is explicitly non-normative and must never
 be used as a WCET input.
+
+### 8.1 No wire/port I/O under a lock, IRQ-off window or ISR (issue #718)
+
+Normative: no console wire output (`arch::Serial`, `QemuDebugcon`, any port
+I/O) may execute while `scheduler_lock_` is held (own per-CPU depth or the
+lock word), while any `SpinLock` is held, inside an `IrqGuard`, with IRQs
+disabled, or in ISR context.
+
+Enforcement: `kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`)
+is the single predicate, checked by `Logger::putchar/puts` before the wire
+sink. While true, bytes go to the bounded lock-free `console_tx` ring
+(capacity 4096, counted drop-newest on overflow) instead of the wire; the
+Klog mirror stays lock-free and immediate. Draining happens only at safe
+points: `SchedulerLockGuard` release at per-CPU depth 0 after `unlock()`, the
+dmesg task loop, and a safe Logger call (drain ≤512 bytes, then enqueue new
+bytes behind any remaining backlog - never direct ahead of it). The module
+takes no lock and has no lock-rank ledger entry.
+
+`panic()` latches emergency direct output **per CPU**
+(`kernel::log::begin_emergency()`): only the panicking CPU bypasses the
+predicate and reclaims its queued bytes (per-byte CAS on the read position,
+never waiting for the ordinary drainer); APs are not halted by `panic()` and
+keep their normal deferral. At most one byte already claimed by a
+concurrently blocked ordinary drainer may be delayed/lost, and concurrent
+wire output may interleave (cosmetic, #386/#573).
+
+Rationale: the #718 station capture showed the harness holding
+`scheduler_lock_` inside `arch_outb` (a host-chardev write) for 3+ ticks;
+the INV-APPLY-2 gate then correctly failed closed
+(`panic("sched: scheduler_lock_ unreleased")`). Deferral removes the
+unbounded I/O from the critical section without weakening the gate.
 
 ## 9. Violation taxonomy and failure policy (issue #546-A)
 

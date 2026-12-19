@@ -236,6 +236,19 @@ only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
 (`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
 never consumed by a skip/defer/abort path.
 
+**CONSOLE DEFERRAL UNDER THE SCHEDULER LOCK - issue #718.** INV-APPLY-1/2/3/4
+are unchanged, including the fail-closed escalation. What changed is the
+critical section: `Logger` wire output now goes through
+`kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`) and is
+deferred into a bounded lock-free ring whenever `scheduler_lock_` (own depth
+or lock word), any spinlock, an `IrqGuard`, IRQs-off or ISR context is
+active; it drains only at safe points (scheduler-lock release at depth 0,
+dmesg task loop, a safe Logger call). The station capture that motivated it
+showed the harness holding `scheduler_lock_` inside a host-chardev `outb`
+for 3+ ticks until the gate failed closed. `panic()` latches emergency direct
+output per CPU only - APs are not halted and keep deferring. See
+`docs/specs/irq-preemption-contract.md` §8.1.
+
 **DIRECT-SWITCH CONTEXT ADMISSION — issue #645 (INV-DS-10/11).**
 `try_direct_switch` admits only contexts the shared #583 IsrContext
 predicate `arch::isr_context_park_denied(entry_if)` does not deny (single

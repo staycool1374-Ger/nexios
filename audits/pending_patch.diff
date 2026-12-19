@@ -1,1350 +1,615 @@
+diff --git a/docs/specs/console-urc.md b/docs/specs/console-urc.md
+index 8cb0960ae..ea7c4be6c 100644
+--- a/docs/specs/console-urc.md
++++ b/docs/specs/console-urc.md
+@@ -53,7 +53,11 @@ URC lines are output-only and survive the prompt-time `serial_input::reset()`
+ 
+ ## Non-goals
+ 
+-Logger console sink, panic/fault paths (stay immediate), shell capture
+-buffer, ANSI handling. Machine record for task death: dmesg `TASK+17`
++Logger console sink ownership (issue #718: `Logger` wire output is deferred
++through `kernel::log::console_tx` in unsafe contexts - lock held, IRQ-off,
++IRQ-guarded or ISR - and drains at safe points; panic/fault paths stay
++immediate via the per-CPU emergency latch on the panicking CPU only), shell
++capture buffer, ANSI handling. URC lock/order is unchanged by #718.
++Machine record for task death: dmesg `TASK+17`
+ (`docs/specs/dmesg.md` §4); user-fault (`kernel.cpp`) and integrity-kill
+ paths stay immediate by design.
 diff --git a/docs/specs/ipc.md b/docs/specs/ipc.md
-index 72da23f16..fc337990f 100644
+index fc337990f..4939ac248 100644
 --- a/docs/specs/ipc.md
 +++ b/docs/specs/ipc.md
-@@ -213,6 +213,29 @@ the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
- calls, no new preserved registers; riscv64 force is peek-only (the C-side
- clears own the bit on apply/abort/RMS-CLR/AP-reset).
+@@ -236,6 +236,19 @@ only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
+ (`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
+ never consumed by a skip/defer/abort path.
  
-+**CLEAR/PUBLISH NORMALIZATION + APPLY REVALIDATION — issue #718
-+(INV-CLR-1/2, INV-APPLY-4).** Every runtime arm clear now routes through one
-+helper, `sched_switch::clear_pending_switch_atoms(cpu)`: it masks the calling
-+CPU (`IrqGuard`, nested-safe, not a lock rank), stores `save_rsp_to=nullptr`
-+FIRST (release), then a release fence, then `load_rsp/cr3/tls=0`,
-+`next_task_id=UINT64_MAX`, `force_apply=0`, and bumps
-+`scheduler_switch_generation` LAST as a release RMW. An epilogue that still
-+sees a non-null `save_rsp_to` therefore never observes the later field clears
-+(x86 TSO FIFO; weak arches pair with acquire fences), and one that sees
-+`save_rsp_to==0` skips at its first check. Publishers bump the generation with
-+the same release RMW and store the arm TLS FIRST inside the IRQ-masked publish
-+block, using a value captured under `scheduler_lock_` (never a post-unlock TCB
-+read). The armed target is detached from the bitmap ready queue and the EDF
-+list at publication (RUNNING + unqueued) and re-enqueued behind a both-flag
-+guard on every abandon path. The apply validator takes the epilogue-captured
-+generation and returns 0 (no arm / abort with state-symmetry drop), 1 (apply),
-+2 (defer) or 3 (non-destructive skip); every arch epilogue rechecks
-+generation, `save_rsp_to` and the candidate RSP before loading (aarch64 now
-+has generation parity too). riscv64 consumes the TLS slot on a no-arm exit
-+only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
-+(`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
-+never consumed by a skip/defer/abort path.
++**CONSOLE DEFERRAL UNDER THE SCHEDULER LOCK - issue #718.** INV-APPLY-1/2/3/4
++are unchanged, including the fail-closed escalation. What changed is the
++critical section: `Logger` wire output now goes through
++`kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`) and is
++deferred into a bounded lock-free ring whenever `scheduler_lock_` (own depth
++or lock word), any spinlock, an `IrqGuard`, IRQs-off or ISR context is
++active; it drains only at safe points (scheduler-lock release at depth 0,
++dmesg task loop, a safe Logger call). The station capture that motivated it
++showed the harness holding `scheduler_lock_` inside a host-chardev `outb`
++for 3+ ticks until the gate failed closed. `panic()` latches emergency direct
++output per CPU only - APs are not halted and keep deferring. See
++`docs/specs/irq-preemption-contract.md` §8.1.
 +
  **DIRECT-SWITCH CONTEXT ADMISSION — issue #645 (INV-DS-10/11).**
  `try_direct_switch` admits only contexts the shared #583 IsrContext
  predicate `arch::isr_context_park_denied(entry_if)` does not deny (single
 diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
-index 1d3bb843d..a242f5668 100644
+index a242f5668..79defefb3 100644
 --- a/docs/specs/irq-preemption-contract.md
 +++ b/docs/specs/irq-preemption-contract.md
-@@ -136,6 +136,16 @@ starves the tick that would dispatch the holder (observed:
- A dead timer degrades to an entry-IF-preserving bounded loud spin
- (`ArmFailed` bridge), never to an unbounded IF=0 spin.
+@@ -144,7 +144,8 @@ for a handful of release stores (save-first, generation last). It is
+ nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
+ neither a WCET concern (§8) nor a park interaction: the park predicate's
+ `no live IrqGuard` term sees a guard only for the duration of the clear, and
+-the clear never calls into park or reschedule code.
++the clear never calls into park or reschedule code.  Console wire I/O under
++locks/IRQ-off/ISR is covered separately by §8.1.
  
-+Issue #718 (INV-CLR-1) adds one more IF=0 window worth stating here: the
-+deferred-switch clear helper `sched_switch::clear_pending_switch_atoms(cpu)`
-+takes `arch::IrqGuard` internally. That is NOT a lock-rank take (no spinlock,
-+same precedent as `republish_entry_kstack`) - it only masks the calling CPU
-+for a handful of release stores (save-first, generation last). It is
-+nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
-+neither a WCET concern (§8) nor a park interaction: the park predicate's
-+`no live IrqGuard` term sees a guard only for the duration of the clear, and
-+the clear never calls into park or reschedule code.
-+
  ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
  
- - INV-LOCK-1 (bounded acquisition): every failed first exchange spins at
-diff --git a/docs/specs/memory.md b/docs/specs/memory.md
-index 5856e620a..a6ea36bb1 100644
---- a/docs/specs/memory.md
-+++ b/docs/specs/memory.md
-@@ -326,7 +326,7 @@ Consequences (authoritative discriminator change):
- - `switch_to_task` publishes `scheduler_load_cr3_from = next.page_table_` for
-   every task, so every context switch reloads CR3 in the same ISR-epilogue
-   path; the CR3-clear paths (`clear_switch_globals`, deferred-switch CLR,
--  `scheduler_validate_pending_switch`) zero it unconditionally.
-+  `scheduler_validate_pending_switch_gen`) zero it unconditionally.
- - Teardown: `cleanup()` frees the PML4 page unconditionally (MP-7.3); the
-   kslot-window tables are boot-shared and NOT freed individually; kernel-task
-   user halves are empty so only the PML4 page is reclaimed.
-diff --git a/docs/specs/per-cpu-smp.md b/docs/specs/per-cpu-smp.md
-index 5e07bda0c..134a10c73 100644
---- a/docs/specs/per-cpu-smp.md
-+++ b/docs/specs/per-cpu-smp.md
-@@ -236,7 +236,13 @@ No manual first-switch is needed on either CPU.
-   work → unlock → clear. An epilogue that already passed its
-   generation check applies onto still-live targets (nothing is freed
-   before the lock is held); one that runs after cancel sees the
--  bumped generation and skips. The AP tick checks the flag before
-+  bumped generation and skips. Issue #718: both cross-CPU clears
-+  (`cancel_pending_switch_cpu` from the quiesce loop and from
-+  `invalidate_pending_switch_to` on task removal) go through the shared
-+  helper, which clears save-first and bumps the generation LAST while
-+  masking only the CALLING CPU; the target stays parked/quiesced by this
-+  contract, and the #706 lost-arm latch is taken before the clear. The AP
-+  tick checks the flag before
-   `try_lock` and parks (no dispatch, no queue touch) while set.
-   Deadlock-freedom: the AP never blocks on the BSP (try-only), and
-   its in-flight tick body is bounded, so the BSP's blocking take
-diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
-index 11cf150b9..104409323 100644
---- a/docs/specs/scheduler.md
-+++ b/docs/specs/scheduler.md
-@@ -109,9 +109,12 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
- | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
- | INV-APPLY-2 | Deferral is non-destructive and tick-deadline bounded: >=1 tick warns once, >=8 ticks with the lock held fails closed (dump + panic), >=8 ticks with the lock free re-arms (SCHED+19). No arm is ever cancelled on a deferral streak (#582) | [IMPLEMENTED] |
- | INV-APPLY-3 | Deny is absolute; `force_apply` (terminate-driven) is a selector to attempt an apply, never an override. On deny the arm AND the force bit are retained (deny-and-rearm) (#582) | [IMPLEMENTED] |
-+| INV-CLR-1 | Every runtime arm clear (RMS tick, `cancel_pending_switch[_cpu]`, both `set_current` branches, task-removal paths, x86 apply-side abort) routes through the single helper `sched_switch::clear_pending_switch_atoms(cpu)`: `IrqGuard` inside (own CPU masked, not a lock-rank take), save-first fail-closed order (`save_rsp_to=nullptr` release first, release fence, then `load_rsp/cr3/tls=0`, `next_task_id=MAX`, `force=0`), generation bump LAST as a release RMW. Every publisher bump is also a release RMW fetch-add. No lock, allocation or logging (#718) | [IMPLEMENTED] |
-+| INV-CLR-2 | Arm publication normalizes the target before arming: detached from the bitmap ready queue AND the EDF list, state RUNNING and unqueued. Abandon paths (bad frame, restore, drop) re-enqueue at most once behind a both-flag guard. x86 published kstack bounds are harness-aware (boot-stack range when the target is the harness and its RSP lies in `[_stack_start,_stack_end)`) so the asm owner-range check and the C++ validator agree (#718) | [IMPLEMENTED] |
-+| INV-APPLY-4 | Apply-time revalidation: the epilogue captures the arm generation; `scheduler_validate_pending_switch_gen(captured)` returns 0 (no arm / abort after state-symmetry drop), 1 (apply), 2 (defer, arm+force retained), 3 (non-destructive skip on save-zero or generation mismatch, entry or final pre-mutation recheck; no atom/TCB/queue/streak/force mutation). The target must be RUNNING and unqueued. After a 1, every arch epilogue rechecks generation, `save_rsp_to` and the candidate RSP (zero = fail-defer; out-of-range = safe abort) before loading RSP. The legacy no-arg `scheduler_validate_pending_switch` is a deprecated test-compat wrapper (sole caller `test_kernel_top.cpp:853`) | [IMPLEMENTED] |
- | INV-DS-10 | Direct-switch context admission is the single shared #583 predicate: `try_direct_switch` refuses only via `Scheduler::direct_switch_isr_context_denied(entry_if)` = `arch::isr_context_park_denied(entry_if)` with one pre-guard IF sample. Admitted: task context, owner+generation+depth-matched own syscall-trap level (`in_syscall_trap_level()`), or `entry_if == 1`. Refused fail-closed (tick path): hardware ISR, nested ISR inside a syscall, stale nesting/trap slot with IF==0. A local copy of the predicate is forbidden; the other conjuncts stay hard-first (#583/#645) | [IMPLEMENTED] |
- | INV-DS-11 | Apply-point preservation (INV-MK-5): the arm is never applied inline; it is applied only at a trap epilogue at its own depth - depth 1 at the syscall tail, or depth 2 at the nested timer/self-trigger epilogue. On every committed apply the #678 seam (guarded by `!interrupts_enabled()`) stores the outgoing live depth (1 or 2) in `isr_depth_save` and rebases to the incoming task's parked depth for the single tail dec (#645) | [IMPLEMENTED] |
--| INV-DS-12 | Arm publication contract unchanged: the only publisher is `switch_to_task` via `try_direct_switch`, under its `SchedulerLockGuard`; the guard is released on return before the caller's `sti()`/`sched_apply_trigger()`, so a lock-held apply defers (INV-APPLY-1/2/3) and the arm-side/apply-side re-checks (generation, `scheduler_validate_pending_switch`, RSP owner) are untouched. No new lock, allocation or formatted logging on the path; DEBUG oracle notes stay post-decision and release-inert (#582/#645) | [IMPLEMENTED] |
-+| INV-DS-12 | Arm publication contract unchanged: the only publisher is `switch_to_task` via `try_direct_switch`, under its `SchedulerLockGuard`; the guard is released on return before the caller's `sti()`/`sched_apply_trigger()`, so a lock-held apply defers (INV-APPLY-1/2/3) and the arm-side/apply-side re-checks (generation, `scheduler_validate_pending_switch_gen`, RSP owner) are untouched. No new lock, allocation or formatted logging on the path; DEBUG oracle notes stay post-decision and release-inert (#582/#645) | [IMPLEMENTED] |
- | INV-PARK-2 | No context owning a `scheduler_lock_` take may enter either park; a BLOCKED runner that was not parked is latched (`SelfLock` = holds the lock, `ExternalDenial` otherwise — class is diagnostic-only). Service is hook-at-release for SelfLock in plain task context, tick-only otherwise; uncovered 8 consecutive instants fail closed (SCHED+17) (#582) | [IMPLEMENTED] |
- | INV-RQ-1 | `in_ready_queue_`, `runq_next_`, `runq_prev_` and `rq_priority_` are written only inside `TaskQueue`, each mutation one IRQ-atomic unit. At every ISR boundary each TCB is physically linked in exactly one level queue, except the documented `ready_deferred_` current-task deferral (#582) | [IMPLEMENTED] |
- | INV-RQ-2 | Every enqueue refusal is typed (`Linked`/`AlreadyQueued`/`RefusedInvalid`) and reported; the TCB is byte-identical. No caller sets `in_ready_queue_`/`rq_priority_` itself (#582) | [IMPLEMENTED] |
-@@ -273,9 +276,11 @@ Two intertwined defects: (B) a task suspended while holding
- flag/links write. Sequencing is mandatory: B first (turns A's silent
- freeze into a counted rescue), then A.
+@@ -286,6 +287,37 @@ the sampled `IrqGuard` dwell timestamps feed only evidence lines, never
+ the bound. A sampled maximum is explicitly non-normative and must never
+ be used as a WCET input.
  
--Apply gate (`scheduler_validate_pending_switch`, return ABI 1 = apply,
--0 = abort/clear, 2 = defer): deny is fail-closed toward defer — never
--toward apply or cancel. Per-arch branch widenings route a 2 to the
-+Apply gate (`scheduler_validate_pending_switch_gen`, return ABI 1 = apply,
-+0 = abort/clear, 2 = defer, 3 = non-destructive skip; the legacy no-arg
-+`scheduler_validate_pending_switch` is a deprecated test-compat wrapper that
-+forwards the current generation): deny is fail-closed toward defer — never
-+toward apply or cancel. Per-arch branch widenings route a 2 or 3 to the
- arm-preserving restore path (x86 `.restore`, aa64 `.restore`, rv64 `8f`
- depth-dec only). `force_apply` (riscv64 peeks only; all clears are
- C-side) is retained on deny. Escalation: >=1 tick warns once
++### 8.1 No wire/port I/O under a lock, IRQ-off window or ISR (issue #718)
++
++Normative: no console wire output (`arch::Serial`, `QemuDebugcon`, any port
++I/O) may execute while `scheduler_lock_` is held (own per-CPU depth or the
++lock word), while any `SpinLock` is held, inside an `IrqGuard`, with IRQs
++disabled, or in ISR context.
++
++Enforcement: `kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`)
++is the single predicate, checked by `Logger::putchar/puts` before the wire
++sink. While true, bytes go to the bounded lock-free `console_tx` ring
++(capacity 4096, counted drop-newest on overflow) instead of the wire; the
++Klog mirror stays lock-free and immediate. Draining happens only at safe
++points: `SchedulerLockGuard` release at per-CPU depth 0 after `unlock()`, the
++dmesg task loop, and a safe Logger call (drain ≤512 bytes, then enqueue new
++bytes behind any remaining backlog - never direct ahead of it). The module
++takes no lock and has no lock-rank ledger entry.
++
++`panic()` latches emergency direct output **per CPU**
++(`kernel::log::begin_emergency()`): only the panicking CPU bypasses the
++predicate and reclaims its queued bytes (per-byte CAS on the read position,
++never waiting for the ordinary drainer); APs are not halted by `panic()` and
++keep their normal deferral. At most one byte already claimed by a
++concurrently blocked ordinary drainer may be delayed/lost, and concurrent
++wire output may interleave (cosmetic, #386/#573).
++
++Rationale: the #718 station capture showed the harness holding
++`scheduler_lock_` inside `arch_outb` (a host-chardev write) for 3+ ticks;
++the INV-APPLY-2 gate then correctly failed closed
++(`panic("sched: scheduler_lock_ unreleased")`). Deferral removes the
++unbounded I/O from the critical section without weakening the gate.
++
+ ## 9. Violation taxonomy and failure policy (issue #546-A)
+ 
+ New normative invariants (enforcement: `sync/irq_contract.{hpp,cpp}`):
 diff --git a/prompts/AGENTS-KERNEL-BRIEFING.md b/prompts/AGENTS-KERNEL-BRIEFING.md
-index 0f6a08ae0..d26c94346 100644
+index d26c94346..ad5847d5f 100644
 --- a/prompts/AGENTS-KERNEL-BRIEFING.md
 +++ b/prompts/AGENTS-KERNEL-BRIEFING.md
-@@ -129,6 +129,16 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build release --class selftest
-   - call `scheduler_on_context_switch` → updates `current_index_` via `scheduler_next_task_id`
-   - optional CR3 load (userspace task switch)
- - `.restore`: pop rax–r15 → `add rsp, 16` (pop vector+error) → dec nesting → `iretq`
-+- **Issue #718 (INV-CLR-1/2, INV-APPLY-4):** every runtime arm clear goes through
-+  `sched_switch::clear_pending_switch_atoms(cpu)` (IrqGuard inside, save-first,
-+  generation release-RMW last); publishers bump the generation by fetch-add and
-+  store TLS first inside the masked block from a lock-captured value; the target
-+  is detached from bitmap/EDF queues at arm and re-enqueued (both-flag guarded) on
-+  abandon; the validator takes the epilogue-captured generation and returns
-+  0/1/2/3, with post-validation gen/save/RSP rechecks in all three arches
-+  (aarch64 gained generation parity). rv64 consumes TLS on a no-arm exit only at
-+  depth 1 with `save==0 && next_id==MAX` (set_tls_base_err's publication), never a
-+  pending arm's TLS. The legacy no-arg validator wrapper is test-compat only.
- 
- ## 10. Kernel Boot Sequence
- - `arch_init()` → `memory_init()` → `kernel_init()`
-@@ -173,6 +183,7 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build release --class selftest
- 20. **Off-x86 IRQ/timer contracts (issue #349)** — PLIC S-mode context is 1 (`0x0C002080` enable / `0x0C201000` threshold; M-context 0 belongs to OpenSBI, never program it); GICv2 SPIs need ITARGETSR=CPU0 (reset targets are not CPU0) and ICFGR edge only for virtio-mmio (48–79); version from GICD_PIDR2, never TYPER[15:11]. Timer `oneshot`/`periodic` args are coarse ticks at `BootParams::timer_hz` (absolute CVAL/SBI deadlines internally); `remaining()` is coarse ceil gated on the enable bit; riscv64 `remaining*` are hard 0 by S-mode hardware constraint.
+@@ -184,6 +184,7 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build release --class selftest
  21. **Console/RTC/input parity (issue #355)** — riscv RTC is goldfish (`google,goldfish-rtc`) when the DTB provides it, mtime uptime fallback (epoch 1970) otherwise — check `RTC::source_name()`; `L0[0]` on riscv is explicit leaves plus one 4 KiB RTC page, **not** a blanket identity map (VA 0 still faults); console input on aarch64/riscv flows decoder-first (`Keyboard::pump_serial` + ring) then raw Serial; PL011 has no loopback mode (riscv MCR bit 4 only, debug-only, restore unconditionally). **No RX reset on the prompt path** (#545 follow-up: the per-prompt `Keyboard::flush()` destroyed coalesced type-ahead — queued bytes vanish with healthy prompts/ticks and silent counters; type-ahead survives the prompt by POSIX line discipline, `flush`/`reset` are boot-time/test hygiene QUIESCENT-ONLY).
  22. **aarch64 barriers are build-gated (issue #309b)** — `CONFIG_TCG_BARRIERS=1` (default) makes `arch::system_barrier()` emit `dmb sy` for QEMU; `=0` emits `dsb sy` for silicon (proof: #397). `dsb_sy()` is unconditional `dsb sy` and was never substituted. Never flip the default without #397's RPi4 evidence; the macro is rejected unless 0/1.
-+23. **Deferred-switch clear/publish is one protocol (#718)** — never write arm atoms ad hoc: every clear goes through `sched_switch::clear_pending_switch_atoms(cpu)` (save-first, generation release-RMW last), every publisher bump is a fetch-add and stores TLS first in the masked block, the armed target is detached from bitmap/EDF before arming, and the apply validator is generation-carrying (`_gen`, return 0/1/2/3) with post-validation rechecks in every arch epilogue. The no-arg validator is a deprecated test-compat wrapper. A "quick" ad-hoc clear re-opens the H2 partial-clear window this protocol exists to close.
+ 23. **Deferred-switch clear/publish is one protocol (#718)** — never write arm atoms ad hoc: every clear goes through `sched_switch::clear_pending_switch_atoms(cpu)` (save-first, generation release-RMW last), every publisher bump is a fetch-add and stores TLS first in the masked block, the armed target is detached from bitmap/EDF before arming, and the apply validator is generation-carrying (`_gen`, return 0/1/2/3) with post-validation rechecks in every arch epilogue. The no-arg validator is a deprecated test-compat wrapper. A "quick" ad-hoc clear re-opens the H2 partial-clear window this protocol exists to close.
++24. **Never do wire I/O under a lock (#718)** — `Logger` routes through `kernel::log::defer_required()` (`console_tx`): with `scheduler_lock_` (own or word), any spinlock, an `IrqGuard`, IRQs off or in an ISR, bytes go to a bounded lock-free ring and drain only at safe points (scheduler-lock release at depth 0, dmesg task loop, a safe Logger call). A host-chardev `outb` inside `scheduler_lock_` was captured holding the lock for 3+ ticks until the INV-APPLY-2 gate failed closed. `panic()` latches emergency direct output on the panicking CPU only; APs keep deferring. Do not bypass `Logger` with raw `arch::Serial` in locked contexts.
  
  ## 13. Enforcement Rules (MANDATORY — violations halt and require human input)
  
-diff --git a/src/kernel/arch/aarch64/vectors.S b/src/kernel/arch/aarch64/vectors.S
-index fcdb13e81..98f0901dd 100644
---- a/src/kernel/arch/aarch64/vectors.S
-+++ b/src/kernel/arch/aarch64/vectors.S
-@@ -256,7 +256,8 @@ el0_sync:
- 
- .extern scheduler_save_rsp_to
- .extern scheduler_load_rsp_from
--.extern scheduler_validate_pending_switch
-+.extern scheduler_validate_pending_switch_gen
-+.extern scheduler_switch_generation
- .extern scheduler_abort_switch_fixup
- .extern scheduler_load_cr3_from
- .extern scheduler_load_tls_from // Issue #74: TLS base publish slot
-@@ -289,14 +290,14 @@ el0_irq:
-     // fall through to irq_context_switch_common
- 
- // After handle_gic_irq, check for scheduler context switch
--// Issue #522: this path now performs the deferred-switch liveness +
--// ownership re-check (scheduler_validate_pending_switch), mirroring the
--// x86_64 isr_stubs and riscv64 syscall_entry epilogues — the arm can
--// outlive its tick and the target can be removed/never-registered in
--// between (resuming an unregistered task with DAIF masked stalled
--// scheduler_idle silently).  Generation re-check + ISR-nesting-depth
--// guard remain a tracked follow-up (single-CPU + IRQs masked here, so a
--// torn publish is impossible today).
-+// Issue #522: this path performs the deferred-switch liveness + ownership
-+// re-check, mirroring the x86_64 isr_stubs and riscv64 syscall_entry
-+// epilogues — the arm can outlive its tick and the target can be
-+// removed/never-registered in between (resuming an unregistered task with
-+// DAIF masked stalled scheduler_idle silently).
-+// Issue #718: the generation re-check is now present here too (parity with
-+// x86_64/riscv64): capture the generation, pass it to the revalidating
-+// validator, and recheck gen + save_rsp_to + candidate RSP before loading.
- .globl irq_context_switch_common
- .type irq_context_switch_common, @function
- irq_context_switch_common:
-@@ -313,21 +314,41 @@ irq_context_switch_common:
-     // above); x0/x1 are scratch here (reloaded via adrp after the call)
-     // and LR is dead (clobbered by the handle_gic_irq bl above; the
-     // epilogue ends in eret, never ret).  SP stays 16-byte aligned.
--    // Returns 1 = apply, 0 = abort (validator cleared the atoms and
--    // undid the publish side effects).
--    bl      scheduler_validate_pending_switch
-+    // Issue #718: capture the generation BEFORE the call (x19 is saved by
-+    // save_all and restored by restore_all; unused elsewhere here) and
-+    // pass it; the return is 0/1/2/3.
-+    dmb     ishld
-+    adrp    x19, scheduler_switch_generation
-+    ldr     x19, [x19, #:lo12:scheduler_switch_generation]
-+    mov     x0, x19
-+    bl      scheduler_validate_pending_switch_gen
-     // Issue #582 INV-APPLY-1: the gate returns 2 (defer) when the
-     // interrupted context holds scheduler_lock_.  Widen the branch so a
-     // deferral takes .restore with the arm (and the force bit) pending.
--    // Defer target .restore leaves the arm pending.  w0 holds the
--    // return; arm/slot registers are reloaded after.
-+    // Issue #718: return 3 (save/gen mismatch) is the same non-destructive
-+    // skip.  w0 holds the return; arm/slot registers are reloaded after.
-     cmp     w0, #2
-     b.eq    .restore
-+    cmp     w0, #3
-+    b.eq    .restore
-     cbz     w0, .Lswitch_abort
- 
--    // Load new SP from scheduler_load_rsp_from
-+    // Issue #718 INV-APPLY-4: post-validator rechecks - generation must
-+    // still be the captured one and the arm still published.
-+    dmb     ishld
-+    adrp    x1, scheduler_switch_generation
-+    ldr     x1, [x1, #:lo12:scheduler_switch_generation]
-+    cmp     x19, x1
-+    b.ne    .restore
-+    adrp    x1, scheduler_save_rsp_to
-+    ldr     x1, [x1, #:lo12:scheduler_save_rsp_to]
-+    cbz     x1, .restore
+diff --git a/src/kernel/kernel.cpp b/src/kernel/kernel.cpp
+index 509b73837..44ef6d755 100644
+--- a/src/kernel/kernel.cpp
++++ b/src/kernel/kernel.cpp
+@@ -61,6 +61,7 @@
+ #include <kernel/watchdog/watchdogd.hpp>
+ #include <kernel/ramdisk/ramdiskd.hpp>
+ #include <kernel/log/dmesg.hpp>
++#include <kernel/log/console_tx.hpp> // issue #718 panic emergency latch
+ #include <kernel/driver/iocd.hpp>
+ #include <kernel/driver/ata_pio.hpp>
+ #include <kernel/driver/ahci.hpp>
+@@ -1958,6 +1959,11 @@ extern "C" void panic(const char *msg) {
+     kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::BASE,
+                                 kernel::log::kDmesgPanicCode,
+                                 kernel::log::LogSeverity::FATAL, msg, 0);
++    // Issue #718: latch emergency direct output for THIS CPU only and reclaim
++    // its queued console bytes before the panic line.  Other CPUs are not
++    // halted and keep their normal deferral (their Logger stays non-blocking
++    // under locks); no lock, no allocation here.
++    kernel::log::begin_emergency();
+     kernel::Logger::fatal("KERNEL PANIC: %s", msg);
+     if (service::Terminal::instance()) {
+         service::Terminal::set_fg(0xFF0000);
+diff --git a/src/kernel/log/console_tx.cpp b/src/kernel/log/console_tx.cpp
+new file mode 100644
+index 000000000..6b7819be9
+--- /dev/null
++++ b/src/kernel/log/console_tx.cpp
+@@ -0,0 +1,254 @@
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
 +
-+    // Load new SP from scheduler_load_rsp_from (zero candidate = fail-defer:
-+    // the RMS tick clear owns the arm within one tick).
-     adrp    x1, scheduler_load_rsp_from
-     ldr     x1, [x1, #:lo12:scheduler_load_rsp_from]
-+    cbz     x1, .restore
-     mov     sp, x1
- 
-     // Reset scheduler_save_rsp_to to 0
-@@ -339,8 +360,8 @@ irq_context_switch_common:
-     // INV-DEPTH-6 (#678): apply_epilogue MUST be 0 on this arch - there is
-     // no entry inc and no .restore dec, so isr_nesting_depth is identically
-     // 0 here (isr_nesting_own() reads the plain global).  x0 still holds
--    // scheduler_validate_pending_switch's return (1 on this committed path
--    // at :318), and asm has no concept of an absent argument - AAPCS
-+    // scheduler_validate_pending_switch_gen's return (1 on this committed
-+    // path), and asm has no concept of an absent argument - AAPCS
-     // delivers whatever x0 holds.  Publishing a depth here would stick
-     // isr_nesting_own() != 0 forever (park deny, direct-switch refusal).
-     // x0 is dead: the interrupted value lives in the save area and
-@@ -386,10 +407,13 @@ irq_context_switch_common:
-     b       .restore
- 
- .Lswitch_abort:
--    // The validator refused the arm (removed/unregistered target or
--    // foreign RSP) and already invalidated the atoms + undid the publish
--    // side effects.  Rebind arm-side redirects, then resume the
--    // interrupted task (SP untouched — the new SP was never loaded).
-+    // The validator refused the arm (removed/unregistered target, foreign
-+    // RSP or bad target state) and on the BSP already invalidated the atoms
-+    // + undid the publish side effects.  Rebind arm-side redirects, then
-+    // resume the interrupted task (SP untouched - the new SP was never
-+    // loaded).  Issue #718: fixup-only, never clear here - on an AP the
-+    // validator's drop_arm early-returns by contract and the next AP RMS
-+    // tick owns the clear (same caveat as the C drop path).
-     bl      scheduler_abort_switch_fixup
-     b       .restore
- 
-diff --git a/src/kernel/arch/riscv64/syscall_entry.S b/src/kernel/arch/riscv64/syscall_entry.S
-index 6151e275d..837d25bfa 100644
---- a/src/kernel/arch/riscv64/syscall_entry.S
-+++ b/src/kernel/arch/riscv64/syscall_entry.S
-@@ -257,7 +257,7 @@ check_depth:
-     li t2, 1
-     beq t1, t2, apply
-     li t2, 2
--    blt t1, t2, 7f
-+    blt t1, t2, 8f
- nested_timer:
-     # Depth >= 2: allow the s_timer nested tick (scause[63]=1, cause 5)
-     # and the M3 self-triggered SSIP apply (cause 1); all other nested
-@@ -265,12 +265,12 @@ nested_timer:
-     # handler before this point (level-like until cleared), so a
-     # self-trigger reaches here exactly once per arm.
-     ld t0, OFF_SCAUSE(sp)
--    bge t0, zero, 7f
-+    bge t0, zero, 8f
-     andi t0, t0, 0x7ff
-     li t1, 5
-     beq t0, t1, apply
-     li t1, 1
--    bne t0, t1, 7f
-+    bne t0, t1, 8f
- apply:
-     # H2 generation-lock (mirrors x86_64 isr_stubs .depth_ok): capture the
-     # publishing generation BEFORE touching the arm. A concurrent publisher
-@@ -294,6 +294,9 @@ apply:
-     # Revisit if APs ever run user tasks (post-C1 SMP).
-     li t2, 0
- 99: slli t2, t2, 3
-+    # Issue #718: acquire fence before reading the arm pair (pairs with
-+    # the publisher/clear release stores on this weak-memory arch).
-+    fence r, rw
-     la t3, scheduler_switch_generation
-     add t3, t3, t2
-     ld t3, 0(t3)
-@@ -301,7 +304,7 @@ apply:
-     la t0, scheduler_save_rsp_to
-     add t0, t0, t2
-     ld t0, 0(t0)
--    beqz t0, 7f
-+    beqz t0, tls_only
-     # Verify the generation is unchanged per-hart
-     la t1, scheduler_switch_generation
-     add t1, t1, t2
-@@ -325,19 +328,26 @@ apply:
-     # call convention used further down.
-     addi sp, sp, -64
-     sd ra, 0(sp)
--    call scheduler_validate_pending_switch
-+    sd t3, 8(sp)
-+    mv a0, t3
-+    call scheduler_validate_pending_switch_gen
-+    ld t3, 8(sp)
-     ld ra, 0(sp)
-     addi sp, sp, 64
--    # a0 = 1 apply / 0 abort / 2 defer (the validator already invalidated
--    # the atoms on abort; on defer the arm AND the force bit are untouched).
-+    # a0 = 1 apply / 0 abort / 2 defer / 3 non-destructive skip (the
-+    # validator already invalidated the atoms on abort; on defer or skip
-+    # the arm AND the force bit are untouched).
-     # Issue #582 INV-APPLY-1: widen the branch — a defer (2) must take 8f
-     # (depth-dec) ONLY, leaving the arm pending. NOT gen_skip (t3/a0 are
-     # clobbered by the C call — garbage scheduler_record_skip args) and
--    # NOT 7f (~:420 steals the pending arm's TLS slot into OFF_TP).
-+    # NOT 7f (~:438 steals the pending arm's TLS slot into OFF_TP).
-+    # Issue #718: same for return 3 (save/gen mismatch) - fail-defer.
-     # t1 is freshly loaded below after the C call, so clobbering it here
-     # is safe; ra stays stashed as today.
-     li t1, 2
-     beq a0, t1, 8f
-+    li t1, 3
-+    beq a0, t1, 8f
-     beqz a0, abort_switch
- 
-     # Re-derive per-hart offset: t2 (x7) is caller-saved and the
-@@ -354,10 +364,26 @@ apply:
-     # (tp is unchanged by the C call above — reserved, never clobbered).
-     li t2, 0
- 98: slli t2, t2, 3
--    # Load new SP per-hart (points to save area of next task)
-+    # Issue #718 INV-APPLY-4: post-validator rechecks before loading RSP.
-+    # The generation must still equal the captured t3 and the arm must
-+    # still be published; otherwise fail-defer to 8f (the RMS tick clear
-+    # owns the arm within one tick, no repeated loop).
-+    fence r, rw
-+    la t1, scheduler_switch_generation
-+    add t1, t1, t2
-+    ld t0, 0(t1)
-+    bne t3, t0, 8f
-+    la t1, scheduler_save_rsp_to
-+    add t1, t1, t2
-+    ld t0, 0(t1)
-+    beqz t0, 8f
-+    # Load new SP per-hart (points to save area of next task); a zero
-+    # candidate is the same fail-defer.
-     la t1, scheduler_load_rsp_from
-     add t1, t1, t2
--    ld sp, 0(t1)
-+    ld t0, 0(t1)
-+    beqz t0, 8f
-+    mv sp, t0
- 
-     # Clear scheduler_save_rsp_to per-hart
-     la t1, scheduler_save_rsp_to
-@@ -422,17 +448,43 @@ gen_skip:
-     j 8f
- 
- abort_switch:
--    # The validator refused the arm (stale target or foreign RSP) and
--    # already invalidated the atoms + undid the publish side effects.
-+    # The validator refused the arm (stale target, foreign RSP or bad
-+    # target state) and already invalidated the atoms + undid the publish
-+    # side effects (BSP drop_arm) or left them for the AP RMS tick.
-     # Rebind anything the arm side redirected, then return to the
-     # current task. sp still points at the current frame (nothing was
--    # loaded). The TLS slot was cleared by the validator, so falling
--    # into the shared consume is a no-op.
-+    # loaded). Issue #718: the tail goes to 8f, never 7f - an abort must
-+    # not consume the pending arm's TLS slot.
-     addi sp, sp, -64
-     sd ra, 0(sp)
-     call scheduler_abort_switch_fixup
-     ld ra, 0(sp)
-     addi sp, sp, 64
-+    j 8f
++/// @file console_tx.cpp
++/// @brief Deferred console wire output (issue #718, INV-CONS-1/2/3/4).
 +
-+tls_only:
-+    # Issue #718: depth-1 no-arm TLS-only consume (out of line, no
-+    # fallthrough; t2 still holds the slot byte offset from the apply gate
-+    # above - no call happened in between).  A legitimate non-arm deferred
-+    # TLS update (set_tls_base_err) publishes load_tls_from with
-+    # save_rsp_to==0 and next_task_id==UINT64_MAX; consume it into this
-+    # frame's OFF_TP only under that exact predicate.  A mid-clear observer
-+    # (save already 0, next_id still old) must NOT consume, and nested
-+    # (depth>=2) exits never consume here - the outer depth-1 exit owns it.
-+    la t0, isr_nesting_depth
-+    ld t1, 0(t0)
-+    li t0, 1
-+    bne t1, t0, 8f
-+    fence r, rw
-+    la t1, scheduler_save_rsp_to
-+    add t1, t1, t2
-+    ld t0, 0(t1)
-+    bnez t0, 8f
-+    la t1, scheduler_next_task_id
-+    add t1, t1, t2
-+    ld t0, 0(t1)
-+    li t1, -1
-+    bne t0, t1, 8f
-     j 7f
- 
- 7:  # Issue #74: consume the TLS slot into the trap-frame TP save area.
-diff --git a/src/kernel/arch/x86_64/isr_stubs.asm b/src/kernel/arch/x86_64/isr_stubs.asm
-index 0a47ed35a..0a73e7732 100644
---- a/src/kernel/arch/x86_64/isr_stubs.asm
-+++ b/src/kernel/arch/x86_64/isr_stubs.asm
-@@ -40,8 +40,9 @@ extern scheduler_switch_generation
- extern scheduler_kernel_cr3
- extern scheduler_next_task_id
- extern scheduler_on_context_switch
--extern scheduler_validate_pending_switch
-+extern scheduler_validate_pending_switch_gen
- extern scheduler_record_skip
-+extern scheduler_abort_switch_clear_arm
- extern scheduler_abort_switch_fixup
- extern scheduler_diag_pre_save
- extern scheduler_diag_depth_skip
-@@ -337,7 +338,11 @@ isr_common:
-     push r9
-     push r10
-     push r11
--    call scheduler_validate_pending_switch
-+    ; Issue #718 INV-APPLY-4: pass the generation captured above (rcx) to
-+    ; the revalidating validator; the pops below preserve rcx for the
-+    ; post-validator rechecks.
-+    mov rdi, rcx
-+    call scheduler_validate_pending_switch_gen
-     pop r11
-     pop r10
-     pop r9
-@@ -352,36 +357,56 @@ isr_common:
-     ; to .restore with the arm (and the force bit) left pending.
-     ; .restore never clears scheduler_save_rsp_to.  rax holds the return;
-     ; rbx still holds the abort RSP; r11 (per-CPU index) survives.
-+    ; Issue #718 return ABI: 2 = defer, 3 = non-destructive skip, 0 = abort,
-+    ; 1 = apply.  Only 1 continues; 2/3 return to .restore leaving the arm
-+    ; untouched (never clear here).
-     cmp eax, 2
-     je .restore
-+    cmp eax, 3
-+    je .restore
-     test rax, rax
-     jz .abort_switch
--
--    lea rax, [rel scheduler_load_rsp_from]
--    mov rsp, [rax + r11*8]
--    mov qword [rax + r11*8], 0
-+    ; Issue #718: post-validator rechecks - the generation must still be
-+    ; the captured one and the arm must still be published before any RSP
-+    ; load.  Failures are non-destructive (the RMS tick clear owns the arm).
-+    lea rax, [rel scheduler_switch_generation]
-+    cmp rcx, [rax + r11*8]
-+    jne .restore
-     lea rax, [rel scheduler_save_rsp_to]
--    mov qword [rax + r11*8], 0
-+    mov rax, [rax + r11*8]
-+    test rax, rax
-+    jz .restore
- 
--    ; Apply-side RSP-owner check (H2): the deferred switch must resume the
--    ; dispatched task ON ITS OWN kernel stack.  If the loaded RSP is outside
--    ; [scheduler_load_kstack_base, scheduler_load_kstack_top) — a stale/foreign
--    ; value from a split-phase or nested-ISR switch — refuse to iretq onto it.
--    ; Restore the original RSP and fall through to .restore (iretq back to the
--    ; current task); the dropped switch is harmless and retried next tick.
-+    ; Issue #718: validate the candidate RSP BEFORE loading it.  A zero
-+    ; candidate is a fail-defer (the RMS tick clear owns the arm within
-+    ; one tick); an out-of-range candidate takes the safe abort below.
-     lea rax, [rel scheduler_load_kstack_base]
-     mov rcx, [rax + r11*8]
-     lea rax, [rel scheduler_load_kstack_top]
-     mov rdx, [rax + r11*8]
--    cmp rsp, rcx
-+    lea rax, [rel scheduler_load_rsp_from]
-+    mov rsi, [rax + r11*8]
-+    test rsi, rsi
-+    jz .restore
-+    cmp rsi, rcx
-     jb .h2_rsp_abort
--    cmp rsp, rdx
-+    cmp rsi, rdx
-     jae .h2_rsp_abort
-+    mov qword [rax + r11*8], 0
-+    mov rsp, rsi
-+    lea rax, [rel scheduler_save_rsp_to]
-+    mov qword [rax + r11*8], 0
++#include <kernel/log/console_tx.hpp>
 +
-+    ; Apply-side RSP-owner check (H2): the deferred switch must resume the
-+    ; dispatched task ON ITS OWN kernel stack (harness boot stack included via
-+    ; the shared harness-aware bounds publisher).
-     jmp .rsp_owner_ok
- .h2_rsp_abort:
-     ; H2 asm RSP-owner abort audit (cold): dump the rejected RSP and the kstack
-     ; range so we can confirm whether the freeze is this silent abort.  RBX
--    ; still holds the original RSP.  Preserve every GPR .restore pops.
-+    ; still holds the original RSP.  Issue #718: restore RSP FIRST - never push
-+    ; diagnostics onto a rejected stack.  Preserve every GPR .restore pops.
-+    mov rsp, rbx
-     push rax
-     push rcx
-     push rdx
-@@ -401,7 +426,7 @@ isr_common:
-     pop rdx
-     pop rcx
-     pop rax
--    jmp .abort_switch
-+    jmp .abort_arm
- .rsp_owner_ok:
- 
-     ; Context switch complete — update current_index_ to the next task
-@@ -474,19 +499,41 @@ isr_common:
-     mov qword [rax + r11*8], 0
-     jmp .restore
- 
-+.abort_arm:
-+    ; Issue #718 INV-APPLY-4: full state-symmetry drop of the arm.  The C
-+    ; helper captures the armed target id + preempted current, clears via the
-+    ; single helper (save-first, generation last) and restores the preempted
-+    ; current (dequeue + READY->RUNNING) plus a both-flag-guarded target
-+    ; re-enqueue.  Runs with IF=0 and no scheduler lock held.  Preserve every
-+    ; GPR .restore pops below.
-+    push rax
-+    push rcx
-+    push rdx
-+    push rsi
-+    push rdi
-+    push r8
-+    push r9
-+    push r10
-+    push r11
-+    push rbx
-+    call scheduler_abort_switch_clear_arm
-+    pop rbx
-+    pop r11
-+    pop r10
-+    pop r9
-+    pop r8
-+    pop rdi
-+    pop rsi
-+    pop rdx
-+    pop rcx
-+    pop rax
++#include <kernel/arch/cpu_context.hpp>
++#include <kernel/arch/hal/io.hpp>
++#include <kernel/arch/hal/irq_guard.hpp>
++#include <kernel/arch/qemu_debugcon.hpp>
++#include <kernel/arch/serial.hpp>
++#include <kernel/nexios_config.h>
++#include <kernel/sync/spinlock_order.hpp>
++#include <kernel/task/scheduler.hpp>
 +
- .abort_switch:
--    ; The deferred switch's load RSP is outside the dispatched task's kernel
--    ; stack (stale/foreign pair — H2).  Abort: restore the original RSP, clear
--    ; the pending-switch atoms so the next tick publishes fresh, and iretq back
--    ; to the current task.  RBX still holds the original RSP.
--    lea rax, [rel scheduler_save_rsp_to]
--    mov qword [rax + r11*8], 0
--    lea rax, [rel scheduler_load_cr3_from]
--    mov qword [rax + r11*8], 0
--    lea rax, [rel scheduler_load_tls_from]
--    mov qword [rax + r11*8], 0
--    lea rax, [rel scheduler_next_task_id]
--    mov qword [rax + r11*8], -1
-+    ; The deferred switch was refused (stale/foreign pair or bad target
-+    ; state - H2).  Restore the original RSP and iretq back to the current
-+    ; task.  RBX still holds the original RSP.  Issue #718: the atoms are
-+    ; NOT cleared here - the validator's drop_arm (BSP) or the next AP RMS
-+    ; tick owns the arm (AP drop early-returns by contract).
-     mov rsp, rbx
- 
-     ; Rebind TSS.RSP0 to the continuing task's kernel stack: the arm side may
-diff --git a/src/kernel/core/global_state.cpp b/src/kernel/core/global_state.cpp
-index 4137d2a28..6ac34476c 100644
---- a/src/kernel/core/global_state.cpp
-+++ b/src/kernel/core/global_state.cpp
-@@ -46,6 +46,7 @@
- #include <kernel/task/scheduler.hpp>
- #include <kernel/task/scheduler_errors.hpp>
- #include <kernel/task/scheduler_integrity.hpp> // issue #368: task_stack_ptr
-+#include <kernel/task/scheduler_switch_internal.hpp> // #718 clear helper
- #include <lib/constants.hpp>
- 
- // Boot stack bounds (linker symbols).
-@@ -1142,12 +1143,31 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
- 
- /// @return 1 = apply the switch, 0 = abort it (atoms already invalidated).
- /// @note Runs with IRQs disabled (interrupt gate); must not re-enable IRQs.
--extern "C" int scheduler_validate_pending_switch() noexcept {
-+extern "C" int
-+scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-     uint64_t id =
-         __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
-     if (id == UINT64_MAX)
-         return 0;
- 
-+    // Issue #718 INV-APPLY-4: load the CURRENT generation before any skip
-+    // tag is emitted, then fail closed (return 3, non-destructive) when the
-+    // arm was cleared or republished since the epilogue captured its
-+    // generation.  A concurrent clear stores save_rsp_to first, so
-+    // observing save_rsp_to==0 with an old generation is the mid-clear
-+    // shape - never apply it.
-+    const uint64_t current_gen =
-+        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
-+    if (__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) ==
-+        nullptr) {
-+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_SAVE_ZERO);
-+        return 3;
++namespace kernel::log {
++
++namespace {
++
++// ---------------------------------------------------------------------------
++// Storage (INV-CONS-2): plain aligned zero-initialized POD, no volatile.
++// EVERY access goes through __atomic_* builtins with explicit orderings.
++// ---------------------------------------------------------------------------
++uint64_t s_seq[kConsoleTxCapacity] = {};
++char s_data[kConsoleTxCapacity] = {};
++uint64_t s_write_pos = 0;
++uint64_t s_read_pos = 0;
++uint32_t s_drain_busy = 0;
++bool s_direct_emergency[CONFIG_MAX_CPUS] = {};
++uint64_t s_dropped = 0;
++uint64_t s_wire = 0;
++
++/// @brief The single wire sink (moved verbatim from Logger::putchar/puts).
++///        x86_64 during an active test run: QemuDebugcon (lock-free, no UART
++///        baud pacing that warps microsecond-scale timing); otherwise the
++///        UART.  Never re-enters Logger or takes a lock.
++void wire_putc(char c) noexcept {
++#if defined(CONFIG_ARCH_X86_64)
++#if CONFIG_DEADLINE_MONITOR_TASK
++    if (Scheduler::is_test_active()) {
++        arch::QemuDebugcon::putc(c);
++        __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
++        return;
 +    }
-+    if (current_gen != captured_gen) {
-+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_GEN_ENTRY);
-+        return 3;
-+    }
++#endif
++    arch::Serial::putchar(c);
++#else
++    arch::Serial::putchar(c);
++#endif
++    __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
++}
 +
-     // Abort path shared by every drop reason below: cancel the arm AND undo
-     // switch_to_task's current-task side effects.  switch_to_task set the
-     // preempted task READY + enqueued it; when the apply is refused we abort
-@@ -1203,7 +1223,9 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
-         if (target && !kernel::Scheduler::is_idle_task(target) &&
-             target != cur &&
-             (target->state == kernel::TaskState::READY ||
--             target->state == kernel::TaskState::RUNNING)) {
-+             target->state == kernel::TaskState::RUNNING) &&
-+            // Issue #718 INV-CLR-2: no double insert (bitmap or EDF).
-+            !target->in_ready_queue_ && !target->in_edf_queue_) {
-             H2_REC(H2_EV_REENQ, target->id,
-                    static_cast<uint64_t>(target->state),
-                    target->in_ready_queue_ ? 1u : 0u);
-@@ -1301,6 +1323,30 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
-         return 0;
-     }
- 
-+    // Issue #718 INV-APPLY-4 step 6: the normalized target must be RUNNING
-+    // and detached from BOTH queues (INV-CLR-2).  A queued RUNNING target
-+    // means a publisher skipped normalization - never apply onto it.
-+    if (t->state != kernel::TaskState::RUNNING || t->in_ready_queue_ ||
-+        t->in_edf_queue_) {
-+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_STATE);
-+        drop_arm(t);
-+        return 0;
++void wire_puts(const char *s) noexcept {
++    if (!s) return;
++#if defined(CONFIG_ARCH_X86_64)
++#if CONFIG_DEADLINE_MONITOR_TASK
++    if (Scheduler::is_test_active()) {
++        arch::QemuDebugcon::write(s);
++        for (const char *p = s; *p; ++p)
++            __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
++        return;
 +    }
++#endif
++    arch::Serial::puts(s);
++#else
++    arch::Serial::puts(s);
++#endif
++    for (const char *p = s; *p; ++p)
++        __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
++}
 +
-+    // Issue #718 INV-APPLY-4 step 7: final pre-mutation recheck.  No atom,
-+    // TCB, queue, streak or force state may be touched when the arm changed
-+    // under us (the ring record is debug memory only).
-+    {
-+        const uint64_t final_gen =
-+            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
-+        uint64_t *const final_save = __atomic_load_n(
-+            &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
-+        if (final_save == nullptr || final_gen != captured_gen) {
-+            H2_REC(H2_EV_SKIP, captured_gen, final_gen, H2_SKIP_FINAL);
-+            return 3;
++/// @brief Bounded lock-free push (INV-CONS-2).  At most kPushAttempts CAS
++///        attempts, then a counted drop-newest.  Never spins or allocates.
++bool ring_push(char c) noexcept {
++    for (uint64_t attempt = 0; attempt < kConsoleTxPushAttempts; ++attempt) {
++        const uint64_t w = __atomic_load_n(&s_write_pos, __ATOMIC_RELAXED);
++        const uint64_t r = __atomic_load_n(&s_read_pos, __ATOMIC_ACQUIRE);
++        if (w - r >= kConsoleTxCapacity) break; // full
++        uint64_t expected = w;
++        if (__atomic_compare_exchange_n(&s_write_pos, &expected, w + 1, false,
++                                       __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++            const uint64_t slot = w % kConsoleTxCapacity;
++            __atomic_store_n(&s_data[slot], c, __ATOMIC_RELAXED);
++            __atomic_store_n(&s_seq[slot], w + 1, __ATOMIC_RELEASE);
++            return true;
 +        }
 +    }
-+
-     // Issue #582 INV-APPLY-1/2/3: the interrupted context must hold no
-     // scheduler_lock_ take for the apply to proceed.  Both conjuncts are
-     // required (mark-after-take / clear-before-release leaves an
-@@ -1406,6 +1452,33 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
-     return 1;
- }
- 
-+/// @brief LEGACY no-arg wrapper (deprecated, test-compat only): forwards the
-+///        CURRENT generation to the `_gen` validator.  Sole caller
-+///        test_kernel_top.cpp:853.  Production/assembly must use the `_gen`
-+///        form - never inherit this weaker gate.
-+extern "C" int scheduler_validate_pending_switch() noexcept {
-+    const uint64_t gen =
-+        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
-+    return scheduler_validate_pending_switch_gen(gen);
++    __atomic_fetch_add(&s_dropped, 1ULL, __ATOMIC_RELAXED);
++    return false;
 +}
 +
-+/// @brief Apply-side abort with full state symmetry (issue #718,
-+///        INV-APPLY-4/INV-2/INV-4): called from isr_stubs.asm `.abort_arm`
-+///        under IF=0 with no scheduler lock held.  Captures the armed target
-+///        id and the preempted current BEFORE clearing, clears via the single
-+///        helper, then restores the preempted current (dequeue +
-+///        READY->RUNNING) and re-enqueues the target once (both-flag guarded
-+///        inside restore_preempted_current).  No lock, no allocation, no
-+///        logging.
-+extern "C" void scheduler_abort_switch_clear_arm() noexcept {
-+    const uint64_t cpu = Scheduler::SwSlots::this_cpu() % CONFIG_MAX_CPUS;
-+    const uint64_t armed =
-+        __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
-+    auto *cur = Scheduler::current_task();
-+    sched_switch::clear_pending_switch_atoms(cpu);
-+    restore_preempted_current(cur, armed);
-+}
-+
- /// @brief ISR-epilogue callback for the `.abort_switch` path
- ///        (isr_stubs.asm): the deferred switch was refused because its load RSP
- ///        fell outside the dispatched task's kernel stack.  The arm side may
-diff --git a/src/kernel/core/global_state.hpp b/src/kernel/core/global_state.hpp
-index c3dc8e2dd..469ca707a 100644
---- a/src/kernel/core/global_state.hpp
-+++ b/src/kernel/core/global_state.hpp
-@@ -66,6 +66,16 @@ struct Nic;
- // cross-TU ISR diagnostic hooks).
- inline constexpr uint64_t H2_EV_SKIP     = 3;
- inline constexpr uint64_t H2_EV_REENQ    = 8;
-+
-+// H2 skip reason tags (issue #718, INV-APPLY-4).  SINGLE HOME: all
-+// H2_SKIP_* tags are defined here next to the H2 event codes; the ring's
-+// `c` field carries them (H2Event layout unchanged - debug ring only,
-+// never read by any gate/service/escalation/panic path).
-+inline constexpr uint64_t H2_SKIP_SAVE_ZERO = 0x101; ///< save_rsp_to==null
-+inline constexpr uint64_t H2_SKIP_GEN_ENTRY = 0x102; ///< gen != captured
-+inline constexpr uint64_t H2_SKIP_FINAL     = 0x103; ///< final recheck
-+inline constexpr uint64_t H2_SKIP_STATE     = 0x104; ///< target state bad
-+
- #if defined(CONFIG_DEBUG_IPC_SCHED)
- #define H2_REC(ev, a, b, c) kernel::debug::h2_record((ev), (a), (b), (c))
- #else
-@@ -486,10 +496,34 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
- ///        or the harness boot stack) with IRQs disabled — so no task-context
- ///        removal can interleave — and aborts (clear atoms + bump generation) on
- ///        any mismatch.
--/// @return 1 = apply the switch, 0 = abort it (atoms already invalidated).
-+/// @return 0/1/2/3 (INV-APPLY-4, issue #718): 0 = no arm or abort (atoms
-+///         already invalidated), 1 = apply the switch, 2 = defer (arm and
-+///         force bit retained; INV-APPLY-1 lock gate), 3 = non-destructive
-+///         skip (save/gen mismatch - epilogue must restore the frame and
-+///         leave the arm for the next RMS tick clear).
-+/// @param captured_gen The generation value the epilogue captured BEFORE
-+///        entering the apply path; the validator fails closed (return 3)
-+///        when the arm has been cleared or republished since.
- /// @note Runs with IRQs disabled (interrupt gate); must not re-enable IRQs.
-+extern "C" int scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept;
-+
-+/// @brief LEGACY no-arg wrapper (deprecated, test-compat only): forwards
-+///        `scheduler_validate_pending_switch_gen` with the CURRENT
-+///        generation.  Sole caller `test_kernel_top.cpp:853`.  Production and
-+///        assembly MUST use the `_gen` form - never inherit this weaker gate.
- extern "C" int scheduler_validate_pending_switch() noexcept;
- 
-+/// @brief Apply-side abort with full state symmetry (issue #718,
-+///        INV-APPLY-4/INV-2/INV-4, called from isr_stubs.asm `.abort_arm`
-+///        under IF=0 with no scheduler lock held): captures the armed target
-+///        id and the preempted current, clears the arm via
-+///        `sched_switch::clear_pending_switch_atoms`, then restores the
-+///        preempted current (dequeue + READY->RUNNING) and re-enqueues the
-+///        target once (both-flag guarded) via `restore_preempted_current`.
-+///        No lock, no allocation, no logging.
-+extern "C" void scheduler_abort_switch_clear_arm() noexcept;
-+
-+
- /// @brief ISR-epilogue callback for the `.abort_switch` path
- ///        (isr_stubs.asm): the deferred switch was refused because its load RSP
- ///        fell outside the dispatched task's kernel stack.  The arm side may
-diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
-index 35fc5bc28..17c3c2db8 100644
---- a/src/kernel/task/scheduler.hpp
-+++ b/src/kernel/task/scheduler.hpp
-@@ -1649,6 +1649,20 @@ class Scheduler {
-         return __atomic_load_n(&sched_quiesce_depth_, __ATOMIC_RELAXED);
-     }
- struct SwSlots {
-+    // Per-CPU deferred-switch arm slots (issue #718 protocol, INV-CLR-1/2,
-+    // INV-APPLY-4):
-+    // - NEVER clear these ad hoc.  Every runtime clear goes through
-+    //   sched_switch::clear_pending_switch_atoms(cpu) - save-first
-+    //   (save_rsp_to release, fence, fields, next_task_id=MAX, force=0) and
-+    //   the generation release-RMW LAST.  Writers of the generation use
-+    //   fetch-add (publishers and the helper), never load+store.
-+    // - A publisher stores load_tls_from FIRST inside the IRQ-masked block,
-+    //   from a value captured under scheduler_lock_.
-+    // - The apply validator (scheduler_validate_pending_switch_gen) is
-+    //   generation-carrying; the no-arg legacy wrapper is test-compat only.
-+    // - riscv64: a no-arm exit consumes load_tls_from only at depth 1 and
-+    //   only when save_rsp_to==0 && next_task_id==UINT64_MAX.
-+    //
-     // Writer table (issue #513 M1 closure; mirrors #369 T4 do-not-move):
-     // the trap-entry slot is trap-consumed, so it is published ONLY at
-     // actual resumption: (a) the apply path republishes next via
-diff --git a/src/kernel/task/scheduler_debug.cpp b/src/kernel/task/scheduler_debug.cpp
-index be11b1cca..a3dccaaed 100644
---- a/src/kernel/task/scheduler_debug.cpp
-+++ b/src/kernel/task/scheduler_debug.cpp
-@@ -170,9 +170,12 @@ inline constexpr size_t H2_RING_SIZE = 512;
- 
- /// @brief One deferred-switch event.  `ev` selects the meaning of a/b/c:
- ///        ARM=1 (a=next.id, b=load_rsp_from, c=save_target),
--///        APPLY=2 (a=applied id), SKIP=3 (a=captured gen, b=current gen),
-+///        APPLY=2 (a=applied id), SKIP=3 (a=captured gen, b=current gen,
-+///        c=reason tag: H2_SKIP_SAVE_ZERO / _GEN_ENTRY / _FINAL / _STATE,
-+///        single home in global_state.hpp),
- ///        CLR-RMS=4 / CLR-SET=5 / CLR-MISC=6 (a=pending next_task_id),
--///        IDLE-ARM=7 (a=current id).
-+///        IDLE-ARM=7 (a=current id).  Diagnostic ring only - no gate,
-+///        service, escalation or panic path may read it.
- struct H2Event {
-     uint64_t ev;
-     uint64_t a;
-diff --git a/src/kernel/task/scheduler_registry.cpp b/src/kernel/task/scheduler_registry.cpp
-index 978ded58f..8064cc1ba 100644
---- a/src/kernel/task/scheduler_registry.cpp
-+++ b/src/kernel/task/scheduler_registry.cpp
-@@ -320,7 +320,17 @@ Scheduler::set_tls_base_err(TaskControlBlock &task, uint64_t base) noexcept {
-         // the slot, and a stale slot would leak into the next trap's
-         // epilogue on this hart (single-hart, SIE-clear: no other
-         // publisher can interleave a genuine trap's arm).
--        if (isr_nesting_own() != 0) {
-+        // Issue #718: an arm-free slot owns this non-arm deferred update.
-+        // While an arm is pending, its TLS must never be overwritten by
-+        // this publication - fail closed (skip) when save_rsp_to != 0 or
-+        // next_task_id != UINT64_MAX; the arm's own committed apply
-+        // publishes the correct base.  The rv64 no-arm exit consumes the
-+        // slot only under the same predicate (save-first clear order).
-+        if (isr_nesting_own() != 0 &&
-+            __atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
-+                            __ATOMIC_ACQUIRE) == nullptr &&
-+            __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
-+                            __ATOMIC_ACQUIRE) == UINT64_MAX) {
-             __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), base,
-                              __ATOMIC_RELEASE);
-         }
-@@ -848,10 +858,9 @@ void Scheduler::remove_task(TaskControlBlock &task) {
-     id_table_remove(&task);
-     dequeue_ready(task);
- 
--    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), nullptr, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-1: single runtime clear path (save-first order,
-+    // generation bump last, own-CPU IRQ masking inside the helper).
-+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
- 
-     // Issue #542: no track_task_* calls in registration or removal.
-     // Tasks are counted at TCB birth (factories) and removed once in
-@@ -874,10 +883,8 @@ bool Scheduler::unregister_task(TaskControlBlock &task) noexcept {
-     id_table_remove(&task);
-     dequeue_ready(task);
- 
--    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), nullptr, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-1: single runtime clear path.
-+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
- 
-     return true;
- }
-@@ -995,10 +1002,8 @@ SchedulerError Scheduler::remove_task_err(TaskControlBlock &task) {
-     id_table_remove(&task);
-     dequeue_ready(task);
- 
--    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), nullptr, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-1: single runtime clear path.
-+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
- 
-     // Issue #542: no track_task_* calls here (see Scheduler::remove_task).
-     return SCHED_ERR_OK;
-diff --git a/src/kernel/task/scheduler_smp.cpp b/src/kernel/task/scheduler_smp.cpp
-index 1f2bb029a..5f3eba504 100644
---- a/src/kernel/task/scheduler_smp.cpp
-+++ b/src/kernel/task/scheduler_smp.cpp
-@@ -66,27 +66,13 @@ void Scheduler::cancel_pending_switch_cpu(uint64_t cpu) noexcept {
-             __atomic_store_n(&sched_ap_arm_lost_[cpu], 1, __ATOMIC_RELEASE);
-         }
-     }
--    __atomic_store_n(&scheduler_load_rsp_from[cpu], (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&scheduler_load_cr3_from[cpu], (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&scheduler_load_tls_from[cpu], (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&scheduler_next_task_id[cpu], UINT64_MAX,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&scheduler_save_rsp_to[cpu], (uint64_t *)nullptr,
--                     __ATOMIC_RELEASE);
--    // Issue #221 (audit): the one-shot force flag belongs to the arm.
--    // Clearing the arm without clearing the flag lets a later trap epilogue
--    // bypass the depth/source gate for an unrelated fresh arm.
--    __atomic_store_n(&scheduler_force_apply[cpu], (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    // Bump the generation LAST (release): an ISR epilogue that captured
--    // the pre-cancel generation fails its re-check and skips the apply.
--    uint64_t gen = __atomic_load_n(&scheduler_switch_generation[cpu],
--                                   __ATOMIC_RELAXED);
--    __atomic_store_n(&scheduler_switch_generation[cpu], gen + 1,
--                     __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-1: single runtime clear path.  Save-first
-+    // fail-closed order, generation bump last, own-CPU IRQ masking inside
-+    // the helper (cross-CPU targets keep the quiesce/parked contract: a
-+    // target epilogue that captured the pre-cancel generation skips, and
-+    // an already-applying one may still apply onto a live target because
-+    // nothing is freed before scheduler_lock_ is held).
-+    sched_switch::clear_pending_switch_atoms(cpu);
- }
- 
- void Scheduler::quiesce_enter() noexcept {
-diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
-index d052dd976..c8be5aea1 100644
---- a/src/kernel/task/scheduler_switch.cpp
-+++ b/src/kernel/task/scheduler_switch.cpp
-@@ -22,6 +22,7 @@
- 
- #include <kernel/task/scheduler.hpp>
- #include <kernel/task/scheduler_switch_internal.hpp>
-+#include <kernel/task/scheduler_queue_internal.hpp> // #718 INV-CLR-2 detach
- #include <kernel/task/scheduler_integrity.hpp>
- #include <kernel/task/scheduler_debug_internal.hpp> // issue #323 g_diag_switch_count
- #include <kernel/task/scheduler_path.hpp>
-@@ -69,6 +70,31 @@ namespace {
- // Single-writer per hart (trap-entry fault path only); consumed once.
- uint64_t s_discard_rsp[CONFIG_MAX_CPUS] = {};
- bool s_discard_armed[CONFIG_MAX_CPUS] = {};
-+
-+#if defined(CONFIG_ARCH_X86_64)
-+/// @brief Publish the kstack base/top bounds the x86 apply-time RSP-owner
-+///        check validates against (issue #718, INV-CLR-2).  The harness
-+///        legitimately runs on the linker boot stack, so when the target is
-+///        the harness and its saved RSP lies in [_stack_start,_stack_end)
-+///        publish the boot-stack bounds; otherwise the task's own kernel
-+///        stack.  Shared by both x86 arm publish sites so the asm range
-+///        check and the C++ validator always agree.
-+void publish_x86_kstack_bounds(TaskControlBlock &next) noexcept {
-+    const uint64_t nsp = task_stack_ptr(&next);
-+    uint64_t base = reinterpret_cast<uint64_t>(next.kernel_stack);
-+    uint64_t top = next.kernel_stack_top;
-+    if (&next == Scheduler::get_harness_task() && nsp != 0 &&
-+        nsp >= reinterpret_cast<uint64_t>(_stack_start) &&
-+        nsp < reinterpret_cast<uint64_t>(_stack_end)) {
-+        base = reinterpret_cast<uint64_t>(_stack_start);
-+        top = reinterpret_cast<uint64_t>(_stack_end);
++/// @brief Claim and emit one queued byte (shared by ordinary and emergency
++///        drains).  Per-byte CAS on s_read_pos makes double-emit impossible
++///        between concurrent drainers.  Returns false when no complete byte
++///        is available or the bounded CAS attempts are exhausted.
++bool drain_one() noexcept {
++    for (uint64_t attempt = 0; attempt < kConsoleTxPushAttempts; ++attempt) {
++        const uint64_t r = __atomic_load_n(&s_read_pos, __ATOMIC_RELAXED);
++        const uint64_t seq =
++            __atomic_load_n(&s_seq[r % kConsoleTxCapacity], __ATOMIC_ACQUIRE);
++        if (seq != r + 1) return false; // producer claimed but not published
++        const char c =
++            __atomic_load_n(&s_data[r % kConsoleTxCapacity], __ATOMIC_RELAXED);
++        uint64_t expected = r;
++        if (__atomic_compare_exchange_n(&s_read_pos, &expected, r + 1, false,
++                                       __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++            wire_putc(c);
++            return true;
++        }
 +    }
-+    __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(), base,
-+                     __ATOMIC_RELEASE);
-+    __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(), top,
-+                     __ATOMIC_RELEASE);
++    return false;
 +}
-+#endif // CONFIG_ARCH_X86_64
- } // namespace
- using sched_switch::IRET_RSP_IDX;
- using sched_switch::IRET_SS_IDX;
-@@ -82,6 +108,41 @@ using sched_switch::H2_EV_IDLE_ARM;
- using sched_debug::g_diag_switch_count;
- #endif
- 
-+/// @brief Clear every deferred-switch arm atom on @p cpu and bump the
-+///        generation (issue #718, INV-CLR-1).  See the declaration in
-+///        scheduler_switch_internal.hpp for the full contract.
++
++/// @brief Ordinary bounded drain; single drainer via s_drain_busy (losing
++///        caller returns immediately, bytes stay for the next safe point).
++void drain_bounded() noexcept {
++    uint32_t expected = 0;
++    if (!__atomic_compare_exchange_n(&s_drain_busy, &expected, 1u, false,
++                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
++        return;
++    for (uint64_t n = 0; n < kConsoleTxDrainMaxBytes; ++n) {
++        if (!drain_one()) break;
++    }
++    __atomic_store_n(&s_drain_busy, 0u, __ATOMIC_RELEASE);
++}
++
++/// @brief Emergency reclaim (INV-CONS-4): ignores s_drain_busy, bounded by
++///        the ring capacity.  Every unclaimed queued byte is emitted once.
++void emergency_drain_reclaim() noexcept {
++    for (uint64_t n = 0; n < kConsoleTxCapacity; ++n) {
++        if (!drain_one()) break;
++    }
++}
++
++/// @brief Ring empty (both positions equal) - the only condition under
++///        which new bytes may be written directly.
++bool ring_empty() noexcept {
++    return __atomic_load_n(&s_read_pos, __ATOMIC_ACQUIRE) ==
++           __atomic_load_n(&s_write_pos, __ATOMIC_ACQUIRE);
++}
++
++} // namespace
++
++bool defer_required() noexcept {
++    if (!arch::interrupts_enabled()) return true;
++    if (arch::irq_guard_depth_own() != 0) return true;
++    if (kernel::isr_nesting_own() != 0) return true;
++    if (sync::spinlock_held_depth_own() != 0) return true;
++    if (kernel::scheduler_lock_depth_own() != 0) return true;
++    if (kernel::Scheduler::scheduler_lock_held()) return true;
++    return false;
++}
++
++void emit_char(char c) noexcept {
++    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
++    if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
++        wire_putc(c);
++        return;
++    }
++    if (defer_required()) {
++        (void)ring_push(c);
++        return;
++    }
++    drain_bounded();
++    if (ring_empty()) {
++        wire_putc(c);
++    } else {
++        (void)ring_push(c); // never ahead of the pending backlog
++    }
++}
++
++void emit_str(const char *s) noexcept {
++    if (!s) return;
++    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
++    if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
++        wire_puts(s);
++        return;
++    }
++    if (defer_required()) {
++        for (const char *p = s; *p; ++p)
++            (void)ring_push(*p);
++        return;
++    }
++    drain_bounded();
++    if (ring_empty()) {
++        wire_puts(s);
++    } else {
++        for (const char *p = s; *p; ++p)
++            (void)ring_push(*p);
++    }
++}
++
++void console_flush_safe_point() noexcept {
++    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
++    if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) return;
++    if (defer_required()) return;
++    if (pending_bytes() == 0) return;
++    drain_bounded();
++}
++
++void begin_emergency() noexcept {
++    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
++    __atomic_store_n(&s_direct_emergency[cpu], true, __ATOMIC_RELEASE);
++    emergency_drain_reclaim();
++}
++
++uint64_t pending_bytes() noexcept {
++    const uint64_t w = __atomic_load_n(&s_write_pos, __ATOMIC_ACQUIRE);
++    const uint64_t r = __atomic_load_n(&s_read_pos, __ATOMIC_ACQUIRE);
++    return w - r;
++}
++
++uint64_t dropped_bytes() noexcept {
++    return __atomic_load_n(&s_dropped, __ATOMIC_RELAXED);
++}
++
++uint64_t wire_bytes() noexcept {
++    return __atomic_load_n(&s_wire, __ATOMIC_RELAXED);
++}
++
++bool emergency_direct() noexcept {
++    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
++    return __atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE);
++}
++
++void console_tx_test_reset() noexcept {
++    __atomic_store_n(&s_write_pos, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_read_pos, 0ULL, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_drain_busy, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&s_dropped, 0ULL, __ATOMIC_RELEASE);
++    for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu)
++        __atomic_store_n(&s_direct_emergency[cpu], false, __ATOMIC_RELEASE);
++    for (uint64_t i = 0; i < kConsoleTxCapacity; ++i)
++        __atomic_store_n(&s_seq[i], 0ULL, __ATOMIC_RELEASE);
++}
++
++} // namespace kernel::log
+diff --git a/src/kernel/log/console_tx.hpp b/src/kernel/log/console_tx.hpp
+new file mode 100644
+index 000000000..d9dd21753
+--- /dev/null
++++ b/src/kernel/log/console_tx.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++
++/*
++ * NexIOS RTOS — Development Roadmap / Kernel Core
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
++ */
++
++/// @file console_tx.hpp
++/// @brief Deferred console wire output (issue #718): the Logger's serial /
++///        debugcon sink must never block inside a scheduler-lock, spinlock,
++///        IrqGuard or ISR context.
 +///
-+/// Save-first fail-closed order: an epilogue observing non-null
-+/// save_rsp_to cannot observe the later field clears (x86 TSO FIFO; weak
-+/// arches pair the stores with acquire fences), and one observing
-+/// save_rsp_to==0 skips at its first check.  Generation is bumped LAST so
-+/// any epilogue that captured the pre-clear generation fails its re-check.
-+///
-+/// @param cpu Target CPU slot (taken modulo CONFIG_MAX_CPUS).
-+void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
-+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
-+    // Masks the CALLING CPU only (nested in an ISR is a no-op).  Not a
-+    // lock-rank take - same precedent as republish_entry_kstack.
-+    arch::IrqGuard irq_guard{};
-+    __atomic_store_n(&scheduler_save_rsp_to[slot], (uint64_t *)nullptr,
-+                     __ATOMIC_RELEASE);
-+    __atomic_thread_fence(__ATOMIC_RELEASE);
-+    __atomic_store_n(&scheduler_load_rsp_from[slot], (uint64_t)0,
-+                     __ATOMIC_RELEASE);
-+    __atomic_store_n(&scheduler_load_cr3_from[slot], (uint64_t)0,
-+                     __ATOMIC_RELEASE);
-+    __atomic_store_n(&scheduler_load_tls_from[slot], (uint64_t)0,
-+                     __ATOMIC_RELEASE);
-+    __atomic_store_n(&scheduler_next_task_id[slot], UINT64_MAX,
-+                     __ATOMIC_RELEASE);
-+    // Issue #221: a cleared arm must not leave a standing force-apply
-+    // behind, or a terminate-era force survives onto the next arm.
-+    __atomic_store_n(&scheduler_force_apply[slot], (uint64_t)0,
-+                     __ATOMIC_RELEASE);
-+    __atomic_fetch_add(&scheduler_switch_generation[slot], 1ULL,
-+                       __ATOMIC_RELEASE);
++/// INV-CONS-1: defer_required() is the single predicate; while it is true
++///             Logger bytes are enqueued into a bounded lock-free ring (or
++///             counted as dropped) and never reach the wire.
++/// INV-CONS-2: the ring is fixed static .bss, all accesses are __atomic_*
++///             builtins with explicit orderings, capacity-bounded, no lock,
++///             no allocation, no unbounded spin.
++/// INV-CONS-3: draining happens only at safe points (lock release, dmesg
++///             task loop, a safe Logger call), never with a lock held.
++/// INV-CONS-4: panic() latches emergency output per CPU; only the panicking
++///             CPU bypasses the predicate, and its queued bytes are
++///             reclaimed without waiting for the ordinary drainer.
++
++#include <types.hpp>
++
++namespace kernel::log {
++
++/// Ring capacity in bytes (power of two not required: monotonic positions
++/// are taken modulo the capacity).
++inline constexpr uint64_t kConsoleTxCapacity = 4096;
++/// Bounded producer/drainer CAS attempts per byte (never an unbounded spin).
++inline constexpr uint64_t kConsoleTxPushAttempts = 4;
++/// Maximum bytes an ordinary safe-point drain emits per call.
++inline constexpr uint64_t kConsoleTxDrainMaxBytes = 512;
++
++/// @brief True when wire I/O is unsafe right now: IRQs disabled, inside an
++///        IrqGuard, an ISR, holding any spinlock, holding scheduler_lock_
++///        (own depth or the lock word).  Lock-free, constant time, no side
++///        effects.
++bool defer_required() noexcept;
++
++/// @brief Emit one byte: direct when safe (after draining any backlog),
++///        deferred into the ring when unsafe, direct on an emergency CPU.
++void emit_char(char c) noexcept;
++
++/// @brief Emit a NUL-terminated string under the same rules as emit_char.
++///        A null pointer is treated as an empty string.
++void emit_str(const char *s) noexcept;
++
++/// @brief Drain at most kConsoleTxDrainMaxBytes deferred bytes if this is a
++///        safe point (predicate false, ring non-empty, no emergency latch).
++///        No-op otherwise.  Takes no lock.
++void console_flush_safe_point() noexcept;
++
++/// @brief Panic/halt path (calling CPU only): latch direct output for this
++///        CPU and reclaim its queued bytes without waiting for the ordinary
++///        drainer.  Other CPUs keep their normal deferral behaviour.
++void begin_emergency() noexcept;
++
++/// @brief Bytes currently queued in the ring.
++uint64_t pending_bytes() noexcept;
++
++/// @brief Bytes dropped because the ring was full (drop-newest, counted).
++uint64_t dropped_bytes() noexcept;
++
++/// @brief Bytes actually handed to the wire sink.
++uint64_t wire_bytes() noexcept;
++
++/// @brief True when this CPU is in emergency direct mode.
++bool emergency_direct() noexcept;
++
++/// @brief Test-only reset of the ring, counters and this CPU's emergency
++///        latch.  Call ONLY when quiescent - no live producer/drainer.
++void console_tx_test_reset() noexcept;
++
++} // namespace kernel::log
+diff --git a/src/kernel/task/dmesg_task.cpp b/src/kernel/task/dmesg_task.cpp
+index 241bef9bb..352db1336 100644
+--- a/src/kernel/task/dmesg_task.cpp
++++ b/src/kernel/task/dmesg_task.cpp
+@@ -17,6 +17,7 @@
+ #include <kernel/task/scheduler_errors.hpp>
+ #include <kernel/ipc/ipc_errors.hpp>
+ #include <kernel/syscall/syscall_errors.hpp>
++#include <kernel/log/console_tx.hpp> // issue #718 background safe point
+ #include <string.hpp>
+ #if CONFIG_LOG_SRV
+ #include <kernel/log/log_srv.hpp>
+@@ -29,6 +30,9 @@ void dmesg_task_main() {
+     char buf[log::DMESG_RENDER_CAP];
+ 
+     while (true) {
++        // Issue #718: background safe point - drain deferred console bytes
++        // (no locks held in task context; no-op when empty or unsafe).
++        log::console_flush_safe_point();
+         arch::pause();
+         while (log::DmesgService::instance().pop(entry)) {
+             // Canonical issue-#234 line format via the single renderer.
+diff --git a/src/kernel/task/scheduler_lock_guard.hpp b/src/kernel/task/scheduler_lock_guard.hpp
+index 8d5b6dea6..16ec0c051 100644
+--- a/src/kernel/task/scheduler_lock_guard.hpp
++++ b/src/kernel/task/scheduler_lock_guard.hpp
+@@ -27,6 +27,12 @@
+ #include <kernel/sync/spinlock.hpp>
+ #include <kernel/sync/spinlock_guard.hpp>
+ 
++// Issue #718: safe-point drain for deferred console bytes (console_tx.hpp).
++// Forward-declared to avoid an include cycle (console_tx includes scheduler).
++namespace kernel::log {
++void console_flush_safe_point() noexcept;
 +}
 +
- /// @brief Clear every deferred-switch atom and bump the switch generation.
- ///        Any ISR that captured the pre-clear generation fails its re-check
- ///        (isr_stubs.asm jne .restore); any ISR entering after sees
-@@ -91,26 +152,15 @@ void Scheduler::cancel_pending_switch() noexcept {
-     H2_REC(H2_EV_CLR_MISC,
-            __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_RELAXED),
-            0, 0);
--    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::next_task_id(), UINT64_MAX,
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::force_apply(), (uint64_t)0,
--                     __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-1: the single runtime clear path (save-first
-+    // fail-closed order + generation bump last live in the helper).
-+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
-     // Issue #513 V2: the continuing task keeps a valid slot instead of a
-     // zeroed one — the next U-trap on this hart must not park for a
-     // cleared arm. Republish for whoever is current now (writer table).
-+    // Issue #718: bump-before-republish is safe: the helper cleared
-+    // save_rsp_to first, so no active arm can observe this republish.
-     republish_entry_kstack(3); // site: cancel
--    uint64_t gen =
--        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
--    __atomic_store_n(&Scheduler::SwSlots::generation(), gen + 1,
--                     __ATOMIC_RELEASE);
+ namespace kernel {
+ 
+ /// @brief Release-hook park service (issue #582 §4.4 S1, INV-PARK-2).
+@@ -97,6 +103,12 @@ class SchedulerLockGuard {
+             // hook re-validates everything; a retained latch is harmless.
+             if (scheduler_lock_depth[arch::cpu_index()] == 0)
+                 scheduler_park_service_latch();
++            // Issue #718: safe-point drain for deferred console bytes -
++            // only with the lock released and this CPU's depth at 0.  The
++            // flush re-checks its own predicate (rejects ISR/IF=0/other
++            // lock contexts) and takes no lock, so no new rank.
++            if (scheduler_lock_depth[arch::cpu_index()] == 0)
++                kernel::log::console_flush_safe_point();
+         }
+     }
+     /// @brief True while this guard holds the lock and will release it.
+@@ -110,6 +122,9 @@ class SchedulerLockGuard {
+             // Issue #582 §4.4 S1: same release hook as the destructor.
+             if (scheduler_lock_depth[arch::cpu_index()] == 0)
+                 scheduler_park_service_latch();
++            // Issue #718: same safe-point drain as the destructor.
++            if (scheduler_lock_depth[arch::cpu_index()] == 0)
++                kernel::log::console_flush_safe_point();
+         }
+     }
+     SchedulerLockGuard(const SchedulerLockGuard &) = delete;
+diff --git a/src/lib/logger.cpp b/src/lib/logger.cpp
+index 42e66a4ab..b7405f54e 100644
+--- a/src/lib/logger.cpp
++++ b/src/lib/logger.cpp
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include <logger.hpp>
++#include <kernel/log/console_tx.hpp>
+ #include <kernel/arch/qemu_debugcon.hpp>
+ #include <kernel/arch/serial.hpp>
+ #include <kernel/log/ring_buffer.hpp>
+@@ -40,47 +41,19 @@ void Logger::set_level(LogLevel level) {
  }
  
- /// @brief Bill (ns_monotonic() - exec_stamp_ns) into the task's executed-ns
-@@ -260,11 +310,8 @@ void Scheduler::set_current(TaskControlBlock &task) noexcept {
-         uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
-                                          __ATOMIC_RELAXED);
-         H2_REC(H2_EV_CLR_SET, armed, 0, 0);
--        __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
--                         __ATOMIC_RELEASE);
-+        // Issue #718 INV-CLR-1: single clear path (save-first, gen last).
-+        sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
-         restore_preempted_current(old, armed);
-         return;
+ void Logger::putchar(char c) {
+-    // Debugcon on x86_64 during TEST runs (lock-free, ~ns per byte — no UART
+-    // baud pacing that warps microsecond-scale scheduler/IPC timing).  When
+-    // the suite is NOT actively running (interactive shell phase, incl. the
+-    // intended post-selftest shell) route to the UART: the QEMU mux chardev
+-    // gives input focus to the frontend that last wrote, and constant
+-    // debugcon writes steal the keystroke stream away from the shell's COM1
+-    // polling (run-release-mode input-dead regression, 2026-08-08).
+-#if defined(CONFIG_ARCH_X86_64)
+-#if CONFIG_DEADLINE_MONITOR_TASK
+-    if (Scheduler::is_test_active()) {
+-        arch::QemuDebugcon::putc(c);
+-        if (initialized_) {
+-            kernel::log::KlogService::instance().putchar(c);
+-        }
+-        return;
+-    }
+-#endif
+-    arch::Serial::putchar(c);
+-#else
+-    arch::Serial::putchar(c);
+-#endif
++    // Issue #718: the wire sink (x86_64 test-active debugcon vs UART) now
++    // lives in kernel::log (console_tx.cpp), which defers output while a
++    // scheduler lock, spinlock, IrqGuard or ISR context makes direct serial
++    // I/O unsafe - the host chardev write must never run inside those.
++    kernel::log::emit_char(c);
+     if (initialized_) {
+         kernel::log::KlogService::instance().putchar(c);
      }
-@@ -290,11 +337,8 @@ void Scheduler::set_current(TaskControlBlock &task) noexcept {
-     // armed target so neither is stranded (INV-4 / INV-2, H2 residual).
-     uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_RELAXED);
-     H2_REC(H2_EV_CLR_SET, armed, 0, 0);
--    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
--                     __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-1: single clear path (save-first, gen last).
-+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
-     restore_preempted_current(old, armed);
+ }
  
-     // Re-enqueue the previous task if it is still runnable but NOT current
-@@ -389,7 +433,10 @@ void restore_preempted_current(TaskControlBlock *current,
-         if (target && target != current && !Scheduler::is_idle_task(target) &&
-             target->magic == TaskControlBlock::TCB_MAGIC &&
-             (target->state == TaskState::READY ||
--             target->state == TaskState::RUNNING)) {
-+             target->state == TaskState::RUNNING) &&
-+            // Issue #718 INV-CLR-2: never double-insert - a target already
-+            // linked in the bitmap queue or the EDF list stays untouched.
-+            !target->in_ready_queue_ && !target->in_edf_queue_) {
-             Scheduler::set_task_ready(*target);
-         }
+ void Logger::puts(const char* s) {
+-#if defined(CONFIG_ARCH_X86_64)
+-#if CONFIG_DEADLINE_MONITOR_TASK
+-    if (Scheduler::is_test_active()) {
+-        arch::QemuDebugcon::write(s);
+-        if (initialized_) {
+-            kernel::log::KlogService::instance().puts(s);
+-        }
+-        return;
+-    }
+-#endif
+-    arch::Serial::puts(s);
+-#else
+-    arch::Serial::puts(s);
+-#endif
++    // Issue #718: see putchar - the wire routing moved to console_tx.cpp.
++    kernel::log::emit_str(s);
+     if (initialized_) {
+         kernel::log::KlogService::instance().puts(s);
      }
-@@ -440,6 +487,20 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-         release_lock();
-         return;
-     }
-+    // Issue #718 INV-CLR-2: normalize the target before arming.  A target
-+    // that is still linked in the bitmap ready queue or the EDF list (e.g.
-+    // selected without a dequeue, or reached via the terminate_err
-+    // self-current peek path) must be detached here: the apply-time
-+    // validator requires RUNNING && !in_ready_queue_ && !in_edf_queue_,
-+    // and a queued RUNNING target desynchronizes queue order from state.
-+    // Every path below that abandons the arm re-enqueues with a
-+    // both-flag guard, so normalization stays balanced.
-+    if (next.in_ready_queue_) {
-+        Scheduler::rq_task(next).remove(next, next.rq_priority_);
-+    }
-+    if (next.in_edf_queue_) {
-+        sched_queue::edf_remove(next, Scheduler::queue_target(next));
-+    }
-     kernel::dispatch_step(kernel::SchedDispatchSteps::Validate); // issue #347
-     // Issue #21: bill the outgoing task's quantum, stamp the incoming one.
-     // Both run under the caller's scheduler_lock_/IRQ-off discipline, so the
-@@ -758,7 +819,9 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-                 // eligible and is retried once it has a real iret frame.  Never
-                 // re-enqueue the idle task (it is the default fallback) or the
-                 // current physical runner.
--                if (!Scheduler::is_idle_task(&next) && &next != current) {
-+                if (!Scheduler::is_idle_task(&next) && &next != current &&
-+                    // Issue #718: never double-insert on the abandon path.
-+                    !next.in_ready_queue_ && !next.in_edf_queue_) {
-                     Scheduler::set_task_ready(next);
-                 }
-             }
-@@ -785,11 +848,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-     // pair at arm time so the check sees the arm's target. No M1 window
-     // on x86: a pre-apply U-trap of the still-running current task does
-     // not consume the slots for saving.
--    __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(),
--                     reinterpret_cast<uint64_t>(next.kernel_stack),
--                     __ATOMIC_RELEASE);
--    __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(), next.kernel_stack_top,
--                     __ATOMIC_RELEASE);
-+    // Issue #718 INV-CLR-2: harness-aware bounds (shared with the
-+    // validator's range check) so a legitimate harness boot-stack target
-+    // is never wrongly aborted by the asm owner-range check.
-+    publish_x86_kstack_bounds(next);
- #endif
-     if (next.get_page_table()) {
-         // Issue #352: publish tagged (ID 0 = raw phys, full flush).
-@@ -799,10 +861,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-             next.get_page_table(), publish_context_id_for(next));
-         __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), cr3_value,
-                          __ATOMIC_RELEASE);
--        // Issue #74: publish the TLS base alongside CR3 (0 for unset;
--        // kernel/harness tasks publish via the else branch below).
--        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(),
--                         next.is_user_ ? next.tls_base_ : 0, __ATOMIC_RELEASE);
-+        // Issue #74/#718: the TLS base is published inside the IRQ-guarded
-+        // arm block (below) from a value captured under scheduler_lock_.
- #if defined(CONFIG_DEBUG_IPC_SCHED)
-         {
-             auto *c = Scheduler::current_task();
-@@ -823,10 +883,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-         __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(),
-                          arch::context_id_tag(VMM::get_kernel_pml4(), 0),
-                          __ATOMIC_RELEASE);
--        // Issue #74: kernel/harness targets never carry TLS (apply loads
--        // nothing); publish 0 so no stale user base survives.
--        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
--                         __ATOMIC_RELEASE);
-+        // Issue #74/#718: kernel/harness targets never carry TLS - the 0 is
-+        // published in the IRQ-guarded block from the tls_pub capture.
- #if defined(CONFIG_DEBUG_IPC_SCHED)
-         {
-             auto *c = Scheduler::current_task();
-@@ -900,6 +958,11 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-     // atomic load for non-traced targets.
-     park_trace_record(ParkTraceKind::Dispatch, next, current->id, 0);
- 
-+    // Issue #718: capture the TLS publication value while scheduler_lock_
-+    // is still held; the IRQ-guarded publish block below stores this
-+    // captured value instead of reading the TCB after release_lock().
-+    const uint64_t tls_pub = next.is_user_ ? next.tls_base_ : 0;
-+
-     {
-         arch::IrqGuard ig{};
-         // Issue #369 T4b: release stays INSIDE the IRQ-off window on
-@@ -912,6 +975,12 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-         // correct, but the narrower window avoids the interleaving
-         // entirely. Do not hoist without a re-audit.
-         release_lock();
-+        // Issue #718 INV-CLR-1: TLS is stored FIRST inside the IRQ-masked
-+        // publish block (own-CPU traps masked), before next_task_id, the
-+        // generation bump and save_rsp_to - so no same-CPU trap observes
-+        // new-arm TLS with save_rsp_to==0.
-+        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
-+                         __ATOMIC_RELEASE);
-         // H2 ring: an ARM published while a previous arm is still pending
-         // (save_rsp_to != 0) strands the previous arm's dequeued target; an
-         // IDLE arm aimed at the harness strands the harness itself.
-@@ -946,16 +1015,16 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-         }
- #endif
-         // Generation-lock: commit the deferred-switch pair.  The generation is
--        // bumped only after load_rsp_from / load_cr3_from / next_task_id are
--        // visible (all written before this IRQ-guarded block), and the arm
--        // (save_rsp_to) is published after the bump — so any ISR that observes
--        // the arm also observes the complete pair and the current generation.
--        // isr_stubs.asm re-verifies this generation before applying, so it
--        // never applies a half-written / superseded pair.
--        uint64_t gen =
--            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
--        __atomic_store_n(&Scheduler::SwSlots::generation(), gen + 1,
--                         __ATOMIC_RELEASE);
-+        // bumped only after load_rsp_from / load_cr3_from / load_tls_from /
-+        // next_task_id are visible (all written before this IRQ-guarded
-+        // block), and the arm (save_rsp_to) is published after the bump - so
-+        // any ISR that observes the arm also observes the complete pair and
-+        // the current generation.  isr_stubs.asm re-verifies this generation
-+        // before applying, so it never applies a half-written / superseded
-+        // pair.  Issue #718: the bump is a RELEASE RMW (fetch_add), uniform
-+        // with every clear path, so no read-modify-write can lose a bump.
-+        __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
-+                           __ATOMIC_RELEASE);
-         __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), save_target,
-                          __ATOMIC_RELEASE);
-         kernel::dispatch_step(kernel::SchedDispatchSteps::ArmSwitch); // #347
-@@ -993,6 +1062,9 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
- 
-     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
-     TaskControlBlock *next;
-+    // Issue #718: TLS publication value captured under scheduler_lock_ and
-+    // stored first inside the IRQ-guarded publish block below.
-+    uint64_t tls_pub = 0;
- 
-     // Scope for scheduler_lock_ — released before the IRQ-guarded publish step.
-     {
-@@ -1076,11 +1148,7 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
-         __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), task_stack_ptr(next),
-                          __ATOMIC_RELEASE);
- #if defined(CONFIG_ARCH_X86_64)
--        __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(),
--                         reinterpret_cast<uint64_t>(next->kernel_stack),
--                         __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(), next->kernel_stack_top,
--                         __ATOMIC_RELEASE);
-+        publish_x86_kstack_bounds(*next);
- #endif
-         if (next->get_page_table()) {
-             // Issue #352: tagged publish (same contract as above).
-@@ -1088,11 +1156,6 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
-                 next->get_page_table(), publish_context_id_for(*next));
-             __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), cr3_value,
-                              __ATOMIC_RELEASE);
--            // Issue #74: publish the TLS base alongside CR3 (second publish
--            // site — switch_away_from_terminating tick path).
--            __atomic_store_n(&Scheduler::SwSlots::load_tls_from(),
--                             next->is_user_ ? next->tls_base_ : 0,
--                             __ATOMIC_RELEASE);
-         } else {
-             // Issue #352: kernel/harness targets publish the kernel root
-             // untagged (ID 0) — but still through the tag helper so the
-@@ -1100,10 +1163,10 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
-             __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(),
-                              arch::context_id_tag(VMM::get_kernel_pml4(), 0),
-                              __ATOMIC_RELEASE);
--            // Issue #74: kernel/harness targets never carry TLS.
--            __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
--                             __ATOMIC_RELEASE);
-         }
-+        // Issue #718: capture the TLS publication value under the lock
-+        // (published first inside the IRQ-guarded block below).
-+        tls_pub = next->is_user_ ? next->tls_base_ : 0;
- 
-         if (exiting.state == TaskState::RUNNING) {
-             exiting.state = TaskState::READY;
-@@ -1122,14 +1185,16 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
-     // IRQ-guarded publish step (lock released).
-     {
-         arch::IrqGuard ig{};
-+        // Issue #718 INV-CLR-1: TLS first inside the masked block.
-+        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
-+                         __ATOMIC_RELEASE);
-         __atomic_store_n(&Scheduler::SwSlots::next_task_id(), next->id, __ATOMIC_RELEASE);
-         // Generation-lock: bump the generation after the load side is published
-         // (written above under the lock) and before arming save_rsp_to.  The
-         // ISR epilogue verifies the generation before applying the pair.
--        uint64_t gen =
--            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
--        __atomic_store_n(&Scheduler::SwSlots::generation(), gen + 1,
--                         __ATOMIC_RELEASE);
-+        // Issue #718: RELEASE RMW, uniform with every clear path.
-+        __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
-+                           __ATOMIC_RELEASE);
-         // Issue #513 2.9: a foreign-frame termination saves into the
-         // discard area instead of the exiting task's context — the live
-         // RSP belongs to a victim stack and must never be published as
-diff --git a/src/kernel/task/scheduler_switch_internal.hpp b/src/kernel/task/scheduler_switch_internal.hpp
-index 902ef94fb..d903808f0 100644
---- a/src/kernel/task/scheduler_switch_internal.hpp
-+++ b/src/kernel/task/scheduler_switch_internal.hpp
-@@ -34,12 +34,42 @@ namespace sched_switch {
- // scheduler_switch.cpp (arm/apply paths).
- inline constexpr uint64_t H2_EV_ARM      = 1;
- inline constexpr uint64_t H2_EV_APPLY    = 2;
--// H2_EV_SKIP and H2_EV_REENQ are now in global_state.hpp for cross-TU visibility
-+// H2_EV_SKIP, H2_EV_REENQ and the H2_SKIP_* reason tags are in
-+// global_state.hpp for cross-TU visibility (single home for all H2 tags).
- inline constexpr uint64_t H2_EV_CLR_RMS  = 4;
- inline constexpr uint64_t H2_EV_CLR_SET  = 5;
- inline constexpr uint64_t H2_EV_CLR_MISC = 6;
- inline constexpr uint64_t H2_EV_IDLE_ARM = 7;
- 
-+// Clear every deferred-switch arm atom on `cpu` (issue #718, INV-CLR-1).
-+// The single runtime clear path: RMS tick clear, cancel_pending_switch,
-+// cancel_pending_switch_cpu, both set_current branches, task-removal paths
-+// and the x86 apply-side abort all route through here.
-+//
-+// Takes arch::IrqGuard internally (masks the calling CPU; nested in an ISR
-+// is a no-op).  This is NOT a lock-rank take - same precedent as
-+// republish_entry_kstack.
-+//
-+// Store order is load-bearing (fail-closed, save-first):
-+//   (1) scheduler_save_rsp_to[cpu] = nullptr  (release)   FIRST
-+//   (2) __atomic_thread_fence(RELEASE)
-+//   (3) load_rsp_from / load_cr3_from / load_tls_from = 0
-+//       next_task_id = UINT64_MAX, force_apply = 0
-+//   (4) scheduler_switch_generation[cpu] fetch_add RELEASE  LAST
-+//
-+// An epilogue that observes a non-null save_rsp_to therefore cannot observe
-+// later field clears (x86 TSO FIFO; weak arches pair with acquire fences),
-+// and one that observes save_rsp_to==0 skips at its first check.
-+//
-+// riscv64 contract: a no-arm exit consumes load_tls_from only at depth 1
-+// and only when save_rsp_to==0 && next_task_id==UINT64_MAX (a legitimate
-+// non-arm TLS publication from set_tls_base_err); a pending arm's TLS is
-+// never consumed by a no-arm path.
-+//
-+// INV-CLR-1/INV-CLR-2: no lock, no allocation, no logging.
-+void clear_pending_switch_atoms(uint64_t cpu) noexcept;
-+
-+
- // Named constants for the iret-frame layout indices (moved byte-identical
- // from scheduler.cpp anonymous namespace, issue #323 switch strand: the
- // switch engine is now the sole user; scheduler.cpp no longer references
-diff --git a/src/kernel/task/scheduler_terminate.cpp b/src/kernel/task/scheduler_terminate.cpp
-index d053cebdd..22dbcecf4 100644
---- a/src/kernel/task/scheduler_terminate.cpp
-+++ b/src/kernel/task/scheduler_terminate.cpp
-@@ -329,6 +329,10 @@ Scheduler::terminate_err(TaskControlBlock &task,
-     // constantly dequeue → lazy-rebuild → dequeue (infinite livelock).
-     // Issue #19: consult the EDF queue first — it is invisible to the
-     // bitmap peek, and stranding an EDF successor wedges the same way.
-+    // Issue #718: the peeked target stays queued here on purpose;
-+    // switch_to_task() now normalizes it (detaches from bitmap/EDF) before
-+    // arming and re-enqueues it on every abandon path (both-flag guarded),
-+    // so no caller of this peek path may pre-dequeue.
-     auto *next = edf_peek_valid_own();
-     if (next == nullptr)
-         next = rq_own().peek_highest();
-diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
-index e294b30f8..0f79ebccd 100644
---- a/src/kernel/task/scheduler_tick.cpp
-+++ b/src/kernel/task/scheduler_tick.cpp
-@@ -1437,21 +1437,9 @@ void Scheduler::rate_monotonic_schedule() noexcept {
-         uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
-                                          __ATOMIC_RELAXED);
-         H2_REC(H2_EV_CLR_RMS, armed, 0, 0);
--        __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
--                         __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0,
--                         __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0,
--                         __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
--                         __ATOMIC_RELEASE);
--        __atomic_store_n(&Scheduler::SwSlots::next_task_id(), (uint64_t)-1,
--                         __ATOMIC_RELEASE);
--        // Issue #221 (audit): a cleared arm must not leave a standing
--        // force-apply behind (see cancel_pending_switch_cpu) — otherwise a
--        // terminate-era force survives onto the next published normal arm.
--        __atomic_store_n(&Scheduler::SwSlots::force_apply(), (uint64_t)0,
--                         __ATOMIC_RELEASE);
-+        // Issue #718 INV-CLR-1: the single runtime clear path (save-first
-+        // fail-closed order, generation bump last, IRQ-guarded internally).
-+        sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
-         restore_preempted_current(current, armed);
-     }
- 
