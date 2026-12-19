@@ -33,6 +33,35 @@ r1 audit: `audits/report-20261219T125500Z-718-ap-starve-plan.md` (REJECTED,
 - **[S3-2] missing per-prefix history rows.** RESOLVED: step 5 records the
   mandatory `smp-testhistory.txt` row per station run.
 
+## r2 AUDIT FINDINGS - RESOLUTION (r3)
+
+r2 audit: `audits/report-20261219T125804Z-718-ap-starve-plan-r2.md` (REJECTED,
+2x S2 + 2x S3).
+
+- **[S2-1] `selected` has no source; dispatch seq undefined; field count
+  wrong.** RESOLVED: I3 owns its counters. `ap_dispatch_seq[cpu]` increments
+  inside `switch_to_task` only when the incoming target is NOT the idle task
+  (`!is_idle_task(&next)`), so idle dispatch cannot mask a starved real
+  task. `i3_tick_seq[cpu]` increments at the top of each CPU's tick
+  (`ap_tick` / BSP `on_tick`). Trigger (b) fires while `is_test_active()`
+  and (`mailbox_pending>0`, or `i3_tick_seq` advanced by 500 while
+  `ap_dispatch_seq` did not). The record has 16 fields (list corrected);
+  the awaited task is identified by the AP's `current_id`/`current_state`
+  plus `rq_head_id`/`edf_head_id`, not by test globals.
+- **[S2-2] `!scheduler_lock_held()` gates off the exact target shape.**
+  RESOLVED: the AP dump gate is `scheduler_lock_depth_own()==0` only. The
+  global lock word may be held by the wedged BSP; reading it is not a
+  precondition for a lock-free dump on the AP.
+- **[S3-1] Size cap wrong for CONFIG_MAX_CPUS=8.** RESOLVED: the dump prints
+  a one-line summary per CPU (index, streak, seqs, depth, save set) and at
+  most 4 full records for the triggering CPU - hard cap 2 KB on x86_64
+  debugcon and 1 KB on Serial (baud-paced) arches.
+- **[S3-2] Cross-CPU counters read without ordering.** RESOLVED: all I3
+  counters are `__atomic` with ACQUIRE loads (RELAXED/RELEASE increments);
+  `mailbox_pending` is read with `__atomic_load_n(..., ACQUIRE)` (plain
+  field under the mailbox lock - a debug-only torn decision is still
+  avoided by the ACQUIRE read of the word).
+
 ## RETRIEVAL ARTIFACTS
 
 - `graphify query "AP IPI wake mailbox poll_until AP not running task
@@ -71,21 +100,25 @@ ring for per-CPU records).
 - Record at the end of every tick on the recording CPU (BSP: `on_tick` tail
   after the RMS clear/restore block; AP: `ap_tick` after its RMS call), while
   the scheduler lock is held:
-  `{tick, current_id, current_state, in_rq, in_edf, rq_head_id, edf_head_id,
-  scheduler_lock_depth, save_rsp_to_set, next_task_id, generation,
-  ap_tick_seq, ipi_recv_seq, ap_dispatch_seq, mailbox_pending,
-  flags (IF | isr_depth)}`.
-- `ipi_recv_seq[cpu]` increments at each timer-vector ISR entry on that CPU
-  and at each mailbox drain; `ap_dispatch_seq[cpu]` at each selected dispatch.
+  exactly 16 fields: `{tick, current_id, current_state, in_rq, in_edf,
+  rq_head_id, edf_head_id, scheduler_lock_depth, save_rsp_to_set,
+  next_task_id, generation, i3_tick_seq, ipi_recv_seq, ap_dispatch_seq,
+  mailbox_pending, flags (IF | isr_depth)}`.
+- Counters (all `__atomic`, ACQUIRE on read): `i3_tick_seq[cpu]` at each
+  tick entry; `ipi_recv_seq[cpu]` at each timer-vector ISR entry and mailbox
+  drain; `ap_dispatch_seq[cpu]` in `switch_to_task` only when the target is
+  not idle.
 - Triggers (one-shot latch, single winner via atomic exchange):
   (a) ready-no-dispatch streak reaches 64;
-  (b) periodic window: every 500 ticks while `is_test_active()` and
-  (`mailbox_pending>0` or `ap_tick_seq` advanced without an AP dispatch).
+  (b) window: while `is_test_active()` and `i3_tick_seq` advanced by 500
+  with `ap_dispatch_seq` unchanged, or `mailbox_pending>0`.
 - The locked site only records and latches. The dump runs at the lock-free
-  point (AP: after `ap_tick` returns; BSP: after the RMS guard scope) and is
-  bounded: header + at most 8 records per CPU (32 max, <=2 KB), foreign rings
-  read with ACQUIRE indices and a before/after equality check (torn records
-  dropped). Output: `QemuDebugcon::write` on the x86_64 test build,
+  point (AP: after `ap_tick` returns with `scheduler_lock_depth_own()==0`;
+  BSP: after the RMS guard scope) and is bounded: a one-line summary per
+  CPU plus at most 4 full records for the triggering CPU - hard cap 2 KB on
+  x86_64 debugcon, 1 KB on Serial. Foreign rings are read with ACQUIRE
+  indices and a before/after equality check (torn records dropped).
+  Output: `QemuDebugcon::write` on the x86_64 test build,
   `arch::Serial::puts` otherwise - never while the lock is held, never
   through `Logger` (it defers), never a host debugger attach.
 
