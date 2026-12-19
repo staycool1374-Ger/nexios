@@ -83,6 +83,10 @@ uint64_t scheduler_load_tls_from[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS] = {};
+// Issue #718 INV-SAVE-OWNER-1: valid stack window of the save target
+// published with each deferred-switch arm (0 = no arm/fail closed).
+uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS] = {};
+uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_kernel_cr3 = 0;
 bool scheduler_need_resched[CONFIG_MAX_CPUS] = {};

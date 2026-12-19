@@ -171,7 +171,7 @@ inline constexpr size_t H2_RING_SIZE = 512;
 /// @brief One deferred-switch event.  `ev` selects the meaning of a/b/c:
 ///        ARM=1 (a=next.id, b=load_rsp_from, c=save_target),
 ///        APPLY=2 (a=applied id), SKIP=3 (a=captured gen, b=current gen,
-///        c=reason tag: H2_SKIP_SAVE_ZERO / _GEN_ENTRY / _FINAL / _STATE,
+///        c=reason tag: H2_SKIP_SAVE_ZERO / _GEN_ENTRY / _FINAL / _STATE / _SAVE_OWNER,
 ///        single home in global_state.hpp),
 ///        CLR-RMS=4 / CLR-SET=5 / CLR-MISC=6 (a=pending next_task_id),
 ///        IDLE-ARM=7 (a=current id).  Diagnostic ring only - no gate,

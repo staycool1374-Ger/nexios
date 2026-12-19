@@ -27,6 +27,7 @@
 #include <kernel/task/scheduler_config.hpp>
 #include <kernel/task/test_context.hpp>
 #include <kernel/arch/cpu_context.hpp>
+#include <kernel/arch/hal/irq_guard.hpp> // #718 INV-SAVE-OWNER-1 hook mask
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/task/scheduler_errors.hpp>
@@ -50,6 +51,8 @@ extern uint64_t scheduler_load_tls_from[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS];
+extern uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS];
+extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_kernel_cr3;
 extern bool scheduler_need_resched[CONFIG_MAX_CPUS];
@@ -67,6 +70,8 @@ struct SchedPerCpuPod {
     uint64_t next_task_id[CONFIG_MAX_CPUS];
     uint64_t load_kstack_base[CONFIG_MAX_CPUS];
     uint64_t load_kstack_top[CONFIG_MAX_CPUS];
+    uint64_t save_stack_base[CONFIG_MAX_CPUS]; ///< #718 save window
+    uint64_t save_stack_top[CONFIG_MAX_CPUS];
     uint64_t switch_generation[CONFIG_MAX_CPUS];
     uint64_t need_resched[CONFIG_MAX_CPUS]; ///< bool-sized
     TaskControlBlock *mbox_task[CONFIG_MAX_CPUS][4];
@@ -93,6 +98,17 @@ struct SchedPerCpuPod {
 ///        guard's use sites below) so the guard header sees it without an
 ///        include cycle.
 void scheduler_park_service_latch() noexcept;
+
+namespace sched_switch {
+/// @brief #718 INV-SAVE-OWNER-1: per-hart discard save word accessor.
+uint64_t *discard_save_target(uint64_t cpu) noexcept;
+/// @brief Re-point a pending arm whose save window excludes the live RSP
+///        of @p cpu to the discard word (bounded, lock-free, IRQ-masked
+///        internally).  No-op when no arm or already discard.
+void validate_pending_save_owner_cpu(uint64_t cpu, uint64_t live_rsp) noexcept;
+/// @brief Same for the calling CPU with its live RSP.
+void validate_pending_save_owner_local() noexcept;
+} // namespace sched_switch
 
 class Scheduler {
   public:
@@ -374,6 +390,8 @@ class Scheduler {
     static void note_arm_under_lock() noexcept;
     /// @brief Apply-gate deferrals since boot (issue #582 INV-APPLY-2).
     static uint64_t apply_defer_count() noexcept;
+    /// @brief Arm save-owner re-points since boot (#718 INV-SAVE-OWNER-1).
+    static uint64_t save_owner_rewrite_count() noexcept;
     /// @brief Apply-gate stuck warnings since boot (one-shot per arm).
     static uint64_t apply_defer_warn_count() noexcept;
     /// @brief Apply-gate lock-free re-arms since boot (INV-APPLY-2 r5).
@@ -1705,6 +1723,12 @@ struct SwSlots {
     static uint64_t &load_kstack_top() {
         return scheduler_load_kstack_top[this_cpu()];
     }
+    static uint64_t &save_stack_base() {
+        return scheduler_save_stack_base[this_cpu()];
+    }
+    static uint64_t &save_stack_top() {
+        return scheduler_save_stack_top[this_cpu()];
+    }
     static uint64_t &generation() {
         return scheduler_switch_generation[this_cpu()];
     }
@@ -1752,7 +1776,11 @@ struct SwSlots {
     static void set_current_ptr(TaskControlBlock *t) noexcept {
         // INV-1/§11.6: the cache is read atomically everywhere (AP ISRs run
         // under quiesce), so every write is a RELEASE store.
+        // #718 INV-SAVE-OWNER-1: publish + hook are one same-CPU masked
+        // step, so no trap can save through a stale arm target in between.
+        arch::IrqGuard irq_guard{};
         __atomic_store_n(&current_cpu().current, t, __ATOMIC_RELEASE);
+        sched_switch::validate_pending_save_owner_local();
     }
     static constinit TaskControlBlock *id_table_[ID_TABLE_SIZE];
     static constinit uint64_t next_task_id_;
@@ -2109,6 +2137,13 @@ extern uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS];
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS];
+/// @brief Valid stack window of the save target published with the arm
+///        (#718 INV-SAVE-OWNER-1; 0 = none).  Read by the runner-change
+///        hook, cleared with the arm.
+// NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+extern uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS];
+// NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
 /// @brief Per-CPU generation sequence counter for the deferred-switch pair
 ///        (publish-then-bump-then-arm protocol; asm re-verifies before apply).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)

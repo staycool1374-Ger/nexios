@@ -71,6 +71,26 @@ namespace {
 uint64_t s_discard_rsp[CONFIG_MAX_CPUS] = {};
 bool s_discard_armed[CONFIG_MAX_CPUS] = {};
 
+/// @brief #718 INV-SAVE-OWNER-1: valid window for the live RSP that the
+///        next apply will save into the arm's target.  Keyed on the LIVE
+///        RSP (not the saved context): while the harness runs on the
+///        boot stack its saved context may still sit on its TCB stack.
+/// @param t        Save-owner task.
+/// @param live_rsp RSP that will be saved at apply.
+/// @param base     Out: window base.
+/// @param top      Out: window top (exclusive).
+void save_window_of(TaskControlBlock &t, uint64_t live_rsp, uint64_t &base,
+                    uint64_t &top) noexcept {
+    base = reinterpret_cast<uint64_t>(t.kernel_stack);
+    top = t.kernel_stack_top;
+    if (&t == Scheduler::get_harness_task() && live_rsp != 0 &&
+        live_rsp >= reinterpret_cast<uint64_t>(_stack_start) &&
+        live_rsp < reinterpret_cast<uint64_t>(_stack_end)) {
+        base = reinterpret_cast<uint64_t>(_stack_start);
+        top = reinterpret_cast<uint64_t>(_stack_end);
+    }
+}
+
 #if defined(CONFIG_ARCH_X86_64)
 /// @brief Publish the kstack base/top bounds the x86 apply-time RSP-owner
 ///        check validates against (issue #718, INV-CLR-2).  The harness
@@ -127,6 +147,10 @@ void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
     __atomic_store_n(&scheduler_save_rsp_to[slot], (uint64_t *)nullptr,
                      __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_save_stack_base[slot], (uint64_t)0,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&scheduler_save_stack_top[slot], (uint64_t)0,
+                     __ATOMIC_RELAXED);
     __atomic_store_n(&scheduler_load_rsp_from[slot], (uint64_t)0,
                      __ATOMIC_RELEASE);
     __atomic_store_n(&scheduler_load_cr3_from[slot], (uint64_t)0,
@@ -141,6 +165,66 @@ void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
                      __ATOMIC_RELEASE);
     __atomic_fetch_add(&scheduler_switch_generation[slot], 1ULL,
                        __ATOMIC_RELEASE);
+}
+
+namespace {
+/// @brief #718 INV-SAVE-OWNER-1 re-points (always compiled, relaxed).
+uint64_t s_save_owner_rewrite_count = 0;
+/// @brief Post-CAS generation changes (accepted bounded residual window).
+uint64_t s_save_owner_postcas_gen_mismatch = 0;
+} // namespace
+
+uint64_t *sched_switch::discard_save_target(uint64_t cpu) noexcept {
+    return &s_discard_rsp[cpu % CONFIG_MAX_CPUS];
+}
+
+void sched_switch::validate_pending_save_owner_cpu(uint64_t cpu,
+                                                   uint64_t live_rsp) noexcept {
+    arch::IrqGuard guard{};
+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
+    const uint64_t gen0 = __atomic_load_n(&scheduler_switch_generation[slot],
+                                          __ATOMIC_ACQUIRE);
+    uint64_t *save = __atomic_load_n(&scheduler_save_rsp_to[slot],
+                                     __ATOMIC_ACQUIRE);
+    if (save == nullptr)
+        return;
+    uint64_t *discard = sched_switch::discard_save_target(slot);
+    if (save == discard)
+        return; // idempotent: already the discard sink
+    const uint64_t base = __atomic_load_n(&scheduler_save_stack_base[slot],
+                                          __ATOMIC_RELAXED);
+    const uint64_t top = __atomic_load_n(&scheduler_save_stack_top[slot],
+                                         __ATOMIC_RELAXED);
+    const uint64_t gen1 = __atomic_load_n(&scheduler_switch_generation[slot],
+                                          __ATOMIC_ACQUIRE);
+    if (gen1 != gen0)
+        return; // arm cleared or republished in between
+    const bool mismatch = base == 0 || top == 0 || base >= top ||
+                          live_rsp < base || live_rsp >= top;
+    if (!mismatch)
+        return; // legitimate save: the window owns the live RSP
+    if (!__atomic_compare_exchange_n(&scheduler_save_rsp_to[slot], &save,
+                                     discard, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return; // raced: another writer changed the arm
+    H2_REC(H2_EV_SKIP, gen0,
+           __atomic_load_n(&scheduler_switch_generation[slot],
+                           __ATOMIC_ACQUIRE),
+           H2_SKIP_SAVE_OWNER);
+    __atomic_fetch_add(&s_save_owner_rewrite_count, 1ULL, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&scheduler_switch_generation[slot],
+                        __ATOMIC_ACQUIRE) != gen0)
+        __atomic_fetch_add(&s_save_owner_postcas_gen_mismatch, 1ULL,
+                           __ATOMIC_RELAXED);
+}
+
+void sched_switch::validate_pending_save_owner_local() noexcept {
+    sched_switch::validate_pending_save_owner_cpu(arch::cpu_index(),
+                                                  sched_switch::current_sp());
+}
+
+uint64_t Scheduler::save_owner_rewrite_count() noexcept {
+    return __atomic_load_n(&s_save_owner_rewrite_count, __ATOMIC_RELAXED);
 }
 
 /// @brief Clear every deferred-switch atom and bump the switch generation.
@@ -215,6 +299,8 @@ void Scheduler::set_current_index(uint64_t idx) noexcept {
 }
 
 void Scheduler::set_current_task(TaskControlBlock *t) noexcept {
+    // #718 INV-SAVE-OWNER-1: the runner-change hook runs inside
+    // set_current_ptr below (single call site, one record per rewrite).
     if (t && t->magic == TaskControlBlock::TCB_MAGIC) {
         // Issue #172: adoption path publishes placement like a dispatch.
         __atomic_store_n(&t->running_on_cpu, Scheduler::sched_cpu(),
@@ -513,6 +599,9 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
     kernel::dispatch_step(kernel::SchedDispatchSteps::ChargeStamp); // #347
 
     uint64_t *save_target = &task_stack_ptr(current);
+    // #718 INV-SAVE-OWNER-1: save window, computed after owner resolution.
+    uint64_t save_base = 0;
+    uint64_t save_top = 0;
     bool cur_is_boot_stack = false;
     {
         uint64_t cur_rsp{};
@@ -610,6 +699,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         // reject a stale/foreign arm before it can iretq, so keeping
         // context.rsp current is safe.
         save_target = &task_stack_ptr(current);
+        // #718 INV-SAVE-OWNER-1: window for the live RSP saved at apply.
+        save_window_of(*current, cur_rsp, save_base, save_top);
 #ifdef CONFIG_DEBUG
         // H2 residual-race recorder (debug-only, fires ONLY on the orphaned
         // displacement — the harness physically executing on a non-boot-stack,
@@ -1025,6 +1116,12 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         // with every clear path, so no read-modify-write can lose a bump.
         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
                            __ATOMIC_RELEASE);
+        // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_base(), save_base,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_top(), save_top,
+                         __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), save_target,
                          __ATOMIC_RELEASE);
         kernel::dispatch_step(kernel::SchedDispatchSteps::ArmSwitch); // #347
@@ -1185,6 +1282,8 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
     // IRQ-guarded publish step (lock released).
     {
         arch::IrqGuard ig{};
+        // #718 INV-SAVE-OWNER-1: the RSP saved at apply is the live one.
+        const uint64_t live_rsp = sched_switch::current_sp();
         // Issue #718 INV-CLR-1: TLS first inside the masked block.
         __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
                          __ATOMIC_RELEASE);
@@ -1205,6 +1304,17 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
             s_discard_armed[cpu]) {
             save_target = &s_discard_rsp[cpu];
             s_discard_armed[cpu] = false;
+        }
+        // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
+        {
+            uint64_t save_base = 0;
+            uint64_t save_top = 0;
+            save_window_of(exiting, live_rsp, save_base, save_top);
+            __atomic_store_n(&Scheduler::SwSlots::save_stack_base(),
+                             save_base, __ATOMIC_RELAXED);
+            __atomic_store_n(&Scheduler::SwSlots::save_stack_top(),
+                             save_top, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
         }
         __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), save_target,
                          __ATOMIC_RELEASE);

@@ -75,6 +75,7 @@ inline constexpr uint64_t H2_SKIP_SAVE_ZERO = 0x101; ///< save_rsp_to==null
 inline constexpr uint64_t H2_SKIP_GEN_ENTRY = 0x102; ///< gen != captured
 inline constexpr uint64_t H2_SKIP_FINAL     = 0x103; ///< final recheck
 inline constexpr uint64_t H2_SKIP_STATE     = 0x104; ///< target state bad
+inline constexpr uint64_t H2_SKIP_SAVE_OWNER = 0x105; ///< save target != live RSP owner
 
 #if defined(CONFIG_DEBUG_IPC_SCHED)
 #define H2_REC(ev, a, b, c) kernel::debug::h2_record((ev), (a), (b), (c))
