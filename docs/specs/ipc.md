@@ -236,6 +236,10 @@ only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
 (`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
 never consumed by a skip/defer/abort path.
 
+**SAVE-SIDE OWNERSHIP - issue #718.** The save-side ownership rule
+(`INV-SAVE-OWNER-1`) and its design are in
+`audits/plan-718-save-owner.md`.
+
 **CONSOLE DEFERRAL UNDER THE SCHEDULER LOCK - issue #718.** INV-APPLY-1/2/3/4
 are unchanged, including the fail-closed escalation. What changed is the
 critical section: `Logger` wire output now goes through
