@@ -207,7 +207,11 @@ mark-after-take / clear-before-release). A gated deny defers (return 2):
 the arm and the terminate-driven `force_apply` bit are retained for the
 next epilogue (deny-and-rearm; force never overrides). Deferral is
 tick-deadline bounded (>=1 warn once, >=8 + held fail-closed with dump +
-panic, >=8 + free re-arm with SCHED+19). Per-arch epilogues widen only
+panic, >=8 + free re-arm with SCHED+19). The deferral streak is an episode
+property of the never-rewound per-CPU arm epoch and resets on
+apply/abort/rearm/no-arm/new epoch and on every scheduler arm clear/snapshot
+restore; fail-closed (>=8 held ticks) applies only to continuous same-epoch
+deferral. Per-arch epilogues widen only
 the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
 `cmp w0,#2 / b.eq .restore`, rv64 `li t1,2 / beq a0,t1,8f`); no new
 calls, no new preserved registers; riscv64 force is peek-only (the C-side

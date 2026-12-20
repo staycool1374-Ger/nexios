@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/core/global_state.hpp> // #718 apply-defer episode reset
 #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
 #include <kernel/task/scheduler_snapshot_internal.hpp>
 #include <kernel/task/scheduler_integrity.hpp>      // #718 task_stack_ptr
@@ -184,6 +185,10 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
                          __ATOMIC_RELEASE);
         uint64_t *save = reinterpret_cast<uint64_t *>(src.save_rsp_to[c]);
         scheduler_save_rsp_to[c] = save;
+        // Issue #718 INV-APPLY-2: restore rewrites the AP arm/generation
+        // (after the snapshot tick rewind); bump/clear the apply-defer
+        // episode so a pre-rewind validator store cannot be trusted.
+        gs::apply_gate_episode_reset_cpu(c);
         // #718 INV-SAVE-OWNER-1: re-validate the restored arm against the
         // restored current's saved RSP (0 = fail closed -> discard).
         {
@@ -274,6 +279,10 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
     // trap time (validate_trap_frame).
     __atomic_store_n(&scheduler_switch_generation[0], (uint64_t)0,
                      __ATOMIC_RELEASE);
+    // Issue #718 INV-APPLY-2: the snapshot rewind (generation + ticks)
+    // invalidates every in-flight apply-defer episode on all CPUs; reset
+    // state and bump every never-rewound arm epoch.
+    gs::apply_gate_episode_reset_all();
     // Issue #514: do NOT zero isr_nesting_own here. Depth counts
     // outstanding trap frames (blocked daemon syscalls/hlts); a teardown
     // zero between a frame's entry-inc and its exit-dec corrupts the
@@ -304,6 +313,9 @@ void Scheduler::clear_switch_globals() noexcept {
         __atomic_store_n(&scheduler_save_stack_top[c], (uint64_t)0,
                          __ATOMIC_RELAXED);
     }
+    // Issue #718 INV-APPLY-2: direct atom clear without a generation bump
+    // also ends every apply-defer episode and bumps the arm epochs.
+    gs::apply_gate_episode_reset_all();
 }
 
 void Scheduler::rebuild_all_tasks() noexcept {

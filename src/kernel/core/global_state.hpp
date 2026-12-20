@@ -340,6 +340,19 @@ bool apply_term_hold_announced_swap() noexcept;
 /// @brief Reset apply-gate windows, warned latches and all §B counters.
 ///        Production definition; QE wires the call in test_isolate.cpp.
 void apply_gate_reset_for_test() noexcept;
+/// @brief Bump this CPU's never-rewound apply-defer arm epoch (issue #718).
+///        Monotonic fetch_add only; called on every arm publish.
+void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept;
+/// @brief Clear this CPU's apply-defer episode state (since/warned/episode)
+///        only; no epoch bump, no arm/force/queue mutation.  Used for the
+///        no-arm partial-clear/direct-call path and BSP drop_arm reset.
+void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept;
+/// @brief End this CPU's apply-defer episode and start a new arm epoch
+///        (bump epoch, then clear episode state).  Used on every scheduler
+///        arm clear and on snapshot restore/reset.
+void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept;
+/// @brief Reset every CPU's apply-defer episode and bump every arm epoch.
+void apply_gate_episode_reset_all() noexcept;
 /// @brief Latch a BLOCKED runner that was not parked (issue #582 §4.2).
 ///        Always overwrites; a same-{id,generation} re-arm preserves the
 ///        monotonic covered clock and the free-lock one-shot (rearm can

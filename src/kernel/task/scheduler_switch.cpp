@@ -163,6 +163,10 @@ void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
     // behind, or a terminate-era force survives onto the next arm.
     __atomic_store_n(&scheduler_force_apply[slot], (uint64_t)0,
                      __ATOMIC_RELEASE);
+    // Issue #718 INV-APPLY-2: every scheduler arm clear also ends this
+    // CPU's apply-defer episode and bumps its never-rewound arm epoch
+    // before the generation bump LAST.
+    kernel::gs::apply_gate_episode_reset_cpu(slot);
     __atomic_fetch_add(&scheduler_switch_generation[slot], 1ULL,
                        __ATOMIC_RELEASE);
 }
@@ -1121,6 +1125,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         // with every clear path, so no read-modify-write can lose a bump.
         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
                            __ATOMIC_RELEASE);
+        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound); any
+        // in-flight stale episode key cannot match a later epoch.
+        kernel::gs::apply_gate_arm_epoch_bump_cpu(
+            Scheduler::SwSlots::this_cpu());
         // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
         __atomic_store_n(&Scheduler::SwSlots::save_stack_base(), save_base,
                          __ATOMIC_RELAXED);
@@ -1299,6 +1307,9 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
         // Issue #718: RELEASE RMW, uniform with every clear path.
         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
                            __ATOMIC_RELEASE);
+        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound).
+        kernel::gs::apply_gate_arm_epoch_bump_cpu(
+            Scheduler::SwSlots::this_cpu());
         // Issue #513 2.9: a foreign-frame termination saves into the
         // discard area instead of the exiting task's context — the live
         // RSP belongs to a victim stack and must never be published as
