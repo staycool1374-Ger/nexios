@@ -1076,6 +1076,13 @@ class Scheduler {
     ///        belongs to a victim stack (INV-CTX-RSP). Caller: trap-entry
     ///        attribution repair only.
     static void switch_away_from_terminating_discard(TaskControlBlock &exiting) noexcept;
+    /// @brief Shared body of the plain and discard variants (#722
+    ///        INV-H2-DISCARD-1): invocation-owned save-target selection,
+    ///        no hart-global pending flag.
+    /// @param exiting      Terminating task.
+    /// @param discard_save True: save into the per-hart discard word.
+    static void switch_away_from_terminating_impl(TaskControlBlock &exiting,
+                                                  bool discard_save) noexcept;
     /// @brief Allocate a unique task ID from the ID table.
     /// @return A new task ID, or TASK_INVALID if the table is full.
     [[nodiscard]] static uint64_t alloc_id() noexcept;

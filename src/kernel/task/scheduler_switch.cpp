@@ -69,7 +69,6 @@ namespace {
 // task's resume point (consumed by the RSP-owner scan and wake paths).
 // Single-writer per hart (trap-entry fault path only); consumed once.
 uint64_t s_discard_rsp[CONFIG_MAX_CPUS] = {};
-bool s_discard_armed[CONFIG_MAX_CPUS] = {};
 
 /// @brief #718 INV-SAVE-OWNER-1: valid window for the live RSP that the
 ///        next apply will save into the arm's target.  Keyed on the LIVE
@@ -1155,20 +1154,27 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
 }
 
 /// @brief Discard-frame variant of switch_away_from_terminating (issue #513
-///        2.9). Arms the discard save target, then delegates: the armed
-///        switch is identical except the epilogue's save lands in the
-///        per-hart discard word. Caller must hold no scheduler lock (same
-///        contract as the plain variant); trap-IRQ-masked is sufficient.
+///        2.9). Same arm, except the epilogue's save lands in the per-hart
+///        discard word. Caller must hold no scheduler lock (same contract
+///        as the plain variant); trap-IRQ-masked is sufficient.
 void Scheduler::switch_away_from_terminating_discard(
     TaskControlBlock &exiting) noexcept {
-    const uint64_t cpu = Scheduler::sched_cpu();
-    if (cpu < static_cast<uint64_t>(CONFIG_MAX_CPUS)) {
-        s_discard_armed[cpu] = true;
-    }
-    switch_away_from_terminating(exiting);
+    switch_away_from_terminating_impl(exiting, true);
 }
 
 void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept {
+    switch_away_from_terminating_impl(exiting, false);
+}
+
+/// @brief Shared body of the plain and discard variants (issue #722
+///        INV-H2-DISCARD-1). The save-target selection is owned by this
+///        invocation - there is no hart-global pending flag that an early
+///        return could leave armed for a later termination.
+/// @param exiting      Terminating task.
+/// @param discard_save True: the epilogue's save lands in the per-hart
+///                     discard word instead of @p exiting 's context.
+void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
+                                                  bool discard_save) noexcept {
 
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
     TaskControlBlock *next;
@@ -1316,10 +1322,11 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
         // the dead task's resume point (INV-CTX-RSP).
         const uint64_t cpu = Scheduler::sched_cpu();
         uint64_t *save_target = &task_stack_ptr(&exiting);
-        if (cpu < static_cast<uint64_t>(CONFIG_MAX_CPUS) &&
-            s_discard_armed[cpu]) {
-            save_target = &s_discard_rsp[cpu];
-            s_discard_armed[cpu] = false;
+        // Issue #722 INV-H2-DISCARD-1: invocation-owned save target.  An
+        // earlier discard call that returned early (in-flight arm, invalid
+        // next) cannot leave a mode behind for this termination.
+        if (discard_save && cpu < static_cast<uint64_t>(CONFIG_MAX_CPUS)) {
+            save_target = sched_switch::discard_save_target(cpu);
         }
         // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
         {
