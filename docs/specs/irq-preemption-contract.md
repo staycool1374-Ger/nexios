@@ -10,7 +10,7 @@
 | aarch64 | Exception vectors mask interrupts on entry (`msr daifset` in the fault/park paths; IRQ entry runs masked). No handler may assume DAIF clear. | `arch/aarch64/vectors.S:112,241` |
 | riscv64 | First trap instruction is `csrci sstatus, 2` ⇒ **SIE=0 on entry**, before any state change. | `arch/riscv64/syscall_entry.S:62,71` |
 
-Rule: no path depends on entry-IF/DAIF/SIE except by declaring it. Interrupts are re-enabled only (a) by `arch::IrqGuard` scoping, or (b) by an explicit `arch::sti()` inside a declared wait loop that owns the IRQ state (syscall/trap entry with no locks held — #513).
+Rule: no path depends on entry-IF/DAIF/SIE except by declaring it. Interrupts are re-enabled only (a) by `arch::IrqGuard` scoping, or (b) by an explicit `arch::sti()` inside a declared wait loop that owns the IRQ state (syscall/trap entry with no locks held — #513), or (c) by a scoped IRQ-save/cli/restore helper that restores the exact sampled entry state, used by the DEBUG spinlock-order bookkeeping only (`sync/spinlock_order.cpp` #716; its scope contains no lock, no logging, no park, no allocation and no `sti`).
 
 Execution contexts are classified by `irq_contract::classify()` into Boot / Task / SyscallTrap / Isr; only Task and SyscallTrap are wait-capable (INV-CTX-1/INV-CTX-2, §9).
 
@@ -27,7 +27,7 @@ Outer → inner: `Sched(1)` → `Queue(2)` → `Leaf(3)`. Unranked locks are inv
 | `g_iopb_lock` | Leaf | `arch/x86_64/hal/iopb.cpp:53` (order already documented there) |
 | `wake_mailbox_lock_[]`, `zombie_lock_`, pager/registry locks | Unranked | Deliberately unchecked in M2; re-audited by M8 x86 IRQ hardening |
 
-Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on depth counter (`spinlock_held_by_current_count`). Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
+Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on depth counter (`spinlock_held_by_current_count`). DEBUG stack access is local-CPU interrupt-atomic: a short save/cli/restore scope on the runtime paths (#716), and the test-only reset keeps its `arch::IrqGuard` - so a same-CPU ISR can never tear a record or fabricate a holder. Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
 
 ## 3. INV-C1: no spinlock across a blocking point
 
@@ -48,6 +48,15 @@ Consequence: every BLOCKED transition happens lock-free (dequeue first, then
 state, then reschedule — see §4), and every queue acquire that can sleep
 goes through `ParkLockGuard` (M2), which parks only when INV-L1 holds.
 
+**Scheduler critical-section work bound (#722).** `scheduler_lock_` is not a
+parking lock, but it is the lock the timer path needs: while any CPU owns a
+take, that region must stay bounded and non-blocking (`scheduler.md`
+`INV-SCHED-LOCK-BOUND`) - no other lock take or wait, no wire/port I/O, no IPI
+or synchronous cross-CPU call, no context switch or arm publication, no
+unbounded task/EDF walk. The per-CPU depth counter (`scheduler_lock_depth_own`)
+is the holder oracle; the static scan and the remediation slices are described
+in `docs/specs/scheduler-invariant-remediation-722-718.md`.
+
 ## 4. INV-L1/L2/L3: bounded spin, then timed park, then re-arm
 
 `ParkLockGuard` (sync/park_lock.{hpp,cpp}): try → bounded pause-spin
@@ -65,8 +74,9 @@ precondition (all must hold): park enabled, no ISR context
 trap and only while IF==0; the rv64 nesting count is stale by
 construction, normalized at kernel handover (#589), and the IF==1
 carve-out is retained as fail-safe defense-in-depth), no live `IrqGuard`, no held spinlock, current task live,
-non-idle, RUNNING. Both park gates consume this single predicate; a
-divergence between them is a defect (#583). The
+non-idle, RUNNING. Both park gates and the M3 direct-switch admission
+(`Scheduler::direct_switch_isr_context_denied`, #645) consume this single
+predicate; a divergence between consumers is a defect (#583). The
 park wake is the existing level-triggered sleep-expiry scan (no waiter
 registry, no unlock-side hooks — INV-L3). Resume restores RUNNING after
 dequeue (INV-L2). The wake-latency instrument is `[PARK-DIAG]`
@@ -87,7 +97,18 @@ outgoing task's `isr_depth_save`, then rebases the live counter to the
 INCOMING task's saved depth (floor 1) so the shared tail dec lands on the
 frames still live on that stack, or 0 for a fresh task.  The rebase is
 legal only there (committed apply, IRQs masked, exactly one tail dec
-follows); never in task context or snapshot_restore (#514).  Per arch:
+follows); never in task context or snapshot_restore (#514).  The seam's
+travel is itself guarded by `!arch::interrupts_enabled()` (an epilogue that
+reaches it with interrupts enabled keeps the live counter), so an
+own-syscall parked frame stores depth 1 (syscall-tail apply) or 2
+(nested timer/self-trigger apply) in the outgoing task's `isr_depth_save`
+and is rebased like any other apply (#645). On riscv64 the C syscall/IPC
+wait loops may enable SIE before returning (`arch::sti()`), so the seam
+can run with SIE inherited from the handler even though the final return
+clears it again before `sret` (Issue #219); the guard then skips the depth
+travel (fail-closed) and the pre-existing saturating tail dec still owns
+the accounting.
+Per arch:
 x86_64 `isr_stubs.asm` (seam + saturating tail dec), riscv64
 `syscall_entry.S` (seam + pre-existing saturating dec), aarch64 (no entry
 inc and no tail dec, counter identically 0, the epilogue writes
@@ -107,7 +128,11 @@ depth-1 hardware IRQ from task context matches a stale depth-1 entry;
 rv64: post-#641 collapse leaves depth-0 equality). Single-tag limit: one
 live scope per CPU, owner-checked exit (a superseded scope never clears),
 reaped-in-trap scopes never clear. Consumers: park deny narrows to genuine
-trap context only; the five-term admission discriminator widens correctly.
+trap context only; the five-term admission discriminator widens correctly;
+M3 direct-switch admission (`try_direct_switch`, #645) admits a genuine own
+trap level and refuses everything else. A resumed-in-trap task whose single
+tag was overwritten fails closed at IF==0 (tick path, never a stall); no
+second tag is added (#644).
 
 INV-L1' (wedge hunt, #545): the guard returns with the caller's
 IRQ-enable state restored on **every** exit path (entry snapshot in the
@@ -119,6 +144,17 @@ starves the tick that would dispatch the holder (observed:
 `lock_spin_exhausted` + `if=0` + frozen ticks → self-completing wedge).
 A dead timer degrades to an entry-IF-preserving bounded loud spin
 (`ArmFailed` bridge), never to an unbounded IF=0 spin.
+
+Issue #718 (INV-CLR-1) adds one more IF=0 window worth stating here: the
+deferred-switch clear helper `sched_switch::clear_pending_switch_atoms(cpu)`
+takes `arch::IrqGuard` internally. That is NOT a lock-rank take (no spinlock,
+same precedent as `republish_entry_kstack`) - it only masks the calling CPU
+for a handful of release stores (save-first, generation last). It is
+nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
+neither a WCET concern (§8) nor a park interaction: the park predicate's
+`no live IrqGuard` term sees a guard only for the duration of the clear, and
+the clear never calls into park or reschedule code.  Console wire I/O under
+locks/IRQ-off/ISR is covered separately by §8.1.
 
 ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
 
@@ -259,6 +295,37 @@ high-water of (delta − expected period) in cycles (`tick_max` family);
 the sampled `IrqGuard` dwell timestamps feed only evidence lines, never
 the bound. A sampled maximum is explicitly non-normative and must never
 be used as a WCET input.
+
+### 8.1 No wire/port I/O under a lock, IRQ-off window or ISR (issue #718)
+
+Normative: no console wire output (`arch::Serial`, `QemuDebugcon`, any port
+I/O) may execute while `scheduler_lock_` is held (own per-CPU depth or the
+lock word), while any `SpinLock` is held, inside an `IrqGuard`, with IRQs
+disabled, or in ISR context.
+
+Enforcement: `kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`)
+is the single predicate, checked by `Logger::putchar/puts` before the wire
+sink. While true, bytes go to the bounded lock-free `console_tx` ring
+(capacity 4096, counted drop-newest on overflow) instead of the wire; the
+Klog mirror stays lock-free and immediate. Draining happens only at safe
+points: `SchedulerLockGuard` release at per-CPU depth 0 after `unlock()`, the
+dmesg task loop, and a safe Logger call (drain ≤512 bytes, then enqueue new
+bytes behind any remaining backlog - never direct ahead of it). The module
+takes no lock and has no lock-rank ledger entry.
+
+`panic()` latches emergency direct output **per CPU**
+(`kernel::log::begin_emergency()`): only the panicking CPU bypasses the
+predicate and reclaims its queued bytes (per-byte CAS on the read position,
+never waiting for the ordinary drainer); APs are not halted by `panic()` and
+keep their normal deferral. At most one byte already claimed by a
+concurrently blocked ordinary drainer may be delayed/lost, and concurrent
+wire output may interleave (cosmetic, #386/#573).
+
+Rationale: the #718 station capture showed the harness holding
+`scheduler_lock_` inside `arch_outb` (a host-chardev write) for 3+ ticks;
+the INV-APPLY-2 gate then correctly failed closed
+(`panic("sched: scheduler_lock_ unreleased")`). Deferral removes the
+unbounded I/O from the critical section without weakening the gate.
 
 ## 9. Violation taxonomy and failure policy (issue #546-A)
 

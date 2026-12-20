@@ -1,0 +1,27 @@
+# PLAN AUDIT 20261219T224947Z — issue #718 halt-evidence (READ-ONLY)
+ARTIFACT: audits/plan-718-halt-evidence.md · branch fix/722-scheduler-discipline.
+
+## FINDINGS
+[S2] Premise false — the [STALL] evidence is never in the console_tx ring. `ipc_sched_trace.hpp:46-54`: `kernel::debug::trace()` writes straight to `arch::QemuDebugcon` (x86_64 outb 0xE9) / `arch::Serial::puts` (other arches), bypassing `Logger`/`console_tx::emit_*`; `scheduler_tick.cpp:234-259` emits every `[STALL]` line incl. `[STALL] HALT` via that `trace()`. `begin_emergency()` (`console_tx.cpp:218-222`) only latches this CPU's direct flag and drains the 4096-B Logger ring; it cannot flush the `[STALL]` header (not queued there). Hence "pending [STALL] header ... on the wire before the CPU halts" and the station acceptance ("now prints its [STALL] evidence") are false; the silent capture is a 0xE9-vs-COM1 capture mismatch (`qemu_debugcon.hpp:35-37`) or a macro-off build, neither fixed by the call (it flushes only prior `Logger` backlog, with the concurrent-drainer caveat `console_tx.cpp:113-129,146-150`).
+[S2] Scope incomplete; "only reachable IF=0 halt sites are [STALL] and panic" is false. `scheduler_tick.cpp:403-406` `[WEDGE] HALT` (`trace; cli; for(;;) hlt`) is the same block/context and lacks `begin_emergency()`. Also terminal IF=0: `crash_dump.cpp:224-231` `arch::crash_halt()` (from `crash_dump.cpp:156-158` / `scheduler_integrity.cpp:543`), `syscall_handlers_misc.cpp:283-286` (`sys_reboot` fallback) and `:289-293` (`sys_halt`), `services/shell.cpp:3567`. Include or explicitly exclude each. Correctly out of scope: non-terminal `sti/hlt/cli` waits and idle loops (`proc_svc.cpp:429`, `devfs.cpp:292`, `timer_srv.cpp:290,401`, `ipc.cpp:965,1197,1280,1429,1517,1585`, `park_lock.cpp:167`, `scheduler_tick.cpp:1731`, `task.cpp:226`, `integrity.cpp:199,247`, `kernel.cpp:540,675,808`).
+[S2] Changed block compiles out of every default gate; test strategy cannot exercise it. `scheduler_tick.cpp:194-410` is `#if defined(CONFIG_DEBUG_IPC_SCHED)`; only definition is commented out (`ipc_sched_trace.hpp:34`; no build flag defines it). Default debug/release builds, check-style and the named classes (`core_sched`, `smp_sched`, `selftest`) never compile the edited line. The QE stub (ring push → `begin_emergency()` → `wire_bytes()` grows / `pending_bytes()` drops) tests the existing console_tx API, not the new call site; no console_tx test exists today (`src/kernel/test`: none), and `console_tx_test_reset()` (`console_tx.cpp:243-252`) does not reset `s_wire` (deltas required). Plan must state the compile/verify path (local macro enable then revert) and the real coverage limit.
+[S3] Ordering: plan inserts `begin_emergency()` before `arch::cli()`; `panic()` does `cli()` (`kernel.cpp:1956`) then `begin_emergency()` (`:1966`). Match panic order.
+[S3] "Pending bytes on the wire" overclaimed: `emergency_drain_reclaim()` stops on `drain_one()==false` (bounded CAS/unpublished seq, `console_tx.cpp:113-129,146-150`); reuse the qualified guarantee in `docs/specs/irq-preemption-contract.md:316-322`.
+[S3] Docs: AFFECTED FILES leaves the edit ambiguous ("§8.1 or ipc.md §4"); name `irq-preemption-contract.md` §8.1:316-322. §8.1:301-304 forbids QemuDebugcon/Serial under `scheduler_lock_` while the detector's `trace()` calls already do that under the guard — document the debug-only exception or route trace through `Logger`.
+[S3] Retrieval/analysis gap: cited graphify/Obsidian queries never touch `debug/ipc_sched_trace.hpp`, the actual `[STALL]` sink — root of the S2 premise error.
+
+## CHECKS SUMMARY
+1. panic() has `begin_emergency()` (`kernel.cpp:1966`), `[STALL]` halt (`scheduler_tick.cpp:259-262`) does not — TRUE. That this loses ring-deferred `[STALL]` evidence — FALSE (direct wire).
+2. Safety — OK: no lock/alloc (`console_tx.cpp:218-222`); `QemuDebugcon`/`Serial::putchar` lock-free bounded poll (`x86_64/serial.cpp:56-86`); drain ≤4096 byte iterations, one-shot; per-CPU latch `s_direct_emergency[cpu_index()%CONFIG_MAX_CPUS]`, APs unaffected. Panic-equivalent exception under held `scheduler_lock_` at a terminal halt is defensible; use cli-then-latch.
+3. Other terminal halts omitted (`[WEDGE] :403-406`, `crash_halt :229-231`, `sys_halt`/`sys_reboot :283-293`, `shell.cpp:3567`); `sti/hlt/cli` waits and idle loops are not terminal.
+4. Test strategy insufficient (S2): block not compiled by local classes; QE stub covers the existing helper not the call site; station criterion rests on the false premise.
+5. Missing: macro gate/verify path; `[WEDGE]`/`crash_halt` disposition; exact doc target; trace-vs-ring analysis; cross-arch (`aarch64`/`riscv64` `trace`→`Serial::puts`, same mismatch). Rollback/retrieval otherwise OK; no new lock rank; no test-tree edit proposed.
+
+## REQUIRED PLAN CHANGES
+1. Correct the mechanism: re-scope rationale to "flush prior Logger backlog", or (preferred) make `[STALL]`/`[WEDGE]` evidence reach the captured wire (emit via `Logger` or emergency-latch the output path) and define the capture sink.
+2. Cover `[WEDGE] HALT` (`scheduler_tick.cpp:403-406`); enumerate/exclude `crash_halt`, `sys_halt`, `sys_reboot`, `shell.cpp:3567` with reasons.
+3. State `CONFIG_DEBUG_IPC_SCHED` gating and compile/verify path; fix test strategy (delta stub, explicit no-call-site-coverage note, corrected station acceptance).
+4. Use `arch::cli()` then `begin_emergency()`; adopt the qualified drain guarantee.
+5. Name the exact §8.1 edit and reconcile §8.1's no-wire-under-lock rule with `trace()`.
+
+DECISION: REJECTED

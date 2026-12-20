@@ -27,6 +27,7 @@
 #include <kernel/task/scheduler_config.hpp>
 #include <kernel/task/test_context.hpp>
 #include <kernel/arch/cpu_context.hpp>
+#include <kernel/arch/hal/irq_guard.hpp> // #718 INV-SAVE-OWNER-1 hook mask
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/task/scheduler_errors.hpp>
@@ -50,6 +51,8 @@ extern uint64_t scheduler_load_tls_from[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS];
+extern uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS];
+extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_kernel_cr3;
 extern bool scheduler_need_resched[CONFIG_MAX_CPUS];
@@ -67,6 +70,8 @@ struct SchedPerCpuPod {
     uint64_t next_task_id[CONFIG_MAX_CPUS];
     uint64_t load_kstack_base[CONFIG_MAX_CPUS];
     uint64_t load_kstack_top[CONFIG_MAX_CPUS];
+    uint64_t save_stack_base[CONFIG_MAX_CPUS]; ///< #718 save window
+    uint64_t save_stack_top[CONFIG_MAX_CPUS];
     uint64_t switch_generation[CONFIG_MAX_CPUS];
     uint64_t need_resched[CONFIG_MAX_CPUS]; ///< bool-sized
     TaskControlBlock *mbox_task[CONFIG_MAX_CPUS][4];
@@ -93,6 +98,17 @@ struct SchedPerCpuPod {
 ///        guard's use sites below) so the guard header sees it without an
 ///        include cycle.
 void scheduler_park_service_latch() noexcept;
+
+namespace sched_switch {
+/// @brief #718 INV-SAVE-OWNER-1: per-hart discard save word accessor.
+uint64_t *discard_save_target(uint64_t cpu) noexcept;
+/// @brief Re-point a pending arm whose save window excludes the live RSP
+///        of @p cpu to the discard word (bounded, lock-free, IRQ-masked
+///        internally).  No-op when no arm or already discard.
+void validate_pending_save_owner_cpu(uint64_t cpu, uint64_t live_rsp) noexcept;
+/// @brief Same for the calling CPU with its live RSP.
+void validate_pending_save_owner_local() noexcept;
+} // namespace sched_switch
 
 class Scheduler {
   public:
@@ -290,13 +306,36 @@ class Scheduler {
     ///        (M3, F3/Q3: Call/REPLY_RECV fast path).  Arms ONLY via the
     ///        single publisher switch_to_task() (H2 single-writer); never
     ///        publishes slots itself.  Fail-closed: returns false on any
-    ///        unsatisfied precondition (arm in flight, ISR/trap context,
-    ///        live caller guard, held scheduler or tracked lock, no
-    ///        dispatchable candidate) and the caller keeps the tick path.
+    ///        unsatisfied precondition (arm in flight, hardware-ISR
+    ///        context, live caller guard, held scheduler or tracked lock,
+    ///        no dispatchable candidate) and the caller keeps the tick
+    ///        path.  ISR admission is the shared #583 predicate: task
+    ///        context, an owner-verified own syscall-trap level
+    ///        (arch::in_syscall_trap_level()) or the IF==1 proof are
+    ///        admitted; see direct_switch_isr_context_denied().
     ///        The caller (BLOCKED+dequeued, no locks held — INV-C1/INV-4b)
     ///        fires the arch apply trigger after a true return; the trap
-    ///        epilogue applies the arm at depth 2 (INV-MK-5).
+    ///        epilogue applies the arm at its own depth - depth 1 at the
+    ///        syscall tail or depth 2 at a nested timer/self-trigger
+    ///        epilogue (INV-MK-5: never applied inline).
     static bool try_direct_switch(TaskControlBlock &cur) noexcept;
+
+    /// @brief Hardware-ISR-context refusal conjunct for the M3 direct
+    ///        switch (#645, shared with the park gates, #583): forwards the
+    ///        single IsrContext definition
+    ///        arch::isr_context_park_denied(entry_if).  False in task
+    ///        context (own nesting == 0), at a genuine own syscall-trap
+    ///        level (INV-NEST-3: owner+generation+depth matched; x86_64/
+    ///        riscv64 own frame; aarch64 nesting is vacuously 0) and
+    ///        whenever entry_if is true (INV-MK-4).  True for hardware
+    ///        ISRs, nested ISRs inside a syscall trap, and stale nesting
+    ///        with IF=0.
+    /// @param entry_if Single interrupt-enable sample taken by the caller
+    ///        immediately before this check (never re-read inside).
+    /// @return true when the caller must not arm from this context
+    ///         (fail-closed: keep the tick path).
+    [[nodiscard]] static bool
+    direct_switch_isr_context_denied(bool entry_if) noexcept;
 
     /// @brief Direct-switch oracles snapshot (issue #556, M3 hardening).
     ///        One exact counter per try_direct_switch decision site
@@ -351,6 +390,19 @@ class Scheduler {
     static void note_arm_under_lock() noexcept;
     /// @brief Apply-gate deferrals since boot (issue #582 INV-APPLY-2).
     static uint64_t apply_defer_count() noexcept;
+    /// @brief Arm save-owner re-points since boot (#718 INV-SAVE-OWNER-1).
+    static uint64_t save_owner_rewrite_count() noexcept;
+#if defined(CONFIG_DEBUG)
+    /// @brief DEBUG test seam: the scheduler spinlock (#718 mailbox retry).
+    static sync::SpinLock &scheduler_lock_for_test() noexcept {
+        return scheduler_lock_;
+    }
+    /// @brief DEBUG test seam: publish a wake to @p cpu (#718 mailbox retry).
+    static void mailbox_publish_for_test(uint64_t cpu,
+                                         TaskControlBlock &task) noexcept;
+#endif
+    /// @brief Post-CAS generation changes (accepted residual window, #718).
+    static uint64_t save_owner_postcas_mismatch_count() noexcept;
     /// @brief Apply-gate stuck warnings since boot (one-shot per arm).
     static uint64_t apply_defer_warn_count() noexcept;
     /// @brief Apply-gate lock-free re-arms since boot (INV-APPLY-2 r5).
@@ -1024,6 +1076,13 @@ class Scheduler {
     ///        belongs to a victim stack (INV-CTX-RSP). Caller: trap-entry
     ///        attribution repair only.
     static void switch_away_from_terminating_discard(TaskControlBlock &exiting) noexcept;
+    /// @brief Shared body of the plain and discard variants (#722
+    ///        INV-H2-DISCARD-1): invocation-owned save-target selection,
+    ///        no hart-global pending flag.
+    /// @param exiting      Terminating task.
+    /// @param discard_save True: save into the per-hart discard word.
+    static void switch_away_from_terminating_impl(TaskControlBlock &exiting,
+                                                  bool discard_save) noexcept;
     /// @brief Allocate a unique task ID from the ID table.
     /// @return A new task ID, or TASK_INVALID if the table is full.
     [[nodiscard]] static uint64_t alloc_id() noexcept;
@@ -1233,7 +1292,41 @@ class Scheduler {
         ///        of `context` would make the pair inconsistent (unlike the
         ///        irq_*_save ownership latches, deliberately not rewound).
         uint64_t isr_depth_save;
+        /// @brief #718 identity witness: the TCB generation at capture.
+        ///        Restore requires exact equality - id alone is not an
+        ///        identity (a recycled TCB can reuse the id).  Zero for
+        ///        invalid (skipped) entries.
+        uint32_t generation;
     };
+
+    /// @brief #718: named fail-closed reasons for the snapshot task-field
+    ///        identity match (restore_task_fields).  Any of them aborts the
+    ///        restore with zero TCB writes.
+    enum class SnapshotMatchFailureKind : uint8_t {
+        BadTaskMagic = 1,      ///< live registry entry with no TCB magic
+        NoMatch = 2,           ///< no saved entry with (id, generation)
+        DuplicateMatch = 3,    ///< two saved entries match one live task
+        DuplicateLiveId = 4,   ///< two live tasks matched one saved entry
+        UnmatchedSavedEntry = 5,///< a valid saved entry was never consumed
+        HarnessRspOutOfRange = 6, ///< harness live RSP outside its stack
+        IndexOverflow = 7,     ///< more live tasks than MAX_TASKS
+    };
+    /// @brief #718: one identity-match failure record (bounded dump).
+    struct SnapshotMatchFailure {
+        SnapshotMatchFailureKind kind;
+        uint64_t t_idx;
+        uint64_t task_id;
+        uint64_t task_magic;
+        uint64_t task_gen;
+        uint64_t saved_idx;
+        uint64_t saved_id;
+        uint64_t saved_gen;
+        uint64_t saved_magic;
+    };
+    /// @brief #718 DEBUG latch: fail-closed identity-match count (must read
+    ///        0 in a healthy run; QE asserts it, reset seam for tests).
+    static uint64_t snapshot_match_failure_count() noexcept;
+    static void reset_snapshot_match_failure_count_for_test() noexcept;
     static uint64_t snapshot_task_fields_size() {
         return sizeof(TaskFields) * MAX_TASKS;
     }
@@ -1243,8 +1336,22 @@ class Scheduler {
     static void capture_task_fields(TaskFields *out);
 
     /// @brief Restore per-task plain fields from the snapshot buffer onto
-    ///        existing task objects (matched by ID).  Called from
-    ///        test_isolate's snapshot_restore after restore_state().
+    ///        existing task objects.  Called from test_isolate's
+    ///        snapshot_restore after restore_state().
+    ///
+    /// #718 matching contract (INV-RESTORE-MATCH-1/2): a saved entry is
+    /// accepted for a live task ONLY on proven identity - both magics
+    /// valid AND equal id AND equal generation.  There is NO positional
+    /// fallback: a matching index is never an identity substitute.  A
+    /// no-write validation pass over the whole task set must succeed
+    /// (exactly one saved match per live task, no saved entry consumed
+    /// twice, no valid saved entry left over, harness live RSP inside its
+    /// stack) BEFORE any field or context copy; `context` is copied only
+    /// after that proof, and the harness live-RSP re-apply runs only on the
+    /// matched harness entry.  Any violation performs zero writes, emits a
+    /// bounded `[SNAP-MATCH]` dump, latches the failure counter and fails
+    /// closed (weak snapshot_match_fail_hook() may return true to skip the
+    /// halt in a deterministic test; otherwise panic).
     static void restore_task_fields(const TaskFields *saved);
     // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
     static void capture_state(TaskControlBlock **tasks_out,
@@ -1578,10 +1685,28 @@ class Scheduler {
         return __atomic_load_n(&sched_quiesce_depth_, __ATOMIC_RELAXED);
     }
 struct SwSlots {
+    // Per-CPU deferred-switch arm slots (issue #718 protocol, INV-CLR-1/2,
+    // INV-APPLY-4):
+    // - NEVER clear these ad hoc.  Every runtime clear goes through
+    //   sched_switch::clear_pending_switch_atoms(cpu) - save-first
+    //   (save_rsp_to release, fence, fields, next_task_id=MAX, force=0) and
+    //   the generation release-RMW LAST.  Writers of the generation use
+    //   fetch-add (publishers and the helper), never load+store.
+    // - A publisher stores load_tls_from FIRST inside the IRQ-masked block,
+    //   from a value captured under scheduler_lock_.
+    // - The apply validator (scheduler_validate_pending_switch_gen) is
+    //   generation-carrying; the no-arg legacy wrapper is test-compat only.
+    // - riscv64: a no-arm exit consumes load_tls_from only at depth 1 and
+    //   only when save_rsp_to==0 && next_task_id==UINT64_MAX.
+    //
     // Writer table (issue #513 M1 closure; mirrors #369 T4 do-not-move):
     // the trap-entry slot is trap-consumed, so it is published ONLY at
     // actual resumption: (a) the apply path republishes next via
     // on_context_switch -> set_current_task -> republish_entry_kstack;
+    // #718 INV-SAVE-OWNER-1: the save-side atoms (save_rsp_to and the
+    // save_stack window) are written by switch_to_task / the termination
+    // publish, cleared only by clear_pending_switch_atoms and the
+    // snapshot clears, and re-pointed only by the set_current_ptr hook.
     // (b) no-arm/no-switch transitions republish current via
     // republish_entry_kstack() (publish-if-user, else leave untouched):
     // set_current, set_current_task, set_current_index,
@@ -1619,6 +1744,12 @@ struct SwSlots {
     }
     static uint64_t &load_kstack_top() {
         return scheduler_load_kstack_top[this_cpu()];
+    }
+    static uint64_t &save_stack_base() {
+        return scheduler_save_stack_base[this_cpu()];
+    }
+    static uint64_t &save_stack_top() {
+        return scheduler_save_stack_top[this_cpu()];
     }
     static uint64_t &generation() {
         return scheduler_switch_generation[this_cpu()];
@@ -1667,7 +1798,11 @@ struct SwSlots {
     static void set_current_ptr(TaskControlBlock *t) noexcept {
         // INV-1/§11.6: the cache is read atomically everywhere (AP ISRs run
         // under quiesce), so every write is a RELEASE store.
+        // #718 INV-SAVE-OWNER-1: publish + hook are one same-CPU masked
+        // step, so no trap can save through a stale arm target in between.
+        arch::IrqGuard irq_guard{};
         __atomic_store_n(&current_cpu().current, t, __ATOMIC_RELEASE);
+        sched_switch::validate_pending_save_owner_local();
     }
     static constinit TaskControlBlock *id_table_[ID_TABLE_SIZE];
     static constinit uint64_t next_task_id_;
@@ -2024,6 +2159,13 @@ extern uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS];
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS];
+/// @brief Valid stack window of the save target published with the arm
+///        (#718 INV-SAVE-OWNER-1; 0 = none).  Read by the runner-change
+///        hook, cleared with the arm.
+// NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+extern uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS];
+// NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
 /// @brief Per-CPU generation sequence counter for the deferred-switch pair
 ///        (publish-then-bump-then-arm protocol; asm re-verifies before apply).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
@@ -2129,5 +2271,12 @@ wcet_overrun_handler(TaskControlBlock *task,
 __attribute__((weak)) void
 watchdog_expiry_handler(TaskControlBlock &task,
                         uint64_t overdue_by_ticks) noexcept;
+
+/// @brief #718 weak test seam for a fail-closed snapshot identity mismatch.
+///        The default (weak) definition returns false and the restore
+///        panics.  A deterministic QE test may override it, latch the
+///        failure and return true to observe the zero-write outcome.
+__attribute__((weak)) bool
+snapshot_match_fail_hook(const Scheduler::SnapshotMatchFailure &failure) noexcept;
 
 } // namespace kernel

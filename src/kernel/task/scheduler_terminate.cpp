@@ -329,6 +329,10 @@ Scheduler::terminate_err(TaskControlBlock &task,
     // constantly dequeue → lazy-rebuild → dequeue (infinite livelock).
     // Issue #19: consult the EDF queue first — it is invisible to the
     // bitmap peek, and stranding an EDF successor wedges the same way.
+    // Issue #718: the peeked target stays queued here on purpose;
+    // switch_to_task() now normalizes it (detaches from bitmap/EDF) before
+    // arming and re-enqueues it on every abandon path (both-flag guarded),
+    // so no caller of this peek path may pre-dequeue.
     auto *next = edf_peek_valid_own();
     if (next == nullptr)
         next = rq_own().peek_highest();

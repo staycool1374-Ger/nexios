@@ -236,7 +236,13 @@ No manual first-switch is needed on either CPU.
   work → unlock → clear. An epilogue that already passed its
   generation check applies onto still-live targets (nothing is freed
   before the lock is held); one that runs after cancel sees the
-  bumped generation and skips. The AP tick checks the flag before
+  bumped generation and skips. Issue #718: both cross-CPU clears
+  (`cancel_pending_switch_cpu` from the quiesce loop and from
+  `invalidate_pending_switch_to` on task removal) go through the shared
+  helper, which clears save-first and bumps the generation LAST while
+  masking only the CALLING CPU; the target stays parked/quiesced by this
+  contract, and the #706 lost-arm latch is taken before the clear. The AP
+  tick checks the flag before
   `try_lock` and parks (no dispatch, no queue touch) while set.
   Deadlock-freedom: the AP never blocks on the BSP (try-only), and
   its in-flight tick body is bounded, so the BSP's blocking take
@@ -343,7 +349,18 @@ scheduler statistics per CPU, FPU migration (#151).
   (GS_BASE + range check) so `cpu_id()`/`lapic_id()` become truly
   per-CPU; the S3 fallback (0 outside the range) covers early boot.
 - `switch_to_task`'s `set_tss_rsp0` call is CPU0-gated alongside the
-  fixup gate (same shared-TSS reason).
+  fixup gate (same shared-TSS reason). The gate is **page-table based**
+  (`get_page_table() != 0`), not user-flag based: a kernel task with a page
+  table also updates `rsp0`, and only a kernel target with
+  `page_table_ == 0` skips it (ring-0 same-privilege interrupts do not use
+  `rsp0`; the next ring-3 transition updates it first) - #722 Slice D.
+- Known hazard (#722 Slice D follow-up): `elf.cpp` exec calls
+  `set_tss_rsp0(tcb->kernel_stack_top)` after `is_user_ = true` with **no
+  CPU0 gate**, unlike the two switch sites and `global_state.cpp`. The TSS
+  block is a single shared static (`gdt.cpp`), the AP loads the same GDT via
+  `GDT::load_ap()` and only the BSP executes `ltr`, so an AP-side exec writes
+  the BSP's ring-3 entry stack. Do not "fix" this by gating alone before the
+  shared-vs-per-CPU TSS ownership question is answered.
 - `validate_switch` never validates the CURRENT frame (only next) —
   first-dispatch relies on `create()`-built frames (verified); the AP
   idle MUST be built via `create()` (no hand-rolled TCB).

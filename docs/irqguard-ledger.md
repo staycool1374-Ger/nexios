@@ -94,7 +94,7 @@ Detailed per-line sites available via **Method** grep (`rg -n '^\s*(arch::)?IrqG
 | sync/semaphore.cpp | 2 | 146, 173 PI snapshot |
 | sync/queue.cpp | 4 | 542,573,600,624 PI boost/restore |
 | sync/mutex.cpp | 3 | 164,197,229 PI snapshot |
-| sync/spinlock_order.cpp | 1 | 355 |
+| sync/spinlock_order.cpp | 1 | 469 spinlock_order_reset_for_test (test-only); #716 bookkeeping uses a raw save/cli/restore scope, not IrqGuard |
 | sync/park_lock.cpp | 1 | 109 |
 | ipc/ipc.cpp | 7 | 81 dtor, 1050 recv, 1282/1452 send, 1596 I1, 1678 I2, 1695 wake |
 | ipc/pager_registry.cpp | 1 | 625 map |

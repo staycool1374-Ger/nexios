@@ -61,7 +61,36 @@ uint64_t snapshot_baseline_nonempty_inbox_count();
 ///        Evaluated against the current cycle's admission set, so a test can
 ///        assert quarantine at one boundary and roll-back at the next.
 /// @param t Task pointer (may be stale after the restore; only compared).
+/// @note Membership query only - it does NOT evaluate the admission gate.
+///       For "would the gate admit this shape, and why not" use the
+///       reference overloads below (issue #720).
 bool snapshot_foreign_admissible(const TaskControlBlock *t);
+
+/// @brief Issue #720 test hook: would the Pass-F foreign-task admission gate
+///        (freeze_foreign_tasks, gates G1..G12 + Row P) admit @p t, and if
+///        not, which row/gate rejects it first.  Uses the SAME classifier as
+///        the gate; read-only - never mutates g_skip, g_exempt, TCB bytes or
+///        pool/PMM state (the G11 skip-list check validates a stack-local
+///        copy).  Row order is Z -> P -> S -> Q before G1..G12, so a
+///        non-RUNNING TCB classifies as a row, not a gate.
+/// @param t Valid task (magic == TCB_MAGIC) to classify.
+/// @param reason Out-param (may be null): set to nullptr on admission, else a
+///        static-lifetime label ("row Z reaped", "row S not executing",
+///        kRowPReason, "G2 user task", ...).  Hook-only row labels are not
+///        gate panic strings.
+/// @return true when the gate would admit the shape.
+/// @note Test-task context only; must not be called from ISR context or with
+///       mempool_lock_ held (the G11 validation takes it briefly).
+bool snapshot_foreign_admissible(const TaskControlBlock &t,
+                                 const char **reason);
+
+/// @brief Issue #720 test hook: the G12 capacity row with explicit counts,
+///        so a test can reach it without filling the live task set.  Same
+///        classifier and purity rules as the reference overload; the guarded
+///        form is overflow-safe for arbitrary input.
+bool snapshot_foreign_admissible_for_capacity_test(
+    const TaskControlBlock &t, const char **reason, uint64_t captured_count,
+    uint64_t exempt_count);
 
 /// @brief Issue #704 test hook: number of foreign live tasks quarantined by
 ///        the last snapshot_restore().
@@ -69,6 +98,8 @@ uint64_t snapshot_foreign_quarantined_count();
 
 /// @brief Issue #705 test hook: mark a physical frame as "taken over after
 ///        the snapshot" for the next sweep (skip bitmap + bounded list).
+///        Resets the set first - the sweep state is per-boundary, so a mark
+///        never inherits entries from an earlier snapshot_restore().
 ///        No-op beyond the bitmap capacity.
 void snapshot_mark_taken_over_for_test(uint64_t page_index);
 

@@ -62,6 +62,10 @@ static uint64_t num_daemons_ = 0;
 /// answer NOT_STALE (the next pass retries) instead of double-spawning.
 /// ISR-safe atomics, no lock — the tick path is preemption context. One
 /// word covers MAX_DAEMONS (checked).
+/// #719: a claim is an in-flight RAII token owned by a call frame, so it
+/// is cleared on snapshot rewind (restore_state): the holder's frame is
+/// discarded and its release can never run. capture_state does NOT clear
+/// it - capture does not discard execution.
 static uint64_t g_restart_busy_mask = 0;
 static_assert(MAX_DAEMONS <= 64, "restart claim mask is one word");
 
@@ -295,6 +299,14 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
                          __ATOMIC_RELAXED);
     }
     __atomic_store_n(&g_restart_suppressed_mask, 0ULL, __ATOMIC_RELAXED);
+    // #719: a restart claim is an in-flight RAII token owned by a call
+    // frame.  Snapshot restore rewinds task stacks/TCBs, so any bit set
+    // here belongs to a discarded post-snapshot holder whose
+    // RestartClaim destructor can never run; clear it silently (the
+    // quiesce window is log-free) so an entry can never stay permanently
+    // claim-busy.  Mutual exclusion inside the restored world is intact:
+    // no holder exists after the rewind.
+    __atomic_store_n(&g_restart_busy_mask, 0ULL, __ATOMIC_RELEASE);
 #if CONFIG_DAEMON_CRASH_RESTART
     __atomic_store_n(&g_restart_wanted_mask, 0ULL, __ATOMIC_RELAXED);
 #endif
@@ -838,6 +850,23 @@ bool restart_wanted(uint64_t index) {
         return false;
     }
     return (__atomic_load_n(&g_restart_wanted_mask, __ATOMIC_RELAXED) &
+            (1ULL << index)) != 0;
+}
+#endif
+
+#if defined(CONFIG_DEBUG)
+void restart_claim_inject_for_test(uint64_t index) noexcept {
+    if (index >= MAX_DAEMONS) {
+        return;
+    }
+    __atomic_fetch_or(&g_restart_busy_mask, 1ULL << index, __ATOMIC_RELAXED);
+}
+
+bool restart_claim_busy_for_test(uint64_t index) noexcept {
+    if (index >= MAX_DAEMONS) {
+        return false;
+    }
+    return (__atomic_load_n(&g_restart_busy_mask, __ATOMIC_RELAXED) &
             (1ULL << index)) != 0;
 }
 #endif

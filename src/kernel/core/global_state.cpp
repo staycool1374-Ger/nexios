@@ -46,6 +46,7 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_errors.hpp>
 #include <kernel/task/scheduler_integrity.hpp> // issue #368: task_stack_ptr
+#include <kernel/task/scheduler_switch_internal.hpp> // #718 clear helper
 #include <lib/constants.hpp>
 
 // Boot stack bounds (linker symbols).
@@ -82,6 +83,10 @@ uint64_t scheduler_load_tls_from[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS] = {};
+// Issue #718 INV-SAVE-OWNER-1: valid stack window of the save target
+// published with each deferred-switch arm (0 = no arm/fail closed).
+uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS] = {};
+uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_kernel_cr3 = 0;
 bool scheduler_need_resched[CONFIG_MAX_CPUS] = {};
@@ -511,8 +516,13 @@ inline constexpr uint64_t kLockParkWarnTicks = 1;
 inline constexpr uint64_t kFailClosedCensusMax = 8;
 
 // Apply-gate per-CPU defer windows: since_tick == 0 means no streak.
+// s_apply_defer_epoch: monotonic per-CPU arm epoch (fetch_add only; never
+// stored/rewound; not in SchedPerCpuPod/snapshot).  s_apply_defer_episode:
+// epoch owning the current defer episode (0 with since_tick == 0 = none).
 uint64_t s_apply_defer_since_tick[CONFIG_MAX_CPUS] = {};
 uint64_t s_apply_defer_warned[CONFIG_MAX_CPUS] = {};
+uint64_t s_apply_defer_epoch[CONFIG_MAX_CPUS] = {};
+uint64_t s_apply_defer_episode[CONFIG_MAX_CPUS] = {};
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 uint64_t s_apply_defer_count = 0;
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
@@ -1140,13 +1150,39 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
     __builtin_unreachable();
 }
 
-/// @return 1 = apply the switch, 0 = abort it (atoms already invalidated).
+/// @return 0/1/2/3: 0 = no arm or abort (atoms already invalidated),
+///         1 = apply, 2 = defer (arm + force retained), 3 = non-destructive
+///         skip (save/gen mismatch; epilogue leaves the arm to the RMS clear).
 /// @note Runs with IRQs disabled (interrupt gate); must not re-enable IRQs.
-extern "C" int scheduler_validate_pending_switch() noexcept {
+extern "C" int
+scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
     uint64_t id =
         __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
-    if (id == UINT64_MAX)
+    if (id == UINT64_MAX) {
+        // Issue #718 INV-APPLY-4: no arm -> no episode; clear this CPU's
+        // orphaned episode state (partial-clear/direct-call defense only;
+        // normal arch epilogues call the validator only with an arm).
+        gs::apply_gate_episode_clear_cpu(arch::cpu_index());
         return 0;
+    }
+
+    // Issue #718 INV-APPLY-4: load the CURRENT generation before any skip
+    // tag is emitted, then fail closed (return 3, non-destructive) when the
+    // arm was cleared or republished since the epilogue captured its
+    // generation.  A concurrent clear stores save_rsp_to first, so
+    // observing save_rsp_to==0 with an old generation is the mid-clear
+    // shape - never apply it.
+    const uint64_t current_gen =
+        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) ==
+        nullptr) {
+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_SAVE_ZERO);
+        return 3;
+    }
+    if (current_gen != captured_gen) {
+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_GEN_ENTRY);
+        return 3;
+    }
 
     // Abort path shared by every drop reason below: cancel the arm AND undo
     // switch_to_task's current-task side effects.  switch_to_task set the
@@ -1172,16 +1208,7 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
         // Issue #582: an aborted arm ends any defer streak on this CPU.
         {
             const uint64_t dcpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-            if (__atomic_load_n(&s_apply_defer_since_tick[dcpu],
-                                __ATOMIC_ACQUIRE) != 0) {
-                __atomic_store_n(&s_apply_defer_since_tick[dcpu], (uint64_t)0,
-                                 __ATOMIC_RELEASE);
-            }
-            if (__atomic_load_n(&s_apply_defer_warned[dcpu],
-                                __ATOMIC_ACQUIRE) != 0) {
-                __atomic_store_n(&s_apply_defer_warned[dcpu], (uint64_t)0,
-                                 __ATOMIC_RELEASE);
-            }
+            gs::apply_gate_episode_clear_cpu(dcpu);
         }
         kernel::Scheduler::cancel_pending_switch();
         auto *cur = kernel::Scheduler::current_task();
@@ -1203,7 +1230,9 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
         if (target && !kernel::Scheduler::is_idle_task(target) &&
             target != cur &&
             (target->state == kernel::TaskState::READY ||
-             target->state == kernel::TaskState::RUNNING)) {
+             target->state == kernel::TaskState::RUNNING) &&
+            // Issue #718 INV-CLR-2: no double insert (bitmap or EDF).
+            !target->in_ready_queue_ && !target->in_edf_queue_) {
             H2_REC(H2_EV_REENQ, target->id,
                    static_cast<uint64_t>(target->state),
                    target->in_ready_queue_ ? 1u : 0u);
@@ -1301,6 +1330,30 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
         return 0;
     }
 
+    // Issue #718 INV-APPLY-4 step 6: the normalized target must be RUNNING
+    // and detached from BOTH queues (INV-CLR-2).  A queued RUNNING target
+    // means a publisher skipped normalization - never apply onto it.
+    if (t->state != kernel::TaskState::RUNNING || t->in_ready_queue_ ||
+        t->in_edf_queue_) {
+        H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_STATE);
+        drop_arm(t);
+        return 0;
+    }
+
+    // Issue #718 INV-APPLY-4 step 7: final pre-mutation recheck.  No atom,
+    // TCB, queue, streak or force state may be touched when the arm changed
+    // under us (the ring record is debug memory only).
+    {
+        const uint64_t final_gen =
+            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+        uint64_t *const final_save = __atomic_load_n(
+            &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
+        if (final_save == nullptr || final_gen != captured_gen) {
+            H2_REC(H2_EV_SKIP, captured_gen, final_gen, H2_SKIP_FINAL);
+            return 3;
+        }
+    }
+
     // Issue #582 INV-APPLY-1/2/3: the interrupted context must hold no
     // scheduler_lock_ take for the apply to proceed.  Both conjuncts are
     // required (mark-after-take / clear-before-release leaves an
@@ -1312,9 +1365,16 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
     {
         using namespace gs::s582;
         const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+        // Issue #718: load order arm_epoch -> now -> since -> episode.  The
+        // arm epoch is a never-rewound per-CPU counter (monotonic fetch_add
+        // on publish/clear/restore); loading it BEFORE now ensures a
+        // validator preempted across a snapshot tick rewind can never pair
+        // a pre-rewind now with a post-rewind epoch.
+        const uint64_t arm_epoch =
+            __atomic_load_n(&s_apply_defer_epoch[cpu], __ATOMIC_ACQUIRE);
+        const uint64_t now = arch::Timer::ticks();
         const bool own_held = (kernel::scheduler_lock_depth_own() != 0);
         const bool word_held = kernel::Scheduler::scheduler_lock_held();
-        const uint64_t now = arch::Timer::ticks();
         if (own_held || word_held) {
             __atomic_fetch_add(&s_apply_defer_count, 1ULL, __ATOMIC_RELAXED);
             if (__atomic_load_n(&kernel::Scheduler::SwSlots::force_apply(),
@@ -1336,8 +1396,17 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
             }
             uint64_t since = __atomic_load_n(&s_apply_defer_since_tick[cpu],
                                              __ATOMIC_ACQUIRE);
-            if (since == 0) {
+            const uint64_t episode = __atomic_load_n(
+                &s_apply_defer_episode[cpu], __ATOMIC_ACQUIRE);
+            if (since == 0 || episode != arm_epoch) {
+                // New arm episode: an abandoned episode's streak is never
+                // trusted.  Record the owning epoch first, then its start
+                // tick and per-episode warn latch.
+                __atomic_store_n(&s_apply_defer_episode[cpu], arm_epoch,
+                                 __ATOMIC_RELEASE);
                 __atomic_store_n(&s_apply_defer_since_tick[cpu], now,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
                                  __ATOMIC_RELEASE);
                 since = now;
             }
@@ -1355,8 +1424,8 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
                                  __ATOMIC_RELEASE);
                 __atomic_fetch_add(&s_apply_defer_warn_count, 1ULL,
                                    __ATOMIC_RELAXED);
-                // Warn-once stuck notice: dmesg only, never the shell
-                // prompt (same rationale as the first-defer record).
+                // Warn-once stuck notice (per episode): dmesg only, never
+                // the shell prompt (same rationale as the first-defer record).
                 kernel::log::dmesg_push_sev(
                     kernel::log::ErrorSubsystem::SCHED,
                     kernel::log::kDmesgBase_SCHED + 32,
@@ -1371,7 +1440,9 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
         // rollback tripwire, §11): never cancel on a deferral streak.
         const uint64_t since = __atomic_load_n(
             &s_apply_defer_since_tick[cpu], __ATOMIC_ACQUIRE);
-        if (since != 0 &&
+        const uint64_t episode = __atomic_load_n(
+            &s_apply_defer_episode[cpu], __ATOMIC_ACQUIRE);
+        if (since != 0 && episode == arm_epoch &&
             ((now >= since) ? (now - since) : 0) >=
                 kApplyDeferFailClosedTicks) {
             __atomic_fetch_add(&s_apply_defer_rearm_count, 1ULL,
@@ -1379,6 +1450,8 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
             __atomic_store_n(&s_apply_defer_since_tick[cpu], (uint64_t)0,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&s_apply_defer_episode[cpu], (uint64_t)0,
                              __ATOMIC_RELEASE);
             kernel::log::dmesg_push_sev(
                 kernel::log::ErrorSubsystem::SCHED,
@@ -1388,8 +1461,8 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
             kernel::Logger::warn("sched: apply defer re-armed id=%lu", id);
             return 2;
         }
-        // Healthy apply: end any streak, clear the one-shot force (C-side
-        // clear #1 of §B.5 — the arm is consumed), apply.
+        // Healthy apply: end any streak/episode, clear the one-shot force
+        // (C-side clear #1 of §B.5 — the arm is consumed), apply.
         if (since != 0) {
             __atomic_store_n(&s_apply_defer_since_tick[cpu], (uint64_t)0,
                              __ATOMIC_RELEASE);
@@ -1399,11 +1472,42 @@ extern "C" int scheduler_validate_pending_switch() noexcept {
             __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
                              __ATOMIC_RELEASE);
         }
+        if (episode != 0) {
+            __atomic_store_n(&s_apply_defer_episode[cpu], (uint64_t)0,
+                             __ATOMIC_RELEASE);
+        }
         __atomic_store_n(&kernel::Scheduler::SwSlots::force_apply(),
                          (uint64_t)0, __ATOMIC_RELEASE);
     }
 
     return 1;
+}
+
+/// @brief LEGACY no-arg wrapper (deprecated, test-compat only): forwards the
+///        CURRENT generation to the `_gen` validator.  Sole caller
+///        test_kernel_top.cpp:853.  Production/assembly must use the `_gen`
+///        form - never inherit this weaker gate.
+extern "C" int scheduler_validate_pending_switch() noexcept {
+    const uint64_t gen =
+        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+    return scheduler_validate_pending_switch_gen(gen);
+}
+
+/// @brief Apply-side abort with full state symmetry (issue #718,
+///        INV-APPLY-4/INV-2/INV-4): called from isr_stubs.asm `.abort_arm`
+///        under IF=0 with no scheduler lock held.  Captures the armed target
+///        id and the preempted current BEFORE clearing, clears via the single
+///        helper, then restores the preempted current (dequeue +
+///        READY->RUNNING) and re-enqueues the target once (both-flag guarded
+///        inside restore_preempted_current).  No lock, no allocation, no
+///        logging.
+extern "C" void scheduler_abort_switch_clear_arm() noexcept {
+    const uint64_t cpu = Scheduler::SwSlots::this_cpu() % CONFIG_MAX_CPUS;
+    const uint64_t armed =
+        __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
+    auto *cur = Scheduler::current_task();
+    sched_switch::clear_pending_switch_atoms(cpu);
+    restore_preempted_current(cur, armed);
 }
 
 /// @brief ISR-epilogue callback for the `.abort_switch` path
@@ -1624,13 +1728,43 @@ bool apply_term_hold_announced_swap() noexcept {
                                 __ATOMIC_RELAXED);
 }
 
-void apply_gate_reset_for_test() noexcept {
-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-        __atomic_store_n(&s582::s_apply_defer_since_tick[c], (uint64_t)0,
-                         __ATOMIC_RELAXED);
-        __atomic_store_n(&s582::s_apply_defer_warned[c], (uint64_t)0,
-                         __ATOMIC_RELAXED);
+void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept {
+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
+    __atomic_fetch_add(&s582::s_apply_defer_epoch[slot], 1ULL,
+                       __ATOMIC_RELEASE);
+}
+
+void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept {
+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
+    if (__atomic_load_n(&s582::s_apply_defer_since_tick[slot],
+                        __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&s582::s_apply_defer_since_tick[slot], (uint64_t)0,
+                         __ATOMIC_RELEASE);
     }
+    if (__atomic_load_n(&s582::s_apply_defer_warned[slot],
+                        __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&s582::s_apply_defer_warned[slot], (uint64_t)0,
+                         __ATOMIC_RELEASE);
+    }
+    if (__atomic_load_n(&s582::s_apply_defer_episode[slot],
+                        __ATOMIC_ACQUIRE) != 0) {
+        __atomic_store_n(&s582::s_apply_defer_episode[slot], (uint64_t)0,
+                         __ATOMIC_RELEASE);
+    }
+}
+
+void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept {
+    apply_gate_arm_epoch_bump_cpu(cpu);
+    apply_gate_episode_clear_cpu(cpu);
+}
+
+void apply_gate_episode_reset_all() noexcept {
+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
+        apply_gate_episode_reset_cpu(c);
+}
+
+void apply_gate_reset_for_test() noexcept {
+    apply_gate_episode_reset_all();
     __atomic_store_n(&s582::s_apply_defer_count, (uint64_t)0,
                      __ATOMIC_RELAXED);
     __atomic_store_n(&s582::s_apply_defer_warn_count, (uint64_t)0,

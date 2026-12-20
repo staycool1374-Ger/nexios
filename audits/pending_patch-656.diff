@@ -1,0 +1,266 @@
+diff --git a/docs/specs/driver-pds.md b/docs/specs/driver-pds.md
+index 3335fdc22..ef2e862b0 100644
+--- a/docs/specs/driver-pds.md
++++ b/docs/specs/driver-pds.md
+@@ -7,7 +7,7 @@ Strangler step a (no flip): userspace driver PDs behind per-role
+ 
+ | Role | PD ELF | Caps (exact) | Notes |
+ |---|---|---|---|
+-| cap-broker | cap-broker.c.elf | (none — policy-only, empty SDF row by structural rule) | delegation/authorize policy store (#515); kernel enforces a cached word; reply echoes target_id/target_gen, status is 16-bit two's-complement (sign-extended); INV-MK-2 sums unchanged |
++| cap-broker | cap-broker.c.elf | (none — policy-only, empty SDF row by structural rule) | delegation/authorize policy store (#515); kernel enforces a cached word; reply echoes target_id/target_gen, status is 16-bit two's-complement (sign-extended); INV-MK-2 sums unchanged; an unreachable broker denies, never allows (#656) |
+ | serial | serial-pd.c.elf | Mmio COM1 (io_port) | TX+RX owned (#51 step-c); kernel keeps panic raw_write fallback only |
+ | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
+ | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index 3d607fd96..4dce9e401 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -858,19 +858,21 @@ Each subsection gives: (1) current vs end state and syscall mapping,
+    FALLBACK-1: `ENFORCE=0` → no *production* caller reaches the consult
+    (the syscall/VFS helpers compile it away); the gate itself remains
+    callable and consults while the PD is live (diagnostics/tests).
+-   FALLBACK-2: `ENFORCE=1` and the broker unreachable (pid 0, TCB
+-   missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch)
+-   or caller == broker → kernel fallback = local CNode word (allow by
+-   default), `fallback++`, rate-limited `DAEMON+23`. Deleted one milestone
+-   after the flip (tracked: issue #656, which blocks closing the flip
+-   milestone). FALLBACK-3: `ENFORCE=1` with the broker live — delegation
++   DENY-1 (replaces the deleted FALLBACK-2, #656): `ENFORCE=1` and the
++   broker unreachable (pid 0, TCB missing/TERMINATED/REAPED, RPC timeout,
++   reply identity/epoch mismatch) → **deny, never allow**;
++   `unreachable_deny++` (delegation bits only; the VFS advisory allow is
++   excluded), rate-limited `DAEMON+24` (the `DAEMON+23` row is retired,
++   a permanent hole). SELF-1: caller == bound broker has no answer path
++   (cache-only, no self-RPC); delegation bits deny, `self_rpc_skip++`,
++   never an allow. FALLBACK-3: `ENFORCE=1` with the broker live — delegation
+    bits (GRANT/COPY/MINT/RETYPE): an absent entry denies (broker is
+    authoritative, this is what makes SET_POLICY meaningful). VFS bit: an
+    absent entry allows (advisory pre-flip: vfsd authorize stays the VFS
+    authority this milestone; the broker may only restrict when it has an
+    entry). Both legs count miss/deny and emit rate-limited `DAEMON+24`.
+-   FALLBACK-4: a valid cached word that denies is final; the fallback only
+-   substitutes for unreachability, never for an answer. Composed bound:
++   FALLBACK-4: a valid cached word that denies is final; unreachability is
++   not an answer and is never substituted for one. Composed bound:
+    ≤1 bounded consult × `kRpcGuardTicks` + the existing unbounded vfsd
+    `send_sync` authorize (unchanged); no new unbounded path is introduced.
+ 4. **Failure.** Supervisor death and mem-mgr death are critical (§9.3,
+@@ -1204,7 +1206,7 @@ Only these are valid:
+ | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
+ | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
+ | `pid_reuse_safe` | §8.8 |
+-| `cap_broker_live` | #515 policy serving: 13-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, crash-restart (knob leg), fault-drill (admin-stop fail-closed), consult-on-miss + refresh-once-hit, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`). The policy cache is kernel `.bss` and is not snapshot-restored — every test body SHALL `policy_invalidate_all()` at entry |
++| `cap_broker_live` | #515 policy serving: 13-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart deny-closed (no fallback, #656), crash-restart (knob leg), fault-drill (admin-stop fail-closed), consult-on-miss + refresh-once-hit, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`). The policy cache is kernel `.bss` and is not snapshot-restored — every test body SHALL `policy_invalidate_all()` at entry |
+ 
+ ### 13.4 Existing classes per step
+ 
+diff --git a/docs/specs/privilege-audit.md b/docs/specs/privilege-audit.md
+index 3e8cfebca..d5ae17cff 100644
+--- a/docs/specs/privilege-audit.md
++++ b/docs/specs/privilege-audit.md
+@@ -106,6 +106,7 @@ Logger/Version/Test-framework: ring 0, mostly already syscall-exposed
+    policy store + consult/enforce landed behind ENFORCE=0, issue
+    #515; wire status + reply echo fixed; crash-path restart behind
+    CONFIG_DAEMON_CRASH_RESTART=0 (flip with the authorize flip);
++   FALLBACK-2 deleted (#656): an unreachable broker denies, never allows;
+    authorize flip is the next milestone).
+ 4. User-space VFS server (issue #47; step-a strangler landed, flip open).
+ 5. User-space driver servers (issues #47/#48; IRQ + I/O-port + IOMMU delegation).
+diff --git a/src/kernel/cap/cap_broker.cpp b/src/kernel/cap/cap_broker.cpp
+index 1328989f6..0050110e9 100644
+--- a/src/kernel/cap/cap_broker.cpp
++++ b/src/kernel/cap/cap_broker.cpp
+@@ -69,7 +69,10 @@ uint64_t g_miss_count = 0;
+ uint64_t g_refresh_ok_count = 0;
+ uint64_t g_refresh_fail_count = 0;
+ uint64_t g_deny_count = 0;
+-uint64_t g_fallback_count = 0;
++// #656 DENY-1: unreachable-broker consults that denied (delegation bits
++// only; the FALLBACK-3 VFS advisory allow is not counted).
++uint64_t g_unreachable_deny_count = 0;
++// #656 SELF-1: self-call consults where self-RPC is skipped (deny-closed).
+ uint64_t g_self_skip_count = 0;
+ 
+ /// @brief One-in-64 rate limiter for consult WARN rows (shared counter).
+@@ -220,26 +223,18 @@ bool policy_gate(uint64_t target_id, uint32_t target_gen,
+         __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
+         return false;
+     }
+-    const uint64_t broker_pid = get_cap_broker_pid();
+-    if (broker_pid != 0 && cur->id == broker_pid) {
+-        __atomic_fetch_add(&g_self_skip_count, 1ULL, __ATOMIC_RELAXED);
+-        return true;
+-    }
+     if (policy_allows(target_id, target_gen, bit)) {
+         __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
+         return true;
+     }
+-    if (!cap_broker_alive()) {
+-        __atomic_fetch_add(&g_fallback_count, 1ULL, __ATOMIC_RELAXED);
+-        if (rate_limit_hit(g_consult_warn_count)) {
+-            log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+-                                log::kDmesgBase_DAEMON + 23,
+-                                log::LogSeverity::WARN,
+-                                "cap-broker consult fallback", target_id);
+-        }
+-        return true;
+-    }
+-    if (policy_refresh(target_id, target_gen)) {
++    const uint64_t broker_pid = get_cap_broker_pid();
++    const bool self_call = broker_pid != 0 && cur->id == broker_pid;
++    const bool broker_unreachable = !cap_broker_alive();
++    // DENY-1 / no-self-RPC (#656): an unreachable broker or a self-call
++    // obtains no answer - never allow, and never attempt an RPC (a
++    // self-RPC would enqueue on the broker's own queue and stall).
++    if (!broker_unreachable && !self_call &&
++        policy_refresh(target_id, target_gen)) {
+         if (policy_allows(target_id, target_gen, bit)) {
+             __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED);
+             return true;
+@@ -247,6 +242,9 @@ bool policy_gate(uint64_t target_id, uint32_t target_gen,
+     }
+     __atomic_fetch_add(&g_miss_count, 1ULL, __ATOMIC_RELAXED);
+     __atomic_fetch_add(&g_deny_count, 1ULL, __ATOMIC_RELAXED);
++    if (self_call) {
++        __atomic_fetch_add(&g_self_skip_count, 1ULL, __ATOMIC_RELAXED);
++    }
+     if (rate_limit_hit(g_consult_warn_count)) {
+         log::dmesg_push_sev(log::ErrorSubsystem::DAEMON,
+                             log::kDmesgBase_DAEMON + 24,
+@@ -254,7 +252,13 @@ bool policy_gate(uint64_t target_id, uint32_t target_gen,
+                             "cap-broker consult deny/timeout", target_id);
+     }
+     if (bit == kCapBrokerAllowVfs) {
+-        return true;
++        return true; // FALLBACK-3 advisory tail: not counted as a deny.
++    }
++    if (broker_unreachable) {
++        // Counts actual delegation denials only - never the VFS
++        // advisory allow above.
++        __atomic_fetch_add(&g_unreachable_deny_count, 1ULL,
++                           __ATOMIC_RELAXED);
+     }
+     return false;
+ }
+@@ -270,8 +274,8 @@ PolicyStats policy_stats() noexcept {
+     out.refresh_fail =
+         __atomic_load_n(&g_refresh_fail_count, __ATOMIC_RELAXED);
+     out.deny = __atomic_load_n(&g_deny_count, __ATOMIC_RELAXED);
+-    out.fallback =
+-        __atomic_load_n(&g_fallback_count, __ATOMIC_RELAXED);
++    out.unreachable_deny =
++        __atomic_load_n(&g_unreachable_deny_count, __ATOMIC_RELAXED);
+     out.self_rpc_skip =
+         __atomic_load_n(&g_self_skip_count, __ATOMIC_RELAXED);
+     return out;
+@@ -284,7 +288,7 @@ void policy_stats_reset() noexcept {
+     __atomic_store_n(&g_refresh_ok_count, 0ULL, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_refresh_fail_count, 0ULL, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_deny_count, 0ULL, __ATOMIC_RELAXED);
+-    __atomic_store_n(&g_fallback_count, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_unreachable_deny_count, 0ULL, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_self_skip_count, 0ULL, __ATOMIC_RELAXED);
+ }
+ 
+diff --git a/src/kernel/cap/cap_broker.hpp b/src/kernel/cap/cap_broker.hpp
+index dcceb5fb0..314ca7ed8 100644
+--- a/src/kernel/cap/cap_broker.hpp
++++ b/src/kernel/cap/cap_broker.hpp
+@@ -106,7 +106,11 @@ struct PolicyStats {
+     uint64_t refresh_ok = 0;
+     uint64_t refresh_fail = 0;
+     uint64_t deny = 0;
+-    uint64_t fallback = 0;
++    /// Unreachable-broker consults that denied (delegation bits; the VFS
++    /// advisory allow is not counted) - #656 DENY-1.
++    uint64_t unreachable_deny = 0;
++    /// Self-call consults where self-RPC is skipped (the broker cannot
++    /// answer itself; deny-closed) - #656 SELF-1.
+     uint64_t self_rpc_skip = 0;
+ };
+ /// @brief Snapshot the consult counters (all __atomic loads).
+@@ -125,10 +129,12 @@ bool policy_refresh(uint64_t target_id, uint32_t target_gen);
+ /// @brief Invalidate the whole policy cache (epoch bump / owner death).
+ void policy_invalidate_all();
+ /// @brief Three-state consult gate (issue #515): hit → enforce cached
+-/// word; absent + broker alive → deny for delegation bits, allow for the
+-/// VFS bit (advisory pre-flip, FALLBACK-3); unreachable/self → kernel
+-/// fallback (FALLBACK-2, counted + rate-limited WARN). Valid deny is
+-/// final (FALLBACK-4: the fallback never overrides an answer).
++/// word; absent + broker live + not self → bounded `policy_refresh` then
++/// re-check; unreachable or caller == bound broker → no RPC, deny-closed
++/// (delegation bits deny; the VFS bit keeps the FALLBACK-3 advisory
++/// tail), counted `unreachable_deny` (delegation denials only) /
++/// `self_rpc_skip` + rate-limited `DAEMON+24`. No ambient allow
++/// (DENY-1/SELF-1, #656). Valid deny is final (FALLBACK-4).
+ /// Task context only; the caller SHALL hold no cap/scheduler/spinlock and
+ /// SHALL NOT be an ISR (INV-S8); may block ≤ kRpcGuardTicks.
+ /// @return true when @p bit is allowed for (@p target_id, @p target_gen).
+@@ -166,15 +172,19 @@ int64_t cap_broker_probe_get_policy(uint64_t target_id, uint64_t *mask);
+ /// @return reply status, -ENOENT (no live target), -EPERM, or -38.
+ int64_t cap_broker_probe_clear_policy(uint64_t target_id);
+ 
+-// FALLBACK-1..4 (issue #515, mirrored verbatim in docs/specs §8.7):
++// FALLBACK-1/3/4 + DENY-1/SELF-1 (issue #515, #656; mirrored in
++// docs/specs §8.7):
+ // - FALLBACK-1: CONFIG_CAP_BROKER_ENFORCE=0 → the consult code does not
+ //   exist; today's semantics (local CNode word) are the whole story.
+-// - FALLBACK-2: ENFORCE=1 and the broker unreachable (pid 0, TCB
+-//   missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch
+-//   mismatch) or caller == broker → kernel fallback = local CNode word
+-//   (allow by default), fallback++, rate-limited DAEMON+23. Deleted one
+-//   milestone after the flip (tracked: issue #656, which blocks closing
+-//   the flip milestone).
++// - DENY-1 (replaces the deleted FALLBACK-2): ENFORCE=1 and the broker
++//   unreachable (pid 0, TCB missing/TERMINATED/REAPED, RPC timeout,
++//   reply identity/epoch mismatch) → deny, never allow;
++//   `unreachable_deny++` (delegation bits only; the VFS advisory allow
++//   is excluded), rate-limited DAEMON+24. The allow fallback was
++//   deleted by #656.
++// - SELF-1 (retired allow): caller == bound broker has no answer path -
++//   cache-only, no self-RPC; delegation bits deny, `self_rpc_skip++`;
++//   never an allow.
+ // - FALLBACK-3: ENFORCE=1 with the broker live — delegation bits
+ //   (GRANT/COPY/MINT/RETYPE): an absent entry denies (broker is
+ //   authoritative, this is what makes SET_POLICY meaningful). VFS bit:
+@@ -182,8 +192,8 @@ int64_t cap_broker_probe_clear_policy(uint64_t target_id);
+ //   VFS authority this milestone; the broker may only restrict when it
+ //   has an entry). Both legs count miss/deny and emit rate-limited
+ //   DAEMON+24.
+-// - FALLBACK-4: a valid cached word that denies is final; the fallback
+-//   only substitutes for unreachability, never for an answer.
++// - FALLBACK-4: a valid cached word that denies is final; unreachability
++//   is not an answer and is never substituted for one.
+ 
+ #endif // CONFIG_CAP_BROKER
+ 
+diff --git a/src/kernel/log/dmesg_catalog.hpp b/src/kernel/log/dmesg_catalog.hpp
+index ac6ae894f..1045504a2 100644
+--- a/src/kernel/log/dmesg_catalog.hpp
++++ b/src/kernel/log/dmesg_catalog.hpp
+@@ -83,8 +83,8 @@ constexpr DmesgRecord kDmesgCatalog_DAEMON[] = {
+      "Supervisor: dead, legacy poll resumed"},
+     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 22, LogSeverity::WARN,
+      "Cap-broker: policy consult failed (fail-closed)"},
+-    {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 23, LogSeverity::WARN,
+-     "Cap-broker: policy consult fallback"},
++    // DAEMON+23 retired with FALLBACK-2 (#656); the number is a permanent
++    // hole and is not reused.
+     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 24, LogSeverity::WARN,
+      "Cap-broker: policy consult deny/timeout"},
+     {ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 25, LogSeverity::WARN,
+diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
+index 07b9c63d9..9f2109d52 100644
+--- a/src/kernel/nexios_config.h
++++ b/src/kernel/nexios_config.h
+@@ -2012,6 +2012,10 @@ extern "C" void panic(const char *msg);
+ /// meson setup build/meson-<arch>-cbon --cross-file cross/<arch>-elf.txt
+ /// -Darch=<arch> -Dconfig_defs=-DCONFIG_CAP_BROKER=1 (and append
+ /// -DCONFIG_CAP_BROKER_ENFORCE=1 for the enforce leg).
++/// FALLBACK-2 was deleted (#656): an unreachable broker now DENIES
++/// (delegation bits; the VFS bit keeps its advisory tail). That is safe
++/// only with a restart guarantee (CONFIG_DAEMON_CRASH_RESTART=1 or the
++/// M12 supervisor). Defaults remain 0/0.
+ #ifndef CONFIG_CAP_BROKER_ENFORCE
+ #define CONFIG_CAP_BROKER_ENFORCE 0
+ #endif

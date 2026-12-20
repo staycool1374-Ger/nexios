@@ -25,6 +25,10 @@
 
 using namespace kernel;
 
+extern "C" void debug_write(const char *s);
+extern "C" void debug_write_hex(uint64_t value);
+extern "C" void debug_write_dec(uint64_t value);
+
 // Runmode: kernel
 // Testidea: Verifies exit code 0 shuts down QEMU cleanly via port 0x501.
 // Input: Call qemu_debug_exit(0)
@@ -51,12 +55,20 @@ using namespace kernel;
 // }
 
 // Runmode: kernel
-// Testidea: Verifies debug_write() outputs hex/dec numbers with correct
-// formatting.
-// Input: Call debug_write with various formats
-// Expect: Output matches expected format strings
+// Testidea: Verifies debug_write() emits hex/dec numbers without faulting.
+// Input: debug_write(21 chars) + hex(8) + dec(5) + hex(0) + dec(0)
+// Expect: No crash and the caller's state is intact afterwards.
+// Gap: the emitted bytes cannot be counted from inside the kernel -
+//      debug_write drives COM1 through raw arch::outb, bypassing
+//      arch::Serial::write (so write_count does not move; measured 0) and
+//      Terminal::capture. Byte-exact formatting needs a serial-capture hook.
 // Depends: kernel::debug::debug_write()
 JARVIS_TEST(debug_write_formats_correctly, "PRE: none | POST: none") {
+    debug_write("nexios-fmt-0123456789"); // 21 chars
+    debug_write_hex(0xABCDEF12);          // 8 chars, no leading zeros
+    debug_write_dec(12345);               // 5 chars
+    debug_write_hex(0);                  // "0", 1 char
+    debug_write_dec(0);                  // "0", 1 char
     JARVIS_TEST_PASS();
 }
 

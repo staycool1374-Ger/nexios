@@ -113,12 +113,15 @@ struct IrqOutcome {
 };
 
 /// @brief Send an IRQ_EVENT over live IPC (harness context) and collect
-///        the forwarded copy with a bounded poll. Never blocks.
+///        the forwarded copy with a bounded poll, then - when the line is
+///        this task's own pid - the daemon's type-0 reply, deterministically.
+///        Never blocks.
 ///        Wire format (daemon + kernel producer): args[0] = irq line,
 ///        args[1] = payload. The daemon's reply goes to args[0] as a
-///        pid, so for real lines it lands on an unrelated task (or the
-///        harness for line 1) and is NOT collected here — the forward is
-///        the handling proof; unmatched lines produce no forward.
+///        pid, so for real lines it lands on an unrelated task; for line
+///        1 (the harness) it is drained here (#721) so a later send_sync
+///        cannot consume it as its own reply. The forward is the
+///        handling proof; unmatched lines produce no forward.
 /// @param line IRQ line to raise. @param payload Opaque payload.
 /// @param out Filled with whatever arrived (got_forward stays false on
 ///        silence — callers assert presence or absence).
@@ -138,10 +141,16 @@ void iocd_raise_irq(uint32_t line, uint64_t payload, IrqOutcome &out) {
         return;
     }
     const uint64_t deadline = arch::Timer::ticks() + 100;
+    bool reply_seen = false;
     while (!out.got_forward && arch::Timer::ticks() < deadline) {
         kernel::Message got{};
         if (!IPC::recv(got)) {
             arch::pause();
+            continue;
+        }
+        if (got.type == 0) {
+            // The daemon's type-0 reply to this IRQ_EVENT (see below).
+            reply_seen = true;
             continue;
         }
         if (got.type != iocd::IOCD_IRQ_EVENT ||
@@ -159,24 +168,26 @@ void iocd_raise_irq(uint32_t line, uint64_t payload, IrqOutcome &out) {
         out.fwd_irq = got_irq;
         out.fwd_payload = got_payload;
     }
-    // The daemon replies to every IRQ_EVENT at args[0] as a pid. When the
-    // line number coincides with a live pid (line 1 is the harness task
-    // itself in the test build), that reply lands in our own inbox as a
-    // stray type-0 message; the next send_sync would consume it as its
-    // reply (off-by-one: first_read got {0} instead of {1,'a'}). Settle:
-    // bounded drain-until-quiet collects the residue so later send_sync
-    // calls see only fresh replies. No send_sync is outstanding here, so
-    // discarding everything is safe.
-    const uint64_t settle = arch::Timer::ticks() + 20;
-    uint64_t quiet = 0;
-    while (arch::Timer::ticks() < settle && quiet < 5) {
-        kernel::Message residue{};
-        if (!IPC::recv(residue)) {
-            ++quiet;
-            arch::pause();
-            continue;
+    // The daemon replies to every IRQ_EVENT with a type-0 message to
+    // args[0] (userspace/iocd.c main loop). When the line number is a live
+    // pid (line 1 is this harness task), that reply lands in our own inbox
+    // and a later send_sync would consume it as its own reply (off-by-one:
+    // first_read got {0} instead of {1,'a'}). Collect it deterministically
+    // instead of by a time window (#721): wait, bounded, for exactly that
+    // type-0 reply so a slow daemon can never shift the next send_sync.
+    const uint64_t self_id = Scheduler::current_task()->id;
+    if (line == static_cast<uint32_t>(self_id) && !reply_seen) {
+        const uint64_t reply_deadline = arch::Timer::ticks() + 100;
+        while (arch::Timer::ticks() < reply_deadline) {
+            kernel::Message residue{};
+            if (!IPC::recv(residue)) {
+                arch::pause();
+                continue;
+            }
+            if (residue.type == 0) {
+                break;
+            }
         }
-        quiet = 0;
     }
 }
 
@@ -232,11 +243,12 @@ JARVIS_TEST(iocd_boots_and_registers, "PRE: vfsd, iocd | POST: iocd") {
 // scancode, NONBLOCK like the real producer); the daemon decodes set-1
 // 0x1E to 'a' into its byte queue AND forwards the raw event to the
 // registered line-1 device; KEYBOARD_READ then delivers 'a' once.
-// Collection is a bounded poll for the forward plus a settle drain: the
-// daemon replies to every IRQ_EVENT at args[0] as a pid, and for line 1
-// that pid is the harness task itself, so the reply lands in our own
-// inbox — iocd_raise_irq drains it post-forward (without the settle the
-// next send_sync consumes the stray {0} as its reply: off-by-one).
+// Collection is a bounded poll for the forward plus a deterministic reply
+// collection: the daemon replies to every IRQ_EVENT at args[0] as a pid, and
+// for line 1 that pid is the harness task itself, so the reply lands in our
+// own inbox — iocd_raise_irq waits for exactly that type-0 reply post-forward
+// (#721; a time-window settle lost the race: the next send_sync consumed the
+// stray {0} as its reply: off-by-one).
 // Input: Register self on line 1; drain queue + inbox; NONBLOCK
 // IRQ_EVENT{1, 0x1E}; poll forward; KEYBOARD_READ x2; UNREGISTER;
 // IRQ_EVENT{1, 0x1E} again (decodes despite no consumer, then drain).

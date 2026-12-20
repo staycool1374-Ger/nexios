@@ -53,7 +53,11 @@ URC lines are output-only and survive the prompt-time `serial_input::reset()`
 
 ## Non-goals
 
-Logger console sink, panic/fault paths (stay immediate), shell capture
-buffer, ANSI handling. Machine record for task death: dmesg `TASK+17`
+Logger console sink ownership (issue #718: `Logger` wire output is deferred
+through `kernel::log::console_tx` in unsafe contexts - lock held, IRQ-off,
+IRQ-guarded or ISR - and drains at safe points; panic/fault paths stay
+immediate via the per-CPU emergency latch on the panicking CPU only), shell
+capture buffer, ANSI handling. URC lock/order is unchanged by #718.
+Machine record for task death: dmesg `TASK+17`
 (`docs/specs/dmesg.md` §4); user-fault (`kernel.cpp`) and integrity-kill
 paths stay immediate by design.

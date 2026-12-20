@@ -26,33 +26,85 @@
 
 using namespace kernel;
 
+namespace {
+
+bool redirect_contains(const char *buf, const char *needle) {
+    for (size_t i = 0; buf[i] != '\0'; ++i) {
+        size_t j = 0;
+        while (needle[j] != '\0' && buf[i + j] == needle[j]) {
+            ++j;
+        }
+        if (needle[j] == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 // Runmode: kernel
-// Testidea: Verifies shell redirect with echo > /dev/null does not crash.
-// Input: Shell::execute("echo test > /dev/null")
-// Expect: No crash, redirect parsing works
+// Testidea: Verifies shell redirect with echo > /dev/null diverts the
+// command output into the redirect capture (never the outer stream).
+// Input: Shell::execute("echo test > /dev/null") under an outer
+// Terminal capture.
+// Expect: Outer capture holds no "test" (diverted to the redirect
+// target); the capture machinery still round-trips afterwards.
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_redirect_to_devnull, "PRE: vfsd, iocd | POST: none") {
+    char cap[256] = {};
+    service::Terminal::capture_begin(cap, sizeof(cap));
     service::Shell::execute("echo test > /dev/null");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(!redirect_contains(cap, "test"));
+    char after[64] = {};
+    service::Terminal::capture_begin(after, sizeof(after));
+    service::Terminal::write("ALIVE");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(redirect_contains(after, "ALIVE"));
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies shell redirect with no target is handled gracefully.
-// Input: Shell::execute("echo test >")
-// Expect: No crash, parser handles missing target
+// Testidea: Verifies shell redirect with no target is handled
+// gracefully: ">" without a following word is not a redirect, so
+// echo prints its words literally.
+// Input: Shell::execute("echo test >") under a Terminal capture.
+// Expect: Capture holds "test" and the literal ">"; no crash, no
+// file write, capture machinery intact.
 // Depends: service::Shell
 JARVIS_TEST(shell_redirect_no_target, "PRE: vfsd, iocd | POST: none") {
+    char cap[256] = {};
+    service::Terminal::capture_begin(cap, sizeof(cap));
     service::Shell::execute("echo test >");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(redirect_contains(cap, "test"));
+    JARVIS_ASSERT(redirect_contains(cap, ">"));
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies redirect captures command output.
-// Input: Shell::execute("echo HELLO > /dev/null")
-// Expect: No crash, capture mechanism is exercised
+// Testidea: Verifies the redirect parser only diverts known commands:
+// an unknown command keeps its "Unknown command" report on the
+// normal output path even with a redirect suffix, while a known
+// command's output is captured away.
+// Input: Shell::execute("garbing > /dev/null") then
+// Shell::execute("echo HELLO > /dev/null"), each under a capture.
+// Expect: Unknown-command report visible with the command name;
+// echo output diverted (no "HELLO" outside).
 // Depends: service::Shell
 JARVIS_TEST(shell_redirect_capture_output, "PRE: vfsd, iocd | POST: none") {
+    char cap[256] = {};
+    service::Terminal::capture_begin(cap, sizeof(cap));
+    service::Shell::execute("garbing > /dev/null");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(redirect_contains(cap, "Unknown"));
+    JARVIS_ASSERT(redirect_contains(cap, "garbing"));
+    char cap2[256] = {};
+    service::Terminal::capture_begin(cap2, sizeof(cap2));
     service::Shell::execute("echo HELLO > /dev/null");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(!redirect_contains(cap2, "HELLO"));
     JARVIS_TEST_PASS();
 }
 

@@ -1,0 +1,18 @@
+# SIL 3 CODE AUDIT — #718 nested-lock (Phase 3, tight 5-point scope)
+Diff: audits/pending_patch.diff (454 lines, incremental vs HEAD 1faab3642). Files: iopb.cpp, debug_stop.cpp, death_notify.cpp, pager_registry.cpp, notify.cpp, scheduler_lifecycle.cpp. Plan APPROVED (report-20261219T041250Z). Branch main.
+
+## FINDINGS
+- [S1] none.
+- [S2] none.
+- [S3] none. No S1/S2 => APPROVED (no corrective patch required).
+
+## CHECKS SUMMARY
+1. Holder-side IRQ safety COMPLETE — PASS. All 11 g_iopb_lock takes (iopb.cpp:73..238), 4 g_stop_lock (debug_stop.cpp:204/430/801/824), 9 DeathNotify::s_lock_ (death_notify.cpp:115..317), 9 Notify::lock_ + remove_waiter (notify.cpp:36..288), 6 zombie_lock_ (scheduler_lifecycle.cpp:135..460) are IrqSpinLockGuard created at function/block entry as first statement. Early returns occur only under a live guard (dtor unlock+restore) or before any take (death_notify.cpp:103-113, debug_stop.cpp:429). No unlock outside guard, no second take of the same lock in any converted function. Remaining plain guards are out-of-scope by plan: pager_registry.cpp task-context s_lock_ users (116..686) and cleanup_step_try adopt_lock at :521 (already behind arch::IrqGuard). No preemptible holder of a converted lock remains anywhere in-tree.
+2. IrqSpinLockGuard CORRECT — PASS (irq_spinlock_guard.hpp:19-57): saves entry IF, cli(), lock_irq_atomic(), unlock() then sti() only if entry IF=1. Nested under outer IrqGuard/ISR it samples IF=0 and do_unlock() does NOT sti — no early re-enable. lock_irq_atomic() (spinlock.hpp:94-117) never calls the contended hook/park; spinlock_note_acquire uses the unchanged rank_ (no rank/order change).
+3. Try-lock sites CORRECT — PASS. try_notify (notify.cpp:84-102): function-scope arch::IrqGuard at :88 covers try+use+unlock; fail path return false (:90) and success path unlock(:100)+return true(:101) both restore IF via dtor. watchdog_scan (pager_registry.cpp:741-784): IrqGuard at :759 inside the {} block, try_lock :760, skip-return :761, unlock :780, block closes :781, wake_client loop :782-783 outside — try-and-skip preserved, every return restores IF. Include <kernel/arch/irq_guard.hpp> is a wrapper to hal/irq_guard.hpp (arch::IrqGuard resolves).
+4. NO BEHAVIOR CHANGE BEYOND IRQ MASKING — PASS. Diff is 1:1 guard-type substitution plus comments/includes; same lock order, no rank/ledger/config/ResourceTracker/ABI change, no new allocation or wire output. remove_waiter (notify.cpp:125-136) now bounded-spins (IrqSpinLockGuard) instead of parking: sound under scheduler_lock_ because parking there is forbidden and every holder is now IRQ-off with a bounded critical section, so the holder cannot be tick-preempted/suspended mid-hold. wait()/wait_err() pre-existing ParkLockGuard+outer IrqGuard unchanged; no park added inside IRQ-off. set_task_ready (scheduler_registry.cpp:548) takes its own nested-safe IrqGuard, no scheduler_lock_ take — no leaf->global inversion.
+5. #718 INTERACTION SAFE — PASS. defer_required() (console_tx.cpp:161-169) checks !arch::interrupts_enabled() first, so console bytes inside all new IF=0 regions defer to the lock-free ring (correct, no wire). clear_pending_switch_atoms() (scheduler_switch.cpp:122-144) has its own arch::IrqGuard (:126) that nests safely under an existing IF=0 scope and takes none of the converted locks; INV-APPLY/CLR, SchedulerLockGuard and asm epilogues untouched by this diff.
+
+Anchors spot-checked against tree: notify.cpp:84-102 (try_notify) and pager_registry.cpp:741-784 (watchdog_scan) — code matches patch post-image. Tree already carries the patch; reviewed the actual post-patch text. Scope exclusions (test/**, asm, global_state.cpp, scheduler_lock_guard.hpp, tick/switch/terminate control flow) respected.
+
+DECISION: APPROVED

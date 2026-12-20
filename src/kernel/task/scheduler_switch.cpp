@@ -22,6 +22,7 @@
 
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_switch_internal.hpp>
+#include <kernel/task/scheduler_queue_internal.hpp> // #718 INV-CLR-2 detach
 #include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #323 g_diag_switch_count
 #include <kernel/task/scheduler_path.hpp>
@@ -68,7 +69,51 @@ namespace {
 // task's resume point (consumed by the RSP-owner scan and wake paths).
 // Single-writer per hart (trap-entry fault path only); consumed once.
 uint64_t s_discard_rsp[CONFIG_MAX_CPUS] = {};
-bool s_discard_armed[CONFIG_MAX_CPUS] = {};
+
+/// @brief #718 INV-SAVE-OWNER-1: valid window for the live RSP that the
+///        next apply will save into the arm's target.  Keyed on the LIVE
+///        RSP (not the saved context): while the harness runs on the
+///        boot stack its saved context may still sit on its TCB stack.
+/// @param t        Save-owner task.
+/// @param live_rsp RSP that will be saved at apply.
+/// @param base     Out: window base.
+/// @param top      Out: window top (exclusive).
+void save_window_of(TaskControlBlock &t, uint64_t live_rsp, uint64_t &base,
+                    uint64_t &top) noexcept {
+    base = reinterpret_cast<uint64_t>(t.kernel_stack);
+    top = t.kernel_stack_top;
+    if (&t == Scheduler::get_harness_task() && live_rsp != 0 &&
+        live_rsp >= reinterpret_cast<uint64_t>(_stack_start) &&
+        live_rsp < reinterpret_cast<uint64_t>(_stack_end)) {
+        base = reinterpret_cast<uint64_t>(_stack_start);
+        top = reinterpret_cast<uint64_t>(_stack_end);
+    }
+}
+
+#if defined(CONFIG_ARCH_X86_64)
+/// @brief Publish the kstack base/top bounds the x86 apply-time RSP-owner
+///        check validates against (issue #718, INV-CLR-2).  The harness
+///        legitimately runs on the linker boot stack, so when the target is
+///        the harness and its saved RSP lies in [_stack_start,_stack_end)
+///        publish the boot-stack bounds; otherwise the task's own kernel
+///        stack.  Shared by both x86 arm publish sites so the asm range
+///        check and the C++ validator always agree.
+void publish_x86_kstack_bounds(TaskControlBlock &next) noexcept {
+    const uint64_t nsp = task_stack_ptr(&next);
+    uint64_t base = reinterpret_cast<uint64_t>(next.kernel_stack);
+    uint64_t top = next.kernel_stack_top;
+    if (&next == Scheduler::get_harness_task() && nsp != 0 &&
+        nsp >= reinterpret_cast<uint64_t>(_stack_start) &&
+        nsp < reinterpret_cast<uint64_t>(_stack_end)) {
+        base = reinterpret_cast<uint64_t>(_stack_start);
+        top = reinterpret_cast<uint64_t>(_stack_end);
+    }
+    __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(), base,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(), top,
+                     __ATOMIC_RELEASE);
+}
+#endif // CONFIG_ARCH_X86_64
 } // namespace
 using sched_switch::IRET_RSP_IDX;
 using sched_switch::IRET_SS_IDX;
@@ -82,6 +127,114 @@ using sched_switch::H2_EV_IDLE_ARM;
 using sched_debug::g_diag_switch_count;
 #endif
 
+/// @brief Clear every deferred-switch arm atom on @p cpu and bump the
+///        generation (issue #718, INV-CLR-1).  See the declaration in
+///        scheduler_switch_internal.hpp for the full contract.
+///
+/// Save-first fail-closed order: an epilogue observing non-null
+/// save_rsp_to cannot observe the later field clears (x86 TSO FIFO; weak
+/// arches pair the stores with acquire fences), and one observing
+/// save_rsp_to==0 skips at its first check.  Generation is bumped LAST so
+/// any epilogue that captured the pre-clear generation fails its re-check.
+///
+/// @param cpu Target CPU slot (taken modulo CONFIG_MAX_CPUS).
+void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
+    // Masks the CALLING CPU only (nested in an ISR is a no-op).  Not a
+    // lock-rank take - same precedent as republish_entry_kstack.
+    arch::IrqGuard irq_guard{};
+    __atomic_store_n(&scheduler_save_rsp_to[slot], (uint64_t *)nullptr,
+                     __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_save_stack_base[slot], (uint64_t)0,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&scheduler_save_stack_top[slot], (uint64_t)0,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&scheduler_load_rsp_from[slot], (uint64_t)0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_load_cr3_from[slot], (uint64_t)0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_load_tls_from[slot], (uint64_t)0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_next_task_id[slot], UINT64_MAX,
+                     __ATOMIC_RELEASE);
+    // Issue #221: a cleared arm must not leave a standing force-apply
+    // behind, or a terminate-era force survives onto the next arm.
+    __atomic_store_n(&scheduler_force_apply[slot], (uint64_t)0,
+                     __ATOMIC_RELEASE);
+    // Issue #718 INV-APPLY-2: every scheduler arm clear also ends this
+    // CPU's apply-defer episode and bumps its never-rewound arm epoch
+    // before the generation bump LAST.
+    kernel::gs::apply_gate_episode_reset_cpu(slot);
+    __atomic_fetch_add(&scheduler_switch_generation[slot], 1ULL,
+                       __ATOMIC_RELEASE);
+}
+
+namespace {
+/// @brief #718 INV-SAVE-OWNER-1 re-points (always compiled, relaxed).
+uint64_t s_save_owner_rewrite_count = 0;
+/// @brief Post-CAS generation changes (accepted bounded residual window).
+uint64_t s_save_owner_postcas_gen_mismatch = 0;
+} // namespace
+
+uint64_t *sched_switch::discard_save_target(uint64_t cpu) noexcept {
+    return &s_discard_rsp[cpu % CONFIG_MAX_CPUS];
+}
+
+void sched_switch::validate_pending_save_owner_cpu(uint64_t cpu,
+                                                   uint64_t live_rsp) noexcept {
+    arch::IrqGuard guard{};
+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
+    const uint64_t gen0 = __atomic_load_n(&scheduler_switch_generation[slot],
+                                          __ATOMIC_ACQUIRE);
+    uint64_t *save = __atomic_load_n(&scheduler_save_rsp_to[slot],
+                                     __ATOMIC_ACQUIRE);
+    if (save == nullptr)
+        return;
+    uint64_t *discard = sched_switch::discard_save_target(slot);
+    if (save == discard)
+        return; // idempotent: already the discard sink
+    const uint64_t base = __atomic_load_n(&scheduler_save_stack_base[slot],
+                                          __ATOMIC_RELAXED);
+    const uint64_t top = __atomic_load_n(&scheduler_save_stack_top[slot],
+                                         __ATOMIC_RELAXED);
+    const uint64_t gen1 = __atomic_load_n(&scheduler_switch_generation[slot],
+                                          __ATOMIC_ACQUIRE);
+    if (gen1 != gen0)
+        return; // arm cleared or republished in between
+    const bool mismatch = base == 0 || top == 0 || base >= top ||
+                          live_rsp < base || live_rsp >= top;
+    if (!mismatch)
+        return; // legitimate save: the window owns the live RSP
+    if (!__atomic_compare_exchange_n(&scheduler_save_rsp_to[slot], &save,
+                                     discard, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE))
+        return; // raced: another writer changed the arm
+    H2_REC(H2_EV_SKIP, gen0,
+           __atomic_load_n(&scheduler_switch_generation[slot],
+                           __ATOMIC_ACQUIRE),
+           H2_SKIP_SAVE_OWNER);
+    __atomic_fetch_add(&s_save_owner_rewrite_count, 1ULL, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&scheduler_switch_generation[slot],
+                        __ATOMIC_ACQUIRE) != gen0)
+        __atomic_fetch_add(&s_save_owner_postcas_gen_mismatch, 1ULL,
+                           __ATOMIC_RELAXED);
+}
+
+void sched_switch::validate_pending_save_owner_local() noexcept {
+    sched_switch::validate_pending_save_owner_cpu(arch::cpu_index(),
+                                                  sched_switch::current_sp());
+}
+
+uint64_t Scheduler::save_owner_rewrite_count() noexcept {
+    return __atomic_load_n(&s_save_owner_rewrite_count, __ATOMIC_RELAXED);
+}
+
+uint64_t Scheduler::save_owner_postcas_mismatch_count() noexcept {
+    return __atomic_load_n(&s_save_owner_postcas_gen_mismatch,
+                           __ATOMIC_RELAXED);
+}
+
 /// @brief Clear every deferred-switch atom and bump the switch generation.
 ///        Any ISR that captured the pre-clear generation fails its re-check
 ///        (isr_stubs.asm jne .restore); any ISR entering after sees
@@ -91,26 +244,15 @@ void Scheduler::cancel_pending_switch() noexcept {
     H2_REC(H2_EV_CLR_MISC,
            __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_RELAXED),
            0, 0);
-    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::next_task_id(), UINT64_MAX,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::force_apply(), (uint64_t)0,
-                     __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: the single runtime clear path (save-first
+    // fail-closed order + generation bump last live in the helper).
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
     // Issue #513 V2: the continuing task keeps a valid slot instead of a
     // zeroed one — the next U-trap on this hart must not park for a
     // cleared arm. Republish for whoever is current now (writer table).
+    // Issue #718: bump-before-republish is safe: the helper cleared
+    // save_rsp_to first, so no active arm can observe this republish.
     republish_entry_kstack(3); // site: cancel
-    uint64_t gen =
-        __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
-    __atomic_store_n(&Scheduler::SwSlots::generation(), gen + 1,
-                     __ATOMIC_RELEASE);
 }
 
 /// @brief Bill (ns_monotonic() - exec_stamp_ns) into the task's executed-ns
@@ -165,6 +307,8 @@ void Scheduler::set_current_index(uint64_t idx) noexcept {
 }
 
 void Scheduler::set_current_task(TaskControlBlock *t) noexcept {
+    // #718 INV-SAVE-OWNER-1: the runner-change hook runs inside
+    // set_current_ptr below (single call site, one record per rewrite).
     if (t && t->magic == TaskControlBlock::TCB_MAGIC) {
         // Issue #172: adoption path publishes placement like a dispatch.
         __atomic_store_n(&t->running_on_cpu, Scheduler::sched_cpu(),
@@ -260,11 +404,8 @@ void Scheduler::set_current(TaskControlBlock &task) noexcept {
         uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
                                          __ATOMIC_RELAXED);
         H2_REC(H2_EV_CLR_SET, armed, 0, 0);
-        __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
-                         __ATOMIC_RELEASE);
+        // Issue #718 INV-CLR-1: single clear path (save-first, gen last).
+        sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
         restore_preempted_current(old, armed);
         return;
     }
@@ -290,11 +431,8 @@ void Scheduler::set_current(TaskControlBlock &task) noexcept {
     // armed target so neither is stranded (INV-4 / INV-2, H2 residual).
     uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_RELAXED);
     H2_REC(H2_EV_CLR_SET, armed, 0, 0);
-    __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), (uint64_t *)nullptr,
-                     __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: single clear path (save-first, gen last).
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
     restore_preempted_current(old, armed);
 
     // Re-enqueue the previous task if it is still runnable but NOT current
@@ -389,7 +527,10 @@ void restore_preempted_current(TaskControlBlock *current,
         if (target && target != current && !Scheduler::is_idle_task(target) &&
             target->magic == TaskControlBlock::TCB_MAGIC &&
             (target->state == TaskState::READY ||
-             target->state == TaskState::RUNNING)) {
+             target->state == TaskState::RUNNING) &&
+            // Issue #718 INV-CLR-2: never double-insert - a target already
+            // linked in the bitmap queue or the EDF list stays untouched.
+            !target->in_ready_queue_ && !target->in_edf_queue_) {
             Scheduler::set_task_ready(*target);
         }
     }
@@ -440,18 +581,29 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         release_lock();
         return;
     }
+    // Issue #718 INV-CLR-2: normalize the target before arming.  A target
+    // that is still linked in the bitmap ready queue or the EDF list (e.g.
+    // selected without a dequeue, or reached via the terminate_err
+    // self-current peek path) must be detached here: the apply-time
+    // validator requires RUNNING && !in_ready_queue_ && !in_edf_queue_,
+    // and a queued RUNNING target desynchronizes queue order from state.
+    // Every path below that abandons the arm re-enqueues with a
+    // both-flag guard, so normalization stays balanced.
+    if (next.in_ready_queue_) {
+        Scheduler::rq_task(next).remove(next, next.rq_priority_);
+    }
+    if (next.in_edf_queue_) {
+        sched_queue::edf_remove(next, Scheduler::queue_target(next));
+    }
     kernel::dispatch_step(kernel::SchedDispatchSteps::Validate); // issue #347
-    // Issue #21: bill the outgoing task's quantum, stamp the incoming one.
-    // Both run under the caller's scheduler_lock_/IRQ-off discipline, so the
-    // add+restamp pairs are atomic — no double-charge, no lost quantum.
-    charge_exec(*current);
-    stamp_exec(next);
     // Issue #285: dispatch = forward progress for the stall detector.
     // Runs under the caller's scheduler_lock_/IRQ-off discipline.
     idle_note_progress(next, arch::Timer::ticks());
-    kernel::dispatch_step(kernel::SchedDispatchSteps::ChargeStamp); // #347
 
     uint64_t *save_target = &task_stack_ptr(current);
+    // #718 INV-SAVE-OWNER-1: save window, computed after owner resolution.
+    uint64_t save_base = 0;
+    uint64_t save_top = 0;
     bool cur_is_boot_stack = false;
     {
         uint64_t cur_rsp{};
@@ -514,6 +666,16 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
             current = owner;
             Scheduler::set_current(*owner);
         }
+        // Issue #21: bill the outgoing task's quantum, stamp the incoming
+        // one - AFTER owner resolution, so a drifted current cache never
+        // bills a task that is not the physical runner (issue #722).  Both
+        // run under the caller's scheduler_lock_/IRQ-off discipline, so the
+        // add+restamp pairs are atomic - no double-charge, no lost quantum:
+        // set_current()/restore_preempted_current() never bill, and this is
+        // the only charge_exec/stamp_exec site on the switch path.
+        charge_exec(*current);
+        stamp_exec(next);
+        kernel::dispatch_step(kernel::SchedDispatchSteps::ChargeStamp); // #347
         // H2 root fix (ROADMAP §v0.4.0): the owner-resolution above can
         // correct `current` to the PHYSICAL runner while `next` is that same
         // task — a condition that was already checked at entry (see above) but
@@ -549,6 +711,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         // reject a stale/foreign arm before it can iretq, so keeping
         // context.rsp current is safe.
         save_target = &task_stack_ptr(current);
+        // #718 INV-SAVE-OWNER-1: window for the live RSP saved at apply.
+        save_window_of(*current, cur_rsp, save_base, save_top);
 #ifdef CONFIG_DEBUG
         // H2 residual-race recorder (debug-only, fires ONLY on the orphaned
         // displacement — the harness physically executing on a non-boot-stack,
@@ -758,7 +922,9 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
                 // eligible and is retried once it has a real iret frame.  Never
                 // re-enqueue the idle task (it is the default fallback) or the
                 // current physical runner.
-                if (!Scheduler::is_idle_task(&next) && &next != current) {
+                if (!Scheduler::is_idle_task(&next) && &next != current &&
+                    // Issue #718: never double-insert on the abandon path.
+                    !next.in_ready_queue_ && !next.in_edf_queue_) {
                     Scheduler::set_task_ready(next);
                 }
             }
@@ -785,11 +951,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
     // pair at arm time so the check sees the arm's target. No M1 window
     // on x86: a pre-apply U-trap of the still-running current task does
     // not consume the slots for saving.
-    __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(),
-                     reinterpret_cast<uint64_t>(next.kernel_stack),
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(), next.kernel_stack_top,
-                     __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-2: harness-aware bounds (shared with the
+    // validator's range check) so a legitimate harness boot-stack target
+    // is never wrongly aborted by the asm owner-range check.
+    publish_x86_kstack_bounds(next);
 #endif
     if (next.get_page_table()) {
         // Issue #352: publish tagged (ID 0 = raw phys, full flush).
@@ -799,10 +964,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
             next.get_page_table(), publish_context_id_for(next));
         __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), cr3_value,
                          __ATOMIC_RELEASE);
-        // Issue #74: publish the TLS base alongside CR3 (0 for unset;
-        // kernel/harness tasks publish via the else branch below).
-        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(),
-                         next.is_user_ ? next.tls_base_ : 0, __ATOMIC_RELEASE);
+        // Issue #74/#718: the TLS base is published inside the IRQ-guarded
+        // arm block (below) from a value captured under scheduler_lock_.
 #if defined(CONFIG_DEBUG_IPC_SCHED)
         {
             auto *c = Scheduler::current_task();
@@ -823,10 +986,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(),
                          arch::context_id_tag(VMM::get_kernel_pml4(), 0),
                          __ATOMIC_RELEASE);
-        // Issue #74: kernel/harness targets never carry TLS (apply loads
-        // nothing); publish 0 so no stale user base survives.
-        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
-                         __ATOMIC_RELEASE);
+        // Issue #74/#718: kernel/harness targets never carry TLS - the 0 is
+        // published in the IRQ-guarded block from the tls_pub capture.
 #if defined(CONFIG_DEBUG_IPC_SCHED)
         {
             auto *c = Scheduler::current_task();
@@ -900,6 +1061,11 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
     // atomic load for non-traced targets.
     park_trace_record(ParkTraceKind::Dispatch, next, current->id, 0);
 
+    // Issue #718: capture the TLS publication value while scheduler_lock_
+    // is still held; the IRQ-guarded publish block below stores this
+    // captured value instead of reading the TCB after release_lock().
+    const uint64_t tls_pub = next.is_user_ ? next.tls_base_ : 0;
+
     {
         arch::IrqGuard ig{};
         // Issue #369 T4b: release stays INSIDE the IRQ-off window on
@@ -912,6 +1078,12 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         // correct, but the narrower window avoids the interleaving
         // entirely. Do not hoist without a re-audit.
         release_lock();
+        // Issue #718 INV-CLR-1: TLS is stored FIRST inside the IRQ-masked
+        // publish block (own-CPU traps masked), before next_task_id, the
+        // generation bump and save_rsp_to - so no same-CPU trap observes
+        // new-arm TLS with save_rsp_to==0.
+        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
+                         __ATOMIC_RELEASE);
         // H2 ring: an ARM published while a previous arm is still pending
         // (save_rsp_to != 0) strands the previous arm's dequeued target; an
         // IDLE arm aimed at the harness strands the harness itself.
@@ -946,16 +1118,26 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         }
 #endif
         // Generation-lock: commit the deferred-switch pair.  The generation is
-        // bumped only after load_rsp_from / load_cr3_from / next_task_id are
-        // visible (all written before this IRQ-guarded block), and the arm
-        // (save_rsp_to) is published after the bump — so any ISR that observes
-        // the arm also observes the complete pair and the current generation.
-        // isr_stubs.asm re-verifies this generation before applying, so it
-        // never applies a half-written / superseded pair.
-        uint64_t gen =
-            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
-        __atomic_store_n(&Scheduler::SwSlots::generation(), gen + 1,
-                         __ATOMIC_RELEASE);
+        // bumped only after load_rsp_from / load_cr3_from / load_tls_from /
+        // next_task_id are visible (all written before this IRQ-guarded
+        // block), and the arm (save_rsp_to) is published after the bump - so
+        // any ISR that observes the arm also observes the complete pair and
+        // the current generation.  isr_stubs.asm re-verifies this generation
+        // before applying, so it never applies a half-written / superseded
+        // pair.  Issue #718: the bump is a RELEASE RMW (fetch_add), uniform
+        // with every clear path, so no read-modify-write can lose a bump.
+        __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
+                           __ATOMIC_RELEASE);
+        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound); any
+        // in-flight stale episode key cannot match a later epoch.
+        kernel::gs::apply_gate_arm_epoch_bump_cpu(
+            Scheduler::SwSlots::this_cpu());
+        // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_base(), save_base,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_top(), save_top,
+                         __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), save_target,
                          __ATOMIC_RELEASE);
         kernel::dispatch_step(kernel::SchedDispatchSteps::ArmSwitch); // #347
@@ -976,25 +1158,36 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
 }
 
 /// @brief Discard-frame variant of switch_away_from_terminating (issue #513
-///        2.9). Arms the discard save target, then delegates: the armed
-///        switch is identical except the epilogue's save lands in the
-///        per-hart discard word. Caller must hold no scheduler lock (same
-///        contract as the plain variant); trap-IRQ-masked is sufficient.
+///        2.9). Same arm, except the epilogue's save lands in the per-hart
+///        discard word. Caller must hold no scheduler lock (same contract
+///        as the plain variant); trap-IRQ-masked is sufficient.
 void Scheduler::switch_away_from_terminating_discard(
     TaskControlBlock &exiting) noexcept {
-    const uint64_t cpu = Scheduler::sched_cpu();
-    if (cpu < static_cast<uint64_t>(CONFIG_MAX_CPUS)) {
-        s_discard_armed[cpu] = true;
-    }
-    switch_away_from_terminating(exiting);
+    switch_away_from_terminating_impl(exiting, true);
 }
 
 void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept {
+    switch_away_from_terminating_impl(exiting, false);
+}
+
+/// @brief Shared body of the plain and discard variants (issue #722
+///        INV-H2-DISCARD-1). The save-target selection is owned by this
+///        invocation - there is no hart-global pending flag that an early
+///        return could leave armed for a later termination.
+/// @param exiting      Terminating task.
+/// @param discard_save True: the epilogue's save lands in the per-hart
+///                     discard word instead of @p exiting 's context.
+void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
+                                                  bool discard_save) noexcept {
 
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
     TaskControlBlock *next;
+    // Issue #718: TLS publication value captured under scheduler_lock_ and
+    // stored first inside the IRQ-guarded publish block below.
+    uint64_t tls_pub = 0;
 
-    // Scope for scheduler_lock_ — released before the IRQ-guarded publish step.
+    // Scope for scheduler_lock_: the lock is released inside this scope
+    // under the IRQ guard, immediately before the arm publication.
     {
         SchedulerLockGuard guard(scheduler_lock_);
 
@@ -1076,22 +1269,13 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
         __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), task_stack_ptr(next),
                          __ATOMIC_RELEASE);
 #if defined(CONFIG_ARCH_X86_64)
-        __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(),
-                         reinterpret_cast<uint64_t>(next->kernel_stack),
-                         __ATOMIC_RELEASE);
-        __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(), next->kernel_stack_top,
-                         __ATOMIC_RELEASE);
+        publish_x86_kstack_bounds(*next);
 #endif
         if (next->get_page_table()) {
             // Issue #352: tagged publish (same contract as above).
             uint64_t cr3_value = arch::context_id_tag(
                 next->get_page_table(), publish_context_id_for(*next));
             __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), cr3_value,
-                             __ATOMIC_RELEASE);
-            // Issue #74: publish the TLS base alongside CR3 (second publish
-            // site — switch_away_from_terminating tick path).
-            __atomic_store_n(&Scheduler::SwSlots::load_tls_from(),
-                             next->is_user_ ? next->tls_base_ : 0,
                              __ATOMIC_RELEASE);
         } else {
             // Issue #352: kernel/harness targets publish the kernel root
@@ -1100,10 +1284,10 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
             __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(),
                              arch::context_id_tag(VMM::get_kernel_pml4(), 0),
                              __ATOMIC_RELEASE);
-            // Issue #74: kernel/harness targets never carry TLS.
-            __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), (uint64_t)0,
-                             __ATOMIC_RELEASE);
         }
+        // Issue #718: capture the TLS publication value under the lock
+        // (published first inside the IRQ-guarded block below).
+        tls_pub = next->is_user_ ? next->tls_base_ : 0;
 
         if (exiting.state == TaskState::RUNNING) {
             exiting.state = TaskState::READY;
@@ -1117,29 +1301,54 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 
         // Apply the target task's I/O permission bitmap (issue #3).
         arch::iopb_switch_to(*next);
-    }
 
-    // IRQ-guarded publish step (lock released).
-    {
+        // Issue #722 Slice C: keep IRQs masked across the scheduler-lock
+        // release and the arm publication.  The IrqGuard is declared AFTER
+        // the guard, so on scope exit it is destroyed FIRST (restoring the
+        // caller's IF), then the guard destructor runs the deferred
+        // park/console hooks.  Without this, a timer ISR could enter the
+        // release->publish window, run a nested tick and publish its own arm,
+        // which this publish would then overwrite.
+        // #718 INV-SAVE-OWNER-1: the RSP saved at apply is the live one.
+        const uint64_t live_rsp = sched_switch::current_sp();
         arch::IrqGuard ig{};
+        guard.unlock_defer_hooks();
+        // IRQ-guarded publish step (lock released).
+        // Issue #718 INV-CLR-1: TLS first inside the masked block.
+        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
+                         __ATOMIC_RELEASE);
         __atomic_store_n(&Scheduler::SwSlots::next_task_id(), next->id, __ATOMIC_RELEASE);
         // Generation-lock: bump the generation after the load side is published
         // (written above under the lock) and before arming save_rsp_to.  The
         // ISR epilogue verifies the generation before applying the pair.
-        uint64_t gen =
-            __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_RELAXED);
-        __atomic_store_n(&Scheduler::SwSlots::generation(), gen + 1,
-                         __ATOMIC_RELEASE);
+        // Issue #718: RELEASE RMW, uniform with every clear path.
+        __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
+                           __ATOMIC_RELEASE);
+        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound).
+        kernel::gs::apply_gate_arm_epoch_bump_cpu(
+            Scheduler::SwSlots::this_cpu());
         // Issue #513 2.9: a foreign-frame termination saves into the
         // discard area instead of the exiting task's context — the live
         // RSP belongs to a victim stack and must never be published as
         // the dead task's resume point (INV-CTX-RSP).
         const uint64_t cpu = Scheduler::sched_cpu();
         uint64_t *save_target = &task_stack_ptr(&exiting);
-        if (cpu < static_cast<uint64_t>(CONFIG_MAX_CPUS) &&
-            s_discard_armed[cpu]) {
-            save_target = &s_discard_rsp[cpu];
-            s_discard_armed[cpu] = false;
+        // Issue #722 INV-H2-DISCARD-1: invocation-owned save target.  An
+        // earlier discard call that returned early (in-flight arm, invalid
+        // next) cannot leave a mode behind for this termination.
+        if (discard_save && cpu < static_cast<uint64_t>(CONFIG_MAX_CPUS)) {
+            save_target = sched_switch::discard_save_target(cpu);
+        }
+        // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
+        {
+            uint64_t save_base = 0;
+            uint64_t save_top = 0;
+            save_window_of(exiting, live_rsp, save_base, save_top);
+            __atomic_store_n(&Scheduler::SwSlots::save_stack_base(),
+                             save_base, __ATOMIC_RELAXED);
+            __atomic_store_n(&Scheduler::SwSlots::save_stack_top(),
+                             save_top, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
         }
         __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), save_target,
                          __ATOMIC_RELEASE);
@@ -1186,20 +1395,30 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 ///        caller keeps the classic deferred (tick-applied) path.
 ///        Preconditions (all must hold):
 ///        - no arm already in flight (save_rsp_to == 0);
-///        - not in an ISR (own nesting == 0) and no live caller IrqGuard;
+///        - no hardware-ISR context: !direct_switch_isr_context_denied(
+///          entry_if) - task context, an owner-verified own syscall-trap
+///          level (arch::in_syscall_trap_level()) or the IF==1 proof are
+///          admitted (shared #583 predicate, INV-DS-10), and no live
+///          caller IrqGuard;
 ///        - the caller holds no tracked spinlock, no scheduler_lock_
 ///          (INV-C1/INV-4b: the caller is BLOCKED+dequeued here);
 ///        - a READY (or RUNNING) non-current candidate exists.
 ///        The arch-specific apply trigger (self-IPI/SGI/SSIP) is the
 ///        caller's job after a true return; the trap epilogue applies the
-///        arm at depth 2 (INV-MK-5: never applied inline here).
+///        arm at its own depth - depth 1 at the syscall tail, or depth 2 at
+///        a nested timer/self-trigger epilogue (INV-DS-11, INV-MK-5: never
+///        applied inline here).  Note aarch64: its isr_nesting counter is
+///        identically 0 (INV-NEST-2), so own-frame admission is vacuous
+///        there by construction; this predicate aligns x86_64/riscv64 to it.
 ///        Issue #582 INV-APPLY-1: the arm below is published while this
 ///        function's own SchedulerLockGuard is alive (the guard must stay
 ///        taken across switch_to_task's IRQ-off publish — releasing first
 ///        would open the T4b nested-tick overwrite window).  That window is
 ///        legal and counted (note_arm_under_lock); the danger is only an
 ///        ISR applying the arm while the holder is still suspended, which
-///        the epilogue gate refuses (defer, never apply).  Rationale for
+///        the epilogue gate refuses (defer, never apply).  The guard is
+///        released on return, before the caller's sti()/sched_apply_trigger()
+///        (INV-DS-12).  Rationale for
 ///        mark-after-take / clear-before-release: an observer must never
 ///        see a taken-but-unmarked slot (a same-CPU re-take then trips the
 ///        entry ENSUREs deterministically instead of deadlocking).
@@ -1214,6 +1433,13 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 #define DS_NOTE(field) ((void)0)
 #endif
 
+bool Scheduler::direct_switch_isr_context_denied(bool entry_if) noexcept {
+    // Single source of truth for IsrContext (#583): shared with
+    // sync::deny_reason() and resched_park_gate_base(). Do not fork a
+    // local conjunct here (#645 INV-DS-10/INV-DS-12).
+    return arch::isr_context_park_denied(entry_if);
+}
+
 bool Scheduler::try_direct_switch(TaskControlBlock &cur) noexcept {
 #if defined(CONFIG_DEBUG)
     // Issue #556 (INV-DS-4): entry tick; post-decision by construction.
@@ -1223,9 +1449,14 @@ bool Scheduler::try_direct_switch(TaskControlBlock &cur) noexcept {
         DS_NOTE(refused_in_flight);
         return false; // Arm in flight: never publish a second one (H2).
     }
-    if (kernel::isr_nesting_own() != 0) {
+    // #645: hardware-ISR admission is the shared #583 predicate, sampled
+    // once here and never re-read inside.  An own syscall-trap level is
+    // admitted (INV-DS-10): its arm is applied epilogue-only at the trap's
+    // own depth (INV-DS-11).
+    const bool entry_if = arch::interrupts_enabled();
+    if (direct_switch_isr_context_denied(entry_if)) {
         DS_NOTE(refused_isr);
-        return false; // ISR context: the tick owns dispatch.
+        return false; // Hardware ISR (or stale nesting): the tick owns dispatch.
     }
     if (arch::irq_guard_depth_own() != 0) {
         // Issue #556 (INV-DS-2/INV-DS-3): in-harness waiver for the

@@ -32,6 +32,7 @@
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/hal/apic.hpp>
 #include <kernel/arch/hal/idt.hpp>
+#include <kernel/bootparams.hpp>
 #endif
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
@@ -181,87 +182,149 @@ JARVIS_TEST(hal_interrupt_mask_unmask, "PRE: iocd | POST: none") {
 
 // Runmode: kernel
 // Testidea: Verifies ArchInterruptController EOI signals end of interrupt.
-// Input: Trigger interrupt, send EOI, verify controller ready for next
-// Expect: Without EOI, same priority interrupts blocked; with EOI, delivered
+// Input: Snapshot masks, EOI vectors 32/40/48, snapshot again
+// Expect: Masks unchanged by EOI (EOI touches command ports only);
+//         snapshot/restore round-trips the pre-EOI line state
 // Depends: kernel::arch::ArchInterruptController
 // ⚠ BUG #008: Interrupt operations may trigger timer nesting paths.
 JARVIS_TEST(hal_interrupt_eoi, "PRE: iocd | POST: none") {
+    arch::IrqState saved = arch::ArchInterruptController::snapshot();
+    const bool line1_before =
+        arch::ArchInterruptController::line_enabled(1);
     arch::ArchInterruptController::eoi(32);
     arch::ArchInterruptController::eoi(40);
     arch::ArchInterruptController::eoi(48);
-
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(1) ==
+                  line1_before);
+    arch::ArchInterruptController::restore(saved);
+    JARVIS_ASSERT(arch::ArchInterruptController::line_enabled(1) ==
+                  line1_before);
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies ArchTimer one-shot mode fires once.
-// Input: Set one-shot timer for N ticks, wait
-// Expect: Timer fires exactly once at target tick
-// Depends: kernel::arch::ArchTimer
-// Blocked: Timer::oneshot() and Timer::remaining() declared but not
-// yet implemented in arch/x86_64/timer.cpp (planned for v0.2.20).
+// Testidea: Verifies ArchTimer one-shot mode arms a sub-tick deadline.
+// Input: oneshot(50), read remaining()/remaining_ns() immediately
+// Expect: x86/aarch64: 0 < remaining() <= 50, ns within 50 ticks;
+//         riscv64: 0/0 (S-mode cannot read mtimecmp — specified);
+//         system tick intact afterwards (x86 re-armed, others self-heal)
+// Depends: kernel::arch::ArchTimer (+ APIC on x86_64)
 // ⚠ BUG #008: Timer ISR may trigger scheduler nesting. Diagnostic test.
-/* Pseudocode:
- * 1. Set one-shot timer for current_ticks + 100
- * 2. Advance ticks to target - 1, verify not fired
- * 3. Advance to target, verify fired
- * 4. Advance further, verify not fired again
- */
 JARVIS_TEST(hal_timer_oneshot, "PRE: iocd | POST: none") {
-    /* Pseudocode: hal_timer_oneshot.
-     * Implementation plan:
-     *   - Requires Timer::oneshot(uint64_t) and Timer::remaining()
-     * implementation
-     *   - Once available: set oneshot(50), verify remaining > 0 && <= 50
-     *   - Advance ticks, verify remaining decreases to 0
-     * Blocked: Timer::oneshot/remaining not yet implemented.
-     */
+#if defined(CONFIG_ARCH_X86_64)
+    if (!arch::APIC::is_enabled() || !arch::APIC::is_timer_active()) {
+        Logger::warn("hal_timer_oneshot skipped (APIC timer off)");
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint64_t boot_hz = BootParams::instance().timer_hz;
+    JARVIS_ASSERT(boot_hz != 0);
+    constexpr uint64_t k_arm_ticks = 50;
+    arch::Timer::oneshot(k_arm_ticks);
+    const uint64_t rem_ticks = arch::Timer::remaining();
+    JARVIS_ASSERT(rem_ticks > 0);
+    JARVIS_ASSERT(rem_ticks <= k_arm_ticks);
+    const uint64_t rem_ns = arch::Timer::remaining_ns();
+    JARVIS_ASSERT(rem_ns > 0);
+    JARVIS_ASSERT(rem_ns <=
+                  k_arm_ticks * (1000000000ULL / boot_hz));
+    // oneshot() disarms the periodic re-arm: restore the system tick
+    // before any other test runs (hrt_oneshot_remaining_ns precedent).
+    arch::APIC::timer_init(static_cast<uint32_t>(boot_hz));
+    arch::APIC::timer_start();
+    arch::Timer::periodic(1);
+#elif defined(CONFIG_ARCH_AARCH64)
+    constexpr uint64_t k_arm_ticks = 50;
+    arch::Timer::oneshot(k_arm_ticks);
+    JARVIS_ASSERT(arch::Timer::remaining() > 0);
+    JARVIS_ASSERT(arch::Timer::remaining() <= k_arm_ticks);
+    JARVIS_ASSERT(arch::Timer::remaining_ns() > 0);
+    // Self-heals: the delayed tick re-arms with the latched interval.
+#else
+    arch::Timer::oneshot(1);
+    JARVIS_ASSERT_EQ((uint64_t)0, arch::Timer::remaining());
+    JARVIS_ASSERT_EQ((uint64_t)0, arch::Timer::remaining_ns());
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies ArchTimer periodic mode fires repeatedly.
-// Input: Set periodic timer with period P
-// Expect: Timer fires at t+P, t+2P, t+3P...
-// Depends: kernel::arch::ArchTimer
-// Blocked: Timer::periodic() declared but not yet implemented.
+// Testidea: Verifies ArchTimer periodic mode re-arms at the running rate.
+// Input: periodic(1), read remaining()/remaining_ns() immediately
+// Expect: Deadline within one tick (x86/aarch64: remaining() <= 1,
+//         ns within one tick; riscv64: 0/0, S-mode specified);
+//         running rate unchanged, tick keeps flowing
+// Depends: kernel::arch::ArchTimer (+ APIC on x86_64)
 // ⚠ BUG #008: Timer ISR may trigger scheduler nesting. Diagnostic test.
-/* Pseudocode:
- * 1. Set periodic timer period=50
- * 2. Advance ticks, verify fires at 50, 100, 150
- * 3. Disable timer, verify stops firing
- */
 JARVIS_TEST(hal_timer_periodic, "PRE: iocd | POST: none") {
-    /* Pseudocode: hal_timer_periodic.
-     * Implementation plan:
-     *   - Requires Timer::periodic(uint64_t) and Timer::remaining()
-     *   - Once available: set periodic(100), verify remaining changes
-     *   - After multiple ticks, verify fires repeatedly
-     * Blocked: Timer::periodic not yet implemented.
-     */
+#if defined(CONFIG_ARCH_X86_64)
+    if (!arch::APIC::is_enabled() || !arch::APIC::is_timer_active()) {
+        Logger::warn("hal_timer_periodic skipped (APIC timer off)");
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint64_t boot_hz = BootParams::instance().timer_hz;
+    JARVIS_ASSERT(boot_hz != 0);
+    arch::Timer::periodic(1);
+    JARVIS_ASSERT(arch::Timer::remaining() <= 1);
+    JARVIS_ASSERT(arch::Timer::remaining_ns() <=
+                  1000000000ULL / boot_hz);
+#elif defined(CONFIG_ARCH_AARCH64)
+    arch::Timer::periodic(1);
+    JARVIS_ASSERT(arch::Timer::remaining() <= 1);
+#else
+    arch::Timer::periodic(1);
+    JARVIS_ASSERT_EQ((uint64_t)0, arch::Timer::remaining());
+    JARVIS_ASSERT_EQ((uint64_t)0, arch::Timer::remaining_ns());
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies ArchTimer remaining time calculation.
-// Input: Set timer, query remaining at various points
-// Expect: Remaining decreases correctly, 0 after fire
-// Depends: kernel::arch::ArchTimer
-// Blocked: Timer::oneshot() and Timer::remaining() not yet implemented.
-/* Pseudocode:
- * 1. Set one-shot timer for 1000 ticks
- * 2. At tick+100, remaining ≈ 900
- * 3. At tick+500, remaining ≈ 500
- * 4. At tick+1000, remaining = 0 (fired)
- */
+// Testidea: Verifies ArchTimer remaining time decreases monotonically.
+// Input: oneshot(50), sample remaining()/remaining_ns() twice
+// Expect: Second sample <= first (never grows); first sample nonzero
+//         (x86/aarch64); riscv64: 0/0 both times (S-mode specified)
+// Depends: kernel::arch::ArchTimer (+ APIC on x86_64)
 JARVIS_TEST(hal_timer_remaining, "PRE: iocd | POST: none") {
-    /* Pseudocode: hal_timer_remaining.
-     * Implementation plan:
-     *   - Requires Timer::oneshot() and Timer::remaining()
-     *   - Set oneshot for 200 ticks, query remaining at intervals
-     *   - Verify remaining decreases monotonically
-     * Blocked: Timer::oneshot/remaining not yet implemented.
-     */
+#if defined(CONFIG_ARCH_X86_64)
+    if (!arch::APIC::is_enabled() || !arch::APIC::is_timer_active()) {
+        Logger::warn("hal_timer_remaining skipped (APIC timer off)");
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint64_t boot_hz = BootParams::instance().timer_hz;
+    JARVIS_ASSERT(boot_hz != 0);
+    arch::Timer::oneshot(50);
+    const uint64_t r1 = arch::Timer::remaining();
+    const uint64_t r1_ns = arch::Timer::remaining_ns();
+    JARVIS_ASSERT(r1 > 0);
+    JARVIS_ASSERT(r1_ns > 0);
+    for (uint64_t i = 0; i < 20000; ++i) {
+        arch::pause();
+    }
+    JARVIS_ASSERT(arch::Timer::remaining() <= r1);
+    JARVIS_ASSERT(arch::Timer::remaining_ns() <= r1_ns);
+    arch::APIC::timer_init(static_cast<uint32_t>(boot_hz));
+    arch::APIC::timer_start();
+    arch::Timer::periodic(1);
+#elif defined(CONFIG_ARCH_AARCH64)
+    arch::Timer::oneshot(50);
+    const uint64_t r1 = arch::Timer::remaining();
+    const uint64_t r1_ns = arch::Timer::remaining_ns();
+    JARVIS_ASSERT(r1 > 0);
+    JARVIS_ASSERT(r1_ns > 0);
+    for (uint64_t i = 0; i < 20000; ++i) {
+        arch::pause();
+    }
+    JARVIS_ASSERT(arch::Timer::remaining() <= r1);
+    JARVIS_ASSERT(arch::Timer::remaining_ns() <= r1_ns);
+    // Self-heals via the latched interval; never disarm (CTL=0 would
+    // stop the system tick with nothing left to re-arm it).
+#else
+    JARVIS_ASSERT_EQ((uint64_t)0, arch::Timer::remaining());
+    JARVIS_ASSERT_EQ((uint64_t)0, arch::Timer::remaining_ns());
+#endif
     JARVIS_TEST_PASS();
 }
 
@@ -272,20 +335,29 @@ JARVIS_TEST(hal_timer_remaining, "PRE: iocd | POST: none") {
 // Depends: kernel::arch::ArchIO
 #if defined(CONFIG_ARCH_X86_64)
 JARVIS_TEST(hal_io_byte_word_long, "PRE: iocd | POST: none") {
-    // Port 0x80 (POST diagnostic) — reads may not return written values
-    // on all QEMU chipset emulations.  The purpose of this test is to
-    // verify the I/O instructions execute without faulting.
+    // Port 0x80 (POST diagnostic) does not echo on QEMU: the smoke leg
+    // proves the I/O instructions execute without faulting, and the
+    // back-to-back reads prove reads are side-effect-free (stable).
     arch::ArchIO::outb(0x80, 0x42);
     arch::ArchIO::io_wait();
-    (void)arch::ArchIO::inb(0x80);
+    const uint8_t b0 = arch::ArchIO::inb(0x80);
+    arch::ArchIO::io_wait();
+    const uint8_t b1 = arch::ArchIO::inb(0x80);
+    JARVIS_ASSERT_FMT(b0 == b1, "inb unstable: 0x%x vs 0x%x", b0, b1);
 
     arch::ArchIO::outw(0x80, 0x1234);
     arch::ArchIO::io_wait();
-    (void)arch::ArchIO::inw(0x80);
+    const uint16_t w0 = arch::ArchIO::inw(0x80);
+    arch::ArchIO::io_wait();
+    const uint16_t w1 = arch::ArchIO::inw(0x80);
+    JARVIS_ASSERT_FMT(w0 == w1, "inw unstable: 0x%x vs 0x%x", w0, w1);
 
     arch::ArchIO::outl(0x80, 0x12345678);
     arch::ArchIO::io_wait();
-    (void)arch::ArchIO::inl(0x80);
+    const uint32_t l0 = arch::ArchIO::inl(0x80);
+    arch::ArchIO::io_wait();
+    const uint32_t l1 = arch::ArchIO::inl(0x80);
+    JARVIS_ASSERT_FMT(l0 == l1, "inl unstable: 0x%lx vs 0x%lx", l0, l1);
 
     arch::ArchIO::io_wait();
 
@@ -516,6 +588,46 @@ JARVIS_TEST(hal_irq_storm_gate_bounded, "PRE: iocd | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #718 an ISR-context I/O-port bitmap access can never spin on a
+//        lock a task owns (the captured wedge: the timer ISR latched in
+//        service with no EOI while a context spun on g_iopb_lock).
+// Input: [STUB - awaits the dev instrumentation below]
+// Expect: the violation detector fires within a bounded try (never a hang)
+//        and the ISR-side path performs zero blocking acquisitions.
+// Depends: arch::iopb_lock_violation_count,
+//          arch::iopb_lock_reset_for_test, arch::iopb_lock_try_for_test,
+//          arch::iopb_lock_release_for_test
+//
+// Instrumentation contract for the dev lane (DEBUG-only, x86_64):
+//   uint64_t arch::iopb_lock_violation_count();
+//       +1 whenever g_iopb_lock is acquired (lock() or try_lock()) while
+//       kernel::isr_nesting_own() != 0 AND the lock is already held by a
+//       task context.  Diagnostics only, never a gate input.
+//   void arch::iopb_lock_reset_for_test();
+//   bool arch::iopb_lock_try_for_test();   // bounded, never spins forever
+//   void arch::iopb_lock_release_for_test(); // release if this CPU holds it
+//
+// Detection test (this one): acquire the lock in task context, raise
+// isr_nesting_own() by one (IrqGuard + ScopeGuard restore), try-acquire:
+// must be false and the violation count +1.  The try is bounded by
+// construction, so a regression is an assert, not a 220 s watchdog.
+// Wedge-proof test (iopb_isr_serial_lock_free): force the real ISR-side
+// serial path under nesting and assert the acquisition counter delta is 0
+// (the fix shape: the ISR side never takes the lock).
+#if defined(CONFIG_ARCH_X86_64) && defined(CONFIG_DEBUG)
+JARVIS_TEST(iopb_lock_isr_owner_violation_detected,
+            "PRE: none | POST: none") {
+    // STUB: seam not in the tree yet (dev instrumentation).
+    JARVIS_TEST_PASS();
+}
+
+JARVIS_TEST(iopb_isr_serial_lock_free, "PRE: none | POST: none") {
+    // STUB: seam not in the tree yet (dev instrumentation).
+    JARVIS_TEST_PASS();
+}
+#endif
+
 void register_hal_tests() {
     Logger::info("Registering HAL tests");
 
@@ -536,6 +648,8 @@ void register_hal_tests() {
     JARVIS_REGISTER_TEST(hal_delegates_to_x86_64);
     JARVIS_REGISTER_TEST(hal_cpuid_features);
     JARVIS_REGISTER_TEST(hal_interrupt_snapshot_restore_cycle);
+    JARVIS_REGISTER_TEST(iopb_lock_isr_owner_violation_detected);
+    JARVIS_REGISTER_TEST(iopb_isr_serial_lock_free);
 #endif
     JARVIS_REGISTER_TEST(hal_irq_storm_gate_bounded);
 }

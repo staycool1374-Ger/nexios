@@ -437,6 +437,7 @@ uint64_t g_dr1_proxy = 0;
 uint64_t g_dr2_proxy = 0;
 uint64_t g_dr3_proxy = 0;
 uint64_t g_dr4_proxy = 0;
+uint64_t g_dr5_proxy = 0;
 void dr1_set_pid(uint64_t pid) { g_dr1_proxy = pid; }
 uint64_t dr1_get_pid() { return g_dr1_proxy; }
 void dr2_set_pid(uint64_t pid) { g_dr2_proxy = pid; }
@@ -445,6 +446,8 @@ void dr3_set_pid(uint64_t pid) { g_dr3_proxy = pid; }
 uint64_t dr3_get_pid() { return g_dr3_proxy; }
 void dr4_set_pid(uint64_t pid) { g_dr4_proxy = pid; }
 uint64_t dr4_get_pid() { return g_dr4_proxy; }
+void dr5_set_pid(uint64_t pid) { g_dr5_proxy = pid; }
+uint64_t dr5_get_pid() { return g_dr5_proxy; }
 // Far above any live task id: find_task() can never resolve it.
 constexpr uint64_t kAbsentPid = 60000;
 } // namespace
@@ -585,6 +588,36 @@ JARVIS_TEST(daemon_restore_no_tcb_adoption_tracker_zero,
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #719 restore reconcile - a restart claim is owned by a call frame
+//        that the snapshot rewind discards, so restore_state() must clear the
+//        claim word; a leaked bit would block that entry for the rest of the
+//        boot. Inject an orphaned claim, rewind, observe it clear.
+// Input: register qe_dr5 (never spawned); capture; inject a claim bit;
+//        restore twice.
+// Expect: bit set after inject; cleared by the first restore; second restore
+//          idempotent (still clear).
+// Depends: daemon::restart_claim_inject_for_test, capture/restore_state
+#if defined(CONFIG_DEBUG)
+JARVIS_TEST(daemon_restore_clears_restart_claim, "PRE: none | POST: none") {
+    JARVIS_ASSERT(daemon::register_daemon("qe_dr5", "/nonexistent-qe-dr5",
+                                          dr5_set_pid, dr5_get_pid));
+    const uint64_t idx = daemon_index_of("qe_dr5");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
+    daemon::DaemonEntry saved[daemon::MAX_DAEMONS]{};
+    uint64_t saved_num = 0;
+    daemon::capture_state(saved, saved_num);
+    daemon::restart_claim_inject_for_test(idx);
+    JARVIS_ASSERT(daemon::restart_claim_busy_for_test(idx));
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT(!daemon::restart_claim_busy_for_test(idx));
+    // Idempotent: a second rewind leaves it clear as well.
+    daemon::restore_state(saved, saved_num);
+    JARVIS_ASSERT(!daemon::restart_claim_busy_for_test(idx));
+    JARVIS_TEST_PASS();
+}
+#endif
+
 void register_daemon_restart_crash_tests() {
     Logger::info("Registering daemon restart crash tests");
 #if 0
@@ -602,4 +635,7 @@ void register_daemon_restart_crash_tests() {
     JARVIS_REGISTER_TEST(daemon_restore_live_pid_proxy_rederived);
     JARVIS_REGISTER_TEST(daemon_restore_zero_pid_clears_proxy_residue);
     JARVIS_REGISTER_TEST(daemon_restore_no_tcb_adoption_tracker_zero);
+#if defined(CONFIG_DEBUG)
+    JARVIS_REGISTER_TEST(daemon_restore_clears_restart_claim);
+#endif
 }

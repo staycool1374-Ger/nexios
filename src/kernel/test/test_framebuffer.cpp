@@ -43,55 +43,139 @@ JARVIS_TEST(fb_init_from_multiboot, "PRE: iocd | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies drawing a pixel within bounds does not crash.
-// Input: draw_pixel(0, 0, white)
-// Expect: No crash, framebuffer unchanged for out-of-bounds
+// Testidea: Verifies drawing a pixel within bounds lands in the scanout.
+// Input: draw_pixel(0, 0, c0), draw_pixel(w-1, h-1, c1), read back
+// Expect: get_pixel returns the drawn colors; without a framebuffer the
+//         gap is explicit (unavailable + reads 0); PD-owned scanout is a
+//         kernel no-op (read stable across the draw)
 // Depends: service::Framebuffer
 JARVIS_TEST(fb_putpixel_in_bounds, "PRE: iocd | POST: none") {
-    if (service::Framebuffer::available()) {
+    if (!service::Framebuffer::available()) {
+        JARVIS_ASSERT(!service::Framebuffer::available());
+        JARVIS_ASSERT(service::Framebuffer::get_pixel(0, 0) ==
+                      0x000000);
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint32_t w = service::Framebuffer::width();
+    const uint32_t h = service::Framebuffer::height();
+    JARVIS_ASSERT(w > 0);
+    JARVIS_ASSERT(h > 0);
+    if (!service::Framebuffer::device_owned()) {
+        constexpr uint32_t kC0 = 0x112233;
+        constexpr uint32_t kC1 = 0xAABBCC;
+        const uint32_t save0 = service::Framebuffer::get_pixel(0, 0);
+        const uint32_t save1 =
+            service::Framebuffer::get_pixel(w - 1, h - 1);
+        service::Framebuffer::draw_pixel(0, 0, kC0);
+        JARVIS_ASSERT_EQ(kC0, service::Framebuffer::get_pixel(0, 0));
+        service::Framebuffer::draw_pixel(w - 1, h - 1, kC1);
+        JARVIS_ASSERT_EQ(kC1,
+                         service::Framebuffer::get_pixel(w - 1, h - 1));
+        service::Framebuffer::draw_pixel(0, 0, save0);
+        service::Framebuffer::draw_pixel(w - 1, h - 1, save1);
+    } else {
+        const uint32_t before =
+            service::Framebuffer::get_pixel(0, 0);
         service::Framebuffer::draw_pixel(0, 0, 0xFFFFFF);
-        uint32_t w = service::Framebuffer::width();
-        uint32_t h = service::Framebuffer::height();
-        if (w > 1 && h > 1)
-            service::Framebuffer::draw_pixel(w - 1, h - 1, 0xFF0000);
+        JARVIS_ASSERT_EQ(before,
+                         service::Framebuffer::get_pixel(0, 0));
     }
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Verifies writing outside framebuffer bounds is safe (no-op).
-// Input: putpixel(-1, 0), putpixel(width, height)
-// Expect: No crash, no memory corruption
+// Testidea: Verifies writing outside framebuffer bounds is a safe no-op.
+// Input: draw at (w,h), (0xFFFFFFFF,0), (0,0xFFFFFFFF); read back
+// Expect: Anchor pixel (0,0) unchanged; OOB reads return 0x000000;
+//         without a framebuffer the gap is explicit (reads 0)
 // Depends: service::Framebuffer
 JARVIS_TEST(fb_putpixel_out_of_bounds, "PRE: iocd | POST: none") {
-    if (service::Framebuffer::available()) {
-        service::Framebuffer::draw_pixel(static_cast<uint32_t>(-1), 0, 0xFF);
-        service::Framebuffer::draw_pixel(0, static_cast<uint32_t>(-1), 0xFF);
-        service::Framebuffer::draw_pixel(service::Framebuffer::width(),
-                                         service::Framebuffer::height(), 0xFF);
+    if (!service::Framebuffer::available()) {
+        JARVIS_ASSERT(!service::Framebuffer::available());
+        JARVIS_ASSERT(service::Framebuffer::get_pixel(0, 0) ==
+                      0x000000);
+        JARVIS_TEST_PASS();
+        return;
     }
+    const uint32_t w = service::Framebuffer::width();
+    const uint32_t h = service::Framebuffer::height();
+    const uint32_t anchor = service::Framebuffer::get_pixel(0, 0);
+    service::Framebuffer::draw_pixel(w, h, 0xFF);
+    service::Framebuffer::draw_pixel(static_cast<uint32_t>(-1), 0,
+                                     0xFF);
+    service::Framebuffer::draw_pixel(0, static_cast<uint32_t>(-1),
+                                     0xFF);
+    JARVIS_ASSERT_EQ(anchor, service::Framebuffer::get_pixel(0, 0));
+    JARVIS_ASSERT(service::Framebuffer::get_pixel(w, h) == 0x000000);
+    JARVIS_ASSERT(service::Framebuffer::get_pixel(
+                      static_cast<uint32_t>(-1), 0) == 0x000000);
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
 // Testidea: Verifies clearing sets all pixels to the background color.
-// Input: clear_screen(black)
-// Expect: No crash
+// Input: clear(0x123456), sample corners/center, clear(black) to restore
+// Expect: Samples read the clear color, then black again; without a
+//         framebuffer the gap is explicit; PD-owned clear is a no-op
 // Depends: service::Framebuffer
 JARVIS_TEST(fb_clear_screen, "PRE: iocd | POST: none") {
-    if (service::Framebuffer::available()) {
+    if (!service::Framebuffer::available()) {
+        JARVIS_ASSERT(!service::Framebuffer::available());
+        JARVIS_ASSERT(service::Framebuffer::get_pixel(0, 0) ==
+                      0x000000);
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint32_t w = service::Framebuffer::width();
+    const uint32_t h = service::Framebuffer::height();
+    if (!service::Framebuffer::device_owned()) {
+        constexpr uint32_t kFill = 0x123456;
+        service::Framebuffer::clear(kFill);
+        JARVIS_ASSERT_EQ(kFill,
+                         service::Framebuffer::get_pixel(0, 0));
+        JARVIS_ASSERT_EQ(kFill,
+                         service::Framebuffer::get_pixel(w - 1, h - 1));
+        JARVIS_ASSERT_EQ(kFill,
+                         service::Framebuffer::get_pixel(w / 2, h / 2));
         service::Framebuffer::clear(0x000000);
+        JARVIS_ASSERT(service::Framebuffer::get_pixel(0, 0) ==
+                      0x000000);
+        JARVIS_ASSERT(service::Framebuffer::get_pixel(w - 1, h - 1) ==
+                      0x000000);
+    } else {
+        const uint32_t before =
+            service::Framebuffer::get_pixel(0, 0);
+        service::Framebuffer::clear(0xFFFFFF);
+        JARVIS_ASSERT_EQ(before,
+                         service::Framebuffer::get_pixel(0, 0));
     }
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
 // Testidea: Verifies scrolling shifts framebuffer content up.
-// Input: Write multiple lines, scroll
-// Expect: No crash, terminal state updated
+// Input: Write multiple lines, scroll twice via the real helper
+// Expect: Grid geometry (cols/rows) unchanged by scroll; without a
+//         framebuffer the gap is explicit (cols/rows 0)
 // Depends: service::Terminal
 JARVIS_TEST(fb_scroll_up, "PRE: iocd | POST: none") {
+    if (!service::Framebuffer::available()) {
+        JARVIS_ASSERT(!service::Framebuffer::available());
+        JARVIS_ASSERT_EQ(0U, service::Terminal::cols());
+        JARVIS_ASSERT_EQ(0U, service::Terminal::rows());
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint32_t cols_before = service::Terminal::cols();
+    const uint32_t rows_before = service::Terminal::rows();
+    JARVIS_ASSERT(cols_before > 0);
+    JARVIS_ASSERT(rows_before > 0);
     service::Terminal::write("line1\nline2\nline3\n");
+    service::Terminal::scroll();
+    service::Terminal::scroll();
+    JARVIS_ASSERT_EQ(cols_before, service::Terminal::cols());
+    JARVIS_ASSERT_EQ(rows_before, service::Terminal::rows());
     JARVIS_TEST_PASS();
 }
 

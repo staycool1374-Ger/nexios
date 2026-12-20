@@ -238,9 +238,13 @@ Restore order (correct, from the HHDM UAF fix):
 Constraints:
 - `map_page` kernel-space guard: test-mode modifications of kernel VAs
   (`pml4_idx >= PML4_USER_COUNT`) set `hhdm_modified_` so the PD restore runs.
-- `restore_task_fields` matches TCBs by `id`; `kernel_stack` is NOT in
-  `TaskFields` (a stray write zeroes it permanently) — see `specs/scheduler.md`
-  gaps.
+- `restore_task_fields` matches TCBs by proven identity
+  (`magic + id + generation`), never by position; a no-write validation pass
+  precedes every copy and `context` is copied only after proof (fail-closed
+  `[SNAP-MATCH]` dump otherwise) — see `specs/scheduler.md`
+  INV-RESTORE-MATCH-1. `TaskFields` does carry `kernel_stack`/
+  `kernel_stack_top` and the full `context`, so restores are identity-mapped,
+  not positional (#718).
 
 ### 6.1 Freeze & handover (M4, #563)
 
@@ -322,7 +326,7 @@ Consequences (authoritative discriminator change):
 - `switch_to_task` publishes `scheduler_load_cr3_from = next.page_table_` for
   every task, so every context switch reloads CR3 in the same ISR-epilogue
   path; the CR3-clear paths (`clear_switch_globals`, deferred-switch CLR,
-  `scheduler_validate_pending_switch`) zero it unconditionally.
+  `scheduler_validate_pending_switch_gen`) zero it unconditionally.
 - Teardown: `cleanup()` frees the PML4 page unconditionally (MP-7.3); the
   kslot-window tables are boot-shared and NOT freed individually; kernel-task
   user halves are empty so only the PML4 page is reclaimed.

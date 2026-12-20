@@ -1,437 +1,204 @@
-# PLAN: #656 — delete FALLBACK-2 (cap-broker kernel fallback); the consult becomes deny-closed on unreachability
+# PLAN: #656 — delete FALLBACK-2 (cap-broker kernel fallback); deny-closed consult on unreachability and self-call
 
-Source: planner subagent (dev lane, branch `main`, tree clean), issue #656 (feature, sil3-relevant,
-kernel:ipc, milestone "v0.6.1 Transition to full Microkernel").
+Source: planner subagent (dev lane, branch `main`, tree clean), issue #656 (feature,
+sil3-relevant, `kernel:ipc`, milestone "v0.6.1 Transition to full Microkernel").
+Owner work-begun comment 2026-12-18T08:00:31Z records `#515` CLOSED (unblocked) and notes
+`CONFIG_CAP_BROKER_ENFORCE` still defaults to `0` (`nexios_config.h:2015-2017`), so this is
+pre-flip deny-closed hardening: `policy_gate` itself is compiled and callable in ON builds,
+while the enforcement call sites remain compiled out at `ENFORCE=0` (FALLBACK-1).
+Planner only writes this artifact; no production code is edited here. Revision r2 resolves
+`audits/report-20261218-082211-656-plan.md` (S2 gate sequencing, S2 deterministic legs, S3 notes).
 
-**PRE-PLAN ONLY.** No code is written in this phase. Every step below is gated on the ENTRY GATE
-(E1–E3) holding; until then this document is the artifact the plan audit reads and nothing else changes.
+## RETRIEVAL ARTIFACTS (audit check 7 — queries and dispositions)
 
-Verified baseline facts (read on `main`, no edits): `policy_gate()` = `src/kernel/cap/cap_broker.cpp:211-260`
-with the self-skip half at `:223-227` and the unreachable fallback half at `:232-241`; the shared deny
-tail at `:248-259` (delegation deny + rate-limited `DAEMON+24` + VFS advisory `return true` at `:256-258`);
-`g_fallback_count` `:72`, `g_self_skip_count` `:73`, rate limiter `:76-79`, `PolicyStats`
-`cap_broker.hpp:101-111`, `policy_stats()` `:262-278`, `policy_stats_reset()` `:280-289`;
-`policy_refresh()` `:291-375` (single fill path, publish gate already three-conjunct, `DAEMON+22` at
-`:309-313`); `enforce_available()` `:377-383`; catalog rows `dmesg_catalog.hpp:84-89` (+22/+23/+24);
-`CONFIG_CAP_BROKER_ENFORCE` default **0** (`nexios_config.h:1793-1795`), `CONFIG_CAP_BROKER` default **0**
-(`:1881-1889`), `CONFIG_DAEMON_CRASH_RESTART` default **0** (`:1781-1783`), validator pair `:1803-1811`
-(ENFORCE requires CAP_BROKER); spec §8.7 block `docs/specs/microkernel-transition.md:827-852`, M5 row
-`:1182`, `cap_broker_live` row `:1158`, §14 gate clause `:1170-1173`, M16 deletion row `:1193`; the two
-production call sites are `syscall_handlers_cap.cpp:47-67` (inlined `broker_allows_self`) and
-`syscall_handlers_fs.cpp:41-59` (inlined `broker_allows_vfs`). The broker PD (`userspace/cap-broker.c`)
-executes only `getpid`, `ipc_send`, `ipc_recv` — no cap syscall, no file op (relevant to the self-consult
-half, step 5).
+| Query | Tool | Disposition |
+|---|---|---|
+| `cap_broker policy_gate FALLBACK-2 unreachable broker fallback cap broker consult` | graphify `query_graph` (BFS depth 2, 78 nodes) | **USED** — anchored `policy_gate()` (`cap_broker.cpp:211`), `cap_broker_alive()`, `policy_allows()`, `policy_refresh()`, `PolicyStats`, `get_cap_broker_pid()`, `rate_limit_hit()`, `cap_broker_rpc()`, `userspace/cap-broker.c`; scheduler/other subsystems ignored (no change there). |
+| `policy_gate cap_broker_alive self_rpc_skip unreachable deny consult cap broker` | graphify `query_graph` (BFS depth 2, 16 nodes) | **USED** — confirmed `policy_gate` call edges to `policy_allows`, `policy_refresh`, `rate_limit_hit`, `get_cap_broker_pid`, `current_task`; separate `cap_broker_alive` node/lookup. |
+| `policy_gate()` → `cap_broker_alive()` | graphify `shortest_path` (1 hop) | **USED** — direct call edge; confirms the unreachable check is inside the gate. |
+| `policy_gate()` → `sys_cap_grant()` | graphify `shortest_path` (5 hops) | **USED** — `policy_gate` ← `syscall_task` / `Syscall` / handler face; confirms only the two syscall helpers consume the gate. |
+| `cap broker FALLBACK-2 policy gate` | obsidian `obsidian_search_vault(jarvis)` | **IGNORED (0 matches)** — no vault note exists; authoritative specs are `docs/specs/microkernel-transition.md` §8.7, `docs/specs/privilege-audit.md`, `docs/specs/driver-pds.md`, and the header contract. |
+| `cap_broker_live fault drill supervisor broker killed` | obsidian `obsidian_search_vault(jarvis)` | **IGNORED (0 matches)** — no vault record; tests and `docs/specs/microkernel-transition.md` §13.3 read directly. |
+| Issue #656 `issue_read` get + get_comments (3 comments) + labels | GitHub MCP | **USED** — body/acceptance; prior planner pre-plan (comment 7441998262), prior plan-audit green (7442849972), and current owner work-begun (7834280589: #515 closed, unblocked, ENFORCE still 0, VFS advisory keeps FALLBACK-3, self-skip must be re-examined "never an ambient allow"). |
+| Audit report `20261218-082211-656-plan` read (r2 revision) | read | **USED** — S2 gate feasibility, S2 deterministic legs, S3 counter/grep/leg6/crash-knob/process notes. |
+| Direct source reads | read/grep | **USED** — `src/kernel/cap/cap_broker.{hpp,cpp}` (whole), `src/kernel/syscall/syscall_handlers_cap.cpp` + `syscall_handlers_fs.cpp`, `userspace/cap-broker.c`, `userspace/cap_broker_policy.h`, `src/kernel/log/dmesg_catalog.hpp` (DAEMON rows + `catalog_table_valid`), `src/kernel/nexios_config.h` (CAP_BROKER/ENFORCE/CRASH_RESTART blocks), `src/kernel/daemon/daemon_mgr.cpp` (`terminate`, `notify_death`, `capture/restore_state`), `src/kernel/daemon/supervisor.cpp` (`note_dead_owner_cb`), `src/kernel/task/taskdefs.cpp` (cap-broker row/restart hook), `src/kernel/test/test_cap_broker.cpp`, `src/kernel/test/test_cap_broker_live.cpp`, `src/kernel/test/test_supervisor.cpp` (read-only), `src/kernel/test/test_expected_counts.hpp`, `docs/specs/microkernel-transition.md` §7.2/§8.7/§13.3/§14, `docs/specs/privilege-audit.md`, `docs/specs/driver-pds.md`, `audits/plan-515-residuals.md`, `audits/plan-515.md`, `audits/plan-656.md` (prior pre-plan), `audits/report-20261205-180645-656-plan.md`, `audits/report-20261203-083336-627-fix-plan.md`, `audits/report-20261202-123727-515-plan.md`, `audits/report-20261202-130426-515-code.md`. |
+| `prompts/LEARNINGS.md` active cautions | read | **USED** — bounded waits, no new lock ranks, all-or-nothing atomics, test-history rows, TCG wall dilation, cross-arch link all three, doc drift one home per fact. |
 
-## RETRIEVAL ARTIFACTS (audit check 7 — query + disposition, per this change)
+**Check-7 trail (dev lane action):** the dev lane SHALL post this RETRIEVAL ARTIFACTS table
+(queries + dispositions) as a comment on issue #656 before implementation, since the
+2026-12-18 work-begun comment (7834280589) predates this plan's table (LEARNINGS #324
+per-increment artifact rule).
 
-- graphify `query_graph("cap broker FALLBACK-2 kernel fallback policy_gate consult deny unreachable")`
-  → **USED** (568 nodes; surfaced `cap_broker.cpp`, `docs/specs/ipc.md`, `syscall_handlers_fs`,
-  `vfsd_authorize()`, `nexios_config.h`, `current_task`/`find_task`). The scheduler/timer/VMM/PCI tail of
-  the BFS is **IGNORED** (no behavioural surface in this deletion).
-- graphify `shortest_path(cap_broker.cpp → vfsd_authorize)` → **USED**, 3 hops
-  (`cap_broker.cpp --imports--> ipc.md <--imports-- syscall_handlers_fs.cpp --contains--> vfsd_authorize()`):
-  confirms the VFS advisory leg is reached through the fs syscall handler only, so the deletion touches no
-  VFS code (precedent: `audits/plan-515-residuals.md` retrieval row 5).
-- vault `search_vault(jarvis, "FALLBACK-2 authorize flip")` → **0 matches, IGNORED**: the vault carries no
-  flip record; the code and `docs/specs/microkernel-transition.md` are the sources.
-- vault `search_vault(jarvis, "656")` → **USED**: `audits/plan-515-r3.md:55-56,164,177,310,324` (R3
-  crash-path restart is the ordering prerequisite for #656; the S1 "crash ⇒ permanent deny-DoS" gap; Q1
-  knob `CONFIG_DAEMON_CRASH_RESTART`) and the `plan-646` cross-link (crosswalk precedent, not load-bearing).
-- vault `search_vault(jarvis, "cap-broker")` → **USED**: `audits/plan-191-515-supervisor-m5.md` (INV-S1
-  single restart authority, INV-S6 consult off the client queue), `audits/plan-515.md` (FALLBACK-1..4
-  origin, I5 self-RPC refusal), `audits/plan-515-residuals.md` (R1–R3, P4).
-- In-tree prior art read directly: `audits/plan-515.md`, `audits/plan-515-residuals.md` (= vault
-  `plan-515-r3.md`), `audits/report-20261202-123727-515-plan.md` (S2-1 → this issue),
-  `audits/report-20261203-132752-515-plan.md`, `audits/report-20261202-130426-515-code.md` (S3: the
-  VFS-allow leg fires on explicit deny too — the gate returns a bool), `audits/report-20261203-153000-515-code.md`,
-  issue #656 body + its sole comment (2026-12-05T17:16:11Z, no flip decision on record), #515 thread
-  (14 comments, no flip decision).
-- `prompts/LEARNINGS.md` "Active cautions" → **USED** (byte-identity via per-function diff and totals
-  misleading; catalog code collisions checked before picking `+N`; `JARVIS_TEST_PASS()` does not return;
-  per-prefix history rows are evidence and never hand-filled; audit check 7 needs per-change artifacts).
+## GROUND TRUTH (verified on current `main`, no edits)
 
-## AFFECTED FILES
+- `src/kernel/cap/cap_broker.cpp::policy_gate` (`:211-260`):
+  - `:213-217` `consult++`, invalid/zero bit → `deny++`, `false`;
+  - `:218-222` `current_task()` nullptr → `deny++`, `false`;
+  - `:223-227` `broker_pid = get_cap_broker_pid()`; if `broker_pid != 0 && cur->id == broker_pid` → `self_skip_count++`, `return true` (**self-skip allow**);
+  - `:228-231` `policy_allows(...)` → `hit++`, `return true`;
+  - `:232-241` `!cap_broker_alive()` → `fallback_count++`, rate-limited `DAEMON+23` WARN, `return true` (**FALLBACK-2 unreachable allow**);
+  - `:242-247` `policy_refresh(...)`, then `policy_allows(...)` → `hit++`, `return true`;
+  - `:248-259` `miss++`, `deny++`, rate-limited `DAEMON+24` WARN; `if (bit == kCapBrokerAllowVfs) return true;` (FALLBACK-3 VFS advisory tail) else `return false`.
+- Counters/stats: `cap_broker.cpp:66-73` (`g_consult_count`, `g_hit_count`, `g_miss_count`, `g_refresh_ok_count`, `g_refresh_fail_count`, `g_deny_count`, `g_fallback_count`, `g_self_skip_count`), rate limiter `:75-79`, `policy_stats()` `:262-278`, `policy_stats_reset()` `:280-289`. `PolicyStats` is `cap_broker.hpp:101-111` (`fallback` at 109, `self_rpc_skip` at 110). All are kernel `.bss` diagnostics and **not** snapshot-restored (`test_isolate.cpp` has no cap-broker hook; grep-verified), so tests reset at entry.
+- Contract text: `cap_broker.hpp:127-136` (`policy_gate` doc; says "unreachable/self → kernel fallback (FALLBACK-2, counted + rate-limited WARN)") and `:169-186` (FALLBACK-1..4; FALLBACK-2 says allow by default + `fallback++` + `DAEMON+23`). `kCapBrokerAllowVfs = 1u << 4` at `:94-98`; `kCapBrokerMaskKnown = 0x1Fu` at `:99-100`.
+- Call sites (only two): `syscall_handlers_cap.cpp:47-67` `broker_allows_self(bit)` under `#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE`, called at `:74, :97, :156, :181`; `syscall_handlers_fs.cpp:41-59` `broker_allows_vfs()`, called at `:68, :135` after the kernel-task bypass (`:64-67`, `:131-134`). Both helpers compile to `return true` when `CONFIG_CAP_BROKER_ENFORCE=0`. Both return frozen `SYS_ERR_GENERIC_FAIL` / false on deny; no vfsd RPC is issued when the consult denies.
+- Broker PD: `userspace/cap-broker.c` executes only `getpid`, `ipc_send` (READY announce `:57`, replies `:127`), `ipc_recv` (`:61`); it issues **no** `SYS_CAP_*` and **no** VFS/file syscall. Its policy store is `userspace/cap_broker_policy.h` (32 entries; no fallback wording). Therefore at `ENFORCE=1` the broker cannot be a gated caller in the current tree; a future edit adding a gated call would be the first self-call.
+- Config: `CONFIG_CAP_BROKER` default `0` (`nexios_config.h:2165-2173`), `CONFIG_CAP_BROKER_ENFORCE` default `0` (`:2015-2017`; comment/recipes `:2007-2014`; validator `:2028-2033`), `CONFIG_DAEMON_CRASH_RESTART` default `0` (`:1994-2005`). Shipped default builds compile the cap-broker TU out entirely; the deletion is exercised only in ON/ENFORCE builddirs, while it is required hardening for the flip.
+- Catalog: `src/kernel/log/dmesg_catalog.hpp:84-89` holds `DAEMON+22` (refresh failed), `DAEMON+23` ("Cap-broker: policy consult fallback"), `DAEMON+24` ("Cap-broker: policy consult deny/timeout"); `catalog_table_valid` (`:605-619`) checks range `[7000,19000)` and per-subsystem uniqueness only — a numbering hole is valid.
+- Fault-drill seams (arch-neutral kernel APIs): `daemon::terminate("cap-broker")` (`daemon_mgr.cpp:721-789`) routes through `notify_death` (`:218-262`), which clears the PID cell via `set_pid_fn(0)` → `cap_broker::set_cap_broker_pid(0)`, and the Admin path never restarts in either knob regime (`:773-781`). `Scheduler::terminate_err(*pd, 0, ipc::DeathCause::Fault)` exercises the crash path (default knob 0 → no restart; knob 1 → one supervised restart via `cap_broker_on_restart`, which bumps the epoch and invalidates the cache). `daemon::ensure_running("cap-broker")` restores a live PD.
+- Existing tests (QE-owned; read-only here): `test_cap_broker.cpp` 7 tests (`test_expected_counts.hpp:117`, 7/7/7); `test_cap_broker_live.cpp` 13 tests (`:118`, 13/13/13), `cbl_fault_drill` at `:547-586` uses `daemon::terminate("cap-broker")` then reads `policy_stats().fallback` at `:563-565` and ignores the gate's return value; `cbl_pd_restart_fallback` at `:603-651` uses `terminate_err(Fault)`; `cbl_crash_restart` `:470-532` runs on the knob-1 twin. `test_supervisor.cpp` 8 tests; `sup_refresh_fail_closed` `:135-147` calls `policy_refresh` and expects false.
+- Pre-existing nuance recorded by the #515 code audit (`report-20261202-130426-515-code.md`, S3): the VFS tail line `if (bit == kCapBrokerAllowVfs) return true;` fires on an explicit cached deny as well as on an absent entry. This plan deliberately leaves that line unchanged per the owner comment ("VFS advisory bit keeps its FALLBACK-3 rule"); the explicit-deny VFS conflation is documented as a known limitation/follow-up, not silently changed here.
+- Hot-cache nuance: `policy_allows` does not consult `cap_broker_alive()`; a valid cached word (from before broker death) remains enforced until an epoch bump (`cap_broker_bump_epoch` / restart) invalidates it. This is FALLBACK-4 (a valid answer is enforced), not FALLBACK-2; the deletion changes only the no-answer (cache miss) outcome.
 
-- `src/kernel/cap/cap_broker.cpp` — delete the unreachable-allow half (`:232-241`) and its `DAEMON+23`
-  push site; restructure `policy_gate` so unreachability falls into the existing deny tail; rename
-  `g_fallback_count` → `g_unreachable_deny_count`; rename the `PolicyStats` field; keep the self-skip
-  half (re-labelled SELF-1) and the VFS advisory line untouched. `policy_refresh` / fill path: **no code
-  change** (it already fails closed; the only requirement is that the unreachable check stays *before* it —
-  see I4).
-- `src/kernel/cap/cap_broker.hpp` — `PolicyStats.fallback` → `unreachable_deny` (same slot position);
-  `policy_gate` doc comment rewritten (no fallback, deny on unreachability, SELF-1 exemption); the
-  FALLBACK-1..4 block (`:169-187`) rewritten: FALLBACK-2 retired → **DENY-1** + **SELF-1**; FALLBACK-1,
-  -3, -4 kept (F4 restated: "unreachability is not an answer"); the `#656` citation replaced by the
-  retirement record.
-- `src/kernel/log/dmesg_catalog.hpp` — delete the `DAEMON+23` row (`:86-87`, "Cap-broker: policy consult
-  fallback"). `+22` and `+24` stay. `catalog_table_valid` unaffected (uniqueness/range only; no test
-  asserts the DAEMON table size — grep-verified).
-- `src/kernel/nexios_config.h` — **no default value change** (the flip owns E1). Comment block at
-  `:1785-1795` extended with the retirement record and the restart-guarantee dependency; the
-  `#if CONFIG_CAP_BROKER_ENFORCE && !CONFIG_CAP_BROKER` validator (`:1809-1811`) is the mechanical reason
-  the flip must set **both** defaults to 1 (recorded in E1).
-- `docs/specs/microkernel-transition.md` — §8.7 (`:827-852`): replace the FALLBACK-2 sentence with DENY-1
-  + SELF-1 + the `#656` retirement record; §13.3 `cap_broker_live` row (`:1158`): swap "PD-restart
-  fallback" for the unreachable-deny drill (cold + hot cache) and name the new legs; §14 M5/M16 rows
-  (`:1182`/`:1193`): record the deletion against M16 and the §14 2×3 discharge (TEST STRATEGY).
-- `docs/specs/privilege-audit.md` — `:105-109` status line: "FALLBACK-2 deleted (#656); consult deny-closed
-  on unreachability".
-- `docs/specs/driver-pds.md` — `:10` cap-broker row note: deny-closed on unreachability.
-- Vault mirror (`jarvis:audits/plan-656.md`, `jarvis:specs/microkernel-transition.md`,
-  `jarvis:specs/privilege-audit.md`, `jarvis:specs/driver-pds.md`) + `graphify update .`.
-- **Tests — QE-owned on `testbed`; the dev lane touches no `src/kernel/test/` file.** Fallout to hand
-  over: `test_cap_broker_live.cpp` (13 → 16 tests; `.fallback` reads must become `.unreachable_deny`),
-  `test_cap_broker.cpp` b1/b3/b6 re-baseline (post-flip the PD is live and ENFORCE is 1 by default — they
-  were pinned to the pre-PD OFF contract), `test_expected_counts.hpp` (live-class count),
-  `tools/test-policy.tsv` only if a class budget moves.
+## DECISIONS (explicit)
+
+### D1 — exact deletion scope
+
+1. **Delete the unreachable-allow leg** (`cap_broker.cpp:232-241`) and its `DAEMON+23` push. Replace with **DENY-1**: when no valid cached word answers and `!cap_broker_alive()`, do **not** call `policy_refresh` and do **not** allow; fall into the existing deny tail (`miss++`, `deny++`, rate-limited `DAEMON+24`; increment `unreachable_deny` only on the final `return false` branch after the VFS advisory check, so a FALLBACK-3 VFS advisory allow is **not** counted as an unreachable denial). No RPC is attempted (no `kRpcGuardTicks` wait, no `refresh_fail`/DAEMON+22 storm).
+2. **Delete the unconditional self-skip allow** (`:224-227`) and do not replace it with another allow. Grounding:
+   - Current PD code makes no gated syscall, so the branch is behaviourally inert today; keeping it would leave one task id with an ambient allow that bypasses both cache and policy authority.
+   - The broker's local policy store lives in the PD; the kernel cannot read it synchronously, and calling `policy_refresh` while `current == broker` would issue a self-RPC to its own queue and block `IPC::send_sync_bounded` for up to `kRpcGuardTicks` (5000 ticks) before failing — a stall, not a deny.
+   - Therefore treat `caller == bound broker` as **no answer obtainable**: after the cache check, skip `policy_refresh` (same short-circuit as unreachability), fall into the tail, count `self_rpc_skip` and `deny`/`miss`; delegation bits deny; VFS advisory follows FALLBACK-3. If a valid cached word for the broker's own `(id, generation)` was previously published, it is enforced normally by `policy_allows` (the closest possible "serve from its policy store" without self-RPC). Future broker self-operations require normal seeding/proxy design; document that as the follow-up, not an allow fallback.
+3. **Order in `policy_gate`**: (a) `consult++`; (b) invalid-bit check; (c) `cur` null check; (d) **cache check first** (`policy_allows` → `hit++`, true); (e) load `broker_pid` once, compute `self_call = broker_pid != 0 && cur->id == broker_pid` and `broker_unreachable = !cap_broker_alive()` (each predicate evaluated once into a local; no repeated liveness probe — avoids telemetry TOCTOU); (f) only when `!broker_unreachable && !self_call` call `policy_refresh` once and re-check `policy_allows` (hit → true); (g) tail: `miss++`, `deny++`, `if (self_call) self_rpc_skip++`, rate-limited `DAEMON+24`, then unchanged `if (bit == kCapBrokerAllowVfs) return true;`; otherwise `if (broker_unreachable) unreachable_deny++` then `return false` (so `unreachable_deny` counts delegation-bit denials only, never the VFS advisory allow).
+4. **No new knob, no default change** (`CONFIG_CAP_BROKER=0`, `CONFIG_CAP_BROKER_ENFORCE=0` remain); no call-site edit; no wire/syscall/errno change; no cache/struct layout reorder.
+
+### D2 — counter / log / stats dispositions (all consumers updated)
+
+| Item | Disposition |
+|---|---|
+| `g_fallback_count` (`cap_broker.cpp:72`) | **Renamed** `g_unreachable_deny_count` in the same slot, same relaxed-atomic discipline; incremented only on the final `return false` path when `broker_unreachable` (delegation bits). A FALLBACK-3 VFS advisory allow is **not** counted as a denial (`miss`/`deny` tail counters still count the consult). |
+| `PolicyStats::fallback` (`cap_broker.hpp:109`) | **Renamed** `unreachable_deny` in the same struct position; contract: "unreachable-broker consults that denied (delegation bits only; VFS advisory allow excluded)"; read in `policy_stats()`, zeroed in `policy_stats_reset()`. |
+| `DAEMON+23` row (`dmesg_catalog.hpp:86-87`) and push site | **Retired**: row deleted, push deleted; number is a documented permanent hole (never reuse); `catalog_table_valid` unaffected (uniqueness/range only). |
+| `DAEMON+24` row | **Retained**; now also covers DENY-1 unreachable-denial and self-call denial (same "consult deny/timeout" category; 1-in-64 rate-limited). `DAEMON+22` (refresh failed) and its `refresh_fail` counter are unchanged and do not fire on the unreachable/self short-circuit (no RPC attempted). |
+| `g_self_skip_count` (`:73`) and `PolicyStats::self_rpc_skip` (`hpp:110`) | **Repurposed in place** (same names/slots): now counts self-call consults that would require a self-RPC and are deny-closed/clamped without issuing it (VFS advisory tail included). Never increments for a cache hit; no allow is counted. |
+| `g_consult_count`, `g_hit_count`, `g_miss_count`, `g_refresh_ok_count`, `g_refresh_fail_count`, `g_deny_count`, `g_consult_warn_count`, `g_policy_miss_count` | **Unchanged** names/semantics. `policy_stats()` and `policy_stats_reset()` updated only for the two renamed/repurposed symbols/fields. |
+| ResourceTracker | No new counter, no new allocation; counters remain static `.bss` diagnostics. |
+
+### D3 — exact "deny-closed on unreachability" outcome per bit
+
+- **Delegation bits 0–3** (`kCapBrokerAllowGrant`, `Copy`, `Mint`, `Retype`): a valid cached word (epoch/gen matched) decides as today — allow → `true`, deny → tail denies (FALLBACK-4). No valid cached allow + broker unreachable (or caller == bound broker with no cache allow) → **deny** (`return false`), counted `unreachable_deny` (or `self_rpc_skip`) + `miss` + `deny`, no RPC. At `ENFORCE=1` the syscall helper returns `SYS_ERR_GENERIC_FAIL` before any `cap::lookup`/lock; no hang, no `kRpcGuardTicks` wait.
+- **VFS advisory bit 4** (`kCapBrokerAllowVfs`): existing FALLBACK-3 rule unchanged — if a valid cached word allows, allow via hit; otherwise the tail's `if (bit == kCapBrokerAllowVfs) return true;` allows the op to proceed to `vfsd::get_vfsd_pid()`/`IPC::send_sync` authorization (vfsd remains the VFS authority for this milestone). Thus an unreachable broker does **not** close VFS authorization; it only closes the four delegation bits. `unreachable_deny` is **not** incremented for this advisory allow (`miss`/`deny` count the tail); document this in the `PolicyStats`/§8.7 counter contract. (The pre-existing S3 that an explicit cached VFS deny also reaches `return true` is retained unchanged; see risks.)
+- **Unreachability definition** (unchanged from `cap_broker_alive()`, `:91-102`): PID 0/unbound, TCB missing, TERMINATED, or REAPED. RPC-timeout/reply-mismatch remain handled inside `policy_refresh` failure (refresh fails closed; no cache publish; tail deny), never an allow.
+- **Self-call**: cache allow → allow; cache deny/absent → delegation bits deny, VFS advisory follows FALLBACK-3; no self-RPC; `self_rpc_skip` counts the tail occurrence.
 
 ## INVARIANTS & CONCURRENCY BOUNDARIES
 
-### ENTRY GATE (blocking — steps 1–10 do not start until E1 ∧ E2 ∧ E3 hold, each recorded as a comment on #656)
+- **INV-656-1 (single deny-closed rule; no ambient allow).** `policy_gate` returns `true` only for: (i) a valid epoch/generation-matched cached word whose mask contains `bit`, or (ii) the tail's FALLBACK-3 `kCapBrokerAllowVfs` advisory allow. No path returns `true` because the broker is absent/unreachable or because the caller is the broker. No allow is added; `DAEMON+23` and the `fallback` allow meaning cease to exist.
+- **INV-656-2 (no RPC when no answer is obtainable).** Both `broker_unreachable` and `self_call` short-circuit before `policy_refresh`: a dead broker costs one lock-free liveness probe, one cache scan, and the deny tail; a self-call costs no IPC. `policy_refresh` remains the only fill path; lock ordering (fill lock Leaf, never held across IPC) and INV-S6/INV-S8 are untouched.
+- **INV-656-3 (single evaluation, atomic counters).** `broker_pid` and `broker_unreachable`/`self_call` are evaluated once per consult into locals; every counter is touched only via `__atomic_*` relaxed (CODING_STYLE §11.6) on both read and write; `policy_stats_reset()` zeroes the renamed/repurposed counters in the same hunk as the renames. `unreachable_deny` increments only on the final `return false` (delegation) branch.
+- **INV-656-4 (unchanged concurrency/execution contract).** Gate remains task-context only, no cap/scheduler/spinlock held, never ISR (documented precondition unchanged); no new lock, no allocation, no formatted logging on the gate path; rate-limited WARN uses existing `dmesg_push_sev`; `cap_broker_alive()` remains a lock-free id-table probe.
+- **INV-656-5 (VFS advisory preserved).** `kCapBrokerAllowVfs` tail behavior is unchanged; VFS authorization stays vfsd-owned; the composed bound (`≤1 bounded consult × kRpcGuardTicks + existing unbounded vfsd send_sync`) is not widened.
+- **INV-656-6 (guard/parity/scope).** All kernel code edits are inside `#if CONFIG_CAP_BROKER` (TU) or the header's `#if CONFIG_CAP_BROKER` block; OFF default build has an empty cap-broker TU (the only unconditional delta is one removed `dmesg_catalog` data row — `.text` unchanged, `.rodata` one row smaller; no byte-identity claim for `.rodata`). No arch-specific code; three-arch build+link debug+release. Dev edits no `src/kernel/test/**` file (QE owns testbed); see mandatory merge sequencing below.
+- **INV-656-7 (hot cache unchanged, explicitly).** A valid cached word is enforced even if the broker died after it was filled; it is invalidated by `cap_broker_bump_epoch`/restart (and owner-death purge for the dead target). This is FALLBACK-4, not a fallback; tests pin both directions so the behavior is intentional, not accidental.
 
-- **E1 — authorize flip executed.** `CONFIG_CAP_BROKER_ENFORCE` default is `1` **and**
-  `CONFIG_CAP_BROKER` default is `1` (the validator pair at `nexios_config.h:1809-1811` makes ENFORCE=1
-  with CAP_BROKER=0 a compile error, so the flip necessarily sets both). Check:
-  `grep -nE '^#define CONFIG_(CAP_BROKER|CAP_BROKER_ENFORCE) [01]' src/kernel/nexios_config.h` → both 1;
-  `git log -1 --format='%H %s' -- src/kernel/nexios_config.h` names the flip commit, and that commit/issue
-  carries the recorded 2×3 matrix evidence (6 legs, 0 failures) plus the flip decision.
-  **Builddir provenance (new check, do not skip):** `meson configure build/meson-<arch> | grep config_defs`
-  must show no stale `-DCONFIG_CAP_BROKER_ENFORCE=0` / `-DCONFIG_CAP_BROKER=0` override — a stale builddir
-  would test pre-flip semantics and silently invalidate every gate row.
-- **E2 — one full milestone elapsed after the flip.**
-  `gh api "repos/staycool1374-Ger/nexios/milestones?state=closed&per_page=100" --jq '.[] | [.title,.closed_at] | @tsv'`
-  → at least one milestone whose `closed_at` is strictly later than the flip milestone's `closed_at`.
-  Record both titles + timestamps on #656. Spec basis: `microkernel-transition.md:1182` (M5 row) +
-  `:828`/`:834`/`:842`; #656 blocks closing the flip milestone.
-- **E3 — R3 crash-path restart resolved, with the guarantee named.** One of: (a)
-  `CONFIG_DAEMON_CRASH_RESTART` default **1** (`nexios_config.h:1781-1783`) with the ENFORCE+knob
-  `crash_restart` leg green (fault-killed broker replaced inside the 2000-tick window, exactly one restart,
-  one epoch bump); or (b) the M12 full supervisor restart (§8.7 item 3, `:794-815`) is landed and its row
-  records the crash path. The chosen guarantee is **O1** and must be recorded on #656 before step 1 —
-  deleting FALLBACK-2 without it turns a broker crash into a permanent deny-DoS (vault
-  `plan-515-r3.md:55-56`, `:310`).
+## AFFECTED FILES
 
-### OPTION ANALYSIS — the self-consult half (`:224-227`): what does a broker self-consult return post-deletion?
-
-Evidence that bounds the choice: (i) the gate is never consulted by the policy probes themselves
-(`cap_broker_probe_set/get/clear_policy` RPC directly), so "deny would wedge the broker's own policy ops"
-is **false** as stated; (ii) the broker PD (`userspace/cap-broker.c`) issues only `getpid`, `ipc_send`,
-`ipc_recv` — no cap syscall and no file op, so **today** a self-deny is behaviourally inert; (iii) an entry
-for the broker's own id cannot be created by the broker (a self-SET probe would RPC to its own queue and
-deadlock) but *can* be created by the supervisor (`policy_admin_allowed` allows supervisor-for-any-target),
-and boot-policy seeding is deferred to M12 (#515 O2).
-
-- **SELF-A — delete the branch outright (self-consult denies).** Strictly deny-closed: `policy_gate` then
-  contains no unconditional allow at all, which is the cleanest thing to defend to an auditor.
-  *Advantages:* smallest contract, no exemption to explain, strongest reading of "no ambient allow".
-  *Disadvantages:* the broker becomes subject to a policy it cannot seed for itself — a **latent** wedge
-  that activates the moment the PD grows a delegation or VFS syscall (log-srv audit write, config read),
-  and it makes the broker's own authority depend on an M12 seeding mechanism that does not exist yet.
-  *Audit impact:* low on prose, medium on "how does the authority do its own I/O?" *Test impact:* live legs
-  must not assume the broker can drive a gated op.
-- **SELF-B — keep it, renamed SELF-1 (an authority exemption, not an availability fallback). RECOMMENDED.**
-  *Advantages:* zero behavioural delta for the half that is **not** an availability fallback; the deletion
-  stays scoped to the defect #656 names (allow-on-unreachability); one identity predicate
-  (`broker_pid != 0 && cur->id == broker_pid`), counted separately, evaluated before the cache; the
-  standard TCB self-exemption shape (same family as the existing `!cur->is_user_` bypass in
-  `vfsd_authorize`).
-  *Disadvantages:* `policy_gate` still contains one unconditional `return true`; it must be defended as
-  "authority is exempt from its own policy", and the self-RPC-deadlock rationale must stay in the comment
-  or the next reader will delete it again.
-  *Audit impact:* medium (one paragraph of justification, already drafted in step 3).
-  *Test impact:* none (`self_rpc_skip` stays in `PolicyStats`); leg 4 pins that no other task is
-  misclassified.
-- **SELF-C — move the exemption to the two call sites** (`broker_allows_self`, `broker_allows_vfs`),
-  leaving `policy_gate` with no self-knowledge.
-  *Advantages:* `policy_gate` becomes a pure policy function (attractive to the auditor's "no allow inside
-  the gate" reading); the exemption sits next to the kernel-task bypass where such exemptions already live.
-  *Disadvantages:* two copies of one predicate (drift risk), the gate is still directly callable by tests
-  and diagnostics where the exemption would silently not apply, and it widens the diff into two more TUs.
-  *Reversibility:* high (mechanical move of the same predicate).
-
-**Recommendation: SELF-B.** Contingency (bounded, no new decision): if the plan audit refuses any allow
-inside `policy_gate`, apply SELF-C — move the identical predicate into the two `always_inline` helpers,
-leaving steps 1–10 otherwise untouched; do **not** fall back to SELF-A without an M12 seeding decision.
-
-### DECISION — counter / log retirement vs repurpose
-
-- `PolicyStats.fallback` **repurposed, not retired**: renamed `unreachable_deny` in the same struct slot. It
-  is the only operator-visible signal for the S1 condition this issue creates (broker down ⇒ denying), so
-  retiring it outright would leave a silent deny-DoS. Semantics change from "allowed anyway" to "denied
-  because unreachable"; the allow meaning is gone from both the name and the counter.
-- `g_fallback_count` **deleted as a symbol** (renamed to `g_unreachable_deny_count`, same position, same
-  atomic discipline). No new counter and no new ResourceTracker counter.
-- `DAEMON+23` WARN **retired** (row and push site). It is removed rather than re-texted because its purpose
-  was "we allowed without an answer" — a category that must no longer exist; the deny outcome already has
-  `DAEMON+24`, and two rate-limited codes for one event would double the log budget. The `+23` number is
-  left as a documented hole (never reused).
-- `policy_stats_reset()` **retained unchanged in shape**, zeroing the repurposed counter. Test-isolation
-  consequence: the stats/cache are kernel `.bss` and are not snapshot-restored, so a test that forgets
-  `policy_stats_reset()` at entry inherits its neighbour's count — the rename must therefore land in the same
-  hunk as the reset line (I8), and QE's `cbl_pd_restart_fallback` `.fallback` read becomes a compile error
-  by design (the tripwire). Deleting the field entirely would have silently removed that tripwire and the
-  reset line with it.
-
-### Invariants
-
-- **I1 baseline & guards.** All kernel edits stay inside `#if CONFIG_CAP_BROKER` (the cap_broker TU is
-  wholly guarded; the two call-site helpers are guarded by
-  `#if CONFIG_CAP_BROKER && CONFIG_CAP_BROKER_ENFORCE`). Post-flip the old "OFF build is byte-identical to
-  pre-#240" rule is superseded by construction: the identity reference becomes **the flip commit**, and the
-  proof shape is (a) the diff touches only the listed guarded regions, (b)
-  `rg -n 'fallback|FALLBACK-2' src/kernel/cap src/kernel/syscall` shows no residue, (c) three-arch build +
-  link. Byte-for-byte equality with the pre-flip tree is **not** claimed and must not be asserted.
-- **I2 deny is final, and unreachability is not an answer.** After the deletion the gate has exactly three
-  allow sources: (i) a valid cache hit (epoch/gen-matched), (ii) a freshly filled word, (iii) the SELF-1
-  authority exemption (`broker_pid != 0 && cur->id == broker_pid`) and the FALLBACK-3 VFS advisory line.
-  Everything else denies. No path may return true because the broker is *absent*.
-- **I3 INV-S6 / INV-S8 unchanged.** The gate stays lock-free and non-blocking on the fast path; the consult
-  still runs only at the syscall face in task context with no cap/scheduler/spinlock held;
-  `policy_refresh` resolves + RPCs before taking `g_policy_fill_lock` (Leaf) and never holds it across IPC.
-  `Scheduler::find_task` is a lock-free id-table probe (`scheduler_id_table.cpp:36` → `id_table_find`), so
-  `cap_broker_alive()` inside the gate takes no lock (pre-existing, unchanged).
-- **I4 deny path stays RPC-free and allocation-free.** The unreachable short-circuit is evaluated **once,
-  before** `policy_refresh`, so a dead broker costs one hash probe, no `kRpcGuardTicks` wait and no
-  `DAEMON+22` storm (the surviving `+24` is 1-in-64 rate-limited). Reordering this would convert a
-  deny-DoS into a stall-DoS: this is the load-bearing shape of the change.
-- **I5 single evaluation (no telemetry TOCTOU).** `broker_unreachable` is computed once into a local and
-  reused for both the control decision and the counter — two `cap_broker_alive()` calls could disagree
-  across a concurrent restart and make the counter a lie (precedent: the `pid != 0` conjunct lesson,
-  `plan-515.md` I5).
-- **I6 SELF-1 is an exemption, not a fallback.** It is reached only for the single bound broker task,
-  before any cache lookup, counted separately (`self_rpc_skip`), and never amortises an unreachable broker
-  (the `pid != 0` conjunct is load-bearing: with the broker unbound, id 0 must take the deny path).
-- **I7 counters are all-or-nothing atomics (§11.6).** `g_unreachable_deny_count` is touched only via
-  `__atomic_*` (relaxed) on both sides; no plain reads, no lock, no new lock rank.
-- **I8 test-isolation seam.** The policy cache and the consult counters are kernel `.bss` and are **not**
-  snapshot-restored (`test_isolate.cpp` has no cap_broker hook — grep-verified).
-  `policy_invalidate_all()` + `policy_stats_reset()` at test entry remain the only isolation seam; the
-  field rename must keep `policy_stats_reset()` zeroing it, or the seam silently stops resetting the new
-  counter.
-- **I9 no new wire/syscall/errno.** `CapBrokerRpc` layout, `sizeof <= 48`, the 16-bit two's-complement
-  status, the probe API and `enforce_available()` are untouched; existing error codes are reused
-  (`-EPERM`, `-ENOENT`, `-ENOSPC`, `-EINVAL`, `-ENOSYS`).
-- **I10 cross-arch parity.** Arch-neutral C/C++ only (no asm, no arch header, no MMIO): parity = three-arch
-  build+link on every leg plus the arch-visible classes named in TEST STRATEGY. No single-arch exemption.
-- **I11 debug/release parity of direction.** No `#ifdef CONFIG_DEBUG` control flow: the deny decision is
-  identical in both builds (logging may differ only in volume, §6).
+- `src/kernel/cap/cap_broker.hpp` — `PolicyStats::fallback` → `unreachable_deny` (same slot; document "delegation denials only"); `self_rpc_skip` comment repurposed; `policy_gate` doc; rewrite FALLBACK-1..4 contract block (remove FALLBACK-2 allow; state DENY-1, self-call no-allow/no-RPC rule, FALLBACK-3 VFS advisory, FALLBACK-4).
+- `src/kernel/cap/cap_broker.cpp` — rename `g_fallback_count` → `g_unreachable_deny_count`; repurpose `g_self_skip_count` comment; restructure `policy_gate` per D1; update `policy_stats()`/`policy_stats_reset()`; remove `DAEMON+23` push; no edits to `policy_refresh`, `cap_broker_rpc`, `enforce_available`, cache/tombstone logic.
+- `src/kernel/log/dmesg_catalog.hpp` — delete the `DAEMON+23` row (`:86-87`); leave `+22` and `+24` in place; keep numbering hole documented in commit/plan/spec.
+- `src/kernel/nexios_config.h` — comment-only update in the ENFORCE block (`:2007-2017`): FALLBACK-2 retired by #656, unreachable now denies, defaults stay 0/0, restart guarantee still required before the flip. No default/validator change.
+- `docs/specs/microkernel-transition.md` — §8.7 cap-broker serving block (`:850-875`): replace FALLBACK-2 allow text with DENY-1 + no self-allow/no self-RPC + deletion record (#656); document `unreachable_deny` counts delegation denials only (VFS advisory allow excluded), keep FALLBACK-1/-3/-4 (restate FALLBACK-4: cached answers final, unreachability never an answer); §13.3 `cap_broker_live` row (`:1207`) update for the deny-closed fault drill + QE leg list + "every body SHALL `policy_invalidate_all()`" rule; §14 M5/M16 rows (`:1236`, `:1247`) note the deletion and gate; §7.2 (`:513-516`) still "8 counters" (no count change).
+- `docs/specs/privilege-audit.md` — migration item 3 (`:101-109`): record FALLBACK-2 deleted, consult deny-closed on unreachability, authorize flip still pending.
+- `docs/specs/driver-pds.md` — cap-broker row (`:10`): note deny-closed on unreachability, VFS advisory unchanged.
+- Obsidian vault mirror (`jarvis:audits/plan-656.md` plus updated spec pages) and `graphify update .` after code changes (per workflow; no other source files).
+- **QE-lane only (dev must not edit):** `src/kernel/test/test_cap_broker_live.cpp` (`cbl_fault_drill` lines 547-586, `cbl_pd_restart_fallback` 603-651, new legs below), `src/kernel/test/test_cap_broker.cpp` (no expected change), `src/kernel/test/test_expected_counts.hpp` (only if test count grows), `tools/test-policy.tsv` only if a measured timeout row is added. No production test-helper seam is required; existing public APIs (`policy_gate`, `policy_stats`, `policy_stats_reset`, `policy_invalidate_all`, `set_cap_broker_pid`, `cap_broker_bump_epoch`, `daemon::terminate`, `daemon::ensure_running`, `Scheduler::terminate_err`) cover the legs.
+- **Mandatory sequencing (build-break constraint, S2 fix).** `src/meson.build` globs every `src/kernel/test/*.cpp` into every builddir, and `test_cap_broker_live.cpp:563,565` reads the removed `.fallback` member whenever `CONFIG_CAP_BROKER=1`. Therefore the ON and ON+ENFORCE twin **builds cannot compile before the QE testbed update merges to `main`**:
+  - **Phase 1 — dev-runnable before QE merge:** production edits + docs; OFF/default build (`CONFIG_CAP_BROKER=0`, cap-broker TU empty and test ON-leg references compiled out) compile+link all three arches debug+release; `validate_style.py --quiet` Errors 0; scoped grep gates; OFF default class runs (`cap_broker`, `cap_broker_live` vacuous, `servers`, `supervisor`; x86_64 also `capability`/`storage`/`selftest`). Do **not** claim ON/ON+ENFORCE gate legs here.
+  - **Phase 2 — QE testbed update:** QE edits `test_cap_broker_live.cpp` on `testbed` (field rename, deterministic legs, counts/registration order, `test_expected_counts.hpp`) stub-first and merges to `main`; record the merge revision.
+  - **Phase 3 — post-QE-merge gate (dev or QE, record tree revs):** build/link ON and ON+ENFORCE twins (plus required crash-knob twin on x86_64) and run `cap_broker_live` (+ ON `servers`/`supervisor`) on all three arches. If the merge cannot precede the gate, reassign the ON/ON+ENFORCE class runs to **QE-only on `testbed`** (record both revisions); dev must not edit the test file to unblock.
 
 ## STEP-BY-STEP CHANGES
 
-1. **`src/kernel/cap/cap_broker.hpp` — `PolicyStats` (`:101-111`).** Rename the field
-   `uint64_t fallback` → `uint64_t unreachable_deny` **in the same position** (no reorder of the surviving
-   fields). Keep the other seven fields and `self_rpc_skip`. Update the `policy_stats_reset()` doc line
-   (`:114-116`) to name the new counter.
-2. **`src/kernel/cap/cap_broker.hpp` — `policy_gate` contract (`:127-136`).** Rewrite to: "three-state
-   consult: hit → enforce the cached word; absent + broker live → deny for delegation bits, allow for the
-   VFS bit (FALLBACK-3 advisory); **unreachable → deny** (DENY-1), counted `unreachable_deny` + rate-limited
-   `DAEMON+24`; caller == bound broker → SELF-1 authority exemption, counted `self_rpc_skip`". Keep the
-   task-context / no-lock / ≤ `kRpcGuardTicks` clauses verbatim. Remove every "fallback" wording.
-3. **`src/kernel/cap/cap_broker.hpp` — FALLBACK block (`:169-187`).** Replace the FALLBACK-2 bullet with
-   two bullets: **DENY-1** ("ENFORCE=1 and the broker unreachable — pid 0, TCB missing/TERMINATED/REAPED,
-   RPC timeout or reply identity/epoch mismatch — denies; `unreachable_deny++` and rate-limited
-   `DAEMON+24`. The allow this replaces was deleted by issue #656, one milestone after the flip") and
-   **SELF-1** ("caller == the bound broker (`broker_pid != 0 && cur->id == broker_pid`) allows without IPC —
-   the authority is exempt from its own policy and a self-RPC would deadlock on its own queue;
-   `self_rpc_skip++` only"). Keep FALLBACK-1 and FALLBACK-3 text; restate FALLBACK-4 as "a valid cached word
-   that denies is final, and unreachability is not an answer — neither is ever overridden".
-4. **`src/kernel/cap/cap_broker.cpp` — counter rename (`:72`).** `uint64_t g_fallback_count = 0;` →
-   `uint64_t g_unreachable_deny_count = 0;` (same position in the anonymous namespace). Leave
-   `g_self_skip_count` (`:73`) and the rate limiter (`:76-79`) as they are.
-5. **`src/kernel/cap/cap_broker.cpp` — `policy_gate` (`:211-260`) restructure, in this order:**
-   (a) `consult++` and the bit-bound deny (`:213-217`) unchanged;
-   (b) resolve `cur` / nullptr deny unchanged (`:218-222`);
-   (c) **SELF-1** block (`:223-227`) behaviour unchanged — comment rewritten to "SELF-1 authority exemption
-   (was the FALLBACK-2 self-skip): the policy authority is exempt from its own policy because a self-RPC
-   would deadlock on its own queue. Exempting is the fail-safe direction; it never amortises an unreachable
-   broker (pid 0 falls through)";
-   (d) cache hit (`:228-231`) unchanged;
-   (e) **replace** `:232-241` with one local and no allow: `const bool broker_unreachable = !cap_broker_alive();`
-   then `if (!broker_unreachable && policy_refresh(target_id, target_gen)) { ... }` with the existing
-   post-refresh hit block (`:242-247`) moved inside that guard unchanged;
-   (f) the shared deny tail (`:248-259`): keep `miss++`, `deny++`, add
-   `if (broker_unreachable) unreachable_deny++;` **before** the rate-limited `DAEMON+24` push, then the VFS
-   advisory `if (bit == kCapBrokerAllowVfs) return true;` and `return false;` — both unchanged. Add the
-   comment "I4: unreachable is evaluated once and short-circuits the refresh, so a dead broker costs no RPC
-   and no bound".
-   **Net effect:** the only behavioural delta is `return true` → `return false` for delegation bits when the
-   broker is unreachable; nothing else in the function moves.
-6. **`src/kernel/cap/cap_broker.cpp` — counters and the `+23` push site.** The `DAEMON+23` block disappears
-   with step 5(e). `policy_stats()` (`:262-278`) and `policy_stats_reset()` (`:280-289`) read/store
-   `g_unreachable_deny_count` under the renamed field. `policy_refresh` (`:291-375`) and
-   `enforce_available()` (`:377-383`) are **not edited** — confirm that the only hunks in the file are the
-   ones named here.
-7. **`src/kernel/log/dmesg_catalog.hpp` — remove the retired row.** Delete
-   `{ErrorSubsystem::DAEMON, kDmesgBase_DAEMON + 23, LogSeverity::WARN, "Cap-broker: policy consult fallback"}`
-   (`:86-87`). Leave `+22` (refresh failed, fail-closed) and `+24` (consult deny/timeout). The numbering hole
-   is intentional and harmless (`catalog_table_valid` checks uniqueness and the `[7000,19000)` range only);
-   record it in the commit message so the next author does not reuse `+23`.
-8. **`src/kernel/nexios_config.h` — comment-only.** Extend the ENFORCE block (`:1785-1795`) with:
-   "FALLBACK-2 (allow-by-default when the broker was unreachable) is retired (#656): an unreachable broker
-   now denies. This is safe only with a restart guarantee — `CONFIG_DAEMON_CRASH_RESTART=1` or the M12 full
-   supervisor restart (§8.7 item 3)." No default edit, no new knob, no new `#error` (E3/O1 owns the choice; a
-   cross-knob validator would hard-code O1 into the kernel and is deliberately not added).
-9. **Grep gates for the close-out evidence** (run and paste): (i)
-   `rg -n 'fallback|FALLBACK' src/kernel/cap src/kernel/syscall` → hits only inside FALLBACK-1/-3/-4 text and
-   DENY-1's historical sentence; (ii) `rg -n 'DAEMON \+ 2[234]' src/kernel` → `+22` and `+24` only;
-   (iii) `rg -n 'policy_gate' src/` → the definition, the header, and exactly the two call sites
-   (`syscall_handlers_cap.cpp:60`, `syscall_handlers_fs.cpp:51`); (iv) `rg -n 'g_fallback_count|\.fallback' src/`
-   → **zero** hits in production code.
-10. **Docs + tail.** `docs/specs/microkernel-transition.md` §8.7 (`:827-852`): replace the FALLBACK-2
-    sentence with DENY-1 + SELF-1 + "retired by #656 one milestone after the flip; an unreachable broker
-    denies, it never allows", keep FALLBACK-1/-3/-4 and the composed-bound sentence; §13.3 (`:1158`): replace
-    "PD-restart fallback" with "unreachable-deny drill (cold and hot cache)" and list the new legs of TEST
-    STRATEGY; §14 (`:1182` M5 row, `:1193` M16 row): record the cap-broker FALLBACK-2 deletion and the §14
-    2×3 discharge note. `docs/specs/privilege-audit.md:105-109` and `docs/specs/driver-pds.md:10` per
-    AFFECTED FILES. Then mirror into the `jarvis` vault (frontmatter and `[[wikilinks]]` preserved; this plan
-    as `audits/plan-656.md`) and run `graphify update .`.
+1. **`cap_broker.hpp` contract and stats.**
+   - In `PolicyStats` (`:102-111`) change only `uint64_t fallback = 0;` → `uint64_t unreachable_deny = 0;` (same line slot, same order). Document: "unreachable-broker consults that denied (delegation bits; VFS advisory allow not counted)". Update comment on `self_rpc_skip` to: "self-call consults where self-RPC is skipped (broker cannot answer itself; #656)".
+   - Update `policy_gate` Doxygen (`:127-136`) to: "Three-state consult: hit → enforce cached word; absent + broker live + not self → bounded `policy_refresh` then re-check; unreachable or caller == bound broker → no RPC, deny-closed (delegation bits deny; VFS bit keeps FALLBACK-3 advisory tail), counted `unreachable_deny` (delegation denials only)/`self_rpc_skip` + `DAEMON+24`. No ambient allow." Keep task-context/no-lock/`kRpcGuardTicks` clauses.
+   - Rewrite FALLBACK block (`:169-186`): keep FALLBACK-1 wording; replace FALLBACK-2 bullet with **DENY-1** ("ENFORCE=1 and broker unreachable (pid 0, TCB missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch) → deny, never allow; `unreachable_deny++` (delegation bits only; VFS advisory allow excluded), rate-limited `DAEMON+24`. The allow fallback was deleted by #656."); add **SELF-1 (retired)** note ("caller == bound broker has no answer path: cache-only, no self-RPC; delegation bits deny, `self_rpc_skip++`; never an allow"); keep FALLBACK-3; restate FALLBACK-4 ("a valid cached word that denies is final; unreachability is not an answer and is never substituted for one").
+   - Do not change `CapBrokerRpc`, `CapBrokerOp`, `kCapBrokerAllowVfs`, `kCapBrokerMaskKnown`, or any probe declaration.
+2. **`cap_broker.cpp` counters.**
+   - Rename `uint64_t g_fallback_count = 0;` (`:72`) → `uint64_t g_unreachable_deny_count = 0;`. Keep `g_self_skip_count` name, update its inline comment to "self-call consults where self-RPC is skipped (deny-closed)". Update every reference: `policy_gate`, `policy_stats()` (`:273-276`), `policy_stats_reset()` (`:287-288`).
+3. **`cap_broker.cpp::policy_gate` restructure (per D1).**
+   - Keep `:213-222` unchanged (consult++, bit validation, cur null deny).
+   - Replace the self-skip block and unreachable block (`:223-241`) with:
+     - cache hit check first: `if (policy_allows(target_id, target_gen, bit)) { __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED); return true; }`
+     - `const uint64_t broker_pid = get_cap_broker_pid();`
+     - `const bool self_call = broker_pid != 0 && cur->id == broker_pid;`
+     - `const bool broker_unreachable = !cap_broker_alive();`
+     - `if (!broker_unreachable && !self_call && policy_refresh(target_id, target_gen)) { if (policy_allows(target_id, target_gen, bit)) { __atomic_fetch_add(&g_hit_count, 1ULL, __ATOMIC_RELAXED); return true; } }`
+   - Replace the deny tail (`:248-259`) with: `miss++`, `deny++`, `if (self_call) g_self_skip_count++` (before the VFS advisory return), rate-limited `DAEMON+24` WARN (same call/message), then unchanged `if (bit == kCapBrokerAllowVfs) return true;`, then `if (broker_unreachable) g_unreachable_deny_count++` followed by `return false;`. Add comment: "DENY-1 / no-self-RPC: unreachable or self-call obtains no answer; never allow; no RPC attempted (I4); unreachable_deny counts actual delegations denied, not the FALLBACK-3 VFS advisory allow."
+   - Delete the `DAEMON+23` push block completely; add no new log.
+   - Leave `policy_refresh` (`:291-375`), `enforce_available` (`:377-383`), `cap_broker_rpc` (`:385-415`), probes, epoch/tombstone/cache code untouched.
+4. **`dmesg_catalog.hpp`** — delete exactly the `DAEMON+23` record (`:86-87`). Keep `+22` (`:84-85`) and `+24` (`:88-89`). Do not renumber; record the hole in the commit message and §8.7.
+5. **`nexios_config.h`** — comment-only edit in the `CONFIG_CAP_BROKER_ENFORCE` block (`:2007-2017`): append "FALLBACK-2 deleted (#656): an unreachable broker denies; this is safe only with a restart guarantee (`CONFIG_DAEMON_CRASH_RESTART=1` or M12 supervisor). Defaults remain 0/0." No default, validator, or new knob change.
+6. **Docs + mirror + graphify** — apply the deltas in AFFECTED FILES to `docs/specs/microkernel-transition.md` (§8.7/`:850-875`, §13.3 `:1207`, §14 `:1236`/`:1247`), `privilege-audit.md` (`:101-109`), `driver-pds.md` (`:10`). Mirror updated plan/spec pages to the `jarvis` vault preserving frontmatter/wikilinks, then run `graphify update .`. Post the retrieval table comment on #656 (dev lane, before implementation).
+7. **Grep/static verification before handoff.**
+   - **Scoped** cap-broker fallback gate: `rg -n 'g_fallback_count|\.fallback|FALLBACK-2|consult fallback' src/kernel/cap src/kernel/syscall src/kernel/log/dmesg_catalog.hpp docs/specs/microkernel-transition.md docs/specs/privilege-audit.md docs/specs/driver-pds.md` → zero hits in `src/kernel/cap` and `src/kernel/log/dmesg_catalog.hpp`; remaining hits only historical prose in the listed doc sections (or zero if reworded). Do not run an unscoped `src/kernel docs/specs` grep: unrelated subsystems (shm_mgr, log_srv, entropy_srv, sched_policy_srv) legitimately contain `fallback` identifiers.
+   - `rg -n 'DAEMON \+ 23|kDmesgBase_DAEMON \+ 23' src/kernel/cap src/kernel/log src/kernel/syscall` → zero; `rg -n 'DAEMON \+ 2[24]' src/kernel/cap src/kernel/log/dmesg_catalog.hpp` → only `+22`/`+24` production sites.
+   - `rg -n 'policy_gate' src/kernel/cap src/kernel/syscall` → declaration, definition, exactly the two call sites (`syscall_handlers_cap.cpp:60`, `syscall_handlers_fs.cpp:51`); no new caller.
+   - `rg -n 'unreachable_deny|self_rpc_skip' src/kernel/cap` → header stats, `policy_gate`, `policy_stats`, `policy_stats_reset` (after QE merge, testbed refs are expected).
+   - `python3 tools/validate_style.py --quiet` → `Errors: 0`; **pre-QE-merge (Phase 1)** build/link all three arches debug+release with default config only; **post-QE-merge (Phase 3)** add ON/ON+ENFORCE twin builddirs; `git diff --stat` excludes `src/kernel/test/**` and any asm/config-default change.
+8. **No edits to** `src/kernel/test/**`, `src/kernel/cap/cap.hpp`, `userspace/cap-broker.c`, `userspace/cap_broker_policy.h`, `syscall_handlers_cap.cpp`, `syscall_handlers_fs.cpp`, `daemon_mgr.cpp`, `supervisor.cpp`, or config defaults. Do not add a new fault-inject knob; the existing Admin/crash seams suffice.
 
-**Build recipes (verbatim; the flip makes them default-configured)**
-- Three-arch build+link: `tools/meson/build.sh --arch x86_64`, then `aarch64`, then `riscv64`.
-- Default (post-flip) test runs:
-  `python3 tools/meson/qemu_test.py --arch <arch> --build debug --class <class>`.
-- Only if O1 = knob and E3(a) is not yet the default: twin builddir
-  `meson setup build/meson-<arch>-cr1 --cross-file cross/<arch>-elf.txt -Darch=<arch> -Dconfig_defs=-DCONFIG_DAEMON_CRASH_RESTART=1`
-  → `meson compile -C build/meson-<arch>-cr1` → `qemu_test.py ... --builddir build/meson-<arch>-cr1`.
-  Never reconfigure the shared gate builddirs.
-- `tools/meson/test_history.py "auto:<class>" "<row>"` after every class run (twin builddirs included).
+## TEST STRATEGY (QE-lane tests only; dev writes none)
 
-## TEST STRATEGY
+**Builddir recipes (never reconfigure `build/meson-<arch>`; all recipes from `nexios_config.h:2007-2014`/plan-515-residuals):**
+- OFF default (0/0): `python3 tools/meson/qemu_test.py --arch <arch> --build debug --class <class>`.
+- ON twin: `meson setup build/meson-<arch>-cbon --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_CAP_BROKER=1"` → `meson compile -C build/meson-<arch>-cbon` → `python3 tools/meson/qemu_test.py --arch <arch> --build debug --class <class> --builddir build/meson-<arch>-cbon`.
+- ON+ENFORCE twin: `meson setup build/meson-<arch>-cbon-enf --cross-file cross/<arch>-elf.txt -Darch=<arch> "-Dconfig_defs=-DCONFIG_CAP_BROKER=1 -DCONFIG_CAP_BROKER_ENFORCE=1"` → compile → `qemu_test.py ... --builddir build/meson-<arch>-cbon-enf`.
+- **Required crash-knob twin (S1 restart-guarantee leg):** on x86_64 debug: `build/meson-x86_64-cbon-cr` with `-Dconfig_defs="-DCONFIG_CAP_BROKER=1 -DCONFIG_CAP_BROKER_ENFORCE=1 -DCONFIG_DAEMON_CRASH_RESTART=1"` → compile → run `cap_broker_live` (exercises knob-ON `cbl_crash_restart` / `cbl_pd_restart_fallback`; mandatory in Phase 3, not optional; aarch64/riscv64 knob twin optional/best-effort). 
+- Append one row after every class run: `python3 tools/meson/test_history.py "auto:<class>" "<row>"` (twin builddirs included).
 
-**The dev lane writes no tests** (`src/kernel/test/` is QE-owned and read-only here). Deliverable to QE =
-the legs and asserts below, the builddir recipes, and the observable seams (`policy_stats()`,
-`policy_stats_reset()`, `policy_invalidate_all()`, `policy_allows()`, `cap_broker_alive()`,
-`get_cap_broker_pid()`, `enforce_available()`, `cap_broker_epoch()`, `daemon::get_entry(i)`,
-`supervisor::server_epoch(role)`).
+**Sequencing gate (S2 build-break fix):**
+- **Dev-runnable before QE merge (Phase 1):** OFF/default build+link debug+release all three arches; style/grep gates; OFF default class runs below. ON/ON+ENFORCE twins **do not compile** until QE's `test_cap_broker_live.cpp` update (removing `.fallback` at :563,:565) is merged to `main`.
+- **QE handoff (Phase 2):** QE updates `test_cap_broker_live.cpp` on `testbed` stub-first (field rename, deterministic legs, registration order, expected counts) and merges to `main`; record merge revision.
+- **Post-QE-merge gate (Phase 3, dev or QE):** ON/ON+ENFORCE twins (plus required x86_64 crash-knob twin) build+run on all three arches; if the QE merge cannot precede the run, reassign ON/ON+ENFORCE runs to QE-only on `testbed` and record both revisions — dev must never edit the test file.
 
-**New QE stubs (testbed, stub-first `JARVIS_TEST_PASS()` then asserts; class `cap_broker_live`,
-13 → 16 tests, guarded so every leg is a vacuous pass where the precondition is absent):**
+**New/updated QE legs in `test_cap_broker_live.cpp` (stub-first `JARVIS_TEST_PASS()` + header comment, then asserts; every body begins with `policy_stats_reset(); policy_invalidate_all();` per §13.3; every broker-killing leg restores the broker via a `ScopeGuard` calling `daemon::ensure_running("cap-broker")` + `await_broker_ready(...)` so an assertion failure cannot leave the class dead; kill legs registered at the end, with `cbl_pd_restart_fallback` remaining last unless every following leg starts with `ensure_broker_serving()`):**
+1. **`cbl_fault_drill` (update existing `test_cap_broker_live.cpp:547-586`)** — Admin stop leg. At entry: `ensure_broker_serving(); policy_stats_reset(); policy_invalidate_all();` (explicit cold cache; fixes deterministic S2 finding). After `daemon::terminate("cap-broker")` and `!cap_broker_alive()` wait, read `const uint64_t und0 = policy_stats().unreachable_deny;` then call `policy_gate(cur->id, cur->generation, 1U)`; assert `false`, `unreachable_deny == und0 + 1` (field renamed; remove `.fallback`), `deny` delta +1, `refresh_fail` unchanged, `self_rpc_skip` unchanged, no hang, tracker delta 0; `ScopeGuard` restores broker (`ensure_running` + `await_broker_ready`) before the next test.
+2. **`cbl_unreachable_denies_hot_cache` (new)** — Entry: `ensure_broker_serving(); policy_stats_reset(); policy_invalidate_all();`. Warm a valid cached allow word for self (SET allow → one consult with live broker → `refresh_ok`/hit), Admin-kill the broker **without** an epoch-moving restart; assert next consult still allows from the valid cached word (hit +1; documented FALLBACK-4 conservative cache, not FALLBACK-2); then `cap_broker_bump_epoch()` (invalidates all) and assert next consult denies with `unreachable_deny` +1 and `deny` +1; `ScopeGuard` restores broker before return.
+3. **`cbl_unreachable_no_rpc_bound` (new)** — Entry: `ensure_broker_serving(); policy_stats_reset(); policy_invalidate_all();`; Admin-stop broker, wait `!cap_broker_alive()`; run 100 consecutive delegation-bit consults from the cold cache; all return false; `consult` +100, `deny` +100, `unreachable_deny` +100, `refresh_fail` delta 0 (proves no `policy_refresh`/`kRpcGuardTicks` wait); completes inside class budget; tracker delta 0; `ScopeGuard` restores broker before return.
+4. **`cbl_self_call_no_ambient_allow` (new)** — Entry: `ensure_broker_serving(); policy_stats_reset(); policy_invalidate_all();` use the public setter seam: save `old_pid = cap_broker::get_cap_broker_pid()`, call `cap_broker::set_cap_broker_pid(cur->id)` under a `ScopeGuard` restoring `old_pid`; call `policy_gate(cur->id, cur->generation, 1U)` → assert false, `self_rpc_skip` +1, `deny` +1, `refresh_fail` delta 0, `unreachable_deny` delta 0, no hang. Optional cache case: SET/refresh before redirecting pid, assert hit, proving cache-only path. Restore pid/cache even on failure via `ScopeGuard`; broker itself is never killed here.
+5. **`cbl_vfs_advisory_unreachable` (new)** — Entry: `ensure_broker_serving(); policy_stats_reset(); policy_invalidate_all();` Admin-stop broker, wait `!cap_broker_alive()`, call `policy_gate(cur->id, cur->generation, kCapBrokerAllowVfs)`; assert returns true (FALLBACK-3 advisory unchanged), `miss`/`deny` tail delta +1, `unreachable_deny` delta **0** (advisory allow is not a denial), `refresh_fail` flat; `ScopeGuard` restores broker. Pins that the deletion closes delegation bits but does not make VFS deny-closed on unreachability and that the counter contract matches the name.
+6. **`cbl_pd_restart_fallback` (update existing `:603-651`)** — Keep as last-registered kill leg. Inside the `#if !CONFIG_DAEMON_CRASH_RESTART` branch only (guaranteed still-dead after the 2000-tick window), add a delegation-bit `policy_gate` call asserting false + `unreachable_deny` +1, `refresh_fail` unchanged. Do **not** put a dead-window delta assert in the knob-ON branch (the supervised restart can race the assert); the knob-ON branch keeps its alive/epoch/rebind assertions and the rebuild path via `ScopeGuard`/end restore.
+7. **Existing `cbl_crash_restart` / `cbl_consult_on_miss` / `cbl_enforce_deny_then_allow` etc.** — unchanged semantics except `.fallback` rename and `unreachable_deny` resets; keep counts in `test_expected_counts.hpp:118` synchronized (13 → 17 if legs 2–5 are added; QE owns the row and `test_registry.cpp` if a new registration is needed). Registration order: existing non-kill tests first, then `cbl_fault_drill`, `cbl_unreachable_no_rpc_bound`, `cbl_unreachable_denies_hot_cache`, `cbl_vfs_advisory_unreachable`, `cbl_pd_restart_fallback` last; all new/kill legs restore via `ScopeGuard`.
 
-1. `cbl_unreachable_denies_cold` — the acceptance leg. `policy_invalidate_all(); policy_stats_reset();`
-   then `daemon::terminate("cap-broker")` (Admin) or the fault funnel per the E3 guarantee, bounded
-   2000-tick wait. Assert: a gated delegation op **denies**; `policy_stats().unreachable_deny` == +1 and
-   `.deny` == +1; `.refresh_fail` **unchanged** (I4: no RPC attempted); no lock held, no hang; tracker
-   delta 0; then restore the PD (`daemon::ensure_running`) for later tests or run this leg last.
-2. `cbl_unreachable_denies_hot_cache` — pins the *documented* stale-answer window. Warm a cached allow word
-   for self (SET allow → one consult → `refresh_ok == 1`), kill the broker **without** a restart, and assert
-   the next consult still **allows from the cache** (the word predates the death and the epoch did not
-   move); then `cap_broker_bump_epoch()` and assert the next consult **denies** with `.unreachable_deny` +1.
-   This leg exists because "denies on unreachability" is only observable with a cold or epoch-bumped cache;
-   without it a future editor would believe the cache is irrelevant.
-3. `cbl_unreachable_no_bound` — with the broker dead, 100 consecutive consults finish far inside one tick
-   budget and `.refresh_fail` stays flat; fails if the deny path starts burning `kRpcGuardTicks` (I4).
-4. `cbl_self_authority` — SELF-1 pin. The harness cannot *become* the broker, so this stays a documented
-   stub (`JARVIS_TEST_PASS()` plus the comment "SELF-1 is not drivable from the harness; pinned by review and
-   by `self_rpc_skip` == 0 on every other leg"), and every other leg asserts `policy_stats().self_rpc_skip`
-   stays 0 (no task is misclassified as the broker).
-5. `cbl_vfs_advisory_dead_broker` — the FALLBACK-3 VFS leg under death: broker dead, cold cache, assert the
-   VFS bit's outcome matches **O2** (advisory allow today via `cap_broker.cpp:256-258`, or deny if the owner
-   flips it). The assert is written only after O2 is answered; until then the body is a stub.
-6. `cbl_delegation_absent_denies` — FALLBACK-3 delegation leg re-verified unchanged: live broker, no entry
-   for the target → the delegation op denies (this is what makes SET_POLICY meaningful and is the behaviour
-   the deletion must not disturb in either direction).
+**Existing classes to run (sequenced per the mandatory Phase 1/2/3 above; all three arches):**
+- **Phase 1 OFF default debug (dev-runnable pre-QE):** `cap_broker`, `cap_broker_live` (OFF legs vacuous), `servers`, `supervisor` on x86_64/aarch64/riscv64; additionally `capability`, `storage`, `selftest` on x86_64 for delegation/VFS/isolation regression.
+- **Phase 3 ON debug twin (after QE merge; dev or QE):** `cap_broker_live`, `servers`, `supervisor` on **all three arches** (primary acceptance gate; contains the Admin fault drill and crash fault leg).
+- **Phase 3 ON+ENFORCE debug twin (after QE merge; dev or QE):** `cap_broker_live` on **all three arches** (ENFORCE-only legs); do not run `servers`/`supervisor` on ENFORCE=1 unless QE verifies absent-policy delegation semantics; the acceptance trio is discharged on the ON builddir with the broker killed inside `cap_broker_live`.
+- **Phase 3 crash-knob twin (after QE merge; required on x86_64):** `cap_broker_live` with `CONFIG_CAP_BROKER=1 -DCONFIG_CAP_BROKER_ENFORCE=1 -DCONFIG_DAEMON_CRASH_RESTART=1` (knob-ON `cbl_crash_restart` and knob-ON `cbl_pd_restart_fallback`; proves the S1 restart-guarantee mitigation on the reference arch; off-x86 best-effort, deferred to M12 if not run, stated explicitly in evidence).
+- **Release:** default build compile+link all three arches (unchanged); ON/ENFORCE test legs are debug-only house policy.
+- **Timeouts:** use per-prefix history (`cap-testhistory.txt`, `supervisor-testhistory.txt`, `servers-testhistory.txt`, `storage-testhistory.txt`): last elapsed ×1.5, default 60 s if no row; `capability` 400/900 row already governs.
 
-**Existing-test fallout QE must re-baseline (announce it; these are not regressions):**
-- `test_cap_broker.cpp` b1 (`!enforce_available()`), b3 and b6 (`-ENOSYS` on the probes) were pinned to the
-  pre-PD / OFF contract. Post-flip the broker is live and ENFORCE is 1 by default → all three flip red by
-  design and need live-PD expectations (this is the #515 ON-leg re-baseline, made unconditional by the flip).
-  b2 (consult deny on an empty cache) and b4 (invalidate/epoch) stay green.
-- `test_cap_broker_live.cpp` `cbl_pd_restart_fallback`: its `fallback + 1` assert becomes
-  `unreachable_deny + 1`; the resulting compile failure is the intended tripwire for the rename.
-- `test_expected_counts.hpp` + `test_registry.cpp`: live-class count 13 → 16.
+**Station acceptance (KVM x86_64 + TCG aarch64/riscv64):**
+- **Pre-QE merge:** dev verifies Phase 1 OFF/default build+link (3 arches debug+release), style 0, scoped greps, OFF class matrix; report explicitly that ON/ON+ENFORCE gate awaits QE merge rev.
+- **Post-QE merge (Phase 3):** build/link `x86_64`, `aarch64`, `riscv64` debug+release; ON and ON+ENFORCE twins; required x86_64 crash-knob twin. Broker-killed evidence: `cbl_fault_drill` logs no `TEST FAILED`; `unreachable_deny` delta +1 (delegation bit); `refresh_fail` flat; no `DAEMON+23` row; no timeout/stall/panic; `cap_broker_live`, `servers`, `supervisor` PASS 0 failures on all three arches; `selftest`/tracker delta 0; crash-knob x86_64 `cbl_crash_restart`/knob-ON `cbl_pd_restart_fallback` PASS.
+- **Expected denial surface:** delegation syscall returns frozen `SYS_ERR_GENERIC_FAIL` before cap lookup; no `kRpcGuardTicks` stall; probes return `-38`; VFS advisory path remains allowed when absent (vfsd still authorizes) and does not increment `unreachable_deny`.
+- Post results/class counts + builddir provenance (`meson configure build/meson-<arch>-cbon ... | grep config_defs` shows `CONFIG_CAP_BROKER=1`, ENFORCE twin shows both 1, crash twin shows both 1 + `CONFIG_DAEMON_CRASH_RESTART=1`) and the QE merge revision on issue #656; never hand-edit history rows; dev posts the retrieval table comment before implementation.
 
-**Classes the dev lane runs (named classes only; no `all`, no `run_all_classes.sh` in this cycle):**
+**Acceptance mapping:**
+- A1 FALLBACK-2 removed + counters/logs: steps 2–4, scoped grep gates, updated `cbl_fault_drill`/new legs, QE counts.
+- A2 deny-closed on unreachability (delegation) + VFS advisory kept + counter truth: D1/D3/INV-656-1..5, legs 1–5, ON/ENFORCE 3-arch post-QE-merge.
+- A3 gate classes green 3-arch with broker killed: Phase 3 matrix + station log tally + required x86_64 crash-knob twin.
+- A4 cross-arch/SIL3/style/scope: 3-arch debug/release build+link, `validate_style.py` Errors 0, `git diff` no test edits, deterministic legs, vault/graphify tail, retrieval comment posted.
 
-| Leg | x86_64 | aarch64 | riscv64 |
-|---|---|---|---|
-| 3-arch build+link | ✓ | ✓ | ✓ |
-| debug default (post-flip ENFORCE=1) | `capability`, `cap_broker`, `cap_broker_live`, `servers`, `supervisor`, `vfs`, `storage` | `cap_broker`, `cap_broker_live`, `servers`, `supervisor` | `cap_broker`, `cap_broker_live`, `servers`, `supervisor` |
-| O1 knob twin (`-DCONFIG_DAEMON_CRASH_RESTART=1`) | `cap_broker_live`, `supervisor`, `servers` | `supervisor` | `supervisor` |
+## ROLLBACK
 
-Rationale: `cap_broker` / `cap_broker_live` / `servers` / `supervisor` are the issue's own acceptance set;
-`capability` is the 205-test delegation oracle the consult now gates on every path; `vfs` and `storage` are
-the FALLBACK-3 VFS-advisory neighbours (with ENFORCE live, every user file op passes through
-`vfsd_authorize` → the consult); `storage` also catches ResourceTracker drift across the kill drill. The
-broker-killed fault drill lives **inside** `cap_broker_live` (legs 1–3), so "broker killed → denies" is one
-class run, not a bespoke scenario.
-
-**Cross-arch parity statement.** The change is arch-neutral C++ in one guarded TU plus header/catalog/docs
-edits; parity is discharged by the three-arch build+link row plus `cap_broker_live` / `servers` /
-`supervisor` on all three arches (exactly the trio the issue acceptance names). No arch is exempt and none
-is deferred.
-
-**Timeouts (per-prefix history; last-elapsed × 1.5, no row → 60 s, never below the policy table):**
-`src/kernel/test/cap-testhistory.txt` (`cap_broker` last green 186 ms, ON-red row 500 ms at 2026-12-03
-16:29:29 → ~1 s; `cap_broker_live` has **no row on `main`** → 60 s default, re-derive from the testbed file),
-`supervisor-testhistory.txt` (112 ms → ~1 s), `servers-testhistory.txt` (3844 ms → ~6 s),
-`capability-testhistory.txt` (14938 ms → the table row `expect_timeout` 400 / `outer_timeout` 900 already
-governs, `tools/test-policy.tsv:52-53`), `storage-testhistory.txt` (last green 13289 ms; worst measured
-50623 ms × 1.5 = 76 s < the 120 s default), `vfs-testhistory.txt` (last row at run time).
-`tools/meson/test_history.py "auto:<class>"` after every class run, twin builddirs included.
-
-**Spec §14 conflict, resolved explicitly.** `microkernel-transition.md:1170-1173` says "the 2×3 matrix runs
-before every flip **and before every kernel deletion**", while this cycle is scoped to named classes (the
-targeted-class rule, and the owner's instruction for the deletion cycle). Resolution: the deletion cycle
-runs the table above and the §14 matrix obligation is discharged by the **release-version gate that follows
-the merge** (`bash scripts/run_all_classes.sh {x86_64,aarch64,riscv64} {debug,release}`, 6 legs, 0 failures),
-whose result is posted on #656 before the issue closes. If the plan audit instead requires the matrix to
-*precede* the deletion, sequence the merge immediately before the next release gate — no code change, only
-ordering (OPEN QUESTIONS O3).
+- Revert the single production commit (touch list: `src/kernel/cap/cap_broker.{hpp,cpp}`, `src/kernel/log/dmesg_catalog.hpp`, `src/kernel/nexios_config.h`, docs listed) and drop the twin builddirs. No ABI/wire/struct-layout/config-default state persists; `PolicyStats` is internal kernel diagnostics (tests recompile against the reverted field on testbed); static `.bss` counters require no migration. The previous behavior (FALLBACK-2 allow + `DAEMON+23` + self-skip) is restored exactly. If any healthy class regresses, do not weaken the deny rule or reintroduce an allow; revert and re-plan with the failing log/counter evidence (3-attempt circuit breaker). If the QE testbed update has merged, reverting production alone makes ON builds fail to compile until the test commit is reverted with it — sequence the two reverts together.
 
 ## SIL 3 / SAFETY RISKS
 
-- **[S1] Deny-DoS on broker crash (the R3 gap).** Deleting the allow converts "broker down" from ambient
-  allow into permanent deny for every delegation bit. — *Mitigation:* ENTRY GATE E3 (a named restart
-  guarantee: knob=1 or M12), the `crash_restart` leg still green on the O1 twin, and the guarantee recorded
-  on #656 before step 1. This is the single blocking risk of the issue.
-- **[S1] Stall-DoS by reordering.** If the unreachable check were removed or moved after `policy_refresh`,
-  a consult against a dead broker would reach the RPC path; today's `pid == 0 || !alive` early return keeps
-  it cheap, but any future weakening (retry, blocking send) turns deny-DoS into a `kRpcGuardTicks` stall per
-  syscall. — *Mitigation:* I4 + leg 3 (`cbl_unreachable_no_bound`), which fails if a bound is burned.
-- **[S1] SELF-1 wedge.** Deleting the self-skip outright would subject the broker to a policy it can never
-  satisfy (it cannot seed an entry for itself — a self-SET probe RPCs to its own queue and deadlocks —
-  and boot seeding is deferred to M12, #515 O2), a guaranteed self-deny for any future gated syscall. — *Mitigation:* SELF-1 retained as an *authority* exemption (not an availability
-  fallback), counted, `pid != 0`-guarded, evaluated before the cache, documented in the header and §8.7.
-  Residual: one unconditional allow for one task id — accepted, named, and bounded by the single-bound-broker
-  predicate.
-- **[S1] Hot-cache answer surviving broker death** (killed broker, no restart, epoch unmoved → a cached
-  allow keeps deciding). Semantically it is a broker answer, not an ambient allow, but it *looks* like a
-  fallback and the next auditor will read it as one. — *Mitigation:* leg 2 pins both directions (allow while
-  the word is valid, deny after the epoch bump) and §8.7 states it in one sentence.
-- **[S2] VFS advisory regression.** With the flip live, every user file operation passes through the
-  consult, and the tail's `bit == kCapBrokerAllowVfs → return true` fires on explicit deny as well as on
-  absent (§515 code-audit S3). The deletion leaves it intact by design (O2), but a mis-edit could brick all
-  user I/O or silently re-open a deny path. — *Mitigation:* the line is explicitly listed as **unchanged** in
-  step 5(f); `servers` (`servers_vfsd_auth`, 27 tests), `vfs` and `storage` (167) run on all three arches;
-  leg 5 asserts the chosen outcome.
-- **[S2] Counter-seam leak in test isolation.** Stats and cache are kernel `.bss`, not snapshot-restored; a
-  renamed field whose `policy_stats_reset()` line is missed leaks a counter across the class, and testbed
-  code reading `.fallback` breaks the live class. — *Mitigation:* I8 (rename in the same position, reset line
-  in the same hunk), `policy_stats_reset()` at every test entry, and the deliberate compile tripwire handed
-  to QE.
-- **[S2] Invalid gate evidence from a stale builddir.** Post-flip an un-reconfigured
-  `build/meson-<arch>` would still compile ENFORCE=0 via an old `config_defs` override, making every green
-  row meaningless. — *Mitigation:* E1's `meson configure … | grep config_defs` provenance check, pasted into
-  the close-out evidence.
-- **[S3] Catalog numbering hole at `DAEMON+23`.** — *Mitigation:* record it in the commit message and in
-  §8.7; `catalog_table_valid` is unaffected (uniqueness/range only).
-- **[S3] Doc drift across five surfaces** (header F1–F4, §8.7, `privilege-audit.md:105`,
-  `driver-pds.md:10`, vault mirror). — *Mitigation:* one verbatim DENY-1/SELF-1 block referenced from all of
-  them; step 9's greps gate the code side and step 10 lands the prose in the same commit.
+- **[S1] Deny-DoS when broker is unreachable and never recovers.** Removing the allow turns a dead broker into denial of all delegation operations while `ENFORCE=1`; with `CONFIG_DAEMON_CRASH_RESTART=0` a crash is not restarted. — *Mitigation:* shipped defaults `CONFIG_CAP_BROKER=0`/`CONFIG_CAP_BROKER_ENFORCE=0` keep the path production-unreachable today; issue #515 is CLOSED/unblocked per owner; deletion is the required hardening. Document the restart-guarantee dependency in `nexios_config.h` and §8.7; the required x86_64 crash-knob twin `cap_broker_live` run in Phase 3 exercises the restart-guarantee mitigation (availability recovery remains that guarantee, not a fallback allow).
+- **[S1] Self-call either ambient-allows or self-RPC stalls.** Keeping self-skip leaves one task id with unconditional allow; deleting it without a short-circuit sends `policy_refresh` to the broker's own queue and blocks `kRpcGuardTicks` (5000 ticks) before deny. — *Mitigation:* D1 self-call short-circuit skips `policy_refresh`; cache-only + deny; deterministic leg 4 pins `self_rpc_skip` and flat `refresh_fail` with `ScopeGuard` pid restore; invariant INV-656-2.
+- **[S1] Refusing to call `policy_refresh` on dead broker must precede any RPC/stack-sensitive path.** If reordered, a dead broker causes every consult to hit `policy_refresh`/`send_sync_bounded` (bounded 5000 ticks) and log +22, turning deny-DoS into stall-DoS. — *Mitigation:* single `broker_unreachable` check in the guarded refresh condition; deterministic leg 3 (cold cache via `policy_invalidate_all()`) runs 100 consults asserting `refresh_fail` flat; INV-656-2.
+- **[S2] VFS admission changes if the tail is edited.** Every user file op under `ENFORCE=1` passes `vfsd_authorize` → `broker_allows_vfs`; closing VFS on unreachability would break VFS/storage/servers availability. — *Mitigation:* `if (bit == kCapBrokerAllowVfs) return true;` explicitly unchanged; deterministic leg 5 pins allow-on-unreachable and `unreachable_deny` delta 0; run `servers`/`storage` on OFF/ON; pre-existing explicit-deny VFS conflation remains documented S3, not touched.
+- **[S2] Hot-cache allow survives broker death.** A cached allow filled before death still allows while broker dead until epoch bump (FALLBACK-4). It can look like a residual fallback to an auditor, and could be mistaken for a bug if a test kills after warming. — *Mitigation:* INV-656-7 documents it; deterministic leg 2 begins with `policy_invalidate_all()` only where cold cache is required, explicitly warms for its hot-cache assertions, and restores the broker via `ScopeGuard`; fault drill leg 1 uses cold cache. If owner policy requires deny-on-death even for cached words, that is a separate cache-invalidation/epoch-bump design (not in #656; respect INV-656-7).
+- **[S2] Counter rename/repurpose breaks QE compile, sequencing, and test isolation.** `g_fallback_count`/`.fallback` symbol change and `policy_stats_reset()` update must land in the same hunk; stats are not snapshot-restored, so a missed reset leaks counts across tests; renaming breaks `test_cap_broker_live.cpp:563,565` compile in ON builds until QE merges. — *Mitigation:* single-hunk renames in `cap_broker.{hpp,cpp}`; **Phase 2 QE merge must precede Phase 3 ON/ENFORCE gates** (or reassign those runs to QE; dev never edits tests); every QE leg entry resets/invalidates; kill legs restore broker in `ScopeGuard` and sit last; scoped `rg` gates.
+- **[S2] Gate evidence from wrong builddir or wrong phase.** With defaults 0/0, a run on `build/meson-<arch>` tests only vacuous OFF legs; pre-QE-merge ON builds fail compile. — *Mitigation:* Phase 1 OFF-only dev gate; Phase 2 QE merge; Phase 3 twin ON/ON+ENFORCE/crash builddirs with `config_defs` provenance check (`meson configure ... | grep config_defs`); record QE merge revision.
+- **[S2] Cross-arch parity gap.** If only x86_64 is run, aarch64/riscv64 can carry different compile paths or fail link. — *Mitigation:* arch-neutral C++ only; build+link all three debug+release; run ON/ENFORCE `cap_broker_live` + ON `servers`/`supervisor` on all three arches post-QE-merge; crash-knob twin required on x86_64 only (off-x86 stated deferred/M12 if not run).
+- **[S3] Catalog hole / log drift.** Deleting `DAEMON+23` changes unconditional catalog data; reuse of +23 later would silently collide. — *Mitigation:* document hole in commit/§8.7; `catalog_table_valid` uniqueness check still passes; scoped grep confirms zero `+23` push.
+- **[S3] VFS explicit-deny conflation (pre-existing S3).** Tail returns true for VFS even when a valid cached word denies; FALLBACK-4 is enforced for delegation bits only. — *Mitigation:* explicitly left unchanged in #656 per owner "VFS advisory bit keeps its FALLBACK-3 rule"; record as follow-up; no test weakened.
+- **[S3] Doc drift across header, §8.7, privilege-audit, driver-pds, vault/graph.** — *Mitigation:* one contract block in `cap_broker.hpp` mirrored to §8.7; step 6 updates all listed pages and vault; scoped grep gates after edit; retrieval table comment posted on #656.
 
 ## OPEN QUESTIONS
 
-- **O1 (BLOCKS implementation).** Which restart guarantee does the deletion rely on: (a)
-  `CONFIG_DAEMON_CRASH_RESTART=1` as the shipped default (flipped with/after the authorize flip), (b) the M12
-  full supervisor restart (§8.7 item 3, `:794-815`) landing first, or (c) another operator-chosen
-  mechanism. This decides E3's check, whether the O1 twin row in TEST STRATEGY exists, and whether step 8's
-  comment names the knob or M12. The coder must not choose.
-- **O2 (BLOCKS leg 5 only).** Post-flip authority of the VFS bit with an unreachable broker: keep the
-  FALLBACK-3 advisory (`return true` — the VFS authority stays vfsd, the broker may only restrict) or make
-  the VFS bit deny-closed like the delegation bits. Advisory is the smaller change and keeps user I/O alive
-  through a broker outage; deny-closed is the stricter reading of "consult becomes deny-closed on
-  unreachability". Owner call; one `if` either way.
-- **O3 (BLOCKS the close-out, not the code).** Ownership of the ENFORCE-leg matrix and of the §14 "2×3
-  matrix before every kernel deletion" clause: does the dev lane post the 6-leg matrix itself, does QE own
-  the off-x86 legs on the testbed station, or does the release-version gate discharge it after the merge (the
-  TEST STRATEGY resolution)? This decides the evidence the issue closes on.
+- none blocking.

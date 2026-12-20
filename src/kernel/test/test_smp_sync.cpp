@@ -19,8 +19,10 @@
 /// @file test_smp_sync.cpp
 /// @brief SMP synchronization tests (issue #85, module 11): IRQ
 ///        save/restore guard contracts and the RwLock state machine
-///        (issue #61) live here (real); ticket locks, cross-CPU races
-///        and holder migration have no kernel API — documented stubs.
+///        (issue #61) live here (real); cross-CPU race and holder
+///        migration run on affinity-pinned workers (real, -smp 2 for
+///        the true two-CPU leg, single-CPU variant otherwise); ticket
+///        locks have no kernel API — documented stub.
 ///        Plain SpinLock contention is covered by
 ///        synchronization_spinlock.
 
@@ -29,11 +31,116 @@
 #include <logger.hpp>
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/sync/rwlock.hpp>
+#include <kernel/sync/mutex.hpp>
+#include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
+#include <kernel/arch/x86_64/hal/smp.hpp>
+#include <kernel/arch/cpu_context.hpp>
+#include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
+#include <kernel/arch/irq_guard.hpp>
 #include <kernel/nexios_config.h>
+#include "test_sched_helpers.hpp"
 
 using namespace kernel;
+
+namespace {
+
+/// @brief Tick-bounded flag poll (hlt body: yields so the AP can run).
+bool poll_flag_ticks(volatile uint64_t &flag, uint64_t want,
+                     uint64_t bound_ticks) {
+    const uint64_t t0 = arch::Timer::ticks();
+    while (flag != want) {
+        if (arch::Timer::ticks() - t0 > bound_ticks) {
+            return false;
+        }
+        arch::hlt();
+    }
+    return true;
+}
+
+/// @brief Bounded poll until the AP is parked back on its idle task.
+bool poll_ap_idle_local(uint64_t bound_ticks) {
+    const uint64_t t0 = arch::Timer::ticks();
+    for (;;) {
+        TaskControlBlock *cur = Scheduler::current_on_cpu(1);
+        if (cur != nullptr && Scheduler::is_idle_task(cur)) {
+            return true;
+        }
+        if (arch::Timer::ticks() - t0 > bound_ticks) {
+            return false;
+        }
+        arch::pause();
+    }
+}
+
+// ---- two_cpu_race state ----
+sync::SpinLock g_race_lock;
+volatile uint64_t g_race_count = 0;
+volatile uint64_t g_race_a_done = 0;
+volatile uint64_t g_race_b_done = 0;
+volatile uint64_t g_race_a_on = 0xFFFFFFFF;
+volatile uint64_t g_race_b_on = 0xFFFFFFFF;
+constexpr uint64_t kRaceIters = 500;
+
+void race_worker_a() {
+    g_race_a_on = arch::cpu_index();
+    for (uint64_t i = 0; i < kRaceIters; ++i) {
+        g_race_lock.lock();
+        g_race_count = g_race_count + 1;
+        g_race_lock.unlock();
+    }
+    g_race_a_done = 1;
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+void race_worker_b() {
+    g_race_b_on = arch::cpu_index();
+    for (uint64_t i = 0; i < kRaceIters; ++i) {
+        g_race_lock.lock();
+        g_race_count = g_race_count + 1;
+        g_race_lock.unlock();
+    }
+    g_race_b_done = 1;
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+// ---- holder_migration state ----
+sync::Mutex g_mig_mutex;
+sync::Semaphore g_mig_sem;
+volatile uint64_t g_mig_held = 0;
+volatile uint64_t g_mig_got = 0;
+
+void mig_holder_entry() {
+    g_mig_mutex.lock();
+    g_mig_held = 1;
+    g_mig_sem.wait();
+    g_mig_mutex.unlock();
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+void mig_waiter_entry() {
+    g_mig_mutex.lock();
+    g_mig_got = 1;
+    g_mig_mutex.unlock();
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+
+}  // namespace
 
 // Runmode: kernel
 // Testidea: IrqSpinLockGuard disables interrupts on entry and restores
@@ -86,14 +193,45 @@ JARVIS_TEST(smp_sync_irq_guard_unlock_relock, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: SMP spinlock under true two-CPU contention: AP and BSP hammer
 //           the same lock, the protected counter never loses an update.
-// Input: Shared lock + counter, workers on both CPUs, N increments each.
-// Expect: Final counter == 2N (no torn update, no deadlock).
-// Depends: Cross-CPU worker spawn + join (not yet implemented)
-JARVIS_TEST(smp_sync_two_cpu_race, "PRE: none | POST: none | PENDING: cross-CPU spawn") {
-    /* Pseudocode:
-     *   spawn_on_cpu(1, hammer); hammer(); join();
-     *   JARVIS_ASSERT(counter == 2 * N);
-     */
+// Input: Shared lock + counter, workers pinned per-CPU, N each.
+// Expect: 0 APs: both run on CPU0, counter == 2N. 1 AP: A on CPU0,
+//         B on CPU1, counter == 2N, AP back on idle, tasks reaped.
+// Depends: SpinLock, Scheduler::set_affinity, AP dispatch
+JARVIS_TEST(smp_sync_two_cpu_race, "PRE: none | POST: none") {
+    const bool has_ap = smp::ap_count() > 0;
+    g_race_count = 0;
+    g_race_a_done = 0;
+    g_race_b_done = 0;
+    g_race_a_on = 0xFFFFFFFF;
+    g_race_b_on = 0xFFFFFFFF;
+    auto *ta = TaskControlBlock::create(race_worker_a, 10, 10);
+    JARVIS_ASSERT(ta != nullptr);
+    auto *tb = TaskControlBlock::create(race_worker_b, 10, 10);
+    JARVIS_ASSERT(tb != nullptr);
+    const uint64_t ida = ta->id;
+    const uint64_t idb = tb->id;
+    Scheduler::set_affinity(*ta, 0x1);
+    Scheduler::set_affinity(*tb, has_ap ? 0x2 : 0x1);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*ta);
+        Scheduler::add_task(*tb);
+    }
+    Scheduler::reschedule();
+    JARVIS_ASSERT_FMT(poll_flag_ticks(g_race_a_done, 1, 5000),
+                      "worker A never finished");
+    JARVIS_ASSERT_FMT(poll_flag_ticks(g_race_b_done, 1, 5000),
+                      "worker B never finished");
+    JARVIS_ASSERT_EQ(2 * kRaceIters, g_race_count);
+    JARVIS_ASSERT_EQ((uint64_t)0, g_race_a_on);
+    JARVIS_ASSERT_EQ(has_ap ? (uint64_t)1 : (uint64_t)0, g_race_b_on);
+    if (has_ap) {
+        JARVIS_ASSERT_FMT(poll_ap_idle_local(1000),
+                          "AP still on worker at drain");
+    }
+    kernel::test::terminate_and_drain2(ta, tb);
+    JARVIS_ASSERT(Scheduler::find_task(ida) == nullptr);
+    JARVIS_ASSERT(Scheduler::find_task(idb) == nullptr);
     JARVIS_TEST_PASS();
 }
 
@@ -141,15 +279,66 @@ JARVIS_TEST(smp_sync_rwlock, "PRE: none | POST: none") {
 
 // Runmode: kernel
 // Testidea: Migrating a lock holder to another CPU never corrupts the
-//           lock: ownership transfers, waiter queue stays consistent.
-// Input: Holder blocked on a lock, set_affinity moves it mid-wait.
-// Expect: Lock still acquirable/releasable; no orphan waiter.
-// Depends: Lock holder migration support (not yet implemented)
-JARVIS_TEST(smp_sync_holder_migration, "PRE: none | POST: none | PENDING: migration") {
-    /* Pseudocode:
-     *   holder waits on lock on CPU0; move to CPU1; complete cycle;
-     *   JARVIS_ASSERT(lock free && waiter list empty);
-     */
+//           mutex: a higher-priority waiter blocks mid-wait, the holder
+//           moves, the cycle still completes with no orphan waiter.
+// Input: Holder (prio 10) locks, waiter (prio 20) blocks, holder moves
+//        CPU mid-wait via set_affinity, semaphore releases the holder.
+// Expect: Waiter acquires exactly once; mutex free, waiter_count 0;
+//         0 APs: same cycle clamped to CPU0 (documented single-CPU
+//         variant, migration a no-op).
+// Depends: sync::Mutex, Scheduler::set_affinity, sync::Semaphore
+JARVIS_TEST(smp_sync_holder_migration, "PRE: none | POST: none") {
+    const bool has_ap = smp::ap_count() > 0;
+    g_mig_mutex.init();
+    g_mig_sem.init(0);
+    g_mig_held = 0;
+    g_mig_got = 0;
+    auto *holder = TaskControlBlock::create(mig_holder_entry, 10, 10);
+    JARVIS_ASSERT(holder != nullptr);
+    Scheduler::set_affinity(*holder, 0x1);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*holder);
+    }
+    Scheduler::reschedule();
+    JARVIS_ASSERT_FMT(poll_flag_ticks(g_mig_held, 1, 2000),
+                      "holder never took the mutex");
+    auto *waiter = TaskControlBlock::create(mig_waiter_entry, 20, 20);
+    JARVIS_ASSERT(waiter != nullptr);
+    Scheduler::set_affinity(*waiter, 0x1);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*waiter);
+    }
+    Scheduler::reschedule();
+    // Mid-wait point: the waiter is genuinely blocked on the holder.
+    const uint64_t t0 = arch::Timer::ticks();
+    bool blocked = false;
+    while (arch::Timer::ticks() - t0 <= 2000) {
+        if (!TaskControlBlock::is_valid(waiter)) {
+            break;
+        }
+        if (waiter->state == TaskState::BLOCKED) {
+            blocked = true;
+            break;
+        }
+        if (waiter->state == TaskState::TERMINATED) {
+            break;
+        }
+        arch::hlt();
+    }
+    JARVIS_ASSERT_FMT(blocked, "waiter never blocked on the mutex");
+    // Move the HOLDER mid-wait (clamps to CPU0 when no AP is up).
+    Scheduler::set_affinity(*holder, has_ap ? 0x2 : 0x1);
+    g_mig_sem.post();
+    JARVIS_ASSERT_FMT(poll_flag_ticks(g_mig_got, 1, 2000),
+                      "waiter never acquired after migration");
+    kernel::test::wait_for_termination_safe(holder);
+    kernel::test::wait_for_termination_safe(waiter);
+    kernel::test::terminate_and_drain2(holder, waiter);
+    JARVIS_ASSERT_EQ((uint64_t)1, g_mig_got);
+    JARVIS_ASSERT(!g_mig_mutex.is_locked());
+    JARVIS_ASSERT(g_mig_mutex.waiter_count() == 0);
     JARVIS_TEST_PASS();
 }
 

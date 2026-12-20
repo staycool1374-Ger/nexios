@@ -130,6 +130,17 @@ uint64_t scratch_restarts_of(const char *name) {
     return 0;
 }
 
+uint64_t scratch_index_of(const char *name) {
+    for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+        const auto &entry = daemon::get_entry(i);
+        if (entry.name != nullptr &&
+            __builtin_strcmp(entry.name, name) == 0) {
+            return i;
+        }
+    }
+    return daemon::MAX_DAEMONS;
+}
+
 // Count dmesg records matching (subsystem, code) — deltas only, the
 // ring is global and never cleared by isolation.
 uint64_t count_dmesg(log::ErrorSubsystem subsys, uint64_t code) {
@@ -406,9 +417,15 @@ JARVIS_TEST(fault_kill_clears_daemon_cell, "PRE: none | POST: none") {
 // shape) is healed by the next restart pass with exactly one respawn.
 // Input: Scratch daemon qe_mk2 ensured; task marked TERMINATED directly
 // (no funnel — simulates the pre-M1 corpse); restart_stale_daemons().
-// Expect: DAEMON+12 delta==1; cell healed (entry.pid live, != stale);
+// Expect: DAEMON+12 delta>=1; cell healed (entry.pid live, != stale);
 // restart_count==1; second pass changes nothing (exactly once).
 // Depends: daemon_task_live, DAEMON+12 heal, restart body
+// Note (#719): the heal is bound-retried. A concurrent restarter (tick poll
+// or supervisor, possibly on the other CPU) may hold this entry's restart
+// claim when the pass runs; restart_index() then skips benignly by design and
+// the next pass retries. The DAEMON+12 row is per restart pass, not per
+// entry, so the delta is >=1; exactly-once for THIS entry is pinned by
+// restart_count==1 plus the second-pass no-op.
 JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
     const char *path = mk_death::vfsd_path();
     JARVIS_ASSERT(path != nullptr);
@@ -424,18 +441,53 @@ JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
     // Pre-M1 corpse: TERMINATED without any funnel/cleanup.
     daemon_task->state = TaskState::TERMINATED;
     JARVIS_ASSERT_EQ(pid, mk_death::scratch_pid_of("qe_mk2"));
+    const uint64_t idx = mk_death::scratch_index_of("qe_mk2");
+    JARVIS_ASSERT(idx != daemon::MAX_DAEMONS);
     const uint64_t d12_0 =
         mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                               log::kDmesgBase_DAEMON + 12);
     daemon::restart_stale_daemons();
-    const uint64_t pid2 = mk_death::scratch_pid_of("qe_mk2");
+#if defined(CONFIG_DEBUG)
+    // Re-tightened (#719): the restart claim is owned by a call frame and can
+    // never survive a snapshot rewind (restore_state clears the word), so with
+    // the leak fixed the first pass heals. The only legitimate zero is a
+    // concurrent restarter (tick poll / supervisor) holding the claim right
+    // now - that is what the bound-retry below is a guard for.
+    JARVIS_ASSERT(mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
+                                      log::kDmesgBase_DAEMON + 12) >=
+                      d12_0 + 1 ||
+                  daemon::restart_claim_busy_for_test(idx));
+#endif
+    // Bound-retry (#719): yield ticks so a concurrent claim holder can finish,
+    // then retry the pass until the cell changes or the bound expires.
+    constexpr uint64_t HEAL_RETRY_TICKS = 50;
+    const uint64_t retry_start = arch::Timer::ticks();
+    uint64_t pid2 = mk_death::scratch_pid_of("qe_mk2");
+    while ((pid2 == pid || mk_death::scratch_restarts_of("qe_mk2") == 0) &&
+           (arch::Timer::ticks() - retry_start) < HEAL_RETRY_TICKS) {
+        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+        daemon::restart_stale_daemons();
+        pid2 = mk_death::scratch_pid_of("qe_mk2");
+    }
     Logger::info("[MK-DEATH] heal stale=%lu new=%lu restarts=%lu d12=%lu",
                  pid, pid2, mk_death::scratch_restarts_of("qe_mk2"),
                  mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
                                        log::kDmesgBase_DAEMON + 12) - d12_0);
-    JARVIS_ASSERT_EQ(d12_0 + 1,
-                     mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
-                                           log::kDmesgBase_DAEMON + 12));
+    if (pid2 == pid) {
+        auto *probe = Scheduler::find_task(pid);
+        Logger::info(
+            "[MK-DEATH] heal-retry exhausted ticks=%lu state=%lu anycpu=%lu",
+            arch::Timer::ticks() - retry_start,
+            probe ? static_cast<uint64_t>(probe->state) : 999ULL,
+            probe ? static_cast<uint64_t>(
+                        Scheduler::is_current_on_any_cpu(probe))
+                  : 999ULL);
+    }
+    JARVIS_ASSERT(mk_death::count_dmesg(log::ErrorSubsystem::DAEMON,
+                                       log::kDmesgBase_DAEMON + 12) >=
+                  d12_0 + 1);
     JARVIS_ASSERT(pid2 != 0);
     JARVIS_ASSERT(pid2 != pid);
     JARVIS_ASSERT_EQ(1ULL, mk_death::scratch_restarts_of("qe_mk2"));
@@ -655,7 +707,10 @@ JARVIS_TEST(plain_send_sync_peer_died_bound, "PRE: none | POST: none") {
 // DeathNotify::watch(S); harness kills S once all clients BLOCKED.
 // Expect: g_storm_wakes==8, g_storm_records==8;
 // spinlock_contract_check_clean; all 17 tasks drain; tracker delta 0.
-// Depends: wake_reply_waiters_of fan-out, death record fan-out
+// On a contract violation the held-lock census (addr/site/owner/rank/cpu/if)
+// is dumped before the assert, so #716 has the holder without GDB.
+// Depends: wake_reply_waiters_of fan-out, death record fan-out,
+//          spinlock_dump_held
 JARVIS_TEST(mk_death_waiter_wake_storm, "PRE: none | POST: none") {
     mk_death::g_storm_server = nullptr;
     mk_death::g_storm_wakes = 0;
@@ -734,6 +789,26 @@ JARVIS_TEST(mk_death_waiter_wake_storm, "PRE: none | POST: none") {
                  sync::spinlock_held_by_current_count());
     JARVIS_ASSERT_EQ(8ULL, mk_death::g_storm_wakes);
     JARVIS_ASSERT_EQ(8ULL, mk_death::g_storm_records);
+    if (!sync::spinlock_contract_check_clean("storm")) {
+        // Diagnostic (#716): the assert only reports the count, so dump the
+        // held-lock census here - naming the lock, its take site, owner CPU
+        // and the IF state is what a triage needs.
+        uint64_t addr[8] = {};
+        const char *site[8] = {};
+        uint64_t owner[8] = {};
+        uint8_t rank[8] = {};
+        uint8_t cpu[8] = {};
+        uint8_t take_if[8] = {};
+        const uint64_t held = sync::spinlock_dump_held(
+            addr, site, owner, rank, cpu, take_if, 8);
+        for (uint64_t i = 0; i < held; ++i) {
+            Logger::warn(
+                "[MK-DEATH] storm held[%lu] addr=0x%x site=%s owner=%lu "
+                "rank=%u cpu=%u if=%u",
+                i, addr[i], site[i] ? site[i] : "?", owner[i],
+                (unsigned)rank[i], (unsigned)cpu[i], (unsigned)take_if[i]);
+        }
+    }
     JARVIS_ASSERT(sync::spinlock_contract_check_clean("storm"));
     for (int i = 0; i < 8; ++i)
         test::terminate_and_drain2(clients[i], watchers[i]);

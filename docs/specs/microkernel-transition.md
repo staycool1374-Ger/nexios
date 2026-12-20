@@ -370,8 +370,11 @@ message between servers SHALL fit 48 B (`BlockRpc` is `static_assert`ed
 - Passive server initialisation: a passive server SHALL be started on a
   temporary SchedContext, reach its receive point, and then unbind (N8). The
   same sequence is mandatory after every restart (§9.3).
-- The external-pager inversion acceptance (`external-pager.md` B9) SHALL be
-  replaced by this rule or by the Q1 alternative (F18).
+- IMPLEMENTED (F18, #571): the external-pager inversion acceptance
+  (`external-pager.md` B9) is replaced by this rule - B9 now states the
+  donated-context end state (transitive donation, depth bound 4, returned
+  exactly once) and the enforced-priority interim checked by
+  `sdf_compose`, with no inversion accepted.
 
 If Q1 selects "no donation", the alternative is normative: every server's
 priority SHALL be at least the highest priority of any client that calls it,
@@ -395,8 +398,14 @@ enforced-priority rule above applies to every SDF row.
   attempts `Scheduler::try_direct_switch` (single publisher
   `switch_to_task`, H2 single-writer; refusal falls through to the tick
   path); the arch trigger (x86_64 self-IPI 0xE1, aarch64 SGI 11, riscv64
-  SSIP) applies the arm at a nested depth-2 epilogue. At-most-once, loss
-  degrades to one tick — never a strand.
+  SSIP) applies the arm at a nested depth-2 epilogue, or the depth-1
+  syscall-tail epilogue applies it when no trigger arrives before the
+  syscall returns. At-most-once, loss degrades to one tick — never a strand.
+  Context admission is the shared #583 predicate (`arch::
+  isr_context_park_denied`, #645): an own syscall-trap level is admitted
+  (x86_64/riscv64 own frame; aarch64 nesting counter vacuously 0, INV-NEST-2;
+  rv64 per-task depth #641/#678), while hardware/nested ISRs and stale
+  nesting with IF==0 keep the tick path.
 - Per-hop bound and end-to-end overhead target (Q3 numbers frozen post-M0,
   TCG-debug record; HW re-ratification required per §7.4 before any
   certification claim): M0 (QE, #570, `docs/specs/ipc-baseline.md` §4)
@@ -849,19 +858,21 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    FALLBACK-1: `ENFORCE=0` → no *production* caller reaches the consult
    (the syscall/VFS helpers compile it away); the gate itself remains
    callable and consults while the PD is live (diagnostics/tests).
-   FALLBACK-2: `ENFORCE=1` and the broker unreachable (pid 0, TCB
-   missing/TERMINATED/REAPED, RPC timeout, reply identity/epoch mismatch)
-   or caller == broker → kernel fallback = local CNode word (allow by
-   default), `fallback++`, rate-limited `DAEMON+23`. Deleted one milestone
-   after the flip (tracked: issue #656, which blocks closing the flip
-   milestone). FALLBACK-3: `ENFORCE=1` with the broker live — delegation
+   DENY-1 (replaces the deleted FALLBACK-2, #656): `ENFORCE=1` and the
+   broker unreachable (pid 0, TCB missing/TERMINATED/REAPED, RPC timeout,
+   reply identity/epoch mismatch) → **deny, never allow**;
+   `unreachable_deny++` (delegation bits only; the VFS advisory allow is
+   excluded), rate-limited `DAEMON+24` (the `DAEMON+23` row is retired,
+   a permanent hole). SELF-1: caller == bound broker has no answer path
+   (cache-only, no self-RPC); delegation bits deny, `self_rpc_skip++`,
+   never an allow. FALLBACK-3: `ENFORCE=1` with the broker live — delegation
    bits (GRANT/COPY/MINT/RETYPE): an absent entry denies (broker is
    authoritative, this is what makes SET_POLICY meaningful). VFS bit: an
    absent entry allows (advisory pre-flip: vfsd authorize stays the VFS
    authority this milestone; the broker may only restrict when it has an
    entry). Both legs count miss/deny and emit rate-limited `DAEMON+24`.
-   FALLBACK-4: a valid cached word that denies is final; the fallback only
-   substitutes for unreachability, never for an answer. Composed bound:
+   FALLBACK-4: a valid cached word that denies is final; unreachability is
+   not an answer and is never substituted for one. Composed bound:
    ≤1 bounded consult × `kRpcGuardTicks` + the existing unbounded vfsd
    `send_sync` authorize (unchanged); no new unbounded path is introduced.
 4. **Failure.** Supervisor death and mem-mgr death are critical (§9.3,
@@ -1195,7 +1206,7 @@ Only these are valid:
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
 | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
 | `pid_reuse_safe` | §8.8 |
-| `cap_broker_live` | #515 policy serving: 13-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart fallback, crash-restart (knob leg), fault-drill (admin-stop fail-closed), consult-on-miss + refresh-once-hit, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`). The policy cache is kernel `.bss` and is not snapshot-restored — every test body SHALL `policy_invalidate_all()` at entry |
+| `cap_broker_live` | #515 policy serving: 13-test contract — SET/GET/CLEAR round-trip, forget-after-SET, epoch bump, owner death, gen mismatch, authority gate, PD-restart deny-closed (no fallback, #656), crash-restart (knob leg), fault-drill (admin-stop fail-closed), consult-on-miss + refresh-once-hit, RPC bound, tracker delta 0 (QE-owned, `test_cap_broker_live.cpp`). The policy cache is kernel `.bss` and is not snapshot-restored — every test body SHALL `policy_invalidate_all()` at entry |
 
 ### 13.4 Existing classes per step
 
@@ -1262,7 +1273,7 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | F15 | #568 | Scheduler-policy server | landed step-a (knob 0, flip at M15) — verdict-only proxy on syscall 77, PD `userspace/sched-policy.c`, `docs/specs/sched-policy-srv.md` |
 | F16 | #569 | log-srv completion: PRINT/KLOG retirement | `log/log_srv.cpp` |
 | F17 | #570 | IPC baseline and overhead harness | `bench` |
-| F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec |
+| F18 | #571 | Reconcile `external-pager.md` B9 with §5.5 | spec — landed: B9 states donation (M13) + enforced-priority interim (sdf_compose), no inversion accepted |
 | F19 | done (file deleted) | Retire `docs/specs/microkernel-transition-udpate.md` (superseded; owner approval required to delete) | doc |
 | F20 | #572 | libc dependency audit for PAUSE and 80–83 retirement | `src/libc/syscall.h` (audit: audits/f20-libc-syscall-audit-572.md; PAUSE retired, 34/80–83 parked on #194) |
 | F21 | #573 | Remove or wire dead `CONFIG_MEMPOOL_*`; TCB size `static_assert`; extend the `CONFIG_STATIC_POOLS_ONLY` assert to `alloc_user_page`, `alloc_user_contiguous`, `alloc_page_table` — landed + audited (#573 close-out); harness verdict recovery hardened, atomic-summary root fix QE-owned (this cycle) | `nexios_config.h`, `mempool.cpp`, `pmm.cpp` |

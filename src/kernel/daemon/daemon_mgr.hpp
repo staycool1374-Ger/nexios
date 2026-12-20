@@ -135,6 +135,15 @@ uint64_t restart_fail_streak(uint64_t index);
 /// token stream is unchanged).
 bool restart_wanted(uint64_t index);
 #endif
+#if defined(CONFIG_DEBUG)
+/// @name QE-only test seam (issue #719)
+/// Inject/query one restart claim bit to simulate a rewind-orphaned
+/// RestartClaim.  Never called by production code; restore_state()
+/// clears an injected bit, so the seam is self-cleaning.
+/// Out-of-range index is a no-op / false.
+void restart_claim_inject_for_test(uint64_t index) noexcept;
+bool restart_claim_busy_for_test(uint64_t index) noexcept;
+#endif
 /// @brief Number of registered daemon entries.
 uint64_t entry_count();
 /// @brief True when @p pid names a live managed daemon task.
@@ -171,7 +180,11 @@ void capture_state(DaemonEntry *out_entries, uint64_t &num_out);
 /// @param[in] num_in      Captured count (clamped to MAX_DAEMONS).
 ///
 /// Copies the table, clamps the count, zeroes the restart-policy masks
-/// FIRST, then for every active entry: a nonzero pid naming a dead/absent
+/// and the per-entry restart claim word FIRST (#719: a claim cannot
+/// legitimately survive a rewind - its holder's frame was rewound, so
+/// the restored world starts claim-free; capture_state deliberately does
+/// not clear it, because capture does not discard execution), then for
+/// every active entry: a nonzero pid naming a dead/absent
 /// task is cleared (proxy cell via set_pid_fn(0), then pid=0; under
 /// CONFIG_DAEMON_CRASH_RESTART the entry's g_restart_wanted bit is armed so
 /// the supervisor re-spawns), and every remaining active entry's proxy PID

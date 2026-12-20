@@ -1004,6 +1004,69 @@ JARVIS_TEST(ipc_send_sync_reply_buffer, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: #645 production reachability - a real user-mode send_sync
+//        (the arch trap entry, not task context) arms the direct switch
+//        and is never refused as ISR context.
+// Input: userspace/bin/ipcsync-probe.c.elf sends to PID 1; the harness
+//        replies (same vehicle as ipc_send_sync_reply_buffer), with the
+//        DirectSwitchOracles read before/after.
+// Expect: probe exits 0; armed delta >= 1; refused_isr delta == 0. The
+//        harness itself never calls send_sync, so the arms in the window
+//        belong to the trap-entered client (background daemon traffic
+//        could only add arms, never remove the refused_isr guard).
+// Depends: SYS_SEND_SYNC trap entry, try_direct_switch oracles.
+JARVIS_TEST(ipc_send_sync_user_trap_arms_direct_switch,
+            "PRE: none | POST: none") {
+    initrd::InitrdFile f = initrd::find("bin/ipcsync-probe.c.elf");
+    JARVIS_ASSERT(f.data != nullptr);
+    auto *hdr = reinterpret_cast<const kernel::elf::ELF64Header *>(f.data);
+    JARVIS_ASSERT(kernel::elf::validate_header(hdr));
+    auto *t = kernel::elf::load(hdr, f.data, f.size);
+    JARVIS_ASSERT(t != nullptr);
+    const Scheduler::DirectSwitchOracles o0 =
+        Scheduler::read_direct_switch_oracles();
+    Scheduler::add_task(*t);
+
+    bool replied = false;
+    for (int i = 0; i < 400000 && !replied; ++i) {
+        Message msg;
+        if (IPC::recv(msg) && msg.type == 0x55ULL) {
+            Message reply{};
+            reply.sender_id = Scheduler::current_task()->id;
+            reply.type = 0x77ULL;
+            reply.priority = 0;
+            reply.data_size = 8;
+            for (uint64_t b = 0; b < 8; ++b)
+                reply.data[b] = static_cast<uint8_t>(0xA0 + b);
+            replied = IPC::send(msg.sender_id, reply);
+        }
+        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+    }
+    JARVIS_ASSERT(replied);
+    for (int i = 0; i < 400000; ++i) {
+        if (!TaskControlBlock::is_valid(t) ||
+            t->state == TaskState::TERMINATED ||
+            t->state == TaskState::REAPED)
+            break;
+        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+    }
+    JARVIS_ASSERT(TaskControlBlock::is_valid(t));
+    const uint64_t exit_code = t->exit_code;
+    const Scheduler::DirectSwitchOracles o1 =
+        Scheduler::read_direct_switch_oracles();
+    Scheduler::terminate(*t, t->exit_code);
+    Scheduler::drain_zombie_list();
+    JARVIS_ASSERT_EQ(0ULL, exit_code); // probe contract checks held
+    JARVIS_ASSERT(o1.armed > o0.armed);
+    JARVIS_ASSERT_EQ(o0.refused_isr, o1.refused_isr);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: Registers all extended IPC unit tests with the test framework.
 // Input: None
 // Expect: All IPC extended tests registered via JARVIS_REGISTER_TEST
@@ -1011,6 +1074,7 @@ JARVIS_TEST(ipc_send_sync_reply_buffer, "PRE: none | POST: none") {
 void register_ipc_extended_tests() {
     Logger::info("Registering IPC extended tests");
     JARVIS_REGISTER_TEST(ipc_send_sync_reply_buffer);
+    JARVIS_REGISTER_TEST(ipc_send_sync_user_trap_arms_direct_switch);
     JARVIS_REGISTER_TEST(ipc_send_data_size_exceeds_max);
     JARVIS_REGISTER_TEST(ipc_send_data_size_zero);
     JARVIS_REGISTER_TEST(ipc_queue_remove_from_mid);

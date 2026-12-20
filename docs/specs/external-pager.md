@@ -212,7 +212,7 @@ signal-delivery path), and consistency with how signals are already delivered.
 | B6 | the kernel never blocks on the pager | pulse is a non-blocking poke; the client blocks only on its own registry record + the scheduler, never on any pager lock/queue |
 | B7 | ≤ `CONFIG_PAGER_MAX_PAGES_PER_FAULT` (default 4) pages per fault | validated in `SYS_PAGER_MAP`; bounded unmap on abort |
 | B8 | **deadlock footgun designed out** | the client's block is woken by exactly one of {MAP-complete, ABORT, watchdog-timeout, death-drain}; the timeout path (§4.6) guarantees the client is never stuck behind a stalled pager |
-| B9 | **no priority-inversion dependency** | a pager's effective priority must be ≥ the highest-priority client it serves; otherwise a starved pager times every fault out to SIGSEGV (bounded, but the availability goal fails).  The kernel adds no priority boost of its own in v1 |
+| B9 | **no priority-inversion dependency** | reconciled with `microkernel-transition.md` §5.5 / Q1 (F18, #571). End state (M13+): the pager runs under the faulting client's **donated scheduling context** (transitive donation, chain depth bound 4); the donation is returned exactly once on reply, timeout fault or pager death, and budget overrun inside a passive pager raises a timeout fault to the pager's fault endpoint. Interim (until M13): the **enforced-priority alternative** applies - the pager's priority SHALL be at least the highest priority of any client it serves, checked by `sdf_compose`; a violating composition fails. No inversion is accepted: a pager that cannot outrank its clients is a configuration error, not a documented residual |
 
 **The "pager blocked while faulting task waits" deadlock is impossible by
 construction:** the faulting task never waits on the pager — it waits in the
@@ -557,9 +557,12 @@ debug `all` + release `all`, test-history rows per AGENTS.md.
    stuck, ≤ timeout + map window regardless of pager liveness).  THIS fault
    reverts to SIGSEGV, but the registration survives — a transient scheduling
    stall does not permanently disable paging; eviction happens only on pager
-   death or explicit unregister.  Priority invariant B9: a pager that cannot
-   outrank its clients will time every fault out; deployment must ensure the
-   pager's effective priority ≥ its clients'.  See §4.6/§4.7.
+   death or explicit unregister.  Priority invariant B9 (reconciled with
+   §5.5 / Q1, F18 #571): no inversion is accepted.  Until SchedContext
+   donation lands (M13) the pager's priority SHALL be at least its clients'
+   and `sdf_compose` checks that; after M13 the pager runs on the client's
+   donated context and the enforced-priority rule is the interim only.  See
+   §4.6/§4.7 and the B9 row in §4.4.
 3. **Client wakeup with pending signals — RESOLVED: retry-first.**  The faulting
    instruction re-executes before any pending signal is delivered (signal
    delivery at the next syscall/exception boundary).  Hard-real-time rationale:

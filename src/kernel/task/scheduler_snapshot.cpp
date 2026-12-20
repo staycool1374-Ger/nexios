@@ -21,8 +21,10 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/core/global_state.hpp> // #718 apply-defer episode reset
 #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
 #include <kernel/task/scheduler_snapshot_internal.hpp>
+#include <kernel/task/scheduler_integrity.hpp>      // #718 task_stack_ptr
 #include <kernel/task/scheduler_queue_internal.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #582 A1 op-ring
 #include <kernel/health/health_status.hpp> // issue #712 recovery latch
@@ -138,10 +140,15 @@ void Scheduler::capture_percpu(SchedPerCpuPod &out) noexcept {
         out.next_task_id[c] = scheduler_next_task_id[c];
         out.load_kstack_base[c] = scheduler_load_kstack_base[c];
         out.load_kstack_top[c] = scheduler_load_kstack_top[c];
+        // #718 INV-SAVE-OWNER-1: the save window travels with the arm.
+        out.save_stack_base[c] =
+            __atomic_load_n(&scheduler_save_stack_base[c], __ATOMIC_ACQUIRE);
+        out.save_stack_top[c] =
+            __atomic_load_n(&scheduler_save_stack_top[c], __ATOMIC_ACQUIRE);
         out.switch_generation[c] = scheduler_switch_generation[c];
         out.need_resched[c] = scheduler_need_resched[c] ? 1 : 0;
         SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[c]);
-        out.mbox_count[c] = wake_mailbox_count_[c];
+        out.mbox_count[c] = __atomic_load_n(&wake_mailbox_count_[c], __ATOMIC_ACQUIRE);
         for (uint64_t s = 0; s < MAILBOX_SLOTS; ++s) {
             out.mbox_task[c][s] = wake_mailbox_[c][s].task;
             out.mbox_id[c][s] = wake_mailbox_[c][s].id;
@@ -172,13 +179,32 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
         scheduler_load_kstack_top[c] = src.load_kstack_top[c];
         scheduler_switch_generation[c] = src.switch_generation[c];
         scheduler_need_resched[c] = src.need_resched[c] != 0;
+        __atomic_store_n(&scheduler_save_stack_base[c], src.save_stack_base[c],
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&scheduler_save_stack_top[c], src.save_stack_top[c],
+                         __ATOMIC_RELEASE);
         uint64_t *save = reinterpret_cast<uint64_t *>(src.save_rsp_to[c]);
         scheduler_save_rsp_to[c] = save;
+        // Issue #718 INV-APPLY-2: restore rewrites the AP arm/generation
+        // (after the snapshot tick rewind); bump/clear the apply-defer
+        // episode so a pre-rewind validator store cannot be trusted.
+        gs::apply_gate_episode_reset_cpu(c);
+        // #718 INV-SAVE-OWNER-1: re-validate the restored arm against the
+        // restored current's saved RSP (0 = fail closed -> discard).
+        {
+            TaskControlBlock *t = __atomic_load_n(&kernel::cpu_ctx(c).current,
+                                                  __ATOMIC_ACQUIRE);
+            uint64_t candidate_rsp = 0;
+            if (t && t->magic == TaskControlBlock::TCB_MAGIC &&
+                id_table_find(t->id) == t)
+                candidate_rsp = sched_verify::task_stack_ptr(t);
+            sched_switch::validate_pending_save_owner_cpu(c, candidate_rsp);
+        }
         // Mailbox is CLEARED (spec §3.4.5): pending cross-CPU wakes do
         // not cross test boundaries (a test publishing then snapshotting
         // is a test bug — the wake would target a rewound world).
         SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[c]);
-        wake_mailbox_count_[c] = 0;
+        __atomic_store_n(&wake_mailbox_count_[c], 0, __ATOMIC_RELEASE);
         for (uint64_t s = 0; s < MAILBOX_SLOTS; ++s)
             wake_mailbox_[c][s].task = nullptr;
     }
@@ -201,6 +227,16 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
     idle_task_ = idle_in;
     preempt_enabled_ = preempt_in;
     sporadic_task_count_ = sporadic_count_in;
+
+    // #718 INV-SAVE-OWNER-1: clear the BSP arm + save window BEFORE the
+    // current-cache store (which reaches the save-owner hook) so a stale arm
+    // is never re-pointed or counted during restore.
+    __atomic_store_n(&scheduler_save_rsp_to[0], (uint64_t *)nullptr,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_save_stack_base[0], (uint64_t)0,
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&scheduler_save_stack_top[0], (uint64_t)0,
+                     __ATOMIC_RELAXED);
 
     // Restore current_task() from index
     set_current_index(current_idx_in);
@@ -243,6 +279,10 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
     // trap time (validate_trap_frame).
     __atomic_store_n(&scheduler_switch_generation[0], (uint64_t)0,
                      __ATOMIC_RELEASE);
+    // Issue #718 INV-APPLY-2: the snapshot rewind (generation + ticks)
+    // invalidates every in-flight apply-defer episode on all CPUs; reset
+    // state and bump every never-rewound arm epoch.
+    gs::apply_gate_episode_reset_all();
     // Issue #514: do NOT zero isr_nesting_own here. Depth counts
     // outstanding trap frames (blocked daemon syscalls/hlts); a teardown
     // zero between a frame's entry-inc and its exit-dec corrupts the
@@ -268,7 +308,14 @@ void Scheduler::clear_switch_globals() noexcept {
                          __ATOMIC_RELEASE);
         __atomic_store_n(&scheduler_save_rsp_to[c], (uint64_t *)nullptr,
                          __ATOMIC_RELEASE);
+        __atomic_store_n(&scheduler_save_stack_base[c], (uint64_t)0,
+                         __ATOMIC_RELAXED);
+        __atomic_store_n(&scheduler_save_stack_top[c], (uint64_t)0,
+                         __ATOMIC_RELAXED);
     }
+    // Issue #718 INV-APPLY-2: direct atom clear without a generation bump
+    // also ends every apply-defer episode and bumps the arm epochs.
+    gs::apply_gate_episode_reset_all();
 }
 
 void Scheduler::rebuild_all_tasks() noexcept {

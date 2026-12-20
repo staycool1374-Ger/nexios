@@ -679,12 +679,27 @@ JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies the "clear" built-in command executes without crash.
-// Input: Shell::execute("clear")
-// Expect: No crash, terminal cleared
+// Testidea: Verifies the "clear" built-in homes the cursor and emits
+// only the serial ANSI sequence: Terminal::clear bypasses the
+// capture path (serial_putchar, never putchar), so an active
+// capture stays empty, and cursor_x_/cursor_y_ reset makes
+// at_line_start() true.
+// Input: Shell::execute("clear") under a Terminal capture.
+// Expect: Capture empty (serial-only path); at_line_start() true;
+// terminal still writes afterwards.
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
+    char cap[64] = {};
+    service::Terminal::capture_begin(cap, sizeof(cap));
     service::Shell::execute("clear");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(cap[0] == '\0');
+    JARVIS_ASSERT(service::Terminal::at_line_start());
+    char after[64] = {};
+    service::Terminal::capture_begin(after, sizeof(after));
+    service::Terminal::write("AFTER_CLEAR");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(serial_contains(after, "AFTER_CLEAR"));
     JARVIS_TEST_PASS();
 }
 
@@ -1461,13 +1476,26 @@ JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Verifies the "clear" built-in command executes without crash
-// (arch-neutral — no I/O asserted).
-// Input: Shell::execute("clear")
-// Expect: No crash, terminal cleared
+// Testidea: Verifies the "clear" built-in homes the cursor and emits
+// only the serial ANSI sequence (arch-neutral — capture-based, no
+// UART loopback): Terminal::clear bypasses the capture path, so an
+// active capture stays empty, and at_line_start() reads true.
+// Input: Shell::execute("clear") under a Terminal capture.
+// Expect: Capture empty (serial-only path); at_line_start() true;
+// terminal still writes afterwards.
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
+    char cap[64] = {};
+    service::Terminal::capture_begin(cap, sizeof(cap));
     service::Shell::execute("clear");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(cap[0] == '\0');
+    JARVIS_ASSERT(service::Terminal::at_line_start());
+    char after[64] = {};
+    service::Terminal::capture_begin(after, sizeof(after));
+    service::Terminal::write("AFTER_CLEAR");
+    service::Terminal::capture_end();
+    JARVIS_ASSERT(serial_contains(after, "AFTER_CLEAR"));
     JARVIS_TEST_PASS();
 }
 

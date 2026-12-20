@@ -201,8 +201,9 @@ The quiesce window spans steps 0 through 22 and closes immediately before
    unqueued by the validated repair (INV-SMP-RESTORE-3)
 20 conditional daemon restart: g_vfs_touched → reset_and_remount + tmpfs_reset_root
    + reload_daemon_tasks; else just rebuild_ready_queue
-21 daemon restore_state (copy + clamp; zero the restart-policy masks first;
-   reconcile each active entry against the restored live task set: a dead/
+21 daemon restore_state (copy + clamp; zero the restart-policy masks and the
+   per-entry restart claim word first; reconcile each active entry against the
+   restored live task set: a dead/
    absent restored pid is cleared via set_pid_fn(0) then pid=0 and, under
    CONFIG_DAEMON_CRASH_RESTART, its restart-wanted bit is armed; every
    remaining active entry re-derives its proxy PID cell through set_pid_fn —
@@ -211,6 +212,22 @@ The quiesce window spans steps 0 through 22 and closes immediately before
 22 refresh snapshot (post-reload recapture)
 23 post-check canaries; quiesce_exit(); arch::sti()
 ```
+
+**Task-field identity match at step 14 (#718).** `restore_task_fields`
+matches each live TCB to its saved entry only by proven identity
+(`magic + id + generation`); a matching index is never an identity
+substitute and there is no positional or magic-skipping fallback. A
+no-write validation pass over the whole task set must succeed (one saved
+match per live task, every valid saved entry consumed once, harness live
+RSP inside its own kernel stack or the boot stack) before any field or
+`context` copy; `context` is copied only after that proof and the harness
+live-`context.rsp` re-apply runs only on the matched harness entry. Any
+violation emits a bounded `[SNAP-MATCH]` dump, latches
+`snapshot_match_failure_count()` and fails closed (`panic`; the weak
+`snapshot_match_fail_hook()` is the deterministic test seam). The legacy
+`0xDD` bad-magic positional recovery is retired: pinned baseline TCBs, the
+preserved pinned bitmap and the lockstep `all_tasks_`/`id_table_` restore
+own that case.
 
 **Issue #704 layers in the same order (binding):** L3/L4 quarantine right
 after the PtPool restore and before the PMM free-list rebuild · L2 kslot
@@ -230,6 +247,18 @@ disposed *pre-rewind* by the harness (step 7c block, #515) — the kernel
 restore never adopts or frees them. I7 snapshot symmetry: the restart
 masks are zeroed before the reconcile, which may arm only the entries it
 cleared.
+
+**Restart claim at step 21 (issue #719).** `restart_index()` guards
+double-spawn between the tick poll and the supervisor with a per-entry RAII
+claim word (`RestartClaim`, INV-S2). A claim is owned by an executing call
+frame, so a bit set across `snapshot_restore()` belongs to a discarded
+post-snapshot holder: the rewind discards its stack/TCB, its destructor can
+never run, and the entry would stay claim-busy for the rest of the boot.
+`restore_state()` therefore stores 0 to the claim word before the reconcile
+(silent: no serial, no dmesg, inside the IF=0 quiesce window). No holder
+exists in the restored world, so mutual exclusion is intact afterwards.
+`capture_state()` deliberately does not clear it: capture does not discard
+execution and a live holder continues after `quiesce_exit()`.
 
 **SMP assumption (binding, #678).** The window stops AP dispatch only.
 Pool/PMM/PML4-user byte safety additionally assumes the AP is
@@ -327,6 +356,13 @@ AP-allocating test must join before returning or it voids this assumption.
   direct-switch fast path (`try_direct_switch` depth conjunct) is
   unreachable in-harness (only the refused legs are covered). Tests that
   opt in with `TF_DIRECT_DEPTH0` run inside an armed `DirectSeamScope`.
+- `refused_isr` oracle meaning (#645): it counts shared-predicate denials
+  only (`arch::isr_context_park_denied`) — a hardware ISR, a nested ISR
+  inside a syscall trap, or stale nesting/trap-slot state with IF==0. An
+  own syscall-trap level is now admitted (it does not increment the
+  oracle). This does not change the suite depth premise above nor the
+  waiver contract: the waiver still requires depth exactly 1, a non-own
+  owner and "not in a syscall-trap level".
 - Same waiver-not-mutation contract as §5.1. Waiver predicate (single
   definition, `kernel/test/park_seam.hpp::direct_switch_ctx_waivable`):
   `CONFIG_DEBUG` + armed on this CPU + suite active + live non-idle task

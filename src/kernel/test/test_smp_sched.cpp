@@ -33,6 +33,7 @@
 #include <logger.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/sporadic_server.hpp>
 #include <kernel/arch/x86_64/hal/smp.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/arch/timer.hpp>
@@ -63,6 +64,20 @@ ApRendezvous g_ap_run{};
 ApRendezvous g_ap_ipi{};
 ApRendezvous g_bsp_run{};
 kernel::sync::Semaphore g_ap_sem;
+
+/// @brief True when @p reason names exactly @p expected (byte equality;
+///        JARVIS_ASSERT_EQ would compare pointers).
+bool expect_reason(const char *reason, const char *expected) {
+    if (reason == nullptr || expected == nullptr)
+        return reason == expected;
+    size_t index = 0;
+    while (expected[index] != '\0') {
+        if (reason[index] != expected[index])
+            return false;
+        ++index;
+    }
+    return reason[index] == '\0';
+}
 
 /// @brief TSC-bounded poll (fail fast with a clear message instead of
 ///        hanging the suite when the AP never rendezvous).
@@ -723,6 +738,17 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
     // experiment and the AP's real current task.
     auto *runner = TaskControlBlock::create(smp_forever_entry, 11, 0);
     JARVIS_ASSERT(runner != nullptr);
+    // Boundary join (#718 run-5): a previous test's teardown can leave a
+    // just-terminated task published as an AP's current for a few
+    // instructions. Freezing first would spare it forever and fail the
+    // solitude assert below, so let the AP leave it (bounded, yielding)
+    // before the frozen window starts.
+    for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+        TaskControlBlock *cur = Scheduler::current_on_cpu(c);
+        if (cur != nullptr && TaskControlBlock::is_valid(cur) &&
+            cur->state == TaskState::TERMINATED)
+            (void)kernel::test::wait_cpu_leaves_current(cur);
+    }
     arch::IrqGuard frozen_world;
     SmpQuiesceGuard parked_ap;
     // Establish zombie-list solitude first: a stale zombie from an earlier
@@ -730,13 +756,20 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
     // asserts below (each test's own boundary check owns attributing its
     // leak; this test only needs a known starting state).
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(0ULL, Scheduler::zombie_count());
+    // A drain may legitimately leave a zombie that cannot be reaped now:
+    // published as current on a CPU (#197: never free a live stack), a
+    // pinned baseline TCB, or a wait-collect retained corpse. The frozen
+    // window cannot resolve any of them, so the survivors form the
+    // baseline; the runner spare/reap deltas below stay exact.
+    TaskControlBlock *leftover_tcb[CONFIG_MAX_TASKS] = {};
+    const uint64_t leftover =
+        Scheduler::snapshot_zombies(leftover_tcb, CONFIG_MAX_TASKS);
     // Force the zombie state directly (bypasses terminate_err: this test
     // targets the DRAIN gate, not the terminate gate).
     runner->state = TaskState::TERMINATED;
     Scheduler::release_zombie(*runner);
     const uint64_t zombies_before = Scheduler::zombie_count();
-    JARVIS_ASSERT_EQ(1ULL, zombies_before);
+    JARVIS_ASSERT_EQ(leftover + 1, zombies_before);
     // Simulate AP-current: the drain must spare (never free a live stack).
     // Slot restores via RAII even on early return (see SmpSlotGuard).
     {
@@ -750,9 +783,9 @@ JARVIS_TEST(smp_drain_spares_ap_current, "PRE: none | POST: none") {
         JARVIS_ASSERT(runner->magic == TaskControlBlock::TCB_MAGIC);
     }
     // AP leaves (slot restored by the guard): the re-drain must free
-    // exactly the runner.
+    // exactly the runner, leaving only the baseline spares.
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(zombies_before - 1, Scheduler::zombie_count());
+    JARVIS_ASSERT_EQ(leftover, Scheduler::zombie_count());
     JARVIS_TEST_PASS();
 }
 
@@ -1051,15 +1084,24 @@ JARVIS_TEST(smp_quarantine_admit_preserves_blocked_state,
 // Runmode: kernel
 // Testidea: #705 sweep - a user entry naming a frame taken over after the
 //        snapshot is cleared, a live user entry is left untouched.
-// Input: two fresh PMM pages mapped at free user VAs in the current root;
-//        mark only the first frame as taken over; run the sweep hook.
+// Input: two fresh PMM pages mapped at free user VAs in a scratch
+//        (cloned) root; mark only the first frame as taken over; run the
+//        sweep hook.
 // Expect: exactly one entry cleared; the marked VA resolves to no frame;
-//         the unmarked VA still resolves to its frame.
+//         the unmarked VA still resolves to its frame; no resource delta.
 // Depends: #705 skip bitmap + sweep, PMM, VMM.
 JARVIS_TEST(smp_705_sweep_clears_taken_over_user_entry,
             "PRE: none | POST: none") {
-    const uint64_t root = VMM::current_root_phys();
+    // Scratch address space: the sweep clears entries, so running it on the
+    // live root would mutate real mappings and the page-table pages the
+    // test allocates there could never be reclaimed (PMM leak, seen on
+    // KVM).  free_user_pages() reclaims the whole USER-owned subtree.
+    const uint64_t root = VMM::clone_kernel_pml4();
     JARVIS_ASSERT(root != 0);
+    auto teardown = ScopeGuard([&]() {
+        VMM::free_user_pages(root);
+        PMM::free_page(root);
+    });
     // Find two adjacent free user-half pages (2 MiB-granular scan).
     uint64_t probe_va = 0x0000600000000000ULL;
     while (probe_va < 0x0000700000000000ULL &&
@@ -1091,6 +1133,152 @@ JARVIS_TEST(smp_705_sweep_clears_taken_over_user_entry,
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #720 admission-reason hook - the test-visible reason is the
+//           gate's own first rejecting row/gate, in gate order, read-only.
+// Input: one stand-alone kernel TCB in RUNNING state (Row Q); mutate one
+//        field at a time (user flag, page table, kstack slot, attached
+//        object, buffer handle, reply wait), pin it as Row P, and drive
+//        the G12 capacity seam with explicit counts.
+// Expect: exact reason strings per gate, Row S before the G rows, G2
+//         before G8 on a doubly-invalid shape, every scheduler/pool
+//         counter and TCB field byte-identical across the hook calls,
+//         0 resource delta.
+// Depends: snapshot_foreign_admissible(reason), _for_capacity_test,
+//          classify_foreign_row/foreign_gate_reason parity
+JARVIS_TEST(smp_restore_foreign_rejected, "PRE: none | POST: none") {
+    SimpleTaskPtr task(TaskControlBlock::create([]() {}, 10,
+                                                TaskControlBlock::NO_PERIOD));
+    JARVIS_ASSERT(task != nullptr);
+    TaskControlBlock *t = task.get();
+    // A fresh TCB is Row S (READY, unpinned); G-row shapes are Row Q.
+    t->state = TaskState::RUNNING;
+    const uint64_t tasks_before = Scheduler::task_count();
+    const uint64_t quarantined_before =
+        kernel::test::snapshot_foreign_quarantined_count();
+    const uint64_t table_before = t->get_page_table();
+    const int32_t buffer_before = t->buf_list_head;
+    const uint64_t slot_va_before = t->kstack_slot_va_;
+    const uint64_t slot_size_before = t->kstack_slot_size_;
+    const char *reason = nullptr;
+
+    bool admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    JARVIS_ASSERT(admitted);
+    JARVIS_ASSERT(reason == nullptr);
+
+    // Row order: a non-RUNNING unpinned task is Row S, before any G gate.
+    t->state = TaskState::READY;
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->state = TaskState::RUNNING;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "row S not executing"));
+
+    // Row P: pinned while outside the RUNNING class.
+    t->state = TaskState::READY;
+    MemPool::pin_block(t);
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    MemPool::unpin_block(t);
+    t->state = TaskState::RUNNING;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "quarantined task left the RUNNING "
+                                        "class"));
+
+    // G2: user task.
+    t->is_user_ = true;
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->is_user_ = false;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G2 user task"));
+
+    // G5: no page table, then a page-aligned phys address outside every
+    // PMM-managed window (a random low page can be PMM-owned and would
+    // validate as a 1-frame private root on x86).
+    constexpr uint64_t UNMANAGED_PHYS = 0xFFFFFFFF000ULL;
+    t->clear_page_table();
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->install_page_table(table_before);
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G5 no page table"));
+    t->swap_page_table(UNMANAGED_PHYS);
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->swap_page_table(table_before);
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G5 private tables"));
+
+    // G6: a kstack slot outside the window.
+    t->kstack_slot_va_ =
+        CONFIG_KSTACK_WINDOW_BASE + CONFIG_KSTACK_WINDOW_SIZE;
+    t->kstack_slot_size_ = 0;
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->kstack_slot_va_ = slot_va_before;
+    t->kstack_slot_size_ = slot_size_before;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G6 kstack slot"));
+
+    // G7: a pool-backed object attached to the TCB's intrusive list.
+    kernel::task::SporadicServer server;
+    const bool attached = t->attach_object(&server);
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->detach_object(&server);
+    JARVIS_ASSERT(attached);
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G7 pool-backed object attached"));
+
+    // G8: a held buffer handle.
+    t->buf_list_head = 0;
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->buf_list_head = buffer_before;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G8 buffer handle held"));
+
+    // G10: an outstanding reply wait.
+    t->reply_wait = true;
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->reply_wait = false;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G10 reply-wait outstanding"));
+
+    // Order proof: G2 wins over a later gate on a doubly-invalid shape.
+    t->is_user_ = true;
+    t->buf_list_head = 0;
+    admitted = kernel::test::snapshot_foreign_admissible(*t, &reason);
+    t->is_user_ = false;
+    t->buf_list_head = buffer_before;
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G2 user task"));
+
+    // G12 capacity seam: live counts admit, saturation and wrap reject.
+    admitted = kernel::test::snapshot_foreign_admissible_for_capacity_test(
+        *t, &reason, 0, 0);
+    JARVIS_ASSERT(admitted);
+    admitted = kernel::test::snapshot_foreign_admissible_for_capacity_test(
+        *t, &reason, CONFIG_MAX_TASKS, 0);
+    JARVIS_ASSERT(!admitted);
+    JARVIS_ASSERT(expect_reason(reason, "G12 task capacity"));
+    admitted = kernel::test::snapshot_foreign_admissible_for_capacity_test(
+        *t, &reason, 0, CONFIG_MAX_TASKS);
+    JARVIS_ASSERT(!admitted);
+    admitted = kernel::test::snapshot_foreign_admissible_for_capacity_test(
+        *t, &reason, UINT64_MAX, 0);
+    JARVIS_ASSERT(!admitted);
+
+    // Residue: the hooks mutate nothing (counters, pool flags, TCB bytes).
+    JARVIS_ASSERT_EQ(tasks_before, Scheduler::task_count());
+    JARVIS_ASSERT_EQ(quarantined_before,
+                     kernel::test::snapshot_foreign_quarantined_count());
+    JARVIS_ASSERT_EQ(table_before, t->get_page_table());
+    JARVIS_ASSERT_EQ(buffer_before, t->buf_list_head);
+    JARVIS_ASSERT_EQ(slot_va_before, t->kstack_slot_va_);
+    JARVIS_ASSERT_EQ(slot_size_before, t->kstack_slot_size_);
+    JARVIS_ASSERT(!t->is_user_);
+    JARVIS_ASSERT(t->task_obj_head_ == nullptr);
+    JARVIS_ASSERT(!t->reply_wait);
+    JARVIS_ASSERT(t->state == TaskState::RUNNING);
+    JARVIS_ASSERT(!MemPool::is_block_pinned(t));
+    JARVIS_ASSERT(!MemPool::is_block_reclaimed(t));
+    JARVIS_TEST_PASS();
+}
+
 void register_smp_sched_tests() {
     Logger::info("Registering smp sched tests");
     JARVIS_REGISTER_TEST(smp_sched_ap_runs_pinned);
@@ -1109,5 +1297,6 @@ void register_smp_sched_tests() {
     JARVIS_REGISTER_TEST(smp_restore_remote_current_survives);
     JARVIS_REGISTER_TEST(smp_quarantine_admit_preserves_blocked_state);
     JARVIS_REGISTER_TEST(smp_705_sweep_clears_taken_over_user_entry);
+    JARVIS_REGISTER_TEST(smp_restore_foreign_rejected);
 }
 #endif // CONFIG_ARCH_X86_64

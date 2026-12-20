@@ -508,7 +508,7 @@ void MemPool::unpin_block(void *block) {
         pool.clear_block_pinned(block_idx);
 }
 
-bool MemPool::is_block_pinned(void *block) {
+bool MemPool::is_block_pinned(const void *block) {
     size_t i = 0;
     size_t offset = 0;
     size_t block_idx = 0;

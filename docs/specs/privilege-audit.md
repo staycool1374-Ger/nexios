@@ -106,6 +106,7 @@ Logger/Version/Test-framework: ring 0, mostly already syscall-exposed
    policy store + consult/enforce landed behind ENFORCE=0, issue
    #515; wire status + reply echo fixed; crash-path restart behind
    CONFIG_DAEMON_CRASH_RESTART=0 (flip with the authorize flip);
+   FALLBACK-2 deleted (#656): an unreachable broker denies, never allows;
    authorize flip is the next milestone).
 4. User-space VFS server (issue #47; step-a strangler landed, flip open).
 5. User-space driver servers (issues #47/#48; IRQ + I/O-port + IOMMU delegation).

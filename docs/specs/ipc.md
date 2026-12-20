@@ -207,11 +207,78 @@ mark-after-take / clear-before-release). A gated deny defers (return 2):
 the arm and the terminate-driven `force_apply` bit are retained for the
 next epilogue (deny-and-rearm; force never overrides). Deferral is
 tick-deadline bounded (>=1 warn once, >=8 + held fail-closed with dump +
-panic, >=8 + free re-arm with SCHED+19). Per-arch epilogues widen only
+panic, >=8 + free re-arm with SCHED+19). The deferral streak is an episode
+property of the never-rewound per-CPU arm epoch and resets on
+apply/abort/rearm/no-arm/new epoch and on every scheduler arm clear/snapshot
+restore; fail-closed (>=8 held ticks) applies only to continuous same-epoch
+deferral. Per-arch epilogues widen only
 the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
 `cmp w0,#2 / b.eq .restore`, rv64 `li t1,2 / beq a0,t1,8f`); no new
 calls, no new preserved registers; riscv64 force is peek-only (the C-side
 clears own the bit on apply/abort/RMS-CLR/AP-reset).
+
+**CLEAR/PUBLISH NORMALIZATION + APPLY REVALIDATION — issue #718
+(INV-CLR-1/2, INV-APPLY-4).** Every runtime arm clear now routes through one
+helper, `sched_switch::clear_pending_switch_atoms(cpu)`: it masks the calling
+CPU (`IrqGuard`, nested-safe, not a lock rank), stores `save_rsp_to=nullptr`
+FIRST (release), then a release fence, then `load_rsp/cr3/tls=0`,
+`next_task_id=UINT64_MAX`, `force_apply=0`, and bumps
+`scheduler_switch_generation` LAST as a release RMW. An epilogue that still
+sees a non-null `save_rsp_to` therefore never observes the later field clears
+(x86 TSO FIFO; weak arches pair with acquire fences), and one that sees
+`save_rsp_to==0` skips at its first check. Publishers bump the generation with
+the same release RMW and store the arm TLS FIRST inside the IRQ-masked publish
+block, using a value captured under `scheduler_lock_` (never a post-unlock TCB
+read). The armed target is detached from the bitmap ready queue and the EDF
+list at publication (RUNNING + unqueued) and re-enqueued behind a both-flag
+guard on every abandon path. The apply validator takes the epilogue-captured
+generation and returns 0 (no arm / abort with state-symmetry drop), 1 (apply),
+2 (defer) or 3 (non-destructive skip); every arch epilogue rechecks
+generation, `save_rsp_to` and the candidate RSP before loading (aarch64 now
+has generation parity too). riscv64 consumes the TLS slot on a no-arm exit
+only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
+(`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
+never consumed by a skip/defer/abort path.
+
+**SCHEDULER-LOCK WORK BOUND AND ARM OWNERSHIP - issue #722.**
+`scheduler.md` `INV-SCHED-LOCK-BOUND` forbids unbounded traversal, blocking
+lock takes, cross-CPU calls, I/O and context switches while a CPU owns a
+`scheduler_lock_` take; `INV-H2-OWNERSHIP` requires each arm's
+clear/abandon/restore/apply path to consume that exact arm, and
+`INV-H2-DISCARD-1` requires the termination save-target selection to be
+invocation-owned (no hart-global pending flag). The remediation plan is
+`docs/specs/scheduler-invariant-remediation-722-718.md`. The save-side
+ownership rule (`INV-SAVE-OWNER-1`) and its design are in
+`docs/specs/scheduler-invariant-remediation-722-718.md` and
+`audits/plan-718-save-owner.md`.
+
+**CONSOLE DEFERRAL UNDER THE SCHEDULER LOCK - issue #718.** INV-APPLY-1/2/3/4
+are unchanged, including the fail-closed escalation. What changed is the
+critical section: `Logger` wire output now goes through
+`kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`) and is
+deferred into a bounded lock-free ring whenever `scheduler_lock_` (own depth
+or lock word), any spinlock, an `IrqGuard`, IRQs-off or ISR context is
+active; it drains only at safe points (scheduler-lock release at depth 0,
+dmesg task loop, a safe Logger call). The station capture that motivated it
+showed the harness holding `scheduler_lock_` inside a host-chardev `outb`
+for 3+ ticks until the gate failed closed. `panic()` latches emergency direct
+output per CPU only - APs are not halted and keep deferring. See
+`docs/specs/irq-preemption-contract.md` §8.1.
+
+**DIRECT-SWITCH CONTEXT ADMISSION — issue #645 (INV-DS-10/11).**
+`try_direct_switch` admits only contexts the shared #583 IsrContext
+predicate `arch::isr_context_park_denied(entry_if)` does not deny (single
+IF sample taken once before any guard, never re-read inside). An own
+syscall-trap level is admitted: on x86_64 `int 0x80` the pending SYSCALL
+holds own nesting depth 1 (rv64 ECALL likewise); on aarch64 the nesting
+counter is identically 0 (INV-NEST-2). The predicate is true at a
+hardware ISR, at a nested ISR inside a syscall trap, and under stale
+nesting/trap-slot state with IF==0 - those keep the tick path
+(fail-closed). `entry_if == 1` is the INV-MK-4 proof of not-a-hardware-ISR.
+Apply stays epilogue-only (INV-MK-5): depth 1 at the syscall tail, or
+depth 2 for the nested tick/self-trigger epilogue (x86 allowlist vectors
+32, 0xE0, 0xE1; rv64 causes 5/1; aarch64 via `irq_context_switch_common`).
+The `refused_isr` oracle counts these shared-predicate denials.
 
 ## 5. Sync Audit Findings (status ledger)
 

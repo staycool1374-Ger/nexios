@@ -32,6 +32,7 @@
 #include <kernel/nexios_config.h>
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
 #include <kernel/task/task.hpp>
 #include <types.hpp>
 
@@ -69,7 +70,7 @@ struct IopbGrantEntry {
 static IopbGrantEntry g_iopb_ledger[CONFIG_IOPB_MAX_GRANTS];
 
 bool iopb_claim(kernel::TaskControlBlock &t) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     if (t.iopb_slot_ != kernel::TaskControlBlock::IOPB_SLOT_NONE &&
         (g_iopb_claimed & (1u << t.iopb_slot_)) != 0)
         return true; // already holds a live slot
@@ -89,7 +90,7 @@ bool iopb_claim(kernel::TaskControlBlock &t) {
 }
 
 void iopb_release(kernel::TaskControlBlock &t) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE)
         return;
 
@@ -103,7 +104,7 @@ void iopb_release(kernel::TaskControlBlock &t) {
 
 bool iopb_grant_range(kernel::TaskControlBlock &t, uint16_t start,
                       uint32_t count) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE ||
         (g_iopb_claimed & (1u << t.iopb_slot_)) == 0)
         return false;
@@ -121,7 +122,7 @@ bool iopb_grant_range(kernel::TaskControlBlock &t, uint16_t start,
 }
 
 void iopb_switch_to(const kernel::TaskControlBlock &next) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     if (!next.is_user_)
         return; // CPL0 ignores the bitmap; keep the loaded owner valid
 
@@ -145,7 +146,7 @@ void iopb_switch_to(const kernel::TaskControlBlock &next) {
 }
 
 void iopb_snapshot_reset() {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     g_iopb_claimed = 0;
     g_iopb_owner = nullptr;
     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
@@ -159,12 +160,12 @@ void iopb_snapshot_reset() {
 }
 
 const void *iopb_loaded_owner() {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     return g_iopb_owner;
 }
 
 bool iopb_port_allowed(const kernel::TaskControlBlock &t, uint16_t port) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE ||
         (g_iopb_claimed & (1u << t.iopb_slot_)) == 0)
         return false;
@@ -174,7 +175,7 @@ bool iopb_port_allowed(const kernel::TaskControlBlock &t, uint16_t port) {
 
 bool iopb_ledger_add(kernel::TaskControlBlock &t, const void *cap_ptr,
                      uint16_t start, uint32_t count) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
         if (g_iopb_ledger[i].active)
             continue;
@@ -189,7 +190,7 @@ bool iopb_ledger_add(kernel::TaskControlBlock &t, const void *cap_ptr,
 }
 
 void iopb_ledger_clear_cap(const void *cap_ptr) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
         IopbGrantEntry &e = g_iopb_ledger[i];
         if (!e.active || e.cap_ptr != cap_ptr)
@@ -220,7 +221,7 @@ void iopb_ledger_clear_cap(const void *cap_ptr) {
 }
 
 void iopb_ledger_drop_task(kernel::TaskControlBlock &t) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
         IopbGrantEntry &e = g_iopb_ledger[i];
         if (!e.active || e.owner != &t)
@@ -234,7 +235,7 @@ void iopb_ledger_drop_task(kernel::TaskControlBlock &t) {
 }
 
 size_t iopb_grant_count(const kernel::TaskControlBlock &t) {
-    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
     size_t n = 0;
     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i)
         if (g_iopb_ledger[i].active && g_iopb_ledger[i].owner == &t)

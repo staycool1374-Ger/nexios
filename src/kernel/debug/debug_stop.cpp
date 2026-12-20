@@ -35,6 +35,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
 #include <kernel/arch/page_table.hpp>
 #include <kernel/nexios_config.h>
 
@@ -200,7 +201,7 @@ bp_insn_len(uint64_t va, const TaskControlBlock &target) noexcept {
 /// @brief Enqueue helper: caller holds no locks; takes g_stop_lock.
 ///        Death kind evicts oldest non-death (reserved-slot guarantee).
 [[maybe_unused]] void stop_enqueue(const StopEvent &event) noexcept {
-    SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
+    sync::IrqSpinLockGuard guard(g_stop_lock);
     StopSlot *slot = nullptr;
     for (size_t i = 0; i < kStopCap; ++i) {
         if (!g_stops[i].used) {
@@ -426,7 +427,7 @@ bool debug_poll_event(uint64_t debugger_id, StopEvent &out) noexcept {
                             kDebugOwnedCap);
     if (n_owned == 0)
         return false;
-    SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
+    sync::IrqSpinLockGuard guard(g_stop_lock);
     StopSlot *best = nullptr;
     for (size_t i = 0; i < kStopCap; ++i) {
         if (!g_stops[i].used)
@@ -797,7 +798,7 @@ void debug_publish_death(TaskControlBlock &dying) noexcept {
 
 void debug_drop_target(uint64_t target_id, uint32_t target_gen) noexcept {
     {
-        SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
+        sync::IrqSpinLockGuard guard(g_stop_lock);
         for (size_t i = 0; i < kStopCap; ++i) {
             if (g_stops[i].used &&
                 g_stops[i].event.target_id == target_id &&
@@ -820,7 +821,7 @@ void debug_drop_target(uint64_t target_id, uint32_t target_gen) noexcept {
 
 void debug_snapshot_reset() noexcept {
     {
-        SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
+        sync::IrqSpinLockGuard guard(g_stop_lock);
         for (size_t i = 0; i < kStopCap; ++i) {
             g_stops[i].used = false;
             g_stops[i].event = StopEvent{};

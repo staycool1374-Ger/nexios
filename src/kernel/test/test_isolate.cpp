@@ -51,6 +51,7 @@
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/posix_time.hpp>
+#include <kernel/gcov/gcov_handler.hpp>
 #include <kernel/arch/gdt.hpp>
 #include <kernel/arch/hal/iopb.hpp>
 #include <kernel/cap/mmio.hpp>
@@ -570,6 +571,13 @@ static bool sweep_range_has_skip(uint64_t base, uint64_t size) noexcept {
 
 static uint64_t sweep_table(uint64_t *table, uint64_t level,
                             uint64_t &visits) noexcept {
+    // Issue #718: a page table handed in by a task is not trusted to be a
+    // table.  Never descend past the architectural depth, and only read a
+    // child page the PMM still owns as allocated - a stale/freed entry can
+    // otherwise point at MMIO or unmapped memory, and a read there never
+    // returns (silent zero-serial wedge inside snapshot_restore, IF=0).
+    if (level >= kSweepLevels)
+        return 0;
     uint64_t cleared = 0;
     // Root: user half only (VA[63:48] == 0 on every supported arch).
     const uint64_t entries = (level == 0) ? 256 : 512;
@@ -595,6 +603,8 @@ static uint64_t sweep_table(uint64_t *table, uint64_t level,
             ++cleared;
             continue;
         }
+        if (child == 0 || !PMM::is_allocated(child))
+            continue;
         auto *child_table =
             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
         cleared += sweep_table(child_table, level + 1, visits);
@@ -635,6 +645,14 @@ uint64_t snapshot_foreign_quarantined_count() {
 }
 
 void snapshot_mark_taken_over_for_test(uint64_t page_index) {
+    // Start from an empty set: the sampler resets the skip state at every
+    // boundary (sample_user_page_skips), so a hook that appended to the
+    // previous boundary's entries would let the sweep clear frames it never
+    // marked - seen on KVM as the shared page table itself matching a stale
+    // entry (smp_705_sweep_clears_taken_over_user_entry, #705).
+    __builtin_memset(g_user_page_skip, 0, sizeof(g_user_page_skip));
+    g_user_page_skip_list_count = 0;
+    g_user_page_skip_overflow = false;
     if (page_index >= kUserPageSkipBits)
         return;
     g_user_page_skip[page_index / 8] |= static_cast<uint8_t>(1U << (page_index % 8));
@@ -736,6 +754,192 @@ frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu,
     }
 }
 
+// ---------------------------------------------------------------------
+// Issue #720: one side-effect-free classifier shared by the Pass-F gate
+// and the read-only admission-reason hooks, so the reason a test observes
+// can never drift from the reason the gate panics with.  Nothing below
+// mutates g_skip, g_exempt, TCB bytes or pool/PMM state.
+// ---------------------------------------------------------------------
+
+/// @brief Pass-F row of a task outside the captured set (classification
+///        only; the gate keeps the disposal, this keeps the decision).
+enum class ForeignRow : uint8_t {
+    Z_REAPED,
+    Z_TERMINATED,
+    ROW_P,
+    ROW_S,
+    ROW_Q,
+};
+
+/// @brief Row-P label (exact gate string, shared with the hooks).
+static constexpr const char kRowPReason[] =
+    "quarantined task left the RUNNING class";
+
+/// @brief Snapshot task-set size, the same read freeze_remote_currents()
+///        uses (0 when no snapshot exists).
+static uint64_t snapshot_captured_task_count() noexcept {
+    if (g_snapshot == nullptr)
+        return 0;
+    return *reinterpret_cast<const uint64_t *>(g_snapshot + off_sched_misc());
+}
+
+/// @brief Pure Pass-F row classification, exact gate order/shape.
+///        Z (reaped) -> Z (terminated, not current) -> P (pinned, not
+///        RUNNING) -> S (not RUNNING, not current) -> Q (everything else,
+///        including a non-RUNNING task a CPU still publishes as current).
+static ForeignRow classify_foreign_row(const TaskControlBlock *t) noexcept {
+    if (t->state == TaskState::REAPED)
+        return ForeignRow::Z_REAPED;
+    if (t->state == TaskState::TERMINATED &&
+        !Scheduler::is_current_on_any_cpu(t))
+        return ForeignRow::Z_TERMINATED;
+    if (t->state != TaskState::RUNNING) {
+        // Row P: quarantined in an earlier cycle and no longer running.
+        if (MemPool::is_block_pinned(t))
+            return ForeignRow::ROW_P;
+        // Row S: provably safe to reclaim.
+        if (!Scheduler::is_current_on_any_cpu(t))
+            return ForeignRow::ROW_S;
+    }
+    return ForeignRow::ROW_Q;
+}
+
+/// @brief True when the g_skip prefix plus @p t passes the pool's skip-list
+///        validation.  Validates a stack-local copy - g_skip is untouched.
+static bool skip_list_accepts(const TaskControlBlock *t) noexcept {
+    if (g_skip.count >= MemPool::kSnapshotSkipMax)
+        return false;
+    MemPool::SnapshotSkipList probe = g_skip;
+    probe.block[g_skip.count] = t;
+    probe.count = g_skip.count + 1;
+    size_t bad_index = 0;
+    return MemPool::snapshot_skip_validate(probe, bad_index) ==
+           errors::MEMPOOL_ERR_OK;
+}
+
+/// @brief Pure G1..G12 evaluation in gate order.  Returns nullptr when the
+///        shape is admissible (and fills the out-params), else the exact
+///        gate label.  G11 validates a stack-local probe; no real mutation.
+static const char *
+foreign_gate_reason(const TaskControlBlock *t, uint64_t captured_count,
+                    uint64_t exempt_count, uint64_t *out_pages,
+                    size_t *out_table_frames) noexcept {
+    if (t->id == UINT64_MAX)
+        return "G1 id";
+    if (t->is_user_)
+        return "G2 user task";
+    const uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
+    const uint64_t top = t->kernel_stack_top;
+    if (t->stack_phys_ == 0 || base % arch::PAGE_SIZE != 0 ||
+        top % arch::PAGE_SIZE != 0 || base < arch::HHDM_OFFSET || top <= base)
+        return "G3 stack layout";
+    const uint64_t pages = (top - base) / arch::PAGE_SIZE;
+    if (pages == 0 || pages > 64)
+        return "G3 stack size";
+    if (PMM::quarantine_frames_validate(t->stack_phys_, pages) !=
+        errors::PMM_ERR_OK)
+        return "G4 stack frames";
+    if (t->get_page_table() == 0)
+        return "G5 no page table";
+    const size_t table_frames =
+        VMM::quarantine_private_tables_validate(t->get_page_table());
+    if (table_frames == 0)
+        return "G5 private tables";
+    if (t->kstack_slot_va_ != 0) {
+        const uint64_t rounded =
+            ((pages * arch::PAGE_SIZE) + arch::PAGE_SIZE - 1) &
+            ~(arch::PAGE_SIZE - 1);
+        if (t->kstack_slot_va_ % arch::PAGE_SIZE != 0 ||
+            t->kstack_slot_va_ < CONFIG_KSTACK_WINDOW_BASE ||
+            t->kstack_slot_va_ + t->kstack_slot_size_ >
+                CONFIG_KSTACK_WINDOW_BASE + CONFIG_KSTACK_WINDOW_SIZE ||
+            t->kstack_slot_size_ != rounded + arch::PAGE_SIZE)
+            return "G6 kstack slot";
+    }
+    if (t->task_obj_head_ != nullptr || t->task_obj_tail_ != nullptr)
+        return "G7 pool-backed object attached";
+    if (t->buf_list_head != -1)
+        return "G8 buffer handle held";
+    if (t->blocked_on_queue != nullptr || t->blocked_next != nullptr ||
+        t->blocked_prev != nullptr)
+        return "G9 IPC sender-chain linked";
+    if (t->reply_wait)
+        return "G10 reply-wait outstanding";
+    if (g_skip.count >= MemPool::kSnapshotSkipMax)
+        return "G11 skip capacity";
+    if (!skip_list_accepts(t))
+        return "G11 skip validate";
+    // Issue #720 INV-720-6: overflow-safe equivalent of
+    // `captured_count + exempt_count + 1 > CONFIG_MAX_TASKS` for every
+    // reachable gate input (both counts bounded by CONFIG_MAX_TASKS), and
+    // wrap-proof for the test-only capacity seam.
+    if (captured_count > CONFIG_MAX_TASKS || exempt_count > CONFIG_MAX_TASKS ||
+        captured_count + exempt_count >= CONFIG_MAX_TASKS)
+        return "G12 task capacity";
+    if (out_pages)
+        *out_pages = pages;
+    if (out_table_frames)
+        *out_table_frames = table_frames;
+    return nullptr;
+}
+
+/// @brief Shared body of the two reference hooks: would the Pass-F gate
+///        admit @p t, and if not, which row/gate rejects it first.
+static bool foreign_admissible_with_counts(const TaskControlBlock &t,
+                                           const char **reason,
+                                           uint64_t captured_count,
+                                           uint64_t exempt_count) {
+    if (reason)
+        *reason = nullptr;
+    if (g_snapshot == nullptr) {
+        if (reason)
+            *reason = "no snapshot";
+        return false;
+    }
+    switch (classify_foreign_row(&t)) {
+    case ForeignRow::Z_REAPED:
+        if (reason)
+            *reason = "row Z reaped";
+        return false;
+    case ForeignRow::Z_TERMINATED:
+        if (reason)
+            *reason = "row Z terminated";
+        return false;
+    case ForeignRow::ROW_P:
+        if (reason)
+            *reason = kRowPReason;
+        return false;
+    case ForeignRow::ROW_S:
+        if (reason)
+            *reason = "row S not executing";
+        return false;
+    case ForeignRow::ROW_Q:
+        break;
+    }
+    const char *reject =
+        foreign_gate_reason(&t, captured_count, exempt_count, nullptr, nullptr);
+    if (reject != nullptr) {
+        if (reason)
+            *reason = reject;
+        return false;
+    }
+    return true;
+}
+
+bool snapshot_foreign_admissible(const TaskControlBlock &t,
+                                 const char **reason) {
+    return foreign_admissible_with_counts(
+        t, reason, snapshot_captured_task_count(), g_exempt_count);
+}
+
+bool snapshot_foreign_admissible_for_capacity_test(const TaskControlBlock &t,
+                                                   const char **reason,
+                                                   uint64_t captured_count,
+                                                   uint64_t exempt_count) {
+    return foreign_admissible_with_counts(t, reason, captured_count,
+                                          exempt_count);
+}
+
 /// @brief Pass F of the freeze (issue #704): sweep the live task set for
 ///        tasks that are NOT in the captured snapshot array ("foreign") and
 ///        quarantine the ones that may be executing.
@@ -767,16 +971,15 @@ static void freeze_foreign_tasks(uint64_t captured_count,
         // the Row Q admission gate (a TERMINATED live task is admissible) and
         // is quarantined.  REAPED stays skipped: teardown owns it and it is
         // never admitted.
-        if (t->state == TaskState::REAPED)
+        // #720: rows come from the shared classifier (same order as the
+        // hooks); the disposal below stays here.
+        switch (classify_foreign_row(t)) {
+        case ForeignRow::Z_REAPED:
+        case ForeignRow::Z_TERMINATED:
             continue;
-        if (t->state == TaskState::TERMINATED &&
-            !Scheduler::is_current_on_any_cpu(t))
-            continue;
-        if (t->state != TaskState::RUNNING) {
-            // Row P: quarantined in an earlier cycle and no longer running.
-            if (MemPool::is_block_pinned(t))
-                frozen_contract_violation(
-                    t, 0, "quarantined task left the RUNNING class");
+        case ForeignRow::ROW_P:
+            frozen_contract_violation(t, 0, kRowPReason);
+        case ForeignRow::ROW_S: {
             // Row S: skip and reclaim (provably safe: the restored id table
             // gates every re-enqueue path through find_task()).
             // #706: a task a CPU still publishes as current is executing
@@ -784,73 +987,30 @@ static void freeze_foreign_tasks(uint64_t captured_count,
             // label, not the physical truth) - reclaiming would rewind the
             // stack the AP runs on. Those fall through to the Row Q gate
             // (quarantine) instead.
-            if (!Scheduler::is_current_on_any_cpu(t)) {
-                static bool reclaimed_logged = false;
-                if (!reclaimed_logged) {
-                    reclaimed_logged = true;
-                    Logger::raw_write("[SMP-RESTORE] foreign task id=");
-                    Logger::print_dec(t->id);
-                    Logger::raw_write(" not executing - reclaimed\n");
-                }
-                continue;
+            static bool reclaimed_logged = false;
+            if (!reclaimed_logged) {
+                reclaimed_logged = true;
+                Logger::raw_write("[SMP-RESTORE] foreign task id=");
+                Logger::print_dec(t->id);
+                Logger::raw_write(" not executing - reclaimed\n");
             }
+            continue;
+        }
+        case ForeignRow::ROW_Q:
+            break;
         }
         // ---- Row Q: the full admission gate, fail closed in order ----
-        if (t->id == UINT64_MAX)
-            frozen_contract_violation(t, 0, "G1 id");
-        if (t->is_user_)
-            frozen_contract_violation(t, 0, "G2 user task");
-        const uint64_t base = reinterpret_cast<uint64_t>(t->kernel_stack);
-        const uint64_t top = t->kernel_stack_top;
-        if (t->stack_phys_ == 0 || base % arch::PAGE_SIZE != 0 ||
-            top % arch::PAGE_SIZE != 0 || base < arch::HHDM_OFFSET ||
-            top <= base)
-            frozen_contract_violation(t, 0, "G3 stack layout");
-        const uint64_t pages = (top - base) / arch::PAGE_SIZE;
-        if (pages == 0 || pages > 64)
-            frozen_contract_violation(t, 0, "G3 stack size");
-        if (PMM::quarantine_frames_validate(t->stack_phys_, pages) !=
-            errors::PMM_ERR_OK)
-            frozen_contract_violation(t, 0, "G4 stack frames");
-        if (t->get_page_table() == 0)
-            frozen_contract_violation(t, 0, "G5 no page table");
-        const size_t table_frames =
-            VMM::quarantine_private_tables_validate(t->get_page_table());
-        if (table_frames == 0)
-            frozen_contract_violation(t, 0, "G5 private tables");
-        if (t->kstack_slot_va_ != 0) {
-            const uint64_t rounded =
-                ((pages * arch::PAGE_SIZE) + arch::PAGE_SIZE - 1) &
-                ~(arch::PAGE_SIZE - 1);
-            if (t->kstack_slot_va_ % arch::PAGE_SIZE != 0 ||
-                t->kstack_slot_va_ < CONFIG_KSTACK_WINDOW_BASE ||
-                t->kstack_slot_va_ + t->kstack_slot_size_ >
-                    CONFIG_KSTACK_WINDOW_BASE + CONFIG_KSTACK_WINDOW_SIZE ||
-                t->kstack_slot_size_ != rounded + arch::PAGE_SIZE)
-                frozen_contract_violation(t, 0, "G6 kstack slot");
-        }
-        if (t->task_obj_head_ != nullptr || t->task_obj_tail_ != nullptr)
-            frozen_contract_violation(t, 0, "G7 pool-backed object attached");
-        if (t->buf_list_head != -1)
-            frozen_contract_violation(t, 0, "G8 buffer handle held");
-        if (t->blocked_on_queue != nullptr || t->blocked_next != nullptr ||
-            t->blocked_prev != nullptr)
-            frozen_contract_violation(t, 0, "G9 IPC sender-chain linked");
-        if (t->reply_wait)
-            frozen_contract_violation(t, 0, "G10 reply-wait outstanding");
-        if (g_skip.count >= MemPool::kSnapshotSkipMax)
-            frozen_contract_violation(t, 0, "G11 skip capacity");
+        // #720: the gate itself is the shared classifier's pure predicate;
+        // this site owns the disposal (panic on the first reason, then the
+        // skip-list push the pool rewind consults).
+        uint64_t pages = 0;
+        size_t table_frames = 0;
+        const char *reject = foreign_gate_reason(t, captured_count,
+                                                g_exempt_count, &pages,
+                                                &table_frames);
+        if (reject != nullptr)
+            frozen_contract_violation(t, 0, reject);
         g_skip.block[g_skip.count++] = t;
-        size_t bad_index = 0;
-        if (MemPool::snapshot_skip_validate(g_skip, bad_index) !=
-            errors::MEMPOOL_ERR_OK) {
-            --g_skip.count;
-            frozen_contract_violation(t, 0, "G11 skip validate");
-        }
-        if (captured_count + g_exempt_count + 1 > CONFIG_MAX_TASKS) {
-            --g_skip.count;
-            frozen_contract_violation(t, 0, "G12 task capacity");
-        }
         ExemptEntry &entry = g_exempt[g_exempt_count];
         entry.cpu = 0;
         entry.t = t;
@@ -893,8 +1053,7 @@ static void freeze_remote_currents() noexcept {
     g_frozen_count = 0;
     g_exempt_count = 0;
     g_skip.clear();
-    const uint64_t captured_count =
-        *reinterpret_cast<const uint64_t *>(g_snapshot + off_sched_misc());
+    const uint64_t captured_count = snapshot_captured_task_count();
     auto *const captured = reinterpret_cast<TaskControlBlock *const *>(
         g_snapshot + off_sched_tasks());
     // ---- Pass F: foreign sweep (must be first) ----
@@ -1862,6 +2021,10 @@ void snapshot_restore(const char *test_name) {
     // leak across snapshot cycles (wheel reset above already disarmed all
     // wheel entries; this rewinds the registry side fail-closed).
     kernel::time::PosixTime::snapshot_reset();
+    // Reset the gcov instrument mask/capture/status (issue #717): a test that
+    // fails while a capture is armed must never leave the stale buffer
+    // pointer armed for the next dump (S1 in the #717 plan).
+    kernel::GcovHandler::instance().snapshot_reset();
     if (corr > 0) {
         Logger::raw_write("[SCHED] corruption_count=");
         Logger::print_dec(corr);

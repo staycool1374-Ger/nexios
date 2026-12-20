@@ -1101,6 +1101,259 @@ JARVIS_TEST(scheduler_validate_switch_double_magic, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Strong override of the #718 weak fail-closed seam (kernel/task/
+// scheduler.hpp): the two tests below make the identity matcher reject on
+// purpose and must observe the zero-write outcome instead of halting the
+// kernel.  The flag is only true around the intentional call.
+namespace kernel {
+namespace {
+bool g_snapshot_fail_accept = false;
+}
+bool snapshot_match_fail_hook(
+    const Scheduler::SnapshotMatchFailure &failure) noexcept {
+    (void)failure;
+    return g_snapshot_fail_accept;
+}
+} // namespace kernel
+
+// Runmode: kernel
+// Testidea: #718 INV-RESTORE-MATCH-1 - an entry at a task's own index whose
+//        identity belongs to another task is rejected; the removed positional
+//        fallback (j == t_idx) used to copy the foreign context.
+// Input: capture all TaskFields; plant the harness entry at a non-harness
+//        task's index; restore with the fail hook consuming the halt.
+// Expect: exactly one latched failure; zero writes (victim context, state,
+//        priority and the harness stack pointer unchanged).
+// Depends: Scheduler::capture/restore_task_fields, snapshot_match_* seams
+#if defined(CONFIG_DEBUG)
+JARVIS_TEST(snapshot_restore_rejects_positional_context_cross_copy,
+            "PRE: none | POST: none") {
+    static Scheduler::TaskFields saved[CONFIG_MAX_TASKS];
+    Scheduler::capture_task_fields(saved);
+    auto *harness = Scheduler::get_harness_task();
+    JARVIS_ASSERT(harness != nullptr);
+    uint64_t harness_slot = CONFIG_MAX_TASKS;
+    uint64_t victim_slot = CONFIG_MAX_TASKS;
+    for (uint64_t k = 0; k < CONFIG_MAX_TASKS; ++k) {
+        if (saved[k].magic != TaskControlBlock::TCB_MAGIC)
+            continue;
+        if (saved[k].id == harness->id)
+            harness_slot = k;
+        else if (victim_slot == CONFIG_MAX_TASKS)
+            victim_slot = k;
+    }
+    JARVIS_ASSERT(harness_slot != CONFIG_MAX_TASKS);
+    JARVIS_ASSERT(victim_slot != CONFIG_MAX_TASKS);
+    auto *victim = Scheduler::find_task(saved[victim_slot].id);
+    JARVIS_ASSERT(victim != nullptr);
+    const uint64_t victim_sp_before = sched_verify::task_stack_ptr(victim);
+    const TaskState victim_state_before = victim->state;
+    const uint64_t victim_prio_before = victim->priority;
+    const uint64_t harness_rsp_before = sched_verify::task_stack_ptr(harness);
+    saved[victim_slot] = saved[harness_slot]; // foreign identity in place
+    const uint64_t fails_before = Scheduler::snapshot_match_failure_count();
+    {
+        auto guard =
+            ScopeGuard([&]() { g_snapshot_fail_accept = false; });
+        g_snapshot_fail_accept = true;
+        Scheduler::restore_task_fields(saved);
+    }
+    JARVIS_ASSERT_EQ(fails_before + 1,
+                     Scheduler::snapshot_match_failure_count());
+    JARVIS_ASSERT_EQ(victim_sp_before, sched_verify::task_stack_ptr(victim));
+    JARVIS_ASSERT(victim->state == victim_state_before);
+    JARVIS_ASSERT_EQ(victim_prio_before, victim->priority);
+    JARVIS_ASSERT_EQ(harness_rsp_before, sched_verify::task_stack_ptr(harness));
+    // Positive control: a clean capture restores without latching.
+    Scheduler::capture_task_fields(saved);
+    const uint64_t fails_after = Scheduler::snapshot_match_failure_count();
+    Scheduler::restore_task_fields(saved);
+    JARVIS_ASSERT_EQ(fails_after, Scheduler::snapshot_match_failure_count());
+    Scheduler::reset_snapshot_match_failure_count_for_test();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #718 INV-RESTORE-MATCH-1 - identity needs BOTH id and generation:
+//        a stale generation and a poisoned saved magic each reject the whole
+//        restore (zero writes), while a clean capture still restores.
+// Input: capture; bump one saved entry's generation past its live task;
+//        then capture; poison one saved entry's magic; then clean capture.
+// Expect: one latched failure per bad restore, victim state untouched, clean
+//        restore latches nothing.
+// Depends: Scheduler::capture/restore_task_fields, snapshot_match_* seams
+JARVIS_TEST(snapshot_restore_requires_id_and_generation,
+            "PRE: none | POST: none") {
+    static Scheduler::TaskFields saved[CONFIG_MAX_TASKS];
+    auto *harness = Scheduler::get_harness_task();
+    JARVIS_ASSERT(harness != nullptr);
+    uint64_t victim_slot = CONFIG_MAX_TASKS;
+    Scheduler::capture_task_fields(saved);
+    for (uint64_t k = 0; k < CONFIG_MAX_TASKS; ++k) {
+        if (saved[k].magic == TaskControlBlock::TCB_MAGIC &&
+            saved[k].id != harness->id) {
+            victim_slot = k;
+            break;
+        }
+    }
+    JARVIS_ASSERT(victim_slot != CONFIG_MAX_TASKS);
+    auto *victim = Scheduler::find_task(saved[victim_slot].id);
+    JARVIS_ASSERT(victim != nullptr);
+    // (a) Same id, stale generation.
+    saved[victim_slot].generation = victim->generation + 1;
+    const uint64_t ctx_sp_before = sched_verify::task_stack_ptr(victim);
+    const TaskState state_before = victim->state;
+    uint64_t fails_before = Scheduler::snapshot_match_failure_count();
+    {
+        auto guard =
+            ScopeGuard([&]() { g_snapshot_fail_accept = false; });
+        g_snapshot_fail_accept = true;
+        Scheduler::restore_task_fields(saved);
+    }
+    JARVIS_ASSERT_EQ(fails_before + 1,
+                     Scheduler::snapshot_match_failure_count());
+    JARVIS_ASSERT_EQ(ctx_sp_before, sched_verify::task_stack_ptr(victim));
+    JARVIS_ASSERT(victim->state == state_before);
+    // (b) Poisoned saved magic at the same index.
+    Scheduler::capture_task_fields(saved);
+    saved[victim_slot].magic = 0xDDDDDDDDDDDDDDDDULL;
+    fails_before = Scheduler::snapshot_match_failure_count();
+    {
+        auto guard =
+            ScopeGuard([&]() { g_snapshot_fail_accept = false; });
+        g_snapshot_fail_accept = true;
+        Scheduler::restore_task_fields(saved);
+    }
+    JARVIS_ASSERT_EQ(fails_before + 1,
+                     Scheduler::snapshot_match_failure_count());
+    JARVIS_ASSERT_EQ(ctx_sp_before, sched_verify::task_stack_ptr(victim));
+    // Positive control: a clean capture restores without latching.
+    Scheduler::capture_task_fields(saved);
+    const uint64_t fails_after = Scheduler::snapshot_match_failure_count();
+    Scheduler::restore_task_fields(saved);
+    JARVIS_ASSERT_EQ(fails_after, Scheduler::snapshot_match_failure_count());
+    Scheduler::reset_snapshot_match_failure_count_for_test();
+    JARVIS_TEST_PASS();
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// #722 scheduler-discipline stub contracts (see the issue comment
+// "QE stub contracts for the #722 slices").  Stub-first: the production
+// slices A-C live on fix/722-scheduler-discipline and Slice D needs a TSS
+// rsp0 read seam, so none of the four can assert on this tree yet.  Each
+// stub carries the exact contract; replace the body when the slice lands.
+// ---------------------------------------------------------------------------
+
+// Runmode: kernel
+// Testidea: #722 Slice A - execution accounting bills the PHYSICAL RSP
+//        owner, not the current_task() cache.  A drifted cache must never
+//        receive the quantum's ns.
+// Input: two registered BLOCKED kernel tasks P (drifted current cache) and R
+//        (the task whose stack the CPU actually runs on); snapshot
+//        exec_ns_total(P)/exec_ns_total(R); drift the cache to P via
+//        ScopedCurrentTask; drive one switch whose RSP-owner resolution
+//        corrects current back to R; read both again.
+// Expect: R.exec_ns_total grows; P.exec_ns_total is unchanged.
+// Depends: #722 Slice A (charge_exec/stamp_exec after RSP-owner resolution);
+//        on this tree both run before resolution (scheduler_switch.cpp).
+JARVIS_TEST(sched_charge_physical_runner, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   TaskPtr p = create_test_task();
+     *   TaskPtr r = create_test_task();
+     *   // force a measurable delta: backdate both exec_stamp_ns
+     *   uint64_t p0 = p->exec_ns_total, r0 = r->exec_ns_total;
+     *   {
+     *     ScopedCurrentTask drift(*p);   // cache says P ...
+     *     drive_one_switch();           // ... RSP owner resolves to R
+     *   }
+     *   JARVIS_ASSERT(r->exec_ns_total > r0);  // runner billed
+     *   JARVIS_ASSERT_EQ(p0, p->exec_ns_total); // cache never billed
+     *   teardown(p); teardown(r);
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #722 Slice B / INV-H2-DISCARD-1 - a discard termination that
+//        returns early (an arm is already in flight) must not leave the
+//        discard mode armed for the NEXT termination on this hart.
+// Input: arm a deferred switch (save_rsp_to != 0); call
+//        switch_away_from_terminating_discard(exiting1) and observe the
+//        early return (+ force_apply); clear the arm; then terminate
+//        exiting2 normally and capture the published save target.
+// Expect: the later arm saves into &task_stack_ptr(exiting2), never into
+//        the per-hart discard word; the stale mode is not consumable.
+// Depends: #722 Slice B (invocation-owned discard mode); on this tree
+//        s_discard_armed[hart] stays set after the early return
+//        (scheduler_switch.cpp).
+JARVIS_TEST(sched_discard_mode_not_retained, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   TaskPtr t1 = create_test_task(); TaskPtr t2 = create_test_task();
+     *   uint64_t *prior = SwSlots::save_rsp_to();
+     *   store(save_rsp_to, &dummy);              // arm in flight
+     *   switch_away_from_terminating_discard(*t1); // early return
+     *   JARVIS_ASSERT_EQ(1u, force_apply());
+     *   store(save_rsp_to, prior); clear(force_apply());
+     *   switch_away_from_terminating(*t2);       // plain termination
+     *   JARVIS_ASSERT_EQ(&task_stack_ptr(t2), save_rsp_to());
+     *   restore slots; teardown(t1); teardown(t2);
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #722 Slice C - no interruptible window between the scheduler-lock
+//        release and the termination arm publication.
+// Input: DEBUG sampler seam that records interrupts_enabled() between
+//        SchedulerLockGuard::unlock_defer_hooks() and the save_rsp_to store;
+//        terminate a live task.
+// Expect: IF=0 at every sample; the deferred park/console hooks run only
+//        after the arm is published.
+// Depends: #722 Slice C (unlock_defer_hooks) + a DEBUG sampler seam proposed
+//        in the same PR; neither is in this tree.
+JARVIS_TEST(sched_term_publish_irq_masked, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   install_sampler();                // records (IF, hook, arm) tuples
+     *   TaskPtr t = create_test_task();
+     *   switch_away_from_terminating(*t); // real publish
+     *   for (sample : samples())
+     *     JARVIS_ASSERT(!sample.irq_enabled);
+     *   JARVIS_ASSERT(hooks_after_arm());
+     *   uninstall_sampler(); teardown(t);
+     */
+    JARVIS_TEST_PASS();
+}
+
+#if defined(CONFIG_ARCH_X86_64)
+// Runmode: kernel
+// Testidea: #722 Slice D - TSS rsp0 follows the documented page-table
+//        contract: updated for a target with a page table (kernel or user),
+//        untouched for a kernel target without one, CPU0 only.
+// Input: x86_64 CPU0; dispatch (a) a kernel task with page_table_ == 0,
+//        (b) a kernel task with a page table, (c) a user task; read
+//        TSS.rsp0 before/after each dispatch.
+// Expect: (a) unchanged; (b) and (c) == target kernel_stack_top.
+// Depends: CONFIG_ARCH_X86_64; a TSS rsp0 read seam
+//        (arch::GDT::tss_rsp0_for_test) proposed with the slice - this tree
+//        has only the setter.
+JARVIS_TEST(sched_tss_rsp0_contract, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   TaskPtr k0 = create_test_task();  k0->page_table_ = 0;
+     *   TaskPtr k1 = create_test_task();  k1->page_table_ = kernel_root;
+     *   TaskPtr u  = create_user_task();
+     *   uint64_t r0 = GDT::tss_rsp0_for_test();
+     *   dispatch(k0); JARVIS_ASSERT_EQ(r0, GDT::tss_rsp0_for_test());
+     *   dispatch(k1); JARVIS_ASSERT_EQ(k1->kernel_stack_top,
+     *                                  GDT::tss_rsp0_for_test());
+     *   dispatch(u);  JARVIS_ASSERT_EQ(u->kernel_stack_top,
+     *                                  GDT::tss_rsp0_for_test());
+     *   teardown(k0); teardown(k1); teardown(u);
+     */
+    JARVIS_TEST_PASS();
+}
+#endif
+
 void register_scheduler_tests() {
     Logger::info("Registering scheduler tests");
     JARVIS_REGISTER_TEST(scheduler_task_count);
@@ -1128,4 +1381,15 @@ void register_scheduler_tests() {
     JARVIS_REGISTER_TEST(sched_oracle_must_read_zero); // #609 12-oracle gate
     JARVIS_REGISTER_TEST(scheduler_validate_switch_rsp_under_base);
     JARVIS_REGISTER_TEST(scheduler_validate_switch_double_magic);
+#if defined(CONFIG_DEBUG)
+    JARVIS_REGISTER_TEST(snapshot_restore_rejects_positional_context_cross_copy);
+    JARVIS_REGISTER_TEST(snapshot_restore_requires_id_and_generation);
+#endif
+    // #722 stub contracts (see the doc-blocks above).
+    JARVIS_REGISTER_TEST(sched_charge_physical_runner);
+    JARVIS_REGISTER_TEST(sched_discard_mode_not_retained);
+    JARVIS_REGISTER_TEST(sched_term_publish_irq_masked);
+#if defined(CONFIG_ARCH_X86_64)
+    JARVIS_REGISTER_TEST(sched_tss_rsp0_contract);
+#endif
 }

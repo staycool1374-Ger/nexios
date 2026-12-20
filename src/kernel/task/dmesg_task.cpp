@@ -17,6 +17,7 @@
 #include <kernel/task/scheduler_errors.hpp>
 #include <kernel/ipc/ipc_errors.hpp>
 #include <kernel/syscall/syscall_errors.hpp>
+#include <kernel/log/console_tx.hpp> // issue #718 background safe point
 #include <string.hpp>
 #if CONFIG_LOG_SRV
 #include <kernel/log/log_srv.hpp>
@@ -29,6 +30,9 @@ void dmesg_task_main() {
     char buf[log::DMESG_RENDER_CAP];
 
     while (true) {
+        // Issue #718: background safe point - drain deferred console bytes
+        // (no locks held in task context; no-op when empty or unsafe).
+        log::console_flush_safe_point();
         arch::pause();
         while (log::DmesgService::instance().pop(entry)) {
             // Canonical issue-#234 line format via the single renderer.

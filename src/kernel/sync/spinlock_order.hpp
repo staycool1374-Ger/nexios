@@ -50,9 +50,12 @@ void spinlock_held_drop() noexcept;
 
 #if defined(CONFIG_DEBUG)
 
-/// @brief One held-lock record (own CPU slot only, ISR-serialized).
+/// @brief One held-lock record (own CPU slot only; ISR-serialized).
 ///        site/cpu/take_if (#545 wedge hunt): identify the take that must
 ///        release the lock without GDB.  String literals only (no alloc).
+///        #716: every read/write of the stack is local-CPU interrupt-atomic
+///        (a short save/cli/restore scope in the TU); take_if records the
+///        caller's IF sampled before that mask, not the masked window.
 struct HeldLock {
     const void *addr = nullptr;
     uint64_t owner_id = 0;
@@ -67,12 +70,16 @@ inline constexpr size_t kMaxHeldLocks = 8;
 /// @brief Record a successful take (push).  Report-only order check:
 ///        taking rank R while a higher-or-equal rank is held logs once
 ///        per (outer, inner) pair; never panics, never blocks.
+///        #716: the push is local-CPU interrupt-atomic (maskable IRQs
+///        masked for the update, exact entry IF restored).
 void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept;
 
 /// @brief Record a release (pop by address from the top).  An unpaired
 ///        release (e.g. init-time unlock of a never-locked lock) is a
 ///        silent no-op plus a one-shot DEBUG note — it must not corrupt
 ///        the stack or the always-on depth counter.
+///        #716: local-CPU interrupt-atomic like the push; the one-shot
+///        note is emitted after the masked scope.
 void spinlock_note_release(const void *addr) noexcept;
 
 /// @brief INV-C1 entry check for reschedule()/BLOCKED transitions:
@@ -107,8 +114,11 @@ void spinlock_annotate_site(const void *addr, const char *site) noexcept;
 /// @brief Snapshot the own-CPU held-lock stack (diagnostic only, const
 ///        read: never mutates, never allocates).  Writes up to @p max
 ///        entries into the parallel @p *_out arrays (any may be null to
-///        skip) and returns the number written.  Called with IF=0 from the
-///        park exhaustion path, so the snapshot is stable.
+///        skip) and returns the number written.  Callers may hold IF=0 (park
+///        exhaustion path) or IF=1: the read takes its own short
+///        save/cli/restore scope (#716), so the snapshot is stable either
+///        way and the caller's IF is restored before the out-arrays are
+///        published.
 uint64_t spinlock_dump_held(uint64_t *addr_out, const char **site_out,
                             uint64_t *owner_out, uint8_t *rank_out,
                             uint8_t *cpu_out, uint8_t *take_if_out,

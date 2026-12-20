@@ -256,7 +256,8 @@ el0_sync:
 
 .extern scheduler_save_rsp_to
 .extern scheduler_load_rsp_from
-.extern scheduler_validate_pending_switch
+.extern scheduler_validate_pending_switch_gen
+.extern scheduler_switch_generation
 .extern scheduler_abort_switch_fixup
 .extern scheduler_load_cr3_from
 .extern scheduler_load_tls_from // Issue #74: TLS base publish slot
@@ -289,14 +290,14 @@ el0_irq:
     // fall through to irq_context_switch_common
 
 // After handle_gic_irq, check for scheduler context switch
-// Issue #522: this path now performs the deferred-switch liveness +
-// ownership re-check (scheduler_validate_pending_switch), mirroring the
-// x86_64 isr_stubs and riscv64 syscall_entry epilogues — the arm can
-// outlive its tick and the target can be removed/never-registered in
-// between (resuming an unregistered task with DAIF masked stalled
-// scheduler_idle silently).  Generation re-check + ISR-nesting-depth
-// guard remain a tracked follow-up (single-CPU + IRQs masked here, so a
-// torn publish is impossible today).
+// Issue #522: this path performs the deferred-switch liveness + ownership
+// re-check, mirroring the x86_64 isr_stubs and riscv64 syscall_entry
+// epilogues — the arm can outlive its tick and the target can be
+// removed/never-registered in between (resuming an unregistered task with
+// DAIF masked stalled scheduler_idle silently).
+// Issue #718: the generation re-check is now present here too (parity with
+// x86_64/riscv64): capture the generation, pass it to the revalidating
+// validator, and recheck gen + save_rsp_to + candidate RSP before loading.
 .globl irq_context_switch_common
 .type irq_context_switch_common, @function
 irq_context_switch_common:
@@ -313,21 +314,41 @@ irq_context_switch_common:
     // above); x0/x1 are scratch here (reloaded via adrp after the call)
     // and LR is dead (clobbered by the handle_gic_irq bl above; the
     // epilogue ends in eret, never ret).  SP stays 16-byte aligned.
-    // Returns 1 = apply, 0 = abort (validator cleared the atoms and
-    // undid the publish side effects).
-    bl      scheduler_validate_pending_switch
+    // Issue #718: capture the generation BEFORE the call (x19 is saved by
+    // save_all and restored by restore_all; unused elsewhere here) and
+    // pass it; the return is 0/1/2/3.
+    dmb     ishld
+    adrp    x19, scheduler_switch_generation
+    ldr     x19, [x19, #:lo12:scheduler_switch_generation]
+    mov     x0, x19
+    bl      scheduler_validate_pending_switch_gen
     // Issue #582 INV-APPLY-1: the gate returns 2 (defer) when the
     // interrupted context holds scheduler_lock_.  Widen the branch so a
     // deferral takes .restore with the arm (and the force bit) pending.
-    // Defer target .restore leaves the arm pending.  w0 holds the
-    // return; arm/slot registers are reloaded after.
+    // Issue #718: return 3 (save/gen mismatch) is the same non-destructive
+    // skip.  w0 holds the return; arm/slot registers are reloaded after.
     cmp     w0, #2
+    b.eq    .restore
+    cmp     w0, #3
     b.eq    .restore
     cbz     w0, .Lswitch_abort
 
-    // Load new SP from scheduler_load_rsp_from
+    // Issue #718 INV-APPLY-4: post-validator rechecks - generation must
+    // still be the captured one and the arm still published.
+    dmb     ishld
+    adrp    x1, scheduler_switch_generation
+    ldr     x1, [x1, #:lo12:scheduler_switch_generation]
+    cmp     x19, x1
+    b.ne    .restore
+    adrp    x1, scheduler_save_rsp_to
+    ldr     x1, [x1, #:lo12:scheduler_save_rsp_to]
+    cbz     x1, .restore
+
+    // Load new SP from scheduler_load_rsp_from (zero candidate = fail-defer:
+    // the RMS tick clear owns the arm within one tick).
     adrp    x1, scheduler_load_rsp_from
     ldr     x1, [x1, #:lo12:scheduler_load_rsp_from]
+    cbz     x1, .restore
     mov     sp, x1
 
     // Reset scheduler_save_rsp_to to 0
@@ -339,8 +360,8 @@ irq_context_switch_common:
     // INV-DEPTH-6 (#678): apply_epilogue MUST be 0 on this arch - there is
     // no entry inc and no .restore dec, so isr_nesting_depth is identically
     // 0 here (isr_nesting_own() reads the plain global).  x0 still holds
-    // scheduler_validate_pending_switch's return (1 on this committed path
-    // at :318), and asm has no concept of an absent argument - AAPCS
+    // scheduler_validate_pending_switch_gen's return (1 on this committed
+    // path), and asm has no concept of an absent argument - AAPCS
     // delivers whatever x0 holds.  Publishing a depth here would stick
     // isr_nesting_own() != 0 forever (park deny, direct-switch refusal).
     // x0 is dead: the interrupted value lives in the save area and
@@ -386,10 +407,13 @@ irq_context_switch_common:
     b       .restore
 
 .Lswitch_abort:
-    // The validator refused the arm (removed/unregistered target or
-    // foreign RSP) and already invalidated the atoms + undid the publish
-    // side effects.  Rebind arm-side redirects, then resume the
-    // interrupted task (SP untouched — the new SP was never loaded).
+    // The validator refused the arm (removed/unregistered target, foreign
+    // RSP or bad target state) and on the BSP already invalidated the atoms
+    // + undid the publish side effects.  Rebind arm-side redirects, then
+    // resume the interrupted task (SP untouched - the new SP was never
+    // loaded).  Issue #718: fixup-only, never clear here - on an AP the
+    // validator's drop_arm early-returns by contract and the next AP RMS
+    // tick owns the clear (same caveat as the C drop path).
     bl      scheduler_abort_switch_fixup
     b       .restore
 

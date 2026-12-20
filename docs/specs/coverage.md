@@ -75,6 +75,45 @@ count × (u64 addr, u8 called)      // called == 1 (wire compatibility)
 dropped bytes.  A stalled UART emits `@@COVABORT@@` instead of the end
 sentinel; the host rejects such a capture.  All serial polls are bounded.
 
+### 3.1 Test seam (issue #717)
+
+`kernel::GcovHandler` (singleton, no allocation) owns the instrumentation
+bitmask and the serial-capture/status seam:
+
+| Bit | Consumed by | Supported in |
+|---|---|---|
+| `INSTRUMENT_FUNCTION_ENTRY` | `__cyg_profile_func_enter` | every build |
+| `INSTRUMENT_SERIAL_DUMP` | `gcov_flush_to_serial` | x86_64 |
+| `INSTRUMENT_GCDA_REGISTER` | `__gcov_init`, `gcov_run_ctors` | x86_64 + `CONFIG_GCOV_LINE` |
+| `INSTRUMENT_GCDA_DUMP` | `gcov_line_dump_to_serial` | x86_64 + `CONFIG_GCOV_LINE` |
+
+The default mask equals `supported_instrument_mask()` (all compiled paths
+enabled), so existing callers are unaffected.  `gcov_instrument(mask,
+enabled)` / `gcov_instrument_mask()` are the free-function wrappers; bits
+outside the supported mask are ignored.  All mask accesses are relaxed
+atomics (the entry hook can run in IRQ context).
+
+Capture: `capture_begin(buffer, size)` arms a one-shot capture of the next
+serial coverage dump (FUNC or GCDA); it disarms on a null buffer OR zero
+size.  While armed the dump performs **no COM1 port I/O** - bytes go into
+the buffer - and the capture is always consumed on dump exit, even when a
+gate bit skips the body.  A full buffer is a stalled sink: the dump takes
+its existing abort path (`@@COVABORT@@` / `@@GCDAABORT@@`).  `capture_end()`
+disarms (pointer/capacity cleared) and `capture_length()` keeps the last
+captured byte count.  Capture and status are single-context test state -
+never touched from an ISR, never reentrant.
+
+Status: `last_func_flush_status()` / `last_gcda_flush_status()` return a
+`GcovFlushStatus`.  `attempted`/`ok`/`aborted`/`captured`/`byte_count` are
+always meaningful; `checksum` (the wire STAT checksum field), `registered`
+and `dropped` are authoritative **iff `ok`** (an aborted frame has a
+partial checksum by construction; the GCDA `ctors_seen`/`ctors_invoked`
+STAT fields are wire-only and not mirrored in the struct).
+`snapshot_reset()` restores the default mask, disarms the capture and
+clears both statuses (test isolation / cleanup).
+
+The wire format above is unchanged, and uncaptured output is byte-identical.
+
 ## 4. Host side (`tools/coverage_report.py`)
 
 1. Parse every `serial.raw`, validate both sentinels and the checksum.

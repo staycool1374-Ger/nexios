@@ -24,7 +24,6 @@
 - [Overview NexIOS](#overview-nexios)
 - [Diagram of actual implementation](#diagram-of-actual-implementation)
 - [Who Needs This?](#who-needs-this)
-- [Why not Zephyr (or FreeRTOS)?](#why-not-zephyr-or-freertos)
 - [Demo](#demo)
 - [Roadmap & History](#roadmap--history)
 - [Recent Release Highlights](#recent-release-highlights)
@@ -68,16 +67,6 @@ Write your control logic in C, C++, or Rust and execute it directly via the POSI
 If you have been looking for exactly this kind of system and want to help test or build it: 
 **this project is GPLv3 open source, and contributors are welcome.**
 Please read through open roadmap issues before submitting major architectural changes.
-
----
-
-## Why not Zephyr (or FreeRTOS)?
-
-This project is still highly experimental and not a production system. It's young: QEMU only so far, no certification (and possibly never one), no published latency numbers yet, no broad hardware support, no ecosystem. Those are the next things to fix, and help is welcome.
-
-But most embedded RTOSes (like FreeRTOS or Zephyr) are typically built as a single image where a fault in one thread can take down the whole system. NexIOS goes a different way: apps are plain ELF binaries, each in its own MMU address space, loaded and reloaded at runtime without re-flashing. You don't need to be a kernel expert (or a mathematician) to use it: write your app, drop the ELF on the system, run it from the shell. Isolation and capabilities are handled by the kernel.
-
-Additionally, the NexIOS shell includes the tools needed to measure your application, or you can build your own.
 
 ---
 
