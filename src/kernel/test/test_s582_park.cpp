@@ -11,6 +11,7 @@
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
+#include <scope_guard.hpp>
 
 using namespace kernel;
 namespace gs = kernel::gs;
@@ -225,10 +226,113 @@ JARVIS_TEST(s582_park_cover_unit_is_ticks, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #718 epoch-keyed apply-defer streak — a cleared arm starts a
+//        fresh deferral episode, so a short deferral of the new arm never
+//        inherits the cancelled episode's stale streak (no fail-closed
+//        panic).
+// Input: Fabricated valid arm on the current CPU under one IrqGuard;
+//        defer at T, defer at T+5, cancel + republish at T+10 (lock held),
+//        clear lock depth + republish (lock free, expect apply 1),
+//        optional fresh defer at T+20 with lock depth 1.
+// Expect: returns 2, 2, 2 (failclosed==0, no panic), 1 (rearm flat),
+//        optional T+20 returns 2.
+// Depends: gs::scheduler_validate_pending_switch_gen, epoch/episode reset
+//          in clear_pending_switch_atoms (#718)
+JARVIS_TEST(s582_apply_defer_streak_epoch_keyed, "PRE: none | POST: none") {
+    TaskControlBlock *t = TaskControlBlock::create(
+        []() {
+            for (;;)
+                arch::hlt();
+        },
+        20, 0);
+    auto task_cleanup = ScopeGuard([&]() {
+        if (t != nullptr) {
+            Scheduler::terminate(*t, 0);
+        }
+        Scheduler::drain_zombie_list();
+    });
+    JARVIS_ASSERT(t != nullptr);
+
+    const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+    const uint64_t orig_ticks = arch::Timer::ticks();
+    arch::IrqGuard irq;
+    auto episode_cleanup = ScopeGuard([&]() {
+        scheduler_lock_depth[cpu] = 0;
+        Scheduler::cancel_pending_switch_cpu(cpu);
+        arch::Timer::set_ticks_for_test(orig_ticks);
+        Scheduler::scheduler_apply_gate_reset_for_test();
+    });
+
+    Scheduler::scheduler_apply_gate_reset_for_test();
+    Scheduler::add_task(*t);
+    t->state = TaskState::RUNNING;
+    Scheduler::dequeue_ready(*t);
+
+    JARVIS_ASSERT(t->kernel_stack != nullptr);
+    JARVIS_ASSERT(t->kernel_stack_top >
+                  reinterpret_cast<uint64_t>(t->kernel_stack));
+    const uint64_t stack_base = reinterpret_cast<uint64_t>(t->kernel_stack);
+    const uint64_t arm_rsp =
+        stack_base + ((t->kernel_stack_top - stack_base) / 2);
+    static uint64_t static_save_word = 0;
+    auto publish_arm = [&]() -> uint64_t {
+        Scheduler::SwSlots::save_rsp_to() = &static_save_word;
+        Scheduler::SwSlots::load_rsp_from() = arm_rsp;
+        Scheduler::SwSlots::next_task_id() = t->id;
+        __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
+                           __ATOMIC_RELEASE);
+        return __atomic_load_n(&Scheduler::SwSlots::generation(),
+                               __ATOMIC_ACQUIRE);
+    };
+
+    constexpr uint64_t kT0 = 100;
+    arch::Timer::set_ticks_for_test(kT0);
+    const uint64_t gen = publish_arm();
+    scheduler_lock_depth[cpu] = 1;
+
+    // 1. First deferral at T: fresh episode starts at T, returns 2.
+    const uint64_t defer_before = gs::apply_gate_defer_count();
+    JARVIS_ASSERT_EQ(2, gs::scheduler_validate_pending_switch_gen(gen));
+    JARVIS_ASSERT_EQ(defer_before + 1, gs::apply_gate_defer_count());
+
+    // 2. Same arm at T+5 (streak 5 < 8): defer, no fail-closed.
+    arch::Timer::set_ticks_for_test(kT0 + 5);
+    JARVIS_ASSERT_EQ(2, gs::scheduler_validate_pending_switch_gen(gen));
+    JARVIS_ASSERT_EQ(0ULL, gs::apply_gate_failclosed_count());
+
+    // 3. Cancel clears the episode; republish at T+10 starts fresh and
+    //    defers (return 2) without the stale since=T fail-closed panic.
+    Scheduler::cancel_pending_switch_cpu(cpu);
+    arch::Timer::set_ticks_for_test(kT0 + 10);
+    const uint64_t gen2 = publish_arm();
+    JARVIS_ASSERT_EQ(1ULL, scheduler_lock_depth[cpu]);
+    JARVIS_ASSERT_EQ(2, gs::scheduler_validate_pending_switch_gen(gen2));
+    JARVIS_ASSERT_EQ(0ULL, gs::apply_gate_failclosed_count());
+
+    // 4. Lock free: republished arm applies (1), rearm stays flat; a fresh
+    //    defer at T+20 with lock depth 1 returns 2.
+    scheduler_lock_depth[cpu] = 0;
+    JARVIS_ASSERT(!Scheduler::scheduler_lock_held());
+    const uint64_t gen3 = publish_arm();
+    const uint64_t rearm_before = gs::apply_gate_rearm_count();
+    JARVIS_ASSERT_EQ(1, gs::scheduler_validate_pending_switch_gen(gen3));
+    JARVIS_ASSERT_EQ(rearm_before, gs::apply_gate_rearm_count());
+    JARVIS_ASSERT_EQ(0ULL, gs::apply_gate_failclosed_count());
+
+    arch::Timer::set_ticks_for_test(kT0 + 20);
+    scheduler_lock_depth[cpu] = 1;
+    JARVIS_ASSERT_EQ(2, gs::scheduler_validate_pending_switch_gen(gen3));
+    scheduler_lock_depth[cpu] = 0;
+
+    JARVIS_TEST_PASS();
+}
+
 void register_s582_park_tests() {
     Logger::info("Registering s582 park tests");
     JARVIS_REGISTER_TEST(s582_park_free_lock_nodeliver_no_escalation);
     JARVIS_REGISTER_TEST(s582_park_cover_unit_is_ticks);
+    JARVIS_REGISTER_TEST(s582_apply_defer_streak_epoch_keyed);
 }
 
 void register_s582_park_tripwire_tests() {
