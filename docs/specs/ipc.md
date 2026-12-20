@@ -240,8 +240,16 @@ only at depth 1 and only when `save_rsp_to==0 && next_task_id==UINT64_MAX`
 (`set_tls_base_err`'s legitimate non-arm publication) - a pending arm's TLS is
 never consumed by a skip/defer/abort path.
 
-**SAVE-SIDE OWNERSHIP - issue #718.** The save-side ownership rule
-(`INV-SAVE-OWNER-1`) and its design are in
+**SCHEDULER-LOCK WORK BOUND AND ARM OWNERSHIP - issue #722.**
+`scheduler.md` `INV-SCHED-LOCK-BOUND` forbids unbounded traversal, blocking
+lock takes, cross-CPU calls, I/O and context switches while a CPU owns a
+`scheduler_lock_` take; `INV-H2-OWNERSHIP` requires each arm's
+clear/abandon/restore/apply path to consume that exact arm, and
+`INV-H2-DISCARD-1` requires the termination save-target selection to be
+invocation-owned (no hart-global pending flag). The remediation plan is
+`docs/specs/scheduler-invariant-remediation-722-718.md`. The save-side
+ownership rule (`INV-SAVE-OWNER-1`) and its design are in
+`docs/specs/scheduler-invariant-remediation-722-718.md` and
 `audits/plan-718-save-owner.md`.
 
 **CONSOLE DEFERRAL UNDER THE SCHEDULER LOCK - issue #718.** INV-APPLY-1/2/3/4

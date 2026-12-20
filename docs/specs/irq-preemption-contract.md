@@ -48,6 +48,15 @@ Consequence: every BLOCKED transition happens lock-free (dequeue first, then
 state, then reschedule — see §4), and every queue acquire that can sleep
 goes through `ParkLockGuard` (M2), which parks only when INV-L1 holds.
 
+**Scheduler critical-section work bound (#722).** `scheduler_lock_` is not a
+parking lock, but it is the lock the timer path needs: while any CPU owns a
+take, that region must stay bounded and non-blocking (`scheduler.md`
+`INV-SCHED-LOCK-BOUND`) - no other lock take or wait, no wire/port I/O, no IPI
+or synchronous cross-CPU call, no context switch or arm publication, no
+unbounded task/EDF walk. The per-CPU depth counter (`scheduler_lock_depth_own`)
+is the holder oracle; the static scan and the remediation slices are described
+in `docs/specs/scheduler-invariant-remediation-722-718.md`.
+
 ## 4. INV-L1/L2/L3: bounded spin, then timed park, then re-arm
 
 `ParkLockGuard` (sync/park_lock.{hpp,cpp}): try → bounded pause-spin

@@ -109,6 +109,12 @@ utilization is computed from accounted time, which is valid even
 when idle never runs (under load the counters still accumulate in
 the tick path — this answers §6 Q2 structurally).
 
+Attribution rule (#722): `charge_exec`/`stamp_exec` bill the
+**physical runner** resolved from the live RSP, never the
+`current_task()` cache. On the switch path the charge happens after
+RSP-owner resolution (scheduler_switch.cpp), so a drifted cache
+cannot move accounted time between tasks.
+
 ### 2.3 Heap / memory — budget pages yes, MemPool attribution no
 
 Source (existing): per-task `memory_budget_pages_` /
