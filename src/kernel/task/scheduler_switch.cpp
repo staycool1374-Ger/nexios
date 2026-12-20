@@ -1182,7 +1182,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
     // stored first inside the IRQ-guarded publish block below.
     uint64_t tls_pub = 0;
 
-    // Scope for scheduler_lock_ — released before the IRQ-guarded publish step.
+    // Scope for scheduler_lock_: the lock is released inside this scope
+    // under the IRQ guard, immediately before the arm publication.
     {
         SchedulerLockGuard guard(scheduler_lock_);
 
@@ -1296,13 +1297,19 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
 
         // Apply the target task's I/O permission bitmap (issue #3).
         arch::iopb_switch_to(*next);
-    }
 
-    // IRQ-guarded publish step (lock released).
-    {
-        arch::IrqGuard ig{};
+        // Issue #722 Slice C: keep IRQs masked across the scheduler-lock
+        // release and the arm publication.  The IrqGuard is declared AFTER
+        // the guard, so on scope exit it is destroyed FIRST (restoring the
+        // caller's IF), then the guard destructor runs the deferred
+        // park/console hooks.  Without this, a timer ISR could enter the
+        // release->publish window, run a nested tick and publish its own arm,
+        // which this publish would then overwrite.
         // #718 INV-SAVE-OWNER-1: the RSP saved at apply is the live one.
         const uint64_t live_rsp = sched_switch::current_sp();
+        arch::IrqGuard ig{};
+        guard.unlock_defer_hooks();
+        // IRQ-guarded publish step (lock released).
         // Issue #718 INV-CLR-1: TLS first inside the masked block.
         __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
                          __ATOMIC_RELEASE);
