@@ -354,7 +354,7 @@ scheduler statistics per CPU, FPU migration (#151).
   table also updates `rsp0`, and only a kernel target with
   `page_table_ == 0` skips it (ring-0 same-privilege interrupts do not use
   `rsp0`; the next ring-3 transition updates it first) - #722 Slice D.
-- Known hazard (#722 Slice D follow-up): `elf.cpp` exec calls
+- Known hazard (#722 Slice D follow-up, tracked as #723): `elf.cpp` exec calls
   `set_tss_rsp0(tcb->kernel_stack_top)` after `is_user_ = true` with **no
   CPU0 gate**, unlike the two switch sites and `global_state.cpp`. The TSS
   block is a single shared static (`gdt.cpp`), the AP loads the same GDT via

@@ -1486,7 +1486,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
 /// @brief LEGACY no-arg wrapper (deprecated, test-compat only): forwards the
 ///        CURRENT generation to the `_gen` validator.  Sole caller
 ///        test_kernel_top.cpp:853.  Production/assembly must use the `_gen`
-///        form - never inherit this weaker gate.
+///        form - never inherit this weaker gate.  Kept per #722 consolidation
+///        target 3; remove when QE ports that caller to the `_gen` form.
 extern "C" int scheduler_validate_pending_switch() noexcept {
     const uint64_t gen =
         __atomic_load_n(&Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);

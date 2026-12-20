@@ -1,7 +1,8 @@
 # Scheduler Invariant Remediation Plan — Issues #722 and #718
 
 Status: design and coding plan; Slices A-C are implemented on main; Slice D
-is documentation/follow-up only (#723).
+is documentation/follow-up only (#723); FU-A (#734) and FU-D (#735) track
+remaining enforcement and vector-allowlist work.
 
 ## r1 AUDIT FINDINGS - RESOLUTION (r2)
 
@@ -266,8 +267,11 @@ Required documentation:
 
 ## 4. Static enforcement slice
 
-The first enforcement pass is report-only and must run on every
-`SchedulerLockGuard` scope. It will:
+The enforcement pass runs on every `SchedulerLockGuard` scope and is wired
+as a baseline-diff build gate (`tools/sched_lock_scan.py --gate
+--baseline audits/sched-lock-baseline-722.txt`; classification in
+`audits/sched-lock-classification-722.md`; hardening and the holder ring are
+tracked in #734). It will:
 
 1. identify the lexical guard extent with a brace-aware parser;
 2. classify direct calls and known wrappers into:
@@ -339,16 +343,15 @@ held.
    violation, then turn new forbidden violations into build errors.
 8. **Cross-arch verification:** build and link all three architectures after
    every production slice; run the affected debug classes in order.
-9. **Station acceptance:** run the #718 KVM acceptance through
-   `./scripts/wait_station.sh 718 ...`, including the required
-   `smp_sched`/`smp_multicpu` repetitions. Do not use fast polling or mark
-   #718 complete on a partial run.
+9. **Station acceptance:** not part of #722. The #718 KVM station gate is
+   tracked and evidenced separately on #718; #722's acceptance uses the
+   targeted classes and build/style/scan gates above.
 
 ## 6. Non-goals and separate follow-ups
 
 - Do not consolidate or remove the ISR vector whitelist in this cycle. Its
   depth-2 traffic was observed only for `0xE0` and `0xE1`; it needs a separate
-  vector-registration design and cross-arch review.
+  vector-registration design and cross-arch review (tracked in #735).
 - Do not change the `INV-CLR-1/2` clear helper, generation ABI, validator
   return values, or assembly epilogue as part of these four slices.
 - Do not treat the current `IF=0` observations as proof that the termination
@@ -357,14 +360,14 @@ held.
   Each unbounded scope needs its own bounded/refactored change and evidence.
 - Do not add a diagnostic serial print inside a scheduler lock.
 - The TSS `rsp0` ownership question (shared BSP TSS vs per-CPU TSS, and the
-  ungated `elf.cpp:906` exec site) is a separate tracked follow-up; this cycle
-  only documents and tests the existing behavior.
+  ungated `elf.cpp:906` exec site) is a separate tracked follow-up (#723);
+  this cycle only documents and tests the existing behavior.
 
 ## 7. Verification and acceptance
 
 ### Static checks
 
-- zero new report-only violations after each slice;
+- zero new violations against the baseline after each slice (build gate);
 - no forbidden call under a `SchedulerLockGuard` without an approved bound;
 - no remaining hart-global discard flag;
 - all deferred-switch clears still call `clear_pending_switch_atoms`;
@@ -387,9 +390,9 @@ QE-owned tests must prove:
    `INV-PARK-2` tests remain green.
 
 Run affected classes one at a time, in order, recording the mandatory
-test-history row after each run. The release gate is not complete until the
-three-architecture debug/release matrix and the #718 station acceptance are
-green.
+test-history row after each run. #722 acceptance requires the targeted
+classes and the three-architecture debug/release build matrix; the #718
+station gate is tracked and evidenced separately on #718.
 
 ## 8. SIL 3 risks and rollback
 
@@ -410,8 +413,9 @@ failed hypothesis.
 - static scan report with all 39 baseline scopes classified;
 - QE test counts and zero ResourceTracker deltas;
 - x86_64, aarch64, and riscv64 build/link evidence;
-- #718 station evidence for both SMP classes;
-- issue comments linking the plan, audit reports, test-history rows, and
-  station verdicts; and
+- targeted #722 QE tests and affected-class test-history rows (no #718
+  station claim);
+- follow-up issues #723 (TSS ownership), #734 (gate hardening/holder ring),
+  #735 (vector allowlist) linked; and
 - updated scheduler, IPC, IRQ, per-CPU SMP, and idle-monitor specifications.
 
