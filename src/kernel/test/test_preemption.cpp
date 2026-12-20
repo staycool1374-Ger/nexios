@@ -33,6 +33,9 @@
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/arch/irq_guard.hpp>
 #include <kernel/arch/timer.hpp>
+#include <lib/scope_guard.hpp>
+#include <kernel/task/scheduler_integrity.hpp>
+#include <kernel/task/scheduler_switch_internal.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -444,6 +447,104 @@ JARVIS_TEST(preemption_blocked_no_next_arms_idle,
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: #722 Slice B / INV-H2-DISCARD-1 - the discard variant saves into
+//        the per-hart discard word (never the exiting task's context), and
+//        repeated discard invocations on the same CPU use the same word.
+// Input: existing blocked-parent fixture (parent BLOCKED in WAITPID on a
+//        live child); clear any in-flight arm; call
+//        switch_away_from_terminating_discard(parent), inspect the arm;
+//        clear/re-queue and repeat the discard call.
+// Expect: save_rsp_to == sched_switch::discard_save_target(cpu) and !=
+//        &task_stack_ptr(parent) on both calls; next_task_id == child;
+//        force_apply == 1; load_rsp_from == child's frame pointer.
+// Depends: Scheduler::switch_away_from_terminating_discard,
+//        sched_switch::discard_save_target, SwSlots restore via ScopeGuard.
+JARVIS_TEST(sched722_discard_saves_to_discard_word,
+            "PRE: none | POST: none") {
+    PreemptionWaitContext ctx{};
+    auto *parent =
+        TaskControlBlock::create(preemption_wait_parent_entry, 11, 10);
+    JARVIS_ASSERT(parent != nullptr);
+    parent->user_data = &ctx;
+    auto *child =
+        TaskControlBlock::create(preemption_forever_child_entry, 5, 10);
+    JARVIS_ASSERT(child != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*parent, SchedPolicy::FIXED));
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*child, SchedPolicy::FIXED));
+    parent->add_child(child);
+    ctx.child_id_ = child->id;
+    auto teardown = ScopeGuard([&]() {
+        kernel::test::terminate_if_live(child);
+        kernel::test::terminate_if_live(parent);
+        Scheduler::drain_zombie_list();
+    });
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*parent);
+        Scheduler::add_task(*child);
+    }
+    Scheduler::reschedule();
+    while (parent->state != TaskState::BLOCKED &&
+           parent->state != TaskState::TERMINATED)
+        arch::pause();
+    JARVIS_ASSERT(parent->state == TaskState::BLOCKED);
+
+    const uint64_t cpu = Scheduler::sched_cpu();
+    const kernel::test::SchedArmSlotsSnapshot saved_slots = kernel::test::SchedArmSlotsSnapshot::capture();
+    const TaskState saved_child_state = child->state;
+    const uint64_t saved_child_running = child->running_on_cpu;
+    arch::IrqGuard test_irq{};
+    auto slot_restore = ScopeGuard([&]() {
+        sched_switch::clear_pending_switch_atoms(cpu);
+        if (child->in_ready_queue_)
+            Scheduler::dequeue_ready(*child);
+        child->state = saved_child_state;
+        child->running_on_cpu = saved_child_running;
+        saved_slots.restore();
+    });
+
+    sched_switch::clear_pending_switch_atoms(cpu);
+    Scheduler::switch_away_from_terminating_discard(*parent);
+    uint64_t *first_target = __atomic_load_n(
+        &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
+    const uint64_t armed_id = __atomic_load_n(
+        &Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
+    const uint64_t force = __atomic_load_n(
+        &Scheduler::SwSlots::force_apply(), __ATOMIC_ACQUIRE);
+    const uint64_t load_rsp = __atomic_load_n(
+        &Scheduler::SwSlots::load_rsp_from(), __ATOMIC_ACQUIRE);
+    JARVIS_ASSERT(first_target != nullptr);
+    JARVIS_ASSERT(first_target == sched_switch::discard_save_target(cpu));
+    JARVIS_ASSERT(first_target !=
+                  &sched_verify::task_stack_ptr(parent));
+    JARVIS_ASSERT_EQ(child->id, armed_id);
+    JARVIS_ASSERT_EQ(1ULL, force);
+    JARVIS_ASSERT_EQ(sched_verify::task_stack_ptr(child), load_rsp);
+
+    // Clear the arm, re-queue the child, and discard again: the per-hart
+    // discard word is stable across invocations.
+    sched_switch::clear_pending_switch_atoms(cpu);
+    if (child->in_ready_queue_)
+        Scheduler::dequeue_ready(*child);
+    child->state = TaskState::READY;
+    Scheduler::enqueue_ready(*child);
+    Scheduler::switch_away_from_terminating_discard(*parent);
+    uint64_t *second_target = __atomic_load_n(
+        &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
+    const uint64_t armed_id2 = __atomic_load_n(
+        &Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
+    const uint64_t force2 = __atomic_load_n(
+        &Scheduler::SwSlots::force_apply(), __ATOMIC_ACQUIRE);
+    JARVIS_ASSERT(second_target == first_target);
+    JARVIS_ASSERT(second_target !=
+                  &sched_verify::task_stack_ptr(parent));
+    JARVIS_ASSERT_EQ(child->id, armed_id2);
+    JARVIS_ASSERT_EQ(1ULL, force2);
+    sched_switch::clear_pending_switch_atoms(cpu);
+    JARVIS_TEST_PASS();
+}
+
 void register_preemption_tests() {
     Logger::info("Registering preemption tests");
     JARVIS_REGISTER_TEST(preemption_needs_switch_higher_priority);
@@ -455,4 +556,5 @@ void register_preemption_tests() {
     JARVIS_REGISTER_TEST(preemption_task_switch_does_not_switch_to_self);
     JARVIS_REGISTER_TEST(preemption_blocked_arms_switch_synchronously);
     JARVIS_REGISTER_TEST(preemption_blocked_no_next_arms_idle);
+    JARVIS_REGISTER_TEST(sched722_discard_saves_to_discard_word);
 }

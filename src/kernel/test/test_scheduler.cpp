@@ -30,6 +30,12 @@
 #include <kernel/arch/timer.hpp>
 #include <lib/scope_guard.hpp>
 #include <kernel/task/scheduler_integrity.hpp>
+#include <kernel/task/scheduler_lock_guard.hpp>
+#include <kernel/task/scheduler_switch_internal.hpp>
+#include <kernel/sync/spinlock.hpp>
+#if defined(CONFIG_ARCH_X86_64)
+#include <kernel/arch/hal/gdt.hpp>
+#endif
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -1238,118 +1244,675 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
 #endif
 
 // ---------------------------------------------------------------------------
-// #722 scheduler-discipline stub contracts (see the issue comment
-// "QE stub contracts for the #722 slices").  Stub-first: the production
-// slices A-C live on fix/722-scheduler-discipline and Slice D needs a TSS
-// rsp0 read seam, so none of the four can assert on this tree yet.  Each
-// stub carries the exact contract; replace the body when the slice lands.
+// #722 scheduler-discipline contract tests (Slices A-C + D + P1/guard
+// regressions).  Production slices A-C are in the tree; Slice D is pinned
+// with the page-table gate and a public-layout TSS rsp0 read (no private
+// seam needed).  Slice C's in-window IF sampler seam is absent from
+// production; sched_term_publish_irq_masked pins the observable lock/depth/
+// arm-publication contract and documents the missing sampler seam below.
 // ---------------------------------------------------------------------------
 
 // Runmode: kernel
 // Testidea: #722 Slice A - execution accounting bills the PHYSICAL RSP
 //        owner, not the current_task() cache.  A drifted cache must never
-//        receive the quantum's ns.
-// Input: two registered BLOCKED kernel tasks P (drifted current cache) and R
-//        (the task whose stack the CPU actually runs on); snapshot
-//        exec_ns_total(P)/exec_ns_total(R); drift the cache to P via
-//        ScopedCurrentTask; drive one switch whose RSP-owner resolution
-//        corrects current back to R; read both again.
-// Expect: R.exec_ns_total grows; P.exec_ns_total is unchanged.
-// Depends: #722 Slice A (charge_exec/stamp_exec after RSP-owner resolution);
-//        on this tree both run before resolution (scheduler_switch.cpp).
+//        receive the quantum's ns; the owner-resolution path corrects the
+//        cache first and then charges/stamps (self-switch no-op bills once).
+// Input: two registered BLOCKED kernel tasks P (drifted cache) and N (the
+//        armed next); the test harness is the live RSP owner.  Backdate
+//        exec_stamp_ns on the harness and P; drift current_task() to P;
+//        call switch_to_task(P, N) so owner resolution restores the
+//        harness as current.  Then a second leg calls
+//        switch_to_task(P, harness) to exercise the post-resolution
+//        self-switch no-op.
+// Expect: harness exec_ns_total grows in both legs; P exec_ns_total and
+//        exec_stamp_ns unchanged; N stamped and not charged; self-switch
+//        leg publishes no arm.
+// Depends: #722 Slice A charge_exec/stamp_exec after RSP-owner resolution;
+//        switch_to_task internal seam; SwSlots restore via ScopeGuard.
 JARVIS_TEST(sched_charge_physical_runner, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   TaskPtr p = create_test_task();
-     *   TaskPtr r = create_test_task();
-     *   // force a measurable delta: backdate both exec_stamp_ns
-     *   uint64_t p0 = p->exec_ns_total, r0 = r->exec_ns_total;
-     *   {
-     *     ScopedCurrentTask drift(*p);   // cache says P ...
-     *     drive_one_switch();           // ... RSP owner resolves to R
-     *   }
-     *   JARVIS_ASSERT(r->exec_ns_total > r0);  // runner billed
-     *   JARVIS_ASSERT_EQ(p0, p->exec_ns_total); // cache never billed
-     *   teardown(p); teardown(r);
-     */
+    TaskPtr drifted = create_test_task(9, 0);
+    TaskPtr next = create_test_task(9, 0);
+    JARVIS_ASSERT(drifted.get() != nullptr);
+    JARVIS_ASSERT(next.get() != nullptr);
+    auto *harness = Scheduler::current_task();
+    JARVIS_ASSERT(harness != nullptr);
+    JARVIS_ASSERT(harness->magic == TaskControlBlock::TCB_MAGIC);
+    // Premise: the live RSP is on the harness's own stack, so the
+    // owner-resolution scan resolves to `harness`.
+    const uint64_t live_sp = sched_switch::current_sp();
+    JARVIS_ASSERT(!sched_verify::is_boot_stack_rsp(live_sp));
+    JARVIS_ASSERT(sched_verify::resolve_stack_owner(live_sp) == harness);
+
+    const uint64_t cpu = Scheduler::sched_cpu();
+    const kernel::test::SchedArmSlotsSnapshot saved_slots = kernel::test::SchedArmSlotsSnapshot::capture();
+    const uint64_t saved_harness_stamp = harness->exec_stamp_ns;
+    const uint64_t saved_harness_total = harness->exec_ns_total;
+    const uint64_t saved_harness_period = harness->exec_period_ns;
+    const uint64_t saved_harness_low_water = harness->kstack_low_water_;
+    const TaskState saved_harness_state = harness->state;
+    const bool saved_harness_deferred = harness->ready_deferred_;
+    const uint64_t saved_harness_running = harness->running_on_cpu;
+    const TaskState saved_drifted_state = drifted->state;
+    const uint64_t saved_drifted_stamp = drifted->exec_stamp_ns;
+    const uint64_t saved_drifted_total = drifted->exec_ns_total;
+    const uint64_t saved_drifted_period = drifted->exec_period_ns;
+    const TaskState saved_next_state = next->state;
+    const uint64_t saved_next_stamp = next->exec_stamp_ns;
+    const uint64_t saved_next_total = next->exec_ns_total;
+    const uint64_t saved_next_period = next->exec_period_ns;
+    const uint64_t saved_next_progress = next->last_progress_tick;
+    const bool saved_next_stuck = next->stuck_suspected;
+    const bool saved_next_stall = next->stall_reported;
+    const uint64_t saved_next_running = next->running_on_cpu;
+
+    arch::IrqGuard test_irq{};
+    auto cleanup = ScopeGuard([&]() {
+        sched_switch::clear_pending_switch_atoms(cpu);
+        if (harness->in_ready_queue_)
+            Scheduler::dequeue_ready(*harness);
+        if (drifted->in_ready_queue_)
+            Scheduler::dequeue_ready(*drifted);
+        if (next->in_ready_queue_)
+            Scheduler::dequeue_ready(*next);
+        Scheduler::set_current_task(harness);
+        if (harness->in_ready_queue_)
+            Scheduler::dequeue_ready(*harness);
+        harness->state = saved_harness_state;
+        harness->ready_deferred_ = saved_harness_deferred;
+        harness->running_on_cpu = saved_harness_running;
+        harness->exec_stamp_ns = saved_harness_stamp;
+        harness->exec_ns_total = saved_harness_total;
+        harness->exec_period_ns = saved_harness_period;
+        harness->kstack_low_water_ = saved_harness_low_water;
+        drifted->state = saved_drifted_state;
+        drifted->exec_stamp_ns = saved_drifted_stamp;
+        drifted->exec_ns_total = saved_drifted_total;
+        drifted->exec_period_ns = saved_drifted_period;
+        next->state = saved_next_state;
+        next->running_on_cpu = saved_next_running;
+        next->exec_stamp_ns = saved_next_stamp;
+        next->exec_ns_total = saved_next_total;
+        next->exec_period_ns = saved_next_period;
+        next->last_progress_tick = saved_next_progress;
+        next->stuck_suspected = saved_next_stuck;
+        next->stall_reported = saved_next_stall;
+        saved_slots.restore();
+    });
+
+    // Leg 1: drifted cache P, live RSP owner = harness, next = N.
+    {
+        sched_switch::clear_pending_switch_atoms(cpu);
+        const uint64_t now = arch::Timer::ns_monotonic();
+        JARVIS_ASSERT(now > 1000000ULL);
+        const uint64_t backdated = now - 1000000ULL;
+        harness->exec_stamp_ns = backdated;
+        drifted->exec_stamp_ns = backdated;
+        const uint64_t h_total_before = harness->exec_ns_total;
+        const uint64_t p_total_before = drifted->exec_ns_total;
+        const uint64_t n_total_before = next->exec_ns_total;
+        next->state = TaskState::READY;
+        Scheduler::set_current(*drifted);
+        JARVIS_ASSERT(Scheduler::current_task() == drifted.get());
+        switch_to_task(drifted.get(), *next, nullptr);
+        const uint64_t h_total_after = harness->exec_ns_total;
+        const uint64_t p_total_after = drifted->exec_ns_total;
+        const uint64_t n_total_after = next->exec_ns_total;
+        const uint64_t p_stamp_after = drifted->exec_stamp_ns;
+        const uint64_t n_stamp_after = next->exec_stamp_ns;
+        const TaskState harness_state_after = harness->state;
+        const TaskState next_state_after = next->state;
+        const bool current_is_harness =
+            Scheduler::current_task() == harness;
+        // Clear the published arm and restore the live task state before
+        // leaving this leg.
+        sched_switch::clear_pending_switch_atoms(cpu);
+        if (harness->in_ready_queue_)
+            Scheduler::dequeue_ready(*harness);
+        if (next->in_ready_queue_)
+            Scheduler::dequeue_ready(*next);
+        Scheduler::set_current_task(harness);
+        if (harness->in_ready_queue_)
+            Scheduler::dequeue_ready(*harness);
+        harness->state = saved_harness_state;
+        harness->ready_deferred_ = saved_harness_deferred;
+        next->state = saved_next_state;
+        JARVIS_ASSERT(h_total_after > h_total_before);
+        JARVIS_ASSERT_EQ(p_total_before, p_total_after);
+        JARVIS_ASSERT_EQ(n_total_before, n_total_after);
+        JARVIS_ASSERT_EQ(backdated, p_stamp_after);
+        JARVIS_ASSERT(n_stamp_after >= now);
+        JARVIS_ASSERT(current_is_harness);
+        JARVIS_ASSERT(harness_state_after == TaskState::READY ||
+                      harness_state_after == TaskState::RUNNING);
+        JARVIS_ASSERT(next_state_after == TaskState::RUNNING);
+    }
+
+    // Leg 2: post-resolution self-switch no-op: current=P drifted,
+    // next=harness.  Owner resolution corrects current to harness,
+    // charge_exec bills harness once, and current==&next returns without
+    // publishing an arm (no double charge, no arm).
+    {
+        sched_switch::clear_pending_switch_atoms(cpu);
+        const uint64_t now = arch::Timer::ns_monotonic();
+        JARVIS_ASSERT(now > 1000000ULL);
+        const uint64_t backdated = now - 1000000ULL;
+        harness->exec_stamp_ns = backdated;
+        drifted->exec_stamp_ns = backdated;
+        const uint64_t h_total_before = harness->exec_ns_total;
+        const uint64_t p_total_before = drifted->exec_ns_total;
+        const uint64_t p_stamp_before = drifted->exec_stamp_ns;
+        Scheduler::set_current(*drifted);
+        switch_to_task(drifted.get(), *harness, nullptr);
+        const uint64_t h_total_after = harness->exec_ns_total;
+        const uint64_t p_total_after = drifted->exec_ns_total;
+        const uint64_t p_stamp_after = drifted->exec_stamp_ns;
+        uint64_t *arm_after = __atomic_load_n(
+            &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
+        JARVIS_ASSERT(arm_after == nullptr);
+        JARVIS_ASSERT(h_total_after > h_total_before);
+        JARVIS_ASSERT_EQ(p_total_before, p_total_after);
+        JARVIS_ASSERT_EQ(p_stamp_before, p_stamp_after);
+        JARVIS_ASSERT(Scheduler::current_task() == harness);
+        JARVIS_ASSERT(harness->state == TaskState::RUNNING);
+    }
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
 // Testidea: #722 Slice B / INV-H2-DISCARD-1 - a discard termination that
 //        returns early (an arm is already in flight) must not leave the
-//        discard mode armed for the NEXT termination on this hart.
+//        discard mode armed for the NEXT termination on this hart; the
+//        positive discard control must still save into the per-hart word.
 // Input: arm a deferred switch (save_rsp_to != 0); call
 //        switch_away_from_terminating_discard(exiting1) and observe the
 //        early return (+ force_apply); clear the arm; then terminate
-//        exiting2 normally and capture the published save target.
-// Expect: the later arm saves into &task_stack_ptr(exiting2), never into
-//        the per-hart discard word; the stale mode is not consumable.
-// Depends: #722 Slice B (invocation-owned discard mode); on this tree
-//        s_discard_armed[hart] stays set after the early return
-//        (scheduler_switch.cpp).
+//        exiting2 normally and capture the published save target; finally
+//        call the discard variant again as a positive control.
+// Expect: the plain termination saves into &task_stack_ptr(exiting2),
+//        never into the per-hart discard word; the positive discard
+//        control saves into the per-hart discard word (and never into
+//        exiting2's context).
+// Depends: #722 Slice B (invocation-owned discard mode); scheduler.hpp
+//        discard_save_target seam.
 JARVIS_TEST(sched_discard_mode_not_retained, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   TaskPtr t1 = create_test_task(); TaskPtr t2 = create_test_task();
-     *   uint64_t *prior = SwSlots::save_rsp_to();
-     *   store(save_rsp_to, &dummy);              // arm in flight
-     *   switch_away_from_terminating_discard(*t1); // early return
-     *   JARVIS_ASSERT_EQ(1u, force_apply());
-     *   store(save_rsp_to, prior); clear(force_apply());
-     *   switch_away_from_terminating(*t2);       // plain termination
-     *   JARVIS_ASSERT_EQ(&task_stack_ptr(t2), save_rsp_to());
-     *   restore slots; teardown(t1); teardown(t2);
-     */
+    TaskPtr next = create_test_task(15, 0);
+    TaskPtr exiting1 = create_test_task(5, 0);
+    TaskPtr exiting2 = create_test_task(5, 0);
+    JARVIS_ASSERT(next.get() != nullptr);
+    JARVIS_ASSERT(exiting1.get() != nullptr);
+    JARVIS_ASSERT(exiting2.get() != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*next, SchedPolicy::FIXED));
+    const uint64_t cpu = Scheduler::sched_cpu();
+    const kernel::test::SchedArmSlotsSnapshot saved_slots = kernel::test::SchedArmSlotsSnapshot::capture();
+    const TaskState saved_next_state = next->state;
+    const uint64_t saved_next_running = next->running_on_cpu;
+    const TaskState saved_exiting1_state = exiting1->state;
+    const TaskState saved_exiting2_state = exiting2->state;
+    static uint64_t in_flight_dummy = 0;
+
+    arch::IrqGuard test_irq{};
+    auto cleanup = ScopeGuard([&]() {
+        sched_switch::clear_pending_switch_atoms(cpu);
+        if (next->in_ready_queue_)
+            Scheduler::dequeue_ready(*next);
+        next->state = saved_next_state;
+        next->running_on_cpu = saved_next_running;
+        exiting1->state = saved_exiting1_state;
+        exiting2->state = saved_exiting2_state;
+        saved_slots.restore();
+    });
+
+    sched_switch::clear_pending_switch_atoms(cpu);
+    // Seed an in-flight arm (save_rsp_to != 0) and force_apply = 0.
+    __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), &in_flight_dummy,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&Scheduler::SwSlots::force_apply(), 0ULL,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&Scheduler::SwSlots::next_task_id(), UINT64_MAX,
+                     __ATOMIC_RELEASE);
+
+    // Early return: existing arm untouched, only force_apply set.
+    Scheduler::switch_away_from_terminating_discard(*exiting1);
+    JARVIS_ASSERT(__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                  __ATOMIC_ACQUIRE) == &in_flight_dummy);
+    JARVIS_ASSERT_EQ(1ULL, __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                           __ATOMIC_ACQUIRE));
+    JARVIS_ASSERT_EQ(UINT64_MAX,
+                     __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                     __ATOMIC_ACQUIRE));
+
+    // Clear the arm; the discard mode must not survive into the plain call.
+    sched_switch::clear_pending_switch_atoms(cpu);
+    JARVIS_ASSERT(__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                  __ATOMIC_ACQUIRE) == nullptr);
+    JARVIS_ASSERT_EQ(0ULL, __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                           __ATOMIC_ACQUIRE));
+
+    // Plain termination: save target is exiting2's context, not discard word.
+    next->state = TaskState::READY;
+    Scheduler::enqueue_ready(*next);
+    Scheduler::switch_away_from_terminating(*exiting2);
+    uint64_t *plain_save = __atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                           __ATOMIC_ACQUIRE);
+    JARVIS_ASSERT(plain_save == &sched_verify::task_stack_ptr(exiting2.get()));
+    JARVIS_ASSERT(plain_save != sched_switch::discard_save_target(cpu));
+    JARVIS_ASSERT_EQ(next->id,
+                     __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                     __ATOMIC_ACQUIRE));
+    JARVIS_ASSERT_EQ(1ULL, __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                           __ATOMIC_ACQUIRE));
+
+    // Positive discard control: save target is the per-hart discard word.
+    sched_switch::clear_pending_switch_atoms(cpu);
+    if (next->in_ready_queue_)
+        Scheduler::dequeue_ready(*next);
+    next->state = TaskState::READY;
+    Scheduler::enqueue_ready(*next);
+    Scheduler::switch_away_from_terminating_discard(*exiting2);
+    uint64_t *discard_save = __atomic_load_n(
+        &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
+    JARVIS_ASSERT(discard_save == sched_switch::discard_save_target(cpu));
+    JARVIS_ASSERT(discard_save !=
+                  &sched_verify::task_stack_ptr(exiting2.get()));
+    JARVIS_ASSERT_EQ(next->id,
+                     __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                     __ATOMIC_ACQUIRE));
+    JARVIS_ASSERT_EQ(1ULL, __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                           __ATOMIC_ACQUIRE));
+    sched_switch::clear_pending_switch_atoms(cpu);
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: #722 Slice C - no interruptible window between the scheduler-lock
-//        release and the termination arm publication.
-// Input: DEBUG sampler seam that records interrupts_enabled() between
-//        SchedulerLockGuard::unlock_defer_hooks() and the save_rsp_to store;
-//        terminate a live task.
-// Expect: IF=0 at every sample; the deferred park/console hooks run only
-//        after the arm is published.
-// Depends: #722 Slice C (unlock_defer_hooks) + a DEBUG sampler seam proposed
-//        in the same PR; neither is in this tree.
+// Testidea: #722 Slice C - termination arm publication happens with the
+//        scheduler lock released and the calling context's IRQ state
+//        preserved; the guard's deferred-hook release keeps the lock depth
+//        balanced.  (No DEBUG in-window sampler seam exists in production:
+//        the exact IF=0 sample between unlock_defer_hooks() and the
+//        save_rsp_to store is enforced structurally by the IrqGuard
+//        declared after the SchedulerLockGuard.  A future seam - e.g. a
+//        weak hook called between unlock_defer_hooks() and the TLS/arm
+//        stores - would allow direct tuple assertions; this test pins the
+//        observable lock/depth/arm-publication contract instead.)
+// Input: armed-next fixture; call switch_away_from_terminating under one
+//        outer IrqGuard and inspect the publish result.
+// Expect: scheduler lock depth 0 / lock free after return; IrqGuard depth
+//        balanced; arm published to exiting's context with next id and
+//        force_apply=1; outer IRQ state restored on scope exit.
+// Depends: #722 Slice C SchedulerLockGuard::unlock_defer_hooks + IRQ-masked
+//        publish in scheduler_switch.cpp; Scheduler::scheduler_lock_held.
 JARVIS_TEST(sched_term_publish_irq_masked, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   install_sampler();                // records (IF, hook, arm) tuples
-     *   TaskPtr t = create_test_task();
-     *   switch_away_from_terminating(*t); // real publish
-     *   for (sample : samples())
-     *     JARVIS_ASSERT(!sample.irq_enabled);
-     *   JARVIS_ASSERT(hooks_after_arm());
-     *   uninstall_sampler(); teardown(t);
-     */
+    TaskPtr next = create_test_task(15, 0);
+    TaskPtr exiting = create_test_task(5, 0);
+    JARVIS_ASSERT(next.get() != nullptr);
+    JARVIS_ASSERT(exiting.get() != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*next, SchedPolicy::FIXED));
+    const uint64_t cpu = Scheduler::sched_cpu();
+    const kernel::test::SchedArmSlotsSnapshot saved_slots = kernel::test::SchedArmSlotsSnapshot::capture();
+    const TaskState saved_next_state = next->state;
+    const uint64_t saved_next_running = next->running_on_cpu;
+    const TaskState saved_exiting_state = exiting->state;
+    const bool entry_if = arch::interrupts_enabled();
+    const uint64_t entry_irq_depth = arch::irq_guard_depth_own();
+    const uint64_t entry_lock_depth = scheduler_lock_depth_own();
+
+    {
+        arch::IrqGuard test_irq{};
+        auto cleanup = ScopeGuard([&]() {
+            sched_switch::clear_pending_switch_atoms(cpu);
+            if (next->in_ready_queue_)
+                Scheduler::dequeue_ready(*next);
+            next->state = saved_next_state;
+            next->running_on_cpu = saved_next_running;
+            exiting->state = saved_exiting_state;
+            saved_slots.restore();
+        });
+        sched_switch::clear_pending_switch_atoms(cpu);
+        next->state = TaskState::READY;
+        Scheduler::enqueue_ready(*next);
+        const uint64_t depth_before = arch::irq_guard_depth_own();
+        Scheduler::switch_away_from_terminating(*exiting);
+        JARVIS_ASSERT_EQ(entry_lock_depth, scheduler_lock_depth_own());
+        JARVIS_ASSERT(!Scheduler::scheduler_lock_held());
+        JARVIS_ASSERT_EQ(depth_before, arch::irq_guard_depth_own());
+        uint64_t *save_to = __atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                            __ATOMIC_ACQUIRE);
+        JARVIS_ASSERT(save_to == &sched_verify::task_stack_ptr(exiting.get()));
+        JARVIS_ASSERT(save_to != sched_switch::discard_save_target(cpu));
+        JARVIS_ASSERT_EQ(next->id,
+                         __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(1ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(sched_verify::task_stack_ptr(next.get()),
+                         __atomic_load_n(&Scheduler::SwSlots::load_rsp_from(),
+                                         __ATOMIC_ACQUIRE));
+        sched_switch::clear_pending_switch_atoms(cpu);
+        JARVIS_TEST_PASS();
+    }
+    JARVIS_ASSERT(arch::interrupts_enabled() == entry_if);
+    JARVIS_ASSERT_EQ(entry_irq_depth, arch::irq_guard_depth_own());
+}
+
+// Runmode: kernel
+// Testidea: #722 P1 / INV-CLR-1 regression - both set_current branches clear
+//        a seeded deferred-switch arm through clear_pending_switch_atoms
+//        (save-first, fields, next_task_id=UINT64_MAX, force_apply=0,
+//        load atoms 0) and bump the generation exactly once, last.
+// Input: seed save_rsp_to/load atoms/next_task_id/force_apply and a
+//        registered BLOCKED target id; call Scheduler::set_current on the
+//        same-task branch (current) and the different-task branch (peer).
+// Expect: every arm atom cleared, generation +1 per call, current pointer
+//        restored; SwSlots snapshot restored on exit.
+// Depends: #722 P1 set_current clear path; kernel::test::SchedArmSlotsSnapshot.
+JARVIS_TEST(sched722_set_current_clear_bumps_generation,
+            "PRE: none | POST: none") {
+    TaskPtr armed_target = create_test_task(5, 0);
+    TaskPtr other = create_test_task(5, 0);
+    JARVIS_ASSERT(armed_target.get() != nullptr);
+    JARVIS_ASSERT(other.get() != nullptr);
+    auto *harness = Scheduler::current_task();
+    JARVIS_ASSERT(harness != nullptr);
+    JARVIS_ASSERT(harness->magic == TaskControlBlock::TCB_MAGIC);
+    const uint64_t cpu = Scheduler::sched_cpu();
+    const kernel::test::SchedArmSlotsSnapshot saved_slots = kernel::test::SchedArmSlotsSnapshot::capture();
+    const TaskState saved_harness_state = harness->state;
+    const bool saved_harness_deferred = harness->ready_deferred_;
+    const uint64_t saved_harness_running = harness->running_on_cpu;
+    const TaskState saved_other_state = other->state;
+    const uint64_t saved_other_running = other->running_on_cpu;
+
+    arch::IrqGuard test_irq{};
+    auto cleanup = ScopeGuard([&]() {
+        sched_switch::clear_pending_switch_atoms(cpu);
+        if (harness->in_ready_queue_)
+            Scheduler::dequeue_ready(*harness);
+        if (other->in_ready_queue_)
+            Scheduler::dequeue_ready(*other);
+        Scheduler::set_current_task(harness);
+        if (harness->in_ready_queue_)
+            Scheduler::dequeue_ready(*harness);
+        harness->state = saved_harness_state;
+        harness->ready_deferred_ = saved_harness_deferred;
+        harness->running_on_cpu = saved_harness_running;
+        other->state = saved_other_state;
+        other->running_on_cpu = saved_other_running;
+        saved_slots.restore();
+    });
+
+    auto seed_arm = [&]() -> uint64_t {
+        __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(),
+                         reinterpret_cast<uint64_t *>(0x1000),
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), 0x1111ULL,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), 0x2222ULL,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), 0x3333ULL,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::next_task_id(),
+                         armed_target->id, __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_base(), 0x6666ULL,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_top(), 0x7777ULL,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::force_apply(), 1ULL,
+                         __ATOMIC_RELEASE);
+        return __atomic_load_n(&Scheduler::SwSlots::generation(),
+                               __ATOMIC_ACQUIRE);
+    };
+
+    // Same-task branch: set_current(*harness) with a seeded arm.
+    sched_switch::clear_pending_switch_atoms(cpu);
+    {
+        const uint64_t gen_before = seed_arm();
+        Scheduler::set_current(*harness);
+        const uint64_t gen_after = __atomic_load_n(
+            &Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+        JARVIS_ASSERT_EQ(gen_before + 1, gen_after);
+        JARVIS_ASSERT(__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                      __ATOMIC_ACQUIRE) == nullptr);
+        JARVIS_ASSERT_EQ(UINT64_MAX,
+                         __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::load_rsp_from(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::load_cr3_from(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::load_tls_from(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::save_stack_base(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::save_stack_top(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT(Scheduler::current_task() == harness);
+    }
+
+    // Different-task branch: set_current(*other) with a seeded arm.
+    sched_switch::clear_pending_switch_atoms(cpu);
+    {
+        const uint64_t gen_before = seed_arm();
+        Scheduler::set_current(*other);
+        const uint64_t gen_after = __atomic_load_n(
+            &Scheduler::SwSlots::generation(), __ATOMIC_ACQUIRE);
+        const bool switched = Scheduler::current_task() == other.get();
+        JARVIS_ASSERT(switched);
+        JARVIS_ASSERT_EQ(gen_before + 1, gen_after);
+        JARVIS_ASSERT(__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                      __ATOMIC_ACQUIRE) == nullptr);
+        JARVIS_ASSERT_EQ(UINT64_MAX,
+                         __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::load_rsp_from(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::load_cr3_from(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::load_tls_from(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::save_stack_base(),
+                                         __ATOMIC_ACQUIRE));
+        JARVIS_ASSERT_EQ(0ULL,
+                         __atomic_load_n(&Scheduler::SwSlots::save_stack_top(),
+                                         __ATOMIC_ACQUIRE));
+    }
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #722 Slice C guard contract - unlock_defer_hooks() releases a
+//        SchedulerLockGuard exactly once (owns_lock false, lock word free,
+//        per-CPU depth restored) and defers the depth-0 hooks to the guard
+//        destructor; a second call is a no-op and the default unlock()/
+//        destructor path keeps the same no-double-unlock invariant.
+// Input: local sync::SpinLock + SchedulerLockGuard; call unlock_defer_hooks
+//        under an IrqGuard, then verify state and let the destructor run;
+//        then exercise the default unlock() path.
+// Expect: owns_lock false, lock free (try_lock succeeds), depth 0 after
+//        release, no double unlock/underflow, caller IRQ state preserved.
+// Depends: #722 Slice C SchedulerLockGuard::unlock_defer_hooks.
+JARVIS_TEST(sched722_lock_guard_unlock_defer_hooks,
+            "PRE: none | POST: none") {
+    const uint64_t base_depth = scheduler_lock_depth_own();
+    JARVIS_ASSERT_EQ(0ULL, base_depth);
+    sync::SpinLock lock;
+    JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+    const bool entry_if = arch::interrupts_enabled();
+    {
+        SchedulerLockGuard guard(lock);
+        JARVIS_ASSERT(guard.owns_lock());
+        JARVIS_ASSERT_EQ(1, lock.is_locked_for_debug());
+        JARVIS_ASSERT_EQ(base_depth + 1, scheduler_lock_depth_own());
+        {
+            arch::IrqGuard irq{};
+            guard.unlock_defer_hooks();
+            JARVIS_ASSERT(!guard.owns_lock());
+            JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+            JARVIS_ASSERT_EQ(base_depth, scheduler_lock_depth_own());
+            // Second call must be a no-op (no double unlock / underflow).
+            guard.unlock_defer_hooks();
+            JARVIS_ASSERT(!guard.owns_lock());
+            JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+            JARVIS_ASSERT_EQ(base_depth, scheduler_lock_depth_own());
+            // Lock is actually free: try_lock succeeds and releases cleanly.
+            JARVIS_ASSERT(lock.try_lock());
+            lock.unlock();
+            JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+        }
+        // Inner IrqGuard restored caller IF before the deferred hooks run.
+        JARVIS_ASSERT(arch::interrupts_enabled() == entry_if);
+    }
+    JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+    JARVIS_ASSERT_EQ(base_depth, scheduler_lock_depth_own());
+    // Default path unchanged: early unlock() then destructor is a no-op.
+    {
+        SchedulerLockGuard guard(lock);
+        JARVIS_ASSERT_EQ(base_depth + 1, scheduler_lock_depth_own());
+        guard.unlock();
+        JARVIS_ASSERT(!guard.owns_lock());
+        JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+        JARVIS_ASSERT_EQ(base_depth, scheduler_lock_depth_own());
+        guard.unlock();
+        JARVIS_ASSERT_EQ(base_depth, scheduler_lock_depth_own());
+    }
+    JARVIS_ASSERT_EQ(0, lock.is_locked_for_debug());
+    JARVIS_ASSERT_EQ(base_depth, scheduler_lock_depth_own());
     JARVIS_TEST_PASS();
 }
 
 #if defined(CONFIG_ARCH_X86_64)
+namespace {
+uint64_t sched722_read_tss_rsp0() noexcept {
+    auto *base = reinterpret_cast<uint8_t *>(arch::GDT::iopb_bitmap()) -
+                 __builtin_offsetof(arch::TSSBlock, iopb);
+    return reinterpret_cast<arch::TSSBlock *>(base)->tss.rsp0;
+}
+
+/// @brief Drive one switch_to_task publish for @p target and return the
+///        TSS.rsp0 observed after it; restores every touched state/slot.
+uint64_t sched722_probe_tss_rsp0(TaskControlBlock &target) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr || cur->magic != TaskControlBlock::TCB_MAGIC)
+        return 0;
+    const kernel::test::SchedArmSlotsSnapshot slots = kernel::test::SchedArmSlotsSnapshot::capture();
+    const TaskState cur_state = cur->state;
+    const bool cur_deferred = cur->ready_deferred_;
+    const uint64_t cur_running = cur->running_on_cpu;
+    const uint64_t cur_stamp = cur->exec_stamp_ns;
+    const uint64_t cur_total = cur->exec_ns_total;
+    const uint64_t cur_period = cur->exec_period_ns;
+    const uint64_t cur_low_water = cur->kstack_low_water_;
+    const TaskState target_state = target.state;
+    const uint64_t target_stamp = target.exec_stamp_ns;
+    const uint64_t target_total = target.exec_ns_total;
+    const uint64_t target_period = target.exec_period_ns;
+    const uint64_t target_progress = target.last_progress_tick;
+    const bool target_stuck = target.stuck_suspected;
+    const bool target_stall = target.stall_reported;
+    const uint64_t target_running = target.running_on_cpu;
+
+    arch::IrqGuard ig{};
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
+    target.state = TaskState::READY;
+    switch_to_task(cur, target, nullptr);
+    const uint64_t rsp0 = sched722_read_tss_rsp0();
+    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
+    if (cur->in_ready_queue_)
+        Scheduler::dequeue_ready(*cur);
+    cur->state = cur_state;
+    cur->ready_deferred_ = cur_deferred;
+    cur->running_on_cpu = cur_running;
+    cur->exec_stamp_ns = cur_stamp;
+    cur->exec_ns_total = cur_total;
+    cur->exec_period_ns = cur_period;
+    cur->kstack_low_water_ = cur_low_water;
+    if (target.in_ready_queue_)
+        Scheduler::dequeue_ready(target);
+    target.state = target_state;
+    target.running_on_cpu = target_running;
+    target.exec_stamp_ns = target_stamp;
+    target.exec_ns_total = target_total;
+    target.exec_period_ns = target_period;
+    target.last_progress_tick = target_progress;
+    target.stuck_suspected = target_stuck;
+    target.stall_reported = target_stall;
+    Scheduler::set_current_task(cur);
+    if (cur->in_ready_queue_)
+        Scheduler::dequeue_ready(*cur);
+    cur->state = cur_state;
+    cur->ready_deferred_ = cur_deferred;
+    cur->running_on_cpu = cur_running;
+    slots.restore();
+    return rsp0;
+}
+} // namespace
+
 // Runmode: kernel
 // Testidea: #722 Slice D - TSS rsp0 follows the documented page-table
 //        contract: updated for a target with a page table (kernel or user),
 //        untouched for a kernel target without one, CPU0 only.
-// Input: x86_64 CPU0; dispatch (a) a kernel task with page_table_ == 0,
-//        (b) a kernel task with a page table, (c) a user task; read
-//        TSS.rsp0 before/after each dispatch.
-// Expect: (a) unchanged; (b) and (c) == target kernel_stack_top.
-// Depends: CONFIG_ARCH_X86_64; a TSS rsp0 read seam
-//        (arch::GDT::tss_rsp0_for_test) proposed with the slice - this tree
-//        has only the setter.
+// Input: x86_64 CPU0; switch_to_task publish for (a) a kernel task with
+//        page_table_ == 0, (b) a kernel task with a page table, (c) a user
+//        task; read TSS.rsp0 before/after each publish.
+// Expect: (a) unchanged sentinel; (b) and (c) == target kernel_stack_top.
+// Depends: CONFIG_ARCH_X86_64; TSS.rsp0 read through the public TSSBlock
+//        layout anchored at GDT::iopb_bitmap() (no private read seam is
+//        required; a dedicated arch::GDT::tss_rsp0_for_test accessor would
+//        still be the cleaner long-term seam).
 JARVIS_TEST(sched_tss_rsp0_contract, "PRE: none | POST: none") {
-    /* Pseudocode:
-     *   TaskPtr k0 = create_test_task();  k0->page_table_ = 0;
-     *   TaskPtr k1 = create_test_task();  k1->page_table_ = kernel_root;
-     *   TaskPtr u  = create_user_task();
-     *   uint64_t r0 = GDT::tss_rsp0_for_test();
-     *   dispatch(k0); JARVIS_ASSERT_EQ(r0, GDT::tss_rsp0_for_test());
-     *   dispatch(k1); JARVIS_ASSERT_EQ(k1->kernel_stack_top,
-     *                                  GDT::tss_rsp0_for_test());
-     *   dispatch(u);  JARVIS_ASSERT_EQ(u->kernel_stack_top,
-     *                                  GDT::tss_rsp0_for_test());
-     *   teardown(k0); teardown(k1); teardown(u);
-     */
+    JARVIS_ASSERT_EQ(0ULL, arch::cpu_index());
+    // create() now installs a private kernel-half PML4 on every kernel
+    // task; the page_table_ == 0 case is produced by temporarily clearing
+    // k0's slot and restoring the same root before teardown.
+    TaskPtr k0 = create_test_task(9, 0);
+    TaskPtr k1 = create_test_task(9, 0);
+    JARVIS_ASSERT(k0.get() != nullptr);
+    JARVIS_ASSERT(k1.get() != nullptr);
+    const uint64_t k0_root = k0->get_page_table();
+    JARVIS_ASSERT(k0_root != 0);
+    JARVIS_ASSERT(k1->get_page_table() != 0);
+    auto k0_root_restore = ScopeGuard([&]() {
+        if (k0->get_page_table() == 0)
+            k0->install_page_table(k0_root);
+    });
+    TaskControlBlock *user_raw =
+        TaskControlBlock::create_user([]() {}, 9, 0, 32_KiB);
+    JARVIS_ASSERT(user_raw != nullptr);
+    JARVIS_ASSERT(user_raw->get_page_table() != 0);
+    Scheduler::register_task(*user_raw);
+    user_raw->state = TaskState::BLOCKED;
+    TaskPtr user(user_raw);
+    const uint64_t saved_rsp0 = sched722_read_tss_rsp0();
+    auto tss_restore =
+        ScopeGuard([&]() { arch::GDT::set_tss_rsp0(saved_rsp0); });
+    const uint64_t sentinel = saved_rsp0 ^ 0x0000000000FF0000ULL;
+    JARVIS_ASSERT(sentinel != k0->kernel_stack_top);
+    JARVIS_ASSERT(sentinel != k1->kernel_stack_top);
+    JARVIS_ASSERT(sentinel != user->kernel_stack_top);
+    // (a) kernel target with page_table_ == 0: gate leaves rsp0 untouched.
+    k0->clear_page_table();
+    JARVIS_ASSERT_EQ(0ULL, k0->get_page_table());
+    arch::GDT::set_tss_rsp0(sentinel);
+    JARVIS_ASSERT_EQ(sentinel, sched722_probe_tss_rsp0(*k0));
+    // (b) kernel target with a non-null page table: rsp0 == target top.
+    JARVIS_ASSERT_EQ(k1->kernel_stack_top, sched722_probe_tss_rsp0(*k1));
+    // (c) user target: rsp0 == target top.
+    JARVIS_ASSERT_EQ(user->kernel_stack_top, sched722_probe_tss_rsp0(*user));
     JARVIS_TEST_PASS();
 }
 #endif
@@ -1385,10 +1948,12 @@ void register_scheduler_tests() {
     JARVIS_REGISTER_TEST(snapshot_restore_rejects_positional_context_cross_copy);
     JARVIS_REGISTER_TEST(snapshot_restore_requires_id_and_generation);
 #endif
-    // #722 stub contracts (see the doc-blocks above).
+    // #722 scheduler-discipline contract tests (see the doc-blocks above).
     JARVIS_REGISTER_TEST(sched_charge_physical_runner);
     JARVIS_REGISTER_TEST(sched_discard_mode_not_retained);
     JARVIS_REGISTER_TEST(sched_term_publish_irq_masked);
+    JARVIS_REGISTER_TEST(sched722_set_current_clear_bumps_generation);
+    JARVIS_REGISTER_TEST(sched722_lock_guard_unlock_defer_hooks);
 #if defined(CONFIG_ARCH_X86_64)
     JARVIS_REGISTER_TEST(sched_tss_rsp0_contract);
 #endif
