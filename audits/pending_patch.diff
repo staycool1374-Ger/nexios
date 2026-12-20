@@ -1,454 +1,348 @@
-diff --git a/src/kernel/arch/x86_64/hal/iopb.cpp b/src/kernel/arch/x86_64/hal/iopb.cpp
-index 8125871b7..390d12070 100644
---- a/src/kernel/arch/x86_64/hal/iopb.cpp
-+++ b/src/kernel/arch/x86_64/hal/iopb.cpp
-@@ -32,6 +32,7 @@
- #include <kernel/nexios_config.h>
- #include <kernel/sync/spinlock.hpp>
- #include <kernel/sync/spinlock_guard.hpp>
-+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
- #include <kernel/task/task.hpp>
- #include <types.hpp>
+diff --git a/docs/specs/ipc.md b/docs/specs/ipc.md
+index 53b45db86..77bfaef36 100644
+--- a/docs/specs/ipc.md
++++ b/docs/specs/ipc.md
+@@ -207,7 +207,11 @@ mark-after-take / clear-before-release). A gated deny defers (return 2):
+ the arm and the terminate-driven `force_apply` bit are retained for the
+ next epilogue (deny-and-rearm; force never overrides). Deferral is
+ tick-deadline bounded (>=1 warn once, >=8 + held fail-closed with dump +
+-panic, >=8 + free re-arm with SCHED+19). Per-arch epilogues widen only
++panic, >=8 + free re-arm with SCHED+19). The deferral streak is an episode
++property of the never-rewound per-CPU arm epoch and resets on
++apply/abort/rearm/no-arm/new epoch and on every scheduler arm clear/snapshot
++restore; fail-closed (>=8 held ticks) applies only to continuous same-epoch
++deferral. Per-arch epilogues widen only
+ the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
+ `cmp w0,#2 / b.eq .restore`, rv64 `li t1,2 / beq a0,t1,8f`); no new
+ calls, no new preserved registers; riscv64 force is peek-only (the C-side
+diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
+index 7a599bb1b..46e3453fc 100644
+--- a/docs/specs/scheduler.md
++++ b/docs/specs/scheduler.md
+@@ -107,11 +107,11 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
+ | INV-4a | `reschedule()` never returns to a still-BLOCKED caller: a BLOCKED caller hlt-waits (timer wakes every tick) until dispatched instead of running on while BLOCKED+dequeued (F1 #545) | [IMPLEMENTED] |
+ | INV-4b | A task with `state == BLOCKED` takes **no spinlock**.  The dequeue + BLOCKED marking + (where needed) unlock happen as one atomic IF=0 step; loops gate lock-taking paths on `state != BLOCKED` (F1 #545) | [IMPLEMENTED] |
+ | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
+-| INV-APPLY-2 | Deferral is non-destructive and tick-deadline bounded: >=1 tick warns once, >=8 ticks with the lock held fails closed (dump + panic), >=8 ticks with the lock free re-arms (SCHED+19). No arm is ever cancelled on a deferral streak (#582) | [IMPLEMENTED] |
++| INV-APPLY-2 | Deferral is non-destructive and tick-deadline bounded. The deferral streak is an episode property of the never-rewound per-CPU arm epoch (monotonic fetch_add on arm publish, every scheduler arm clear, and snapshot restore/reset; not in `SchedPerCpuPod`); the gate loads `arm_epoch` -> `now` -> `since` -> `episode`, and an episode is trusted only while `since != 0 && episode == current_epoch`. A new epoch, clear, snapshot rewind, apply, abort, rearm, no-arm partial-clear/direct-call, or test reset clears/starts a fresh episode. >=1 tick warns once per episode (`s_apply_defer_announced` stays boot-global), >=8 ticks with the lock held fails closed (dump + panic), >=8 ticks with the lock free re-arms (SCHED+19). Fail-closed bounds continuous same-epoch deferral only; no arm is ever cancelled on a deferral streak (#582, #718) | [IMPLEMENTED] |
+ | INV-APPLY-3 | Deny is absolute; `force_apply` (terminate-driven) is a selector to attempt an apply, never an override. On deny the arm AND the force bit are retained (deny-and-rearm) (#582) | [IMPLEMENTED] |
+-| INV-CLR-1 | Every runtime arm clear (RMS tick, `cancel_pending_switch[_cpu]`, both `set_current` branches, task-removal paths, x86 apply-side abort) routes through the single helper `sched_switch::clear_pending_switch_atoms(cpu)`: `IrqGuard` inside (own CPU masked, not a lock-rank take), save-first fail-closed order (`save_rsp_to=nullptr` release first, release fence, then `load_rsp/cr3/tls=0`, `next_task_id=MAX`, `force=0`), generation bump LAST as a release RMW. Every publisher bump is also a release RMW fetch-add. No lock, allocation or logging (#718) | [IMPLEMENTED] |
++| INV-CLR-1 | Every runtime arm clear (RMS tick, `cancel_pending_switch[_cpu]`, both `set_current` branches, task-removal paths, x86 apply-side abort) routes through the single helper `sched_switch::clear_pending_switch_atoms(cpu)`: `IrqGuard` inside (own CPU masked, not a lock-rank take), save-first fail-closed order (`save_rsp_to=nullptr` release first, release fence, then `load_rsp/cr3/tls=0`, `next_task_id=MAX`, `force=0`), then resets the CPU's apply-defer episode and bumps its never-rewound arm epoch (`apply_gate_episode_reset_cpu`), and generation bump LAST as a release RMW. Every publisher bump is also a release RMW fetch-add and bumps the arm epoch. No lock, allocation or logging (#718). The pre-existing shell self-test direct atom clear (`src/services/shell.cpp`) is out of the helper; it is benign-by-null-arm + next-publish epoch bump | [IMPLEMENTED] |
+ | INV-CLR-2 | Arm publication normalizes the target before arming: detached from the bitmap ready queue AND the EDF list, state RUNNING and unqueued. Abandon paths (bad frame, restore, drop) re-enqueue at most once behind a both-flag guard. x86 published kstack bounds are harness-aware (boot-stack range when the target is the harness and its RSP lies in `[_stack_start,_stack_end)`) so the asm owner-range check and the C++ validator agree (#718) | [IMPLEMENTED] |
+-| INV-APPLY-4 | Apply-time revalidation: the epilogue captures the arm generation; `scheduler_validate_pending_switch_gen(captured)` returns 0 (no arm / abort after state-symmetry drop), 1 (apply), 2 (defer, arm+force retained), 3 (non-destructive skip on save-zero or generation mismatch, entry or final pre-mutation recheck; no atom/TCB/queue/streak/force mutation). The target must be RUNNING and unqueued. After a 1, every arch epilogue rechecks generation, `save_rsp_to` and the candidate RSP (zero = fail-defer; out-of-range = safe abort) before loading RSP. The legacy no-arg `scheduler_validate_pending_switch` is a deprecated test-compat wrapper (sole caller `test_kernel_top.cpp:853`) | [IMPLEMENTED] |
++| INV-APPLY-4 | Apply-time revalidation: the epilogue captures the arm generation; `scheduler_validate_pending_switch_gen(captured)` returns 0 (no arm / abort after state-symmetry drop), 1 (apply), 2 (defer, arm+force retained), 3 (non-destructive skip on save-zero or generation mismatch, entry or final pre-mutation recheck; no atom/TCB/queue/streak/force mutation). The no-arm return 0 also clears this CPU's orphaned apply-defer episode state (partial-clear/direct-call defense only; normal arch epilogues call the validator only with an arm). The target must be RUNNING and unqueued. After a 1, every arch epilogue rechecks generation, `save_rsp_to` and the candidate RSP (zero = fail-defer; out-of-range = safe abort) before loading RSP. The legacy no-arg `scheduler_validate_pending_switch` is a deprecated test-compat wrapper (sole caller `test_kernel_top.cpp:853`) | [IMPLEMENTED] |
+ | INV-DS-10 | Direct-switch context admission is the single shared #583 predicate: `try_direct_switch` refuses only via `Scheduler::direct_switch_isr_context_denied(entry_if)` = `arch::isr_context_park_denied(entry_if)` with one pre-guard IF sample. Admitted: task context, owner+generation+depth-matched own syscall-trap level (`in_syscall_trap_level()`), or `entry_if == 1`. Refused fail-closed (tick path): hardware ISR, nested ISR inside a syscall, stale nesting/trap slot with IF==0. A local copy of the predicate is forbidden; the other conjuncts stay hard-first (#583/#645) | [IMPLEMENTED] |
+ | INV-DS-11 | Apply-point preservation (INV-MK-5): the arm is never applied inline; it is applied only at a trap epilogue at its own depth - depth 1 at the syscall tail, or depth 2 at the nested timer/self-trigger epilogue. On every committed apply the #678 seam (guarded by `!interrupts_enabled()`) stores the outgoing live depth (1 or 2) in `isr_depth_save` and rebases to the incoming task's parked depth for the single tail dec (#645) | [IMPLEMENTED] |
+ | INV-DS-12 | Arm publication contract unchanged: the only publisher is `switch_to_task` via `try_direct_switch`, under its `SchedulerLockGuard`; the guard is released on return before the caller's `sti()`/`sched_apply_trigger()`, so a lock-held apply defers (INV-APPLY-1/2/3) and the arm-side/apply-side re-checks (generation, `scheduler_validate_pending_switch_gen`, RSP owner) are untouched. No new lock, allocation or formatted logging on the path; DEBUG oracle notes stay post-decision and release-inert (#582/#645) | [IMPLEMENTED] |
+@@ -290,7 +290,14 @@ depth-dec only). `force_apply` (riscv64 peeks only; all clears are
+ C-side) is retained on deny. Escalation: >=1 tick warns once
+ (`[S582-APPLY-DEFER-STUCK]` + census), >=8 ticks with the lock held fails
+ closed (SCHED+17 + §4.9 dump + panic), >=8 ticks with the lock free
+-re-arms (SCHED+19, arm retained).
++re-arms (SCHED+19, arm retained). The deferral streak is an episode property
++of a never-rewound per-CPU arm epoch (monotonic fetch_add on arm publish,
++every scheduler arm clear, and snapshot restore/reset; never in the snapshot
++pod); the gate loads `arm_epoch` before `now` and trusts an episode only
++while `since != 0 && episode == current_epoch`. A new epoch, arm clear,
++snapshot generation/tick rewind, apply, abort, rearm, no-arm partial-clear/
++direct-call, or test reset clears/starts a fresh episode, so a stale streak
++from an abandoned arm cannot fire fail-closed on a later short hold.
  
-@@ -69,7 +70,7 @@ struct IopbGrantEntry {
- static IopbGrantEntry g_iopb_ledger[CONFIG_IOPB_MAX_GRANTS];
+ Park latch (INV-PARK-2): a BLOCKED runner that `reschedule()` does not
+ park latches `{task_id, generation, class, since_tick, covered_ticks,
+diff --git a/src/kernel/core/global_state.cpp b/src/kernel/core/global_state.cpp
+index ceb6bdc0d..b0868c70b 100644
+--- a/src/kernel/core/global_state.cpp
++++ b/src/kernel/core/global_state.cpp
+@@ -516,8 +516,13 @@ inline constexpr uint64_t kLockParkWarnTicks = 1;
+ inline constexpr uint64_t kFailClosedCensusMax = 8;
  
- bool iopb_claim(kernel::TaskControlBlock &t) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     if (t.iopb_slot_ != kernel::TaskControlBlock::IOPB_SLOT_NONE &&
-         (g_iopb_claimed & (1u << t.iopb_slot_)) != 0)
-         return true; // already holds a live slot
-@@ -89,7 +90,7 @@ bool iopb_claim(kernel::TaskControlBlock &t) {
- }
+ // Apply-gate per-CPU defer windows: since_tick == 0 means no streak.
++// s_apply_defer_epoch: monotonic per-CPU arm epoch (fetch_add only; never
++// stored/rewound; not in SchedPerCpuPod/snapshot).  s_apply_defer_episode:
++// epoch owning the current defer episode (0 with since_tick == 0 = none).
+ uint64_t s_apply_defer_since_tick[CONFIG_MAX_CPUS] = {};
+ uint64_t s_apply_defer_warned[CONFIG_MAX_CPUS] = {};
++uint64_t s_apply_defer_epoch[CONFIG_MAX_CPUS] = {};
++uint64_t s_apply_defer_episode[CONFIG_MAX_CPUS] = {};
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ uint64_t s_apply_defer_count = 0;
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+@@ -1153,8 +1158,13 @@ extern "C" int
+ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+     uint64_t id =
+         __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
+-    if (id == UINT64_MAX)
++    if (id == UINT64_MAX) {
++        // Issue #718 INV-APPLY-4: no arm -> no episode; clear this CPU's
++        // orphaned episode state (partial-clear/direct-call defense only;
++        // normal arch epilogues call the validator only with an arm).
++        gs::apply_gate_episode_clear_cpu(arch::cpu_index());
+         return 0;
++    }
  
- void iopb_release(kernel::TaskControlBlock &t) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE)
-         return;
- 
-@@ -103,7 +104,7 @@ void iopb_release(kernel::TaskControlBlock &t) {
- 
- bool iopb_grant_range(kernel::TaskControlBlock &t, uint16_t start,
-                       uint32_t count) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE ||
-         (g_iopb_claimed & (1u << t.iopb_slot_)) == 0)
-         return false;
-@@ -121,7 +122,7 @@ bool iopb_grant_range(kernel::TaskControlBlock &t, uint16_t start,
- }
- 
- void iopb_switch_to(const kernel::TaskControlBlock &next) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     if (!next.is_user_)
-         return; // CPL0 ignores the bitmap; keep the loaded owner valid
- 
-@@ -145,7 +146,7 @@ void iopb_switch_to(const kernel::TaskControlBlock &next) {
- }
- 
- void iopb_snapshot_reset() {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     g_iopb_claimed = 0;
-     g_iopb_owner = nullptr;
-     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
-@@ -159,12 +160,12 @@ void iopb_snapshot_reset() {
- }
- 
- const void *iopb_loaded_owner() {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     return g_iopb_owner;
- }
- 
- bool iopb_port_allowed(const kernel::TaskControlBlock &t, uint16_t port) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     if (t.iopb_slot_ == kernel::TaskControlBlock::IOPB_SLOT_NONE ||
-         (g_iopb_claimed & (1u << t.iopb_slot_)) == 0)
-         return false;
-@@ -174,7 +175,7 @@ bool iopb_port_allowed(const kernel::TaskControlBlock &t, uint16_t port) {
- 
- bool iopb_ledger_add(kernel::TaskControlBlock &t, const void *cap_ptr,
-                      uint16_t start, uint32_t count) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
-         if (g_iopb_ledger[i].active)
-             continue;
-@@ -189,7 +190,7 @@ bool iopb_ledger_add(kernel::TaskControlBlock &t, const void *cap_ptr,
- }
- 
- void iopb_ledger_clear_cap(const void *cap_ptr) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
-         IopbGrantEntry &e = g_iopb_ledger[i];
-         if (!e.active || e.cap_ptr != cap_ptr)
-@@ -220,7 +221,7 @@ void iopb_ledger_clear_cap(const void *cap_ptr) {
- }
- 
- void iopb_ledger_drop_task(kernel::TaskControlBlock &t) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i) {
-         IopbGrantEntry &e = g_iopb_ledger[i];
-         if (!e.active || e.owner != &t)
-@@ -234,7 +235,7 @@ void iopb_ledger_drop_task(kernel::TaskControlBlock &t) {
- }
- 
- size_t iopb_grant_count(const kernel::TaskControlBlock &t) {
--    SpinLockGuard<kernel::sync::SpinLock> guard(g_iopb_lock);
-+    kernel::sync::IrqSpinLockGuard guard(g_iopb_lock);
-     size_t n = 0;
-     for (size_t i = 0; i < CONFIG_IOPB_MAX_GRANTS; ++i)
-         if (g_iopb_ledger[i].active && g_iopb_ledger[i].owner == &t)
-diff --git a/src/kernel/debug/debug_stop.cpp b/src/kernel/debug/debug_stop.cpp
-index 299964ff4..4ecab8447 100644
---- a/src/kernel/debug/debug_stop.cpp
-+++ b/src/kernel/debug/debug_stop.cpp
-@@ -35,6 +35,7 @@
- #include <kernel/task/task.hpp>
- #include <kernel/memory/vmm.hpp>
- #include <kernel/sync/spinlock_guard.hpp>
-+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
- #include <kernel/arch/page_table.hpp>
- #include <kernel/nexios_config.h>
- 
-@@ -200,7 +201,7 @@ bp_insn_len(uint64_t va, const TaskControlBlock &target) noexcept {
- /// @brief Enqueue helper: caller holds no locks; takes g_stop_lock.
- ///        Death kind evicts oldest non-death (reserved-slot guarantee).
- [[maybe_unused]] void stop_enqueue(const StopEvent &event) noexcept {
--    SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
-+    sync::IrqSpinLockGuard guard(g_stop_lock);
-     StopSlot *slot = nullptr;
-     for (size_t i = 0; i < kStopCap; ++i) {
-         if (!g_stops[i].used) {
-@@ -426,7 +427,7 @@ bool debug_poll_event(uint64_t debugger_id, StopEvent &out) noexcept {
-                             kDebugOwnedCap);
-     if (n_owned == 0)
-         return false;
--    SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
-+    sync::IrqSpinLockGuard guard(g_stop_lock);
-     StopSlot *best = nullptr;
-     for (size_t i = 0; i < kStopCap; ++i) {
-         if (!g_stops[i].used)
-@@ -797,7 +798,7 @@ void debug_publish_death(TaskControlBlock &dying) noexcept {
- 
- void debug_drop_target(uint64_t target_id, uint32_t target_gen) noexcept {
-     {
--        SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
-+        sync::IrqSpinLockGuard guard(g_stop_lock);
-         for (size_t i = 0; i < kStopCap; ++i) {
-             if (g_stops[i].used &&
-                 g_stops[i].event.target_id == target_id &&
-@@ -820,7 +821,7 @@ void debug_drop_target(uint64_t target_id, uint32_t target_gen) noexcept {
- 
- void debug_snapshot_reset() noexcept {
-     {
--        SpinLockGuard<sync::SpinLock> guard(g_stop_lock);
-+        sync::IrqSpinLockGuard guard(g_stop_lock);
-         for (size_t i = 0; i < kStopCap; ++i) {
-             g_stops[i].used = false;
-             g_stops[i].event = StopEvent{};
-diff --git a/src/kernel/ipc/death_notify.cpp b/src/kernel/ipc/death_notify.cpp
-index 7a4b4df02..3505acbc8 100644
---- a/src/kernel/ipc/death_notify.cpp
-+++ b/src/kernel/ipc/death_notify.cpp
-@@ -29,6 +29,7 @@
- #include <kernel/task/scheduler.hpp>
- #include <kernel/task/task.hpp>
- #include <kernel/sync/spinlock_guard.hpp>
-+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
- #include <kernel/test/resource_tracker.hpp>
- 
- namespace kernel::ipc {
-@@ -111,7 +112,7 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
-     if (!task_live(watched) || !task_live(supervisor))
-         return false;
- 
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     // Re-validate under the lock: the tasks may have died between the
-     // lock-free resolution and the slot claim (find_task is lock-free).
-     // Both resolutions use the lock-time generations below (never the
-@@ -177,7 +178,7 @@ bool DeathNotify::watch(kernel::TaskControlBlock &actor, uint64_t watched_pid,
- 
- void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
-                           uint64_t watched_pid) {
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         auto &sl = s_slots_[i];
-         if (sl.state != SlotState::FREE &&
-@@ -192,7 +193,7 @@ void DeathNotify::unwatch(kernel::TaskControlBlock &supervisor,
- }
- 
- int DeathNotify::recv(kernel::TaskControlBlock &supervisor, DeathRecord &out) {
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         auto &sl = s_slots_[i];
-         if (sl.state == SlotState::PENDING &&
-@@ -219,7 +220,7 @@ void DeathNotify::latch_death(kernel::TaskControlBlock &dead,
-     // change, no reschedule; safe under scheduler_lock_ (leaf-only work).
-     out.n = 0;
-     {
--        SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+        sync::IrqSpinLockGuard guard(s_lock_);
-         for (size_t i = 0; i < kMaxWatches; ++i) {
-             auto &sl = s_slots_[i];
-             if (sl.state != SlotState::ACTIVE)
-@@ -263,7 +264,7 @@ void DeathNotify::deliver_death(const DeathPokes &pokes) noexcept {
- bool DeathNotify::active_watch_on(uint64_t watched_id,
-                                    uint32_t watched_gen) noexcept {
-     // Diagnostics only (INV-665-1 witness): bounded ACTIVE scan, no mutation.
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         const auto &sl = s_slots_[i];
-         if (sl.state == SlotState::ACTIVE &&
-@@ -274,7 +275,7 @@ bool DeathNotify::active_watch_on(uint64_t watched_id,
- }
- 
- void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         auto &sl = s_slots_[i];
-         if (sl.state != SlotState::FREE &&
-@@ -288,7 +289,7 @@ void DeathNotify::drain_task(kernel::TaskControlBlock &supervisor) {
- }
- 
- void DeathNotify::snapshot_reset() {
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         s_slots_[i].state = SlotState::FREE;
-         s_slots_[i].watched_id = 0;
-@@ -303,7 +304,7 @@ void DeathNotify::snapshot_reset() {
- }
- 
- size_t DeathNotify::live_count() {
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     size_t n = 0;
-     for (size_t i = 0; i < kMaxWatches; ++i)
-         if (s_slots_[i].state != SlotState::FREE)
-@@ -313,7 +314,7 @@ size_t DeathNotify::live_count() {
- 
- bool DeathNotify::is_watching(kernel::TaskControlBlock &supervisor,
-                               uint64_t watched_pid) {
--    SpinLockGuard<sync::SpinLock> guard(s_lock_);
-+    sync::IrqSpinLockGuard guard(s_lock_);
-     for (size_t i = 0; i < kMaxWatches; ++i) {
-         auto &sl = s_slots_[i];
-         if (sl.state != SlotState::FREE &&
-diff --git a/src/kernel/ipc/pager_registry.cpp b/src/kernel/ipc/pager_registry.cpp
-index 01633cea8..927f98b29 100644
---- a/src/kernel/ipc/pager_registry.cpp
-+++ b/src/kernel/ipc/pager_registry.cpp
-@@ -746,8 +746,9 @@ void PagerRegistry::watchdog_scan(uint64_t now) {
-     // while the ISR spins).  Skipping a tick is harmless: the 1000-tick
-     // deadline absorbs a skipped scan, and a holder is mid-operation and
-     // releases imminently.
--    if (!s_lock_.try_lock())
--        return; // registry lock held by task context — skip this tick
-+    // Issue #718: the try-and-skip stays non-blocking, but the winner's hold
-+    // is made non-preemptible (a suspended holder under the scheduler lock is
-+    // the deadlock this closes); the IrqGuard restores the caller's IF on exit.
-     struct Work {
-         uint64_t client_id;
-         uint32_t client_gen;
-@@ -755,6 +756,9 @@ void PagerRegistry::watchdog_scan(uint64_t now) {
-     Work work[kMaxClients] = {};
-     size_t n = 0;
-     {
-+        arch::IrqGuard scan_guard{};
-+        if (!s_lock_.try_lock())
-+            return; // registry lock held by task context - skip this tick
-         for (size_t i = 0; i < kMaxClients; ++i) {
-             auto &sl = s_slots_[i];
-             if (sl.state == SlotState::FREE || !sl.pending)
-diff --git a/src/kernel/sync/notify.cpp b/src/kernel/sync/notify.cpp
-index 054dafec1..2aa54fc12 100644
---- a/src/kernel/sync/notify.cpp
-+++ b/src/kernel/sync/notify.cpp
-@@ -23,6 +23,7 @@
- #include <kernel/sync/waiter_tag.hpp>
- #include <kernel/task/scheduler.hpp>
- #include <kernel/sync/spinlock_guard.hpp>
-+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
- #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
- #include <kernel/arch/hal/irq_guard.hpp> // IF=0-atomic BLOCKED flip+release
- #include <kernel/arch/io.hpp>
-@@ -32,7 +33,7 @@ namespace sync {
- 
- /// @brief Destructor — wakes any waiter before the object is freed.
- Notify::~Notify() {
--    SpinLockGuard<SpinLock> guard(lock_);
-+    IrqSpinLockGuard guard(lock_);
-     if (waiter_) {
-         // Wake only a live waiter with a matching generation: a cleaned-up
-         // task is REAPED, not TERMINATED, and a recycled TCB now occupying
-@@ -69,7 +70,7 @@ errors::SyncError Notify::init_err() {
- 
- /// @brief Signal a waiter with a value, waking it.
- void Notify::notify(uint64_t value) {
--    SpinLockGuard<SpinLock> guard(lock_);
-+    IrqSpinLockGuard guard(lock_);
-     notify_value_ = value;
-     if (waiter_) {
-         if (waiter_awakeable(waiter_, waiter_gen_)) {
-@@ -81,6 +82,10 @@ void Notify::notify(uint64_t value) {
- }
- 
- bool Notify::try_notify(uint64_t value) noexcept {
-+    // Issue #718: try-and-skip stays non-blocking; the IRQ-off scope makes
-+    // the winner's hold non-preemptible (a suspended holder under
-+    // scheduler_lock_ is the deadlock this closes).
-+    arch::IrqGuard irq_guard{};
-     if (!lock_.try_lock()) {
-         return false;
-     }
-@@ -98,7 +103,7 @@ bool Notify::try_notify(uint64_t value) noexcept {
- 
- /// @brief Signal a waiter with a value (error-returning overload).
- errors::SyncError Notify::notify_err(uint64_t value) {
--    SpinLockGuard<SpinLock> guard(lock_);
-+    IrqSpinLockGuard guard(lock_);
-     notify_value_ = value;
-     if (waiter_) {
-         if (waiter_awakeable(waiter_, waiter_gen_)) {
-@@ -118,7 +123,10 @@ errors::SyncError Notify::notify_err(uint64_t value) {
- /// issue #565 F12): without it the stale self-registration deadlocks
- /// the next wait().  Mirrors EventGroup::remove_waiter.
- bool Notify::remove_waiter(TaskControlBlock &task) {
--    ParkLockGuard guard(lock_, "notify:remove_waiter");
-+    // Issue #718: bounded IRQ-off spin instead of a park - this runs under
-+    // scheduler_lock_ (terminate path), where parking is forbidden; every
-+    // holder is now IRQ-safe and holds the leaf only briefly.
-+    IrqSpinLockGuard guard(lock_);
-     if (same_waiter(waiter_, waiter_gen_, task)) {
-         waiter_ = nullptr;
-         waiter_gen_ = 0;
-@@ -186,13 +194,13 @@ uint64_t Notify::wait() {
-         while (task->state == TaskState::BLOCKED) {
-             arch::pause();
-         }
--        SpinLockGuard<SpinLock> guard(lock_);
-+        IrqSpinLockGuard guard(lock_);
-         uint64_t value = notify_value_;
-         notify_value_ = 0;
-         return value;
-     }
-     {
--        SpinLockGuard<SpinLock> guard(lock_);
-+        IrqSpinLockGuard guard(lock_);
-         if (same_waiter(waiter_, waiter_gen_, *task)) {
-             waiter_ = nullptr;
-             waiter_gen_ = 0;
-@@ -246,14 +254,14 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
-         while (task->state == TaskState::BLOCKED) {
-             arch::pause();
-         }
--        SpinLockGuard<SpinLock> guard(lock_);
-+        IrqSpinLockGuard guard(lock_);
-         if (out_value)
-             *out_value = notify_value_;
-         notify_value_ = 0;
-         return errors::SYNC_ERR_OK;
-     }
-     {
--        SpinLockGuard<SpinLock> guard(lock_);
-+        IrqSpinLockGuard guard(lock_);
-         if (same_waiter(waiter_, waiter_gen_, *task)) {
-             waiter_ = nullptr;
-             waiter_gen_ = 0;
-@@ -266,7 +274,7 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
- 
- /// @brief Check if notified without blocking.
- bool Notify::try_wait(uint64_t *value) {
--    SpinLockGuard<SpinLock> guard(lock_);
-+    IrqSpinLockGuard guard(lock_);
-     if (waiter_ == nullptr && value && notify_value_ != 0) {
-         *value = notify_value_;
-         notify_value_ = 0;
-@@ -277,7 +285,7 @@ bool Notify::try_wait(uint64_t *value) {
- 
- /// @brief Check if notified without blocking (error-returning overload).
- errors::SyncError Notify::try_wait_err(uint64_t *value) {
--    SpinLockGuard<SpinLock> guard(lock_);
-+    IrqSpinLockGuard guard(lock_);
-     if (waiter_ == nullptr && value && notify_value_ != 0) {
-         *value = notify_value_;
-         notify_value_ = 0;
-diff --git a/src/kernel/task/scheduler_lifecycle.cpp b/src/kernel/task/scheduler_lifecycle.cpp
-index 02682bf27..ad395f578 100644
---- a/src/kernel/task/scheduler_lifecycle.cpp
-+++ b/src/kernel/task/scheduler_lifecycle.cpp
-@@ -40,6 +40,7 @@
- #include <kernel/arch/msr.hpp>
- #include <kernel/arch/hal/irq_guard.hpp>
- #include <kernel/sync/spinlock_guard.hpp>
-+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
- #include <kernel/test/wait_publish_seam.hpp>
- #include <lib/logger.hpp>
- #include <assert.hpp>
-@@ -131,7 +132,7 @@ void Scheduler::release_zombie(TaskControlBlock &task) noexcept {
-         // Leaf scope (issue #25 C1: caller holds the global lock
-         // (terminate) or runs IF=0 pre-gate (reboot teardown); leaf-last
-         // order everywhere, never leaf→global).
--        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
-+        sync::IrqSpinLockGuard zguard(zombie_lock_);
-         if (zombie_head_ == &task || zombie_tail_ == &task ||
-             task.zombie_next_ != nullptr) {
-             return;
-@@ -155,7 +156,7 @@ uint64_t Scheduler::snapshot_zombies(TaskControlBlock **out,
-     // drain_zombie_list precedent: IrqGuard + leaf only (callers hold no
-     // lock).  Read-only copy — no list surgery, no free.
-     arch::IrqGuard irq_guard{};
--    SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
-+    sync::IrqSpinLockGuard zguard(zombie_lock_);
-     uint64_t copied = 0;
-     for (TaskControlBlock *task = zombie_head_;
-          task && copied < max_out; task = task->zombie_next_) {
-@@ -196,7 +197,7 @@ void Scheduler::flush_zombies(uint64_t max_flush) noexcept {
-     for (uint64_t i = 0; i < max_flush; ++i) {
-         TaskControlBlock *task;
+     // Issue #718 INV-APPLY-4: load the CURRENT generation before any skip
+     // tag is emitted, then fail closed (return 3, non-destructive) when the
+@@ -1198,16 +1208,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+         // Issue #582: an aborted arm ends any defer streak on this CPU.
          {
--            SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
-+            sync::IrqSpinLockGuard zguard(zombie_lock_);
-             task = zombie_head_;
-             if (!task)
-                 break;
-@@ -287,7 +288,7 @@ void Scheduler::drain_zombie_list() noexcept {
-     // caller that additionally needs band masking wraps the section
-     // in TprGuard (which ENSUREs IF=0 at construction).
-     arch::IrqGuard irq_guard{};
--            SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
-+            sync::IrqSpinLockGuard zguard(zombie_lock_);
-             task = zombie_head_;
-             if (!task)
-                 return;
-@@ -387,7 +388,7 @@ bool Scheduler::collect_zombie_child(TaskControlBlock &parent,
-     TaskControlBlock *found = nullptr;
+             const uint64_t dcpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+-            if (__atomic_load_n(&s_apply_defer_since_tick[dcpu],
+-                                __ATOMIC_ACQUIRE) != 0) {
+-                __atomic_store_n(&s_apply_defer_since_tick[dcpu], (uint64_t)0,
+-                                 __ATOMIC_RELEASE);
+-            }
+-            if (__atomic_load_n(&s_apply_defer_warned[dcpu],
+-                                __ATOMIC_ACQUIRE) != 0) {
+-                __atomic_store_n(&s_apply_defer_warned[dcpu], (uint64_t)0,
+-                                 __ATOMIC_RELEASE);
+-            }
++            gs::apply_gate_episode_clear_cpu(dcpu);
+         }
+         kernel::Scheduler::cancel_pending_switch();
+         auto *cur = kernel::Scheduler::current_task();
+@@ -1364,9 +1365,16 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
      {
-         arch::IrqGuard irq_guard{};
--        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
-+        sync::IrqSpinLockGuard zguard(zombie_lock_);
-         // Bounded walk: count + 1 iterations max (same budget shape as
-         // the drain's pass_budget); no allocation, no unbounded loop.
-         const uint64_t bound =
-@@ -456,7 +457,7 @@ void Scheduler::cleanup_step() noexcept {
-     TaskControlBlock *task;
-     {
-         arch::IrqGuard irq_guard{};
--        SpinLockGuard<sync::SpinLock> zguard(zombie_lock_);
-+        sync::IrqSpinLockGuard zguard(zombie_lock_);
-         task = zombie_head_;
-         if (!task)
-             return;
+         using namespace gs::s582;
+         const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
++        // Issue #718: load order arm_epoch -> now -> since -> episode.  The
++        // arm epoch is a never-rewound per-CPU counter (monotonic fetch_add
++        // on publish/clear/restore); loading it BEFORE now ensures a
++        // validator preempted across a snapshot tick rewind can never pair
++        // a pre-rewind now with a post-rewind epoch.
++        const uint64_t arm_epoch =
++            __atomic_load_n(&s_apply_defer_epoch[cpu], __ATOMIC_ACQUIRE);
++        const uint64_t now = arch::Timer::ticks();
+         const bool own_held = (kernel::scheduler_lock_depth_own() != 0);
+         const bool word_held = kernel::Scheduler::scheduler_lock_held();
+-        const uint64_t now = arch::Timer::ticks();
+         if (own_held || word_held) {
+             __atomic_fetch_add(&s_apply_defer_count, 1ULL, __ATOMIC_RELAXED);
+             if (__atomic_load_n(&kernel::Scheduler::SwSlots::force_apply(),
+@@ -1388,9 +1396,18 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+             }
+             uint64_t since = __atomic_load_n(&s_apply_defer_since_tick[cpu],
+                                              __ATOMIC_ACQUIRE);
+-            if (since == 0) {
++            const uint64_t episode = __atomic_load_n(
++                &s_apply_defer_episode[cpu], __ATOMIC_ACQUIRE);
++            if (since == 0 || episode != arm_epoch) {
++                // New arm episode: an abandoned episode's streak is never
++                // trusted.  Record the owning epoch first, then its start
++                // tick and per-episode warn latch.
++                __atomic_store_n(&s_apply_defer_episode[cpu], arm_epoch,
++                                 __ATOMIC_RELEASE);
+                 __atomic_store_n(&s_apply_defer_since_tick[cpu], now,
+                                  __ATOMIC_RELEASE);
++                __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
++                                 __ATOMIC_RELEASE);
+                 since = now;
+             }
+             const uint64_t streak = (now >= since) ? (now - since) : 0;
+@@ -1407,8 +1424,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+                                  __ATOMIC_RELEASE);
+                 __atomic_fetch_add(&s_apply_defer_warn_count, 1ULL,
+                                    __ATOMIC_RELAXED);
+-                // Warn-once stuck notice: dmesg only, never the shell
+-                // prompt (same rationale as the first-defer record).
++                // Warn-once stuck notice (per episode): dmesg only, never
++                // the shell prompt (same rationale as the first-defer record).
+                 kernel::log::dmesg_push_sev(
+                     kernel::log::ErrorSubsystem::SCHED,
+                     kernel::log::kDmesgBase_SCHED + 32,
+@@ -1423,7 +1440,9 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+         // rollback tripwire, §11): never cancel on a deferral streak.
+         const uint64_t since = __atomic_load_n(
+             &s_apply_defer_since_tick[cpu], __ATOMIC_ACQUIRE);
+-        if (since != 0 &&
++        const uint64_t episode = __atomic_load_n(
++            &s_apply_defer_episode[cpu], __ATOMIC_ACQUIRE);
++        if (since != 0 && episode == arm_epoch &&
+             ((now >= since) ? (now - since) : 0) >=
+                 kApplyDeferFailClosedTicks) {
+             __atomic_fetch_add(&s_apply_defer_rearm_count, 1ULL,
+@@ -1432,6 +1451,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+                              __ATOMIC_RELEASE);
+             __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
+                              __ATOMIC_RELEASE);
++            __atomic_store_n(&s_apply_defer_episode[cpu], (uint64_t)0,
++                             __ATOMIC_RELEASE);
+             kernel::log::dmesg_push_sev(
+                 kernel::log::ErrorSubsystem::SCHED,
+                 kernel::log::kDmesgBase_SCHED + 19,
+@@ -1440,8 +1461,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+             kernel::Logger::warn("sched: apply defer re-armed id=%lu", id);
+             return 2;
+         }
+-        // Healthy apply: end any streak, clear the one-shot force (C-side
+-        // clear #1 of §B.5 — the arm is consumed), apply.
++        // Healthy apply: end any streak/episode, clear the one-shot force
++        // (C-side clear #1 of §B.5 — the arm is consumed), apply.
+         if (since != 0) {
+             __atomic_store_n(&s_apply_defer_since_tick[cpu], (uint64_t)0,
+                              __ATOMIC_RELEASE);
+@@ -1451,6 +1472,10 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
+             __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
+                              __ATOMIC_RELEASE);
+         }
++        if (episode != 0) {
++            __atomic_store_n(&s_apply_defer_episode[cpu], (uint64_t)0,
++                             __ATOMIC_RELEASE);
++        }
+         __atomic_store_n(&kernel::Scheduler::SwSlots::force_apply(),
+                          (uint64_t)0, __ATOMIC_RELEASE);
+     }
+@@ -1703,13 +1728,43 @@ bool apply_term_hold_announced_swap() noexcept {
+                                 __ATOMIC_RELAXED);
+ }
+ 
+-void apply_gate_reset_for_test() noexcept {
+-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+-        __atomic_store_n(&s582::s_apply_defer_since_tick[c], (uint64_t)0,
+-                         __ATOMIC_RELAXED);
+-        __atomic_store_n(&s582::s_apply_defer_warned[c], (uint64_t)0,
+-                         __ATOMIC_RELAXED);
++void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept {
++    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
++    __atomic_fetch_add(&s582::s_apply_defer_epoch[slot], 1ULL,
++                       __ATOMIC_RELEASE);
++}
++
++void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept {
++    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
++    if (__atomic_load_n(&s582::s_apply_defer_since_tick[slot],
++                        __ATOMIC_ACQUIRE) != 0) {
++        __atomic_store_n(&s582::s_apply_defer_since_tick[slot], (uint64_t)0,
++                         __ATOMIC_RELEASE);
++    }
++    if (__atomic_load_n(&s582::s_apply_defer_warned[slot],
++                        __ATOMIC_ACQUIRE) != 0) {
++        __atomic_store_n(&s582::s_apply_defer_warned[slot], (uint64_t)0,
++                         __ATOMIC_RELEASE);
++    }
++    if (__atomic_load_n(&s582::s_apply_defer_episode[slot],
++                        __ATOMIC_ACQUIRE) != 0) {
++        __atomic_store_n(&s582::s_apply_defer_episode[slot], (uint64_t)0,
++                         __ATOMIC_RELEASE);
+     }
++}
++
++void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept {
++    apply_gate_arm_epoch_bump_cpu(cpu);
++    apply_gate_episode_clear_cpu(cpu);
++}
++
++void apply_gate_episode_reset_all() noexcept {
++    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
++        apply_gate_episode_reset_cpu(c);
++}
++
++void apply_gate_reset_for_test() noexcept {
++    apply_gate_episode_reset_all();
+     __atomic_store_n(&s582::s_apply_defer_count, (uint64_t)0,
+                      __ATOMIC_RELAXED);
+     __atomic_store_n(&s582::s_apply_defer_warn_count, (uint64_t)0,
+diff --git a/src/kernel/core/global_state.hpp b/src/kernel/core/global_state.hpp
+index d576dec17..9b102e7e8 100644
+--- a/src/kernel/core/global_state.hpp
++++ b/src/kernel/core/global_state.hpp
+@@ -340,6 +340,19 @@ bool apply_term_hold_announced_swap() noexcept;
+ /// @brief Reset apply-gate windows, warned latches and all §B counters.
+ ///        Production definition; QE wires the call in test_isolate.cpp.
+ void apply_gate_reset_for_test() noexcept;
++/// @brief Bump this CPU's never-rewound apply-defer arm epoch (issue #718).
++///        Monotonic fetch_add only; called on every arm publish.
++void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept;
++/// @brief Clear this CPU's apply-defer episode state (since/warned/episode)
++///        only; no epoch bump, no arm/force/queue mutation.  Used for the
++///        no-arm partial-clear/direct-call path and BSP drop_arm reset.
++void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept;
++/// @brief End this CPU's apply-defer episode and start a new arm epoch
++///        (bump epoch, then clear episode state).  Used on every scheduler
++///        arm clear and on snapshot restore/reset.
++void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept;
++/// @brief Reset every CPU's apply-defer episode and bump every arm epoch.
++void apply_gate_episode_reset_all() noexcept;
+ /// @brief Latch a BLOCKED runner that was not parked (issue #582 §4.2).
+ ///        Always overwrites; a same-{id,generation} re-arm preserves the
+ ///        monotonic covered clock and the free-lock one-shot (rearm can
+diff --git a/src/kernel/task/scheduler_snapshot.cpp b/src/kernel/task/scheduler_snapshot.cpp
+index b549eef09..3bfd8ccaf 100644
+--- a/src/kernel/task/scheduler_snapshot.cpp
++++ b/src/kernel/task/scheduler_snapshot.cpp
+@@ -21,6 +21,7 @@
+ ///        Pure move out of scheduler.cpp: no logic changes.
+ 
+ #include <kernel/task/scheduler.hpp>
++#include <kernel/core/global_state.hpp> // #718 apply-defer episode reset
+ #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
+ #include <kernel/task/scheduler_snapshot_internal.hpp>
+ #include <kernel/task/scheduler_integrity.hpp>      // #718 task_stack_ptr
+@@ -184,6 +185,10 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
+                          __ATOMIC_RELEASE);
+         uint64_t *save = reinterpret_cast<uint64_t *>(src.save_rsp_to[c]);
+         scheduler_save_rsp_to[c] = save;
++        // Issue #718 INV-APPLY-2: restore rewrites the AP arm/generation
++        // (after the snapshot tick rewind); bump/clear the apply-defer
++        // episode so a pre-rewind validator store cannot be trusted.
++        gs::apply_gate_episode_reset_cpu(c);
+         // #718 INV-SAVE-OWNER-1: re-validate the restored arm against the
+         // restored current's saved RSP (0 = fail closed -> discard).
+         {
+@@ -274,6 +279,10 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
+     // trap time (validate_trap_frame).
+     __atomic_store_n(&scheduler_switch_generation[0], (uint64_t)0,
+                      __ATOMIC_RELEASE);
++    // Issue #718 INV-APPLY-2: the snapshot rewind (generation + ticks)
++    // invalidates every in-flight apply-defer episode on all CPUs; reset
++    // state and bump every never-rewound arm epoch.
++    gs::apply_gate_episode_reset_all();
+     // Issue #514: do NOT zero isr_nesting_own here. Depth counts
+     // outstanding trap frames (blocked daemon syscalls/hlts); a teardown
+     // zero between a frame's entry-inc and its exit-dec corrupts the
+@@ -304,6 +313,9 @@ void Scheduler::clear_switch_globals() noexcept {
+         __atomic_store_n(&scheduler_save_stack_top[c], (uint64_t)0,
+                          __ATOMIC_RELAXED);
+     }
++    // Issue #718 INV-APPLY-2: direct atom clear without a generation bump
++    // also ends every apply-defer episode and bumps the arm epochs.
++    gs::apply_gate_episode_reset_all();
+ }
+ 
+ void Scheduler::rebuild_all_tasks() noexcept {
+diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
+index 597adba1e..940b143e0 100644
+--- a/src/kernel/task/scheduler_switch.cpp
++++ b/src/kernel/task/scheduler_switch.cpp
+@@ -162,6 +162,10 @@ void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
+     // behind, or a terminate-era force survives onto the next arm.
+     __atomic_store_n(&scheduler_force_apply[slot], (uint64_t)0,
+                      __ATOMIC_RELEASE);
++    // Issue #718 INV-APPLY-2: every scheduler arm clear also ends this
++    // CPU's apply-defer episode and bumps its never-rewound arm epoch
++    // before the generation bump LAST.
++    kernel::gs::apply_gate_episode_reset_cpu(slot);
+     __atomic_fetch_add(&scheduler_switch_generation[slot], 1ULL,
+                        __ATOMIC_RELEASE);
+ }
+@@ -1124,6 +1128,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
+         // with every clear path, so no read-modify-write can lose a bump.
+         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
+                            __ATOMIC_RELEASE);
++        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound); any
++        // in-flight stale episode key cannot match a later epoch.
++        kernel::gs::apply_gate_arm_epoch_bump_cpu(
++            Scheduler::SwSlots::this_cpu());
+         // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
+         __atomic_store_n(&Scheduler::SwSlots::save_stack_base(), save_base,
+                          __ATOMIC_RELAXED);
+@@ -1316,6 +1324,9 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
+         // Issue #718: RELEASE RMW, uniform with every clear path.
+         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
+                            __ATOMIC_RELEASE);
++        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound).
++        kernel::gs::apply_gate_arm_epoch_bump_cpu(
++            Scheduler::SwSlots::this_cpu());
+         // Issue #513 2.9: a foreign-frame termination saves into the
+         // discard area instead of the exiting task's context — the live
+         // RSP belongs to a victim stack and must never be published as
