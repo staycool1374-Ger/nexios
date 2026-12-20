@@ -596,15 +596,9 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         sched_queue::edf_remove(next, Scheduler::queue_target(next));
     }
     kernel::dispatch_step(kernel::SchedDispatchSteps::Validate); // issue #347
-    // Issue #21: bill the outgoing task's quantum, stamp the incoming one.
-    // Both run under the caller's scheduler_lock_/IRQ-off discipline, so the
-    // add+restamp pairs are atomic — no double-charge, no lost quantum.
-    charge_exec(*current);
-    stamp_exec(next);
     // Issue #285: dispatch = forward progress for the stall detector.
     // Runs under the caller's scheduler_lock_/IRQ-off discipline.
     idle_note_progress(next, arch::Timer::ticks());
-    kernel::dispatch_step(kernel::SchedDispatchSteps::ChargeStamp); // #347
 
     uint64_t *save_target = &task_stack_ptr(current);
     // #718 INV-SAVE-OWNER-1: save window, computed after owner resolution.
@@ -672,6 +666,16 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
             current = owner;
             Scheduler::set_current(*owner);
         }
+        // Issue #21: bill the outgoing task's quantum, stamp the incoming
+        // one - AFTER owner resolution, so a drifted current cache never
+        // bills a task that is not the physical runner (issue #722).  Both
+        // run under the caller's scheduler_lock_/IRQ-off discipline, so the
+        // add+restamp pairs are atomic - no double-charge, no lost quantum:
+        // set_current()/restore_preempted_current() never bill, and this is
+        // the only charge_exec/stamp_exec site on the switch path.
+        charge_exec(*current);
+        stamp_exec(next);
+        kernel::dispatch_step(kernel::SchedDispatchSteps::ChargeStamp); // #347
         // H2 root fix (ROADMAP §v0.4.0): the owner-resolution above can
         // correct `current` to the PHYSICAL runner while `next` is that same
         // task — a condition that was already checked at entry (see above) but
