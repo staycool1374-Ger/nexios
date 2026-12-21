@@ -44,4 +44,8 @@ because DeadlineList::remove walks while the runq/registry removes are O(1).
 Gate status: wired into `tools/meson/build.sh` (fails the build on a new
 identity; self-tested 2026-12-19). `tools/sched_lock_scan.py --gate --baseline
 audits/sched-lock-baseline-722.txt` exits 0 on the current tree; it becomes a
-build error only after the remaining UNRESOLVED names are reviewed.
+build error only after the remaining UNRESOLVED names are reviewed. The scan
+covers production `src/kernel/**` only: `src/kernel/test/**` is excluded from
+both the scanned scopes and the call-graph index (test-local guards/locks are
+not `scheduler_lock_` critical sections and must not pollute production name
+resolution); baseline remains 112 identities / 39 scopes.

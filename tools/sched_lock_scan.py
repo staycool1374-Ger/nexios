@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Report-only / gate scan of SchedulerLockGuard critical sections (#722).
 
-Extracts every `SchedulerLockGuard` scope from src/kernel/**/*.cpp,
-resolves calls transitively through the in-tree call graph and reports
+Extracts every `SchedulerLockGuard` scope from production
+src/kernel/**/*.cpp (excluding src/kernel/test/**), resolves calls
+transitively through the in-tree production call graph and reports
 calls that reach a blocking, I/O, cross-CPU, allocation,
 context-switch or unbounded-traversal primitive.
 
@@ -144,6 +145,10 @@ def source_files(root):
 def build_index(root):
     index = collections.defaultdict(list)
     for path in source_files(root):
+        # Test-local guards/locks are not production scheduler_lock_ scopes;
+        # keep test definitions out of the call graph too.
+        if os.sep + 'test' + os.sep in path:
+            continue
         lines = strip_source(open(path, encoding='utf-8', errors='replace')
                              .read()).split('\n')
         for i, line in enumerate(lines):
@@ -267,6 +272,8 @@ def scan(root, depth):
     for path in sorted(glob.glob(os.path.join(
             root, 'src', 'kernel', '**', '*.cpp'), recursive=True)):
         rel = os.path.relpath(path, root)
+        if rel.startswith(os.path.join('src', 'kernel', 'test') + os.sep):
+            continue
         lines = strip_source(open(path, encoding='utf-8',
                                   errors='replace').read()).split('\n')
         for i, line in enumerate(lines):
