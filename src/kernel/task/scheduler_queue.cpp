@@ -21,6 +21,8 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/core/global_state.hpp>
+#include <kernel/task/scheduler_switch_internal.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp>
 #include <kernel/task/scheduler_integrity.hpp>   // issue #369 T1b validate_task_ptr
 #include <kernel/task/scheduler_debug_internal.hpp> // issue #582 A1 op-ring
@@ -349,12 +351,28 @@ TaskControlBlock *edf_release_candidate() noexcept {
 void invalidate_pending_switch_to(uint64_t task_id) noexcept {
     // Issue #25 C1: scan ALL CPUs' arms (an AP may hold an arm to a task
     // the BSP is removing, and vice versa).
+    const uint64_t own = Scheduler::SwSlots::this_cpu() % CONFIG_MAX_CPUS;
     for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
         uint64_t pending = __atomic_load_n(&scheduler_next_task_id[c],
                                            __ATOMIC_ACQUIRE);
         if (pending == UINT64_MAX || pending != task_id)
             continue;
-        Scheduler::cancel_pending_switch_cpu(c);
+        if (c == own) {
+            // Issue #730: clearing an in-flight arm on this CPU must undo
+            // switch_to_task's side effects on the still-running preempted
+            // current (dequeue + READY->RUNNING).  Do not re-enqueue the
+            // invalidated target: it is leaving the ready queue / being
+            // removed.  Without this the current can be discarded by the
+            // next next_task() sweep and stranded.
+            auto *cur = Scheduler::current_task();
+            Scheduler::cancel_pending_switch_cpu(c);
+            restore_preempted_current(cur, UINT64_MAX);
+            // Issue #730: undo the publish-time TSS.RSP0 bind to the
+            // cancelled target (CPU0-gated, no-op off x86).
+            kernel::gs::scheduler_abort_switch_fixup();
+        } else {
+            Scheduler::cancel_pending_switch_cpu(c);
+        }
     }
 }
 

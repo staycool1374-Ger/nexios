@@ -59,6 +59,7 @@ using sched_admission::LIU_LEYLAND_MAX_TASKS;
 using sched_admission::server_budget_for_admission;
 using sched_queue::edf_detach;
 using sched_queue::edf_remove;
+using sched_queue::invalidate_pending_switch_to;
 using sched_verify::validate_task_ptr;
 
 TaskControlBlock *const Scheduler::ID_TOMBSTONE =
@@ -858,9 +859,11 @@ void Scheduler::remove_task(TaskControlBlock &task) {
     id_table_remove(&task);
     dequeue_ready(task);
 
-    // Issue #718 INV-CLR-1: single runtime clear path (save-first order,
-    // generation bump last, own-CPU IRQ masking inside the helper).
-    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
+    // Issue #730: only an arm that TARGETS this removed task may be
+    // cancelled; a blind this-CPU clear would also drop an unrelated
+    // in-flight arm (leaving its target RUNNING-unlinked / its preempted
+    // current READY-queued).  Target-aware invalidation restores symmetry.
+    invalidate_pending_switch_to(task.id);
 
     // Issue #542: no track_task_* calls in registration or removal.
     // Tasks are counted at TCB birth (factories) and removed once in
@@ -883,8 +886,9 @@ bool Scheduler::unregister_task(TaskControlBlock &task) noexcept {
     id_table_remove(&task);
     dequeue_ready(task);
 
-    // Issue #718 INV-CLR-1: single runtime clear path.
-    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
+    // Issue #730: target-aware invalidation only (do not clear an
+    // unrelated in-flight arm; see remove_task).
+    invalidate_pending_switch_to(task.id);
 
     return true;
 }
@@ -1002,8 +1006,8 @@ SchedulerError Scheduler::remove_task_err(TaskControlBlock &task) {
     id_table_remove(&task);
     dequeue_ready(task);
 
-    // Issue #718 INV-CLR-1: single runtime clear path.
-    sched_switch::clear_pending_switch_atoms(Scheduler::SwSlots::this_cpu());
+    // Issue #730: target-aware invalidation only (see remove_task).
+    invalidate_pending_switch_to(task.id);
 
     // Issue #542: no track_task_* calls here (see Scheduler::remove_task).
     return SCHED_ERR_OK;

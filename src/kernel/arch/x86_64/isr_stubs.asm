@@ -190,7 +190,7 @@ isr_common:
     cmp qword [gs:0x20], 1
     jbe .apply_allowed
     cmp qword [gs:0x20], 3
-    jae .restore
+    jae .restore_tss_fix
     mov rax, [rsp + 15*8]
     cmp rax, 32
     je .apply_allowed
@@ -208,12 +208,12 @@ isr_common:
     ; design (the vector exists only to take the trap); the apply gate
     ; below validates the pending arm, so a stray 0xE1 is a no-op.
     cmp rax, 0xE1
-    jne .restore
+    jne .restore_tss_fix
 .apply_allowed:
     lea rax, [rel scheduler_save_rsp_to]
     mov rax, [rax + r11*8]
     test rax, rax
-    jz .restore
+    jz .restore_tss_fix
 
     ; Apply gate (see nested-apply guard above): the outermost epilogue
     ; (depth 1) and nested timer ticks (depth 2, SYSCALL+timer) arrive here.
@@ -243,7 +243,7 @@ isr_common:
     pop rdx
     pop rcx
     pop rax
-    jmp .restore
+    jmp .restore_tss_fix
 .depth_ok:
 
     ; Generation-lock: capture the generation that published this deferred-switch
@@ -306,12 +306,12 @@ isr_common:
     pop rdx
     pop rcx
     pop rax
-    jmp .restore
+    jmp .restore_tss_fix
 .gen_ok:
     lea rax, [rel scheduler_save_rsp_to]
     mov rax, [rax + r11*8]
     test rax, rax
-    jz .restore
+    jz .restore_tss_fix
 
     mov [rax], rsp
     ; Hold the old RSP for the apply-side abort (RBX is restored by the
@@ -564,6 +564,30 @@ isr_common:
     pop rcx
     pop rax
 
+.restore_tss_fix:
+    ; Issue #730: pre-validator skip paths (depth guard, nested non-apply
+    ; vector, generation/save skip) return to the still-running task; arm
+    ; publication may have pointed TSS.RSP0 at the prospective target, so
+    ; rebind it to current_task() before iretq (CPU0-gated helper).
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    call scheduler_abort_switch_fixup
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
 .restore:
     ; NOTE: do NOT clear scheduler_save_rsp_to here.  If we reach .restore via
     ; jne .restore (nested ISR, depth != 1), the outer ISR's pending context

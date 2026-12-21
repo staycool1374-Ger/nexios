@@ -705,9 +705,20 @@ extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept {
     // intact; an abandoned stack is reaped by the self-heal in
     // validate_pending_switch.
     auto *outgoing_task = kernel::Scheduler::current_task();
-    if (t && t->magic == kernel::TaskControlBlock::TCB_MAGIC)
-
+    if (t && t->magic == kernel::TaskControlBlock::TCB_MAGIC) {
         kernel::Scheduler::set_current_task(t);
+#if defined(CONFIG_ARCH_X86_64)
+        // Issue #730: bind the shared BSP TSS.RSP0 only when the switch
+        // actually commits (current is now t).  Publishing it at arm time
+        // left TSS.RSP0 pointing at the prospective next task's kernel stack
+        // while a deferred/cancelled arm kept the outgoing user task running;
+        // the next ring3->ring0 trap then pushed its frame onto a foreign
+        // stack (TRAP-OWNER / init-stack misattribution).  CPU0-gated (#723
+        // shared TSS: APs run kernel tasks only).
+        if (t->kernel_stack_top != 0 && arch::cpu_index() == 0)
+            arch::GDT::set_tss_rsp0(t->kernel_stack_top);
+#endif
+    }
 
     // M2 follow-up (#545 Phase-1b + ghost containment): the IrqGuard depth
     // travels with the task, minus orphaned singletons on both ends.
@@ -1150,6 +1161,29 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
     __builtin_unreachable();
 }
 
+namespace {
+/// @brief Issue #730: keep the shared BSP TSS.RSP0 bound to the task that is
+///        still physically running whenever a published arm does NOT commit
+///        (defer/skip/abort).  Arm publication sets TSS.RSP0 to the
+///        prospective target (#722 contract); if the epilogue returns without
+///        applying, the outgoing task keeps running and any ring3->ring0 trap
+///        would otherwise push its frame onto the target's kernel stack
+///        (TRAP-OWNER / init-stack misattribution).  On a real commit,
+///        scheduler_on_context_switch re-binds TSS.RSP0 to the target.
+void restore_tss_rsp0_for_current() noexcept {
+#if defined(CONFIG_ARCH_X86_64)
+    if (arch::cpu_index() != 0)
+        return;
+    auto *cur = kernel::Scheduler::current_task();
+    if (cur && cur->magic == kernel::TaskControlBlock::TCB_MAGIC &&
+        cur->kernel_stack && cur->kernel_stack_top)
+        arch::GDT::set_tss_rsp0(cur->kernel_stack_top);
+#else
+    (void)0;
+#endif
+}
+} // namespace
+
 /// @return 0/1/2/3: 0 = no arm or abort (atoms already invalidated),
 ///         1 = apply, 2 = defer (arm + force retained), 3 = non-destructive
 ///         skip (save/gen mismatch; epilogue leaves the arm to the RMS clear).
@@ -1163,6 +1197,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
         // orphaned episode state (partial-clear/direct-call defense only;
         // normal arch epilogues call the validator only with an arm).
         gs::apply_gate_episode_clear_cpu(arch::cpu_index());
+        restore_tss_rsp0_for_current();
         return 0;
     }
 
@@ -1177,10 +1212,12 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
     if (__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) ==
         nullptr) {
         H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_SAVE_ZERO);
+        restore_tss_rsp0_for_current();
         return 3;
     }
     if (current_gen != captured_gen) {
         H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_GEN_ENTRY);
+        restore_tss_rsp0_for_current();
         return 3;
     }
 
@@ -1254,6 +1291,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
         kernel::Logger::raw_write("\n");
 #endif
         drop_arm(nullptr);
+        restore_tss_rsp0_for_current();
         return 0;
     }
 #if CONFIG_LOCK_PARK_SELFHEAL == 1
@@ -1327,6 +1365,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
         kernel::Logger::print_dec(arch::Timer::ticks());
         kernel::Logger::raw_write("\n");
         drop_arm(t);
+        restore_tss_rsp0_for_current();
         return 0;
     }
 
@@ -1337,6 +1376,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
         t->in_edf_queue_) {
         H2_REC(H2_EV_SKIP, captured_gen, current_gen, H2_SKIP_STATE);
         drop_arm(t);
+        restore_tss_rsp0_for_current();
         return 0;
     }
 
@@ -1350,6 +1390,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
             &Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE);
         if (final_save == nullptr || final_gen != captured_gen) {
             H2_REC(H2_EV_SKIP, captured_gen, final_gen, H2_SKIP_FINAL);
+            restore_tss_rsp0_for_current();
             return 3;
         }
     }
@@ -1432,6 +1473,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
                     kernel::log::LogSeverity::WARN,
                     "Sched: deferred switch apply stuck (streak)", id);
             }
+            restore_tss_rsp0_for_current();
             return 2;
         }
         // Lock free with a stale pending streak: unreachable in health
@@ -1459,6 +1501,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
                 kernel::log::LogSeverity::WARN,
                 "sched: apply defer re-armed (lock free)", id);
             kernel::Logger::warn("sched: apply defer re-armed id=%lu", id);
+            restore_tss_rsp0_for_current();
             return 2;
         }
         // Healthy apply: end any streak/episode, clear the one-shot force
@@ -1480,6 +1523,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
                          (uint64_t)0, __ATOMIC_RELEASE);
     }
 
+    restore_tss_rsp0_for_current();
     return 1;
 }
 

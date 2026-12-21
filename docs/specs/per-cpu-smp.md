@@ -361,6 +361,18 @@ scheduler statistics per CPU, FPU migration (#151).
   both `scheduler_switch.cpp` publish sites, `global_state.cpp`'s abort
   fixup, and `elf.cpp` exec (after `is_user_ = true`). AP user tasks remain
   unsupported until the per-CPU-TSS work in §3.4.7 lands.
+- Issue #730 (resolved, deferred-arm TSS invariance): the publish-time
+  `set_tss_rsp0` (#722 Slice D) remains the arm contract, but a published
+  arm that does not commit must leave `TSS.RSP0` on the still-running task:
+  the x86 apply validator restores `rsp0` to `current_task()` on every
+  non-commit exit (defer/skip/abort and before the commit path), pre-
+  validator asm early skips route through `scheduler_abort_switch_fixup`,
+  the cancel paths (`quiesce_enter`, `invalidate_pending_switch_to` own-CPU
+  branch) restore it after clearing, and `scheduler_on_context_switch`
+  rebinds the target's `kernel_stack_top` on actual commit. This keeps
+  ring-3→0 trap frames on the running task's kernel stack while an arm is
+  deferred or cancelled (fixes the early-boot init-stack TRAP-OWNER and
+  orphaned-RUNNING stall).
 - `validate_switch` never validates the CURRENT frame (only next) —
   first-dispatch relies on `create()`-built frames (verified); the AP
   idle MUST be built via `create()` (no hand-rolled TCB).

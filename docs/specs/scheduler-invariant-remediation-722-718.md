@@ -245,7 +245,11 @@ after `is_user_ = true` with **no CPU0 gate**, unlike the two switch sites and
 `core/global_state.cpp:1504`.
 
 **Decision for this cycle:** documentation, a contract test, and a tracked
-follow-up - **no `rsp0` behavior change**. The TSS ownership question (is the
+follow-up - **no `rsp0` behavior change** (issue #730 later kept the
+publish-time bind as the direct-probe contract and added apply-time rebind
+plus non-commit/cancel restores so a deferred or cancelled arm never leaves
+`TSS.RSP0` pointing at a foreign task's kernel stack; see
+`per-cpu-smp.md` §3.4.8). The TSS ownership question (is the
 `rsp0` written by an AP the BSP's shared entry stack, or does each AP's own
 TSS consume it?) must be answered before gating or ungating any site: gating
 `elf.cpp` could break AP user tasks if the AP TSS is the live one, and not

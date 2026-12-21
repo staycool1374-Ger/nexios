@@ -976,6 +976,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
 #if defined(CONFIG_ARCH_X86_64)
         // Issue #25 C1: CPU0-gated (shared TSS; AP runs kernel tasks only).
         // (File-static context: arch::cpu_index() directly.)
+        // #730: this publish-time bind is the #722 contract for direct
+        // switch_to_task probes; the apply validator restores the running
+        // task's RSP0 on every non-commit epilogue exit and
+        // scheduler_on_context_switch re-binds the target on commit.
         if (arch::cpu_index() == 0)
             arch::GDT::set_tss_rsp0(next.kernel_stack_top);
 #endif
@@ -1300,7 +1304,10 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
         }
         next->state = TaskState::RUNNING;
 
-        // Issue #25 C1: CPU0-gated (shared TSS; see above).
+        // Issue #25 C1: CPU0-gated (shared TSS; see above).  #730: the
+        // validator restores the running task's RSP0 when this arm is
+        // deferred/skipped, and scheduler_on_context_switch re-binds the
+        // target on commit.
         if (next->get_page_table() && sched_cpu() == 0)
             arch::GDT::set_tss_rsp0(next->kernel_stack_top);
 
