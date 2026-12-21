@@ -939,6 +939,8 @@
 /// registry (issue #106 Part B).  Each entry reserves one slot in a fixed
 /// user VA window (CONFIG_USER_SHM_VA_BASE + slot*CONFIG_USER_SHM_REGION_SIZE).
 /// Static bounded array — no dynamic allocation on real-time paths.
+/// #476 S4 plan: raise to 64 (2 MiB/slot; SHM VA window 0x62000000..0x6A000000)
+/// together with the SHM ring capacity and test migration; S0 keeps 8.
 #ifndef CONFIG_CAP_MAX_FRAME_MAPS
 #define CONFIG_CAP_MAX_FRAME_MAPS 8
 #endif
@@ -1022,6 +1024,8 @@
 /// the SHM window (0x62000000 + 8*2MiB = 0x63000000) and below
 /// mem::STACK_VADDR (0x70000000); a static_assert in task.cpp pins the
 /// window bounds (disjoint from HEAP/MMIO/SHM/STACK, no wrap).
+/// #476 S4 plan: raise to 0x6C000000 when frame maps become 64
+/// (0x62000000 + 64*2MiB = 0x6A000000); S0 keeps 0x64000000.
 #ifndef CONFIG_USER_THREAD_STACK_BASE
 #define CONFIG_USER_THREAD_STACK_BASE 0x64000000ULL
 #endif
@@ -1856,6 +1860,12 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_DRIVER_PD_KBD != 0 && CONFIG_DRIVER_PD_KBD != 1
 #error "CONFIG_DRIVER_PD_KBD must be 0 or 1 (default 0)"
+#endif
+// #476: KBD PD ownership is x86_64-only (no PS/2-equivalent off-x86 hardware);
+// off-x86 input uses the all-arch serial RX/input client path.  Fail closed
+// at compile time rather than composing an empty KBD row off-x86.
+#if CONFIG_DRIVER_PD_KBD != 0 && !defined(CONFIG_ARCH_X86_64)
+#error "CONFIG_DRIVER_PD_KBD requires CONFIG_ARCH_X86_64 (#476)"
 #endif
 #if CONFIG_DRIVER_PD_RTC != 0 && CONFIG_DRIVER_PD_RTC != 1
 #error "CONFIG_DRIVER_PD_RTC must be 0 or 1 (default 0)"

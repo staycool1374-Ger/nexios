@@ -84,3 +84,11 @@ executable, #325-D) with a guard page below each slot.
   wasteful — same as any large address space).
 - CR3-reload elision for same-root switches is a future optimization
   under a separate audit (v1 always reloads).
+
+## #476 S0 thread-window plan (planned for S4; current base unchanged)
+
+The thread-stack window base stays `0x64000000` through S0-S3. In S4, with the
+mapping-budget flip to 64 FrameUserMap slots (SHM window ends `0x6A000000`), the
+base moves to `0x6C000000` together with `test_shm_mgr_live`/capacity-test migration
+and static-assert updates; thread-stack sizing and disjointness from
+HEAP/MMIO/SHM/STACK remain pinned by `task.cpp`.

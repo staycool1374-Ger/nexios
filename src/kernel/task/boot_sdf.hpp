@@ -57,6 +57,54 @@ enum class CapKind : uint8_t {
                 ///< ring header is initialised (raw sector window).
 };
 
+/// @brief Role-cap semantic tags (#476 S0 vocabulary).  The tag identifies
+///        the purpose of a row slot independently of its CapKind, so clients
+///        parse BIND_CAP descriptors by tag rather than fixed index padding.
+///        Mirrored byte-for-byte in userspace/driver_pd.h as
+///        DRV_CAP_TAG_* constants (keep in sync).
+enum class CapTag : uint8_t {
+    NONE = 0,
+    SERIAL_UART = 1,      ///< SERIAL row: UART port/MMIO hardware cap
+    SERIAL_TX = 2,        ///< SERIAL row: TX SHM ring
+    SERIAL_RX = 3,        ///< SERIAL row: RX SHM ring
+    KBD_IRQ = 4,          ///< KBD row: keyboard IRQ
+    KBD_MMIO = 5,         ///< KBD row: keyboard controller port/MMIO
+    KBD_INPUT = 6,        ///< KBD row: input ring SHM
+    RTC_MMIO = 7,         ///< RTC row: RTC device MMIO/port
+    RTC_IRQ = 8,          ///< RTC row: RTC IRQ (when present)
+    CONSOLE_RING = 9,     ///< FB row: console text SHM ring
+    CONSOLE_STATUS = 10,  ///< FB row: console status DMA_REGION
+    SCANOUT = 11,         ///< FB row: scanout MMIO/FRAME chunk
+    VIRTIO_MMIO = 12,     ///< FB/NET row: virtio-mmio transport window
+    VIRTIO_IRQ = 13,      ///< FB/NET row: virtio device IRQ
+    FWCFG_MMIO = 14,      ///< FB row: ramfb fw_cfg MMIO window
+    DMA_REGION = 15,      ///< Generic DMA window (queue/command/console)
+    VFS_CONTROL = 16,     ///< VFS_SRV row: 4-page control staging window
+    VFS_INITRD_CHUNK = 17,///< VFS_SRV row: chunked initrd copy window
+    BLOCK_SHARED = 18,    ///< BLOCK_SRV row: shared block data window
+    BLOCK_MMIO = 19,      ///< BLOCK_SRV row: controller MMIO/port caps
+    BLOCK_IRQ = 20,       ///< BLOCK_SRV row: block IRQ/MSI-X cap
+    NET_MMIO = 21,        ///< NET row: virtio-net MMIO window
+    NET_IRQ = 22,         ///< NET row: net IRQ/MSI-X cap
+    NET_DMA = 23,         ///< NET row: DMA domain/queue region
+    NET_RX_RING = 24,     ///< NET row: RX ring SHM/DMA region
+    NET_TX_RING = 25,     ///< NET row: TX ring SHM/DMA region
+    NET_SHARED_WINDOW = 26,///< NET row: shared packet window
+};
+
+/// @brief Planned per-role cap order/tag contract (#476 S0; implemented in
+///        S1-S4 per slice):
+///        SERIAL: [SERIAL_UART, SERIAL_TX, SERIAL_RX] (3 caps);
+///        KBD (x86_64 only): [KBD_IRQ, KBD_MMIO, KBD_INPUT] (3 caps);
+///        RTC: [RTC_MMIO, RTC_IRQ?]; FB: [CONSOLE_RING, CONSOLE_STATUS,
+///        SCANOUT x1..4, transport caps (VIRTIO_MMIO, VIRTIO_IRQ,
+///        DMA_REGION) or (FWCFG_MMIO, DMA_REGION) off-x86];
+///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3];
+///        BLOCK_SRV: [BLOCK_SHARED, BLOCK_MMIO?, BLOCK_IRQ?];
+///        NET: [NET_MMIO, NET_IRQ, NET_DMA, NET_RX_RING, NET_TX_RING,
+///        NET_SHARED_WINDOW].  Tags are conveyed by BIND_CAP
+///        descriptors; rows with fewer caps return their actual count.
+
 /// @brief One mint instruction inside a role row.
 struct CapSpec {
     CapKind kind;
@@ -70,6 +118,8 @@ struct CapSpec {
     uint32_t pci_bdf = 0; ///< Packed PCI BDF for MSIX caps (issue #47
                      ///< step-b2): bus<<16 | device<<8 | function.
     uint32_t msix_entry = 0; ///< MSI-X table entry index for MSIX caps.
+    CapTag tag = CapTag::NONE; ///< #476 semantic purpose tag (S0 vocabulary;
+                           ///< S1-S4 populate per-role tags).
 };
 
 /// @brief Driver PD roles (one SDF row each; VFS_SRV/BLOCK_SRV are

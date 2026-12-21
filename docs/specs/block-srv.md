@@ -105,3 +105,12 @@ PD owns the device). The flip (real block I/O through the PD,
 fd-table handoff design, revoke cascade) is a later step with the
 §7 gate. OFF (default) keeps in-kernel probing: `drivers` 107/107 +
 `storage` 167/167 + `ahci_live` oracles bit-identical.
+
+## #476 S0 block closure contract (planned; no default change)
+
+Approved `audits/plan-476.md` (r8): `BLOCK_SRV`/`userspace/block-srv.c` is the
+sole block owner; `CONFIG_DRIVER_PD_BLOCK`/`block-pd.c`/`BLOCK`/`drv-block` are
+retired (config errors direct to `CONFIG_BLOCK_SRV`). Block row caps use tags
+`TAG_BLOCK_SHARED`/`TAG_BLOCK_MMIO`/`TAG_BLOCK_IRQ`; VFSD consumes block-srv
+channels; DMA/IOMMU is fail-closed/degraded on aarch64 (#168) and riscv64 (#577).
+S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged).

@@ -48,6 +48,39 @@ struct DriverRpc {
     uint32_t rsvd2;
 };
 
+/* #476 S0 cap-tag vocabulary: mirrors kernel CapTag in
+ * src/kernel/task/boot_sdf.hpp byte-for-byte.  BIND_CAP descriptors carry
+ * the tag so PDs parse capabilities by purpose rather than fixed index. */
+enum drv_cap_tag {
+    DRV_CAP_TAG_NONE = 0,
+    DRV_CAP_TAG_SERIAL_UART = 1,
+    DRV_CAP_TAG_SERIAL_TX = 2,
+    DRV_CAP_TAG_SERIAL_RX = 3,
+    DRV_CAP_TAG_KBD_IRQ = 4,
+    DRV_CAP_TAG_KBD_MMIO = 5,
+    DRV_CAP_TAG_KBD_INPUT = 6,
+    DRV_CAP_TAG_RTC_MMIO = 7,
+    DRV_CAP_TAG_RTC_IRQ = 8,
+    DRV_CAP_TAG_CONSOLE_RING = 9,
+    DRV_CAP_TAG_CONSOLE_STATUS = 10,
+    DRV_CAP_TAG_SCANOUT = 11,
+    DRV_CAP_TAG_VIRTIO_MMIO = 12,
+    DRV_CAP_TAG_VIRTIO_IRQ = 13,
+    DRV_CAP_TAG_FWCFG_MMIO = 14,
+    DRV_CAP_TAG_DMA_REGION = 15,
+    DRV_CAP_TAG_VFS_CONTROL = 16,
+    DRV_CAP_TAG_VFS_INITRD_CHUNK = 17,
+    DRV_CAP_TAG_BLOCK_SHARED = 18,
+    DRV_CAP_TAG_BLOCK_MMIO = 19,
+    DRV_CAP_TAG_BLOCK_IRQ = 20,
+    DRV_CAP_TAG_NET_MMIO = 21,
+    DRV_CAP_TAG_NET_IRQ = 22,
+    DRV_CAP_TAG_NET_DMA = 23,
+    DRV_CAP_TAG_NET_RX_RING = 24,
+    DRV_CAP_TAG_NET_TX_RING = 25,
+    DRV_CAP_TAG_NET_SHARED_WINDOW = 26,
+};
+
 static void drv_assert_shape(void) {
     char check[sizeof(struct DriverRpc) <= 48 ? 1 : -1];
     (void)check;

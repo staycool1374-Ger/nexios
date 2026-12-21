@@ -89,3 +89,33 @@ host FNV-1a digests match per backend. OFF (default) keeps the
 in-kernel paths: `storage` 167/167 ×3 arches. `test_vfs_srv.cpp` and
 its registry wiring land via the testbed lane (D8a); only the kernel
 proxy + PD + docs ship on main.
+
+## #476 S0 VFSD closure contract (planned; no default change)
+
+Approved `audits/plan-476.md` (r8): after #517 lands/green, S4 repurposes the
+`VFS_SRV` SDF row/TaskDef to `userspace/vfsd.c` while keeping the daemon entry
+name `"vfsd"` (one `"vfsd"` entry; hooks `pd_set_vfs_srv`/`pd_pid_vfs_srv`), retains
+a thin `vfsd.hpp/.cpp` compatibility accessor forwarding to `pd_registry`'s VFS_SRV
+PID cell until S5, and migrates `test_iocd`/`test_daemon_restart_crash`/`test_infra`/
+`test_idle_monitor`/`test_isolate`/`src/lib/test.cpp` before the S4 gate. VFSD owns
+namespace/backends/procfs/open/policy; kernel `cap/fd_table` owns fd→channel caps,
+special kinds (PIPE_CHANNEL, DEV_*, TIMERFD) and local lseek/fstat/fcntl/dup/fork.
+S4 flips mapping budget (64 FrameUserMap slots, 64 SHM rings, 128 foreign slots,
+SHM VA 0x62000000..0x6A000000, thread base 0x6C000000, 16 channels, chunked initrd
+caps ≤3×2 MiB via `_binary_initrd_cpio_start/_end`) with test migrations in the same
+slice; `vfs_srv_live` is replaced by `vfsd_live`, legacy `userspace/vfs-srv.c`/
+`vfs-srv-parity.c`/parity tooling are merged/retired, and S5 deletes kernel `vfs/`.
+S0 changes no knob (`CONFIG_VFS_SRV=0` unchanged).
+Per-open channel/revoke ABI (S4): `ipc/vfs_types.hpp` publishes `VfsStat`,
+`Dirent`, `OpenChannelDesc`, and `VfsRpc`; `ipc/vfs_channel_client.hpp`
+carries the bounded 48 B `VfsRpc` control plus per-open SPSC map/read/write/
+fstat/close/fault channels; read/write after map are zero-VFSD-RPC; close/
+revoke is asynchronous and epoch change invalidates channel caps and wakes
+clients with typed errors. Special-fd homes live in `cap/fd_table.hpp`:
+`CHANNEL`, `PIPE_CHANNEL`, `DEV_NULL/TTY/CONSOLE/KBD/RANDOM`, `TIMERFD` with
+local lseek/fstat/fcntl/dup/fork; stdio/shell use clients; `/dev` uses
+devfs/console/tty/kbd special fds/clients; `timerfd` lives in
+`time/timerfd.hpp`/`posix_time.cpp`. Initrd: `CONFIG_VFS_INITRD_MAX_BYTES`
+0x600000 (`CONFIG_VFS_INITRD_MAX_CHUNKS=3`), kernel copies via HHDM at compose
+from `_binary_initrd_cpio_start/_end`; current initrd 2,733,056/3,073,536/
+3,045,376 B ⇒ 2 chunks.

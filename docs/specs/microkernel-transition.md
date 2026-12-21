@@ -695,16 +695,20 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    backends (`vfs-srv.md`); block-srv has a live path with IRQ delegation
    (`block-srv.md`). #47 is closed; remaining scope is #517. Syscalls: moves
    9–19, 25, 26, 41–43.
-2. **Invariants.** Per-open channels are capabilities; fd tables live in
-   vfs-srv. Authorization is done once at the boundary. Block DMA only into
-   frames mapped in the block PD's IOMMU domain (INV-MK-9).
+2. **Invariants.** Per-open channels are capabilities; kernel `cap/fd_table`
+   owns per-task fd→channel caps/refcounts/flags/offset and local
+   lseek/fstat/fcntl/dup/fork while `vfsd` owns namespace/backends/open/policy
+   (#476 S0 reconciliation). Authorization is done once at the boundary.
+   Block DMA only into frames mapped in the block PD's IOMMU domain
+   (INV-MK-9).
 3. **Protocol.** 48 B `VfsRpc` / `BlockRpc` control; data through SPSC rings
    per open channel; every RPC bounded (INV-MK-3).
 4. **Failure.** vfs-srv death: clients receive typed errors on open channels
    and reopen after restart. block-srv death: device quiesced and IOMMU
    domain detached before frames are reclaimed (§10 D2).
-5. **Verification.** `vfs_srv_live`, `block_srv_live` parity (byte-identical
-   to the kernel path); `vfs_server_restart`; `block_dma_isolated`;
+5. **Verification.** `vfsd_live` (replacing `vfs_srv_live` in S4),
+   `block_srv_live` parity (byte-identical to the kernel path);
+   `vfs_server_restart`; `block_dma_isolated`;
    `vfs_authorize_toctou`. Shadow-mode flip criterion: §12.
 
 ### 8.6 Drivers and console / framebuffer PDs (#476; #48, #51 closed)
@@ -1316,3 +1320,60 @@ it lands the §5.5 enforced-priority rule applies to every SDF row.
 | uncommitted | #191/#515 M5 supervisor skeleton + cap-broker policy: SUPERVISOR SDF row + sdf_check_composition (INV-MK-2 close), in-kernel supervisor task (prio 30, aperiodic; watch all PDs, interim restart, epoch publish), cap-broker policy cache + consult + epoch/owner-death invalidation |
 | uncommitted | #565 F12 sync-srv PD: SYNC_SRV SDF row + restart class, policy-only, zero caps (INV-MK-2 sums unchanged); Notify::remove_waiter; in-kernel proxy (PID cell, epoch, tombstone ring, bounded RPC, tagged-notify park with reply_wait death cover + foreign-pulse hold-aside); taskdefs row + CONFIG_SYNC_SRV knob (debug 1 / release 0, OFF leg byte-identical); userspace/sync-srv.c (static group table, sticky + clear-on-exit, BIND/SET/WAIT_ARM/WAIT_CANCEL/OWNER_DEAD); docs/specs/sync-srv.md |
 | edbb38450 | #556 F3 M3 hardening: DirectSwitchOracles family + DEBUG-only increments (INV-DS-4/5); TF_DIRECT_DEPTH0 + DirectSeamScope + direct_switch_ctx_waivable (INV-DS-2/3, no IF==1 / BLOCKED-caller deviations documented); seam_mark_on_create at 4 creation sites (release-identical); bench M3 REPLY_RECV relay + slope_x100<100 FAIL gate + engagement asserts; docs (ipc §2, transition §5.6/§6.2/§13.4/§15, ipc-baseline §4/§5, test-harness §5.2, irqguard-ledger exclusion) — S3 doc residuals (F1/F2/F4) closed in the #556 close-out; F3 bench comment QE-owned |
+
+## #476 S0 — full-microkernel closure contract (planned; no default change)
+
+Approved plan: `audits/plan-476.md` (r8; audit `audits/report-20261221T164623Z-476-plan-r8.md` APPROVED).
+Slices are S0 contracts/guardrails (no default/assert flips), S1 serial/kbd/rtc + input/verdict/
+deferred restart, S2 single `userspace/console.c` on `PdRole::FB` + tagged FB caps + demo/legacy
+term cleanup, S3 NET row/PD + aarch64/riscv no-SMMU fail-closed, S4 VFSD/block externalization +
+mapping-budget flip (64 FrameUserMap slots / 64 SHM rings / thread base 0x6C000000 / initrd chunks
+≤3×2 MiB / 16 channels; legacy `"vfsd"` entry + compatibility accessor + expected-row migrations),
+S5 single kernel-directory deletion (zero files in `src/kernel/vfs/`, `src/kernel/driver/`,
+`src/kernel/block/` absent, `src/services/terminal/`) and footprint proof
+`179 − 30 + 1 = 150 <= 150` for `find src/kernel -type f -name '*.cpp' -not -path 'src/kernel/test/*' -not -path 'src/kernel/arch/*' | wc -l`
+(the issue's historical `~444` scan predates earlier refactors). S0 keeps all runtime defaults
+(`CONFIG_CAP_MAX_FRAME_MAPS=8`, `CONFIG_SHM_MGR_MAX_RINGS=8`, thread base `0x64000000`,
+`CONFIG_DRIVER_PD_*=0`, `CONFIG_VFS_SRV=0`, `CONFIG_BLOCK_SRV=0`) unchanged; shared cap-tag
+vocabulary is published in `src/kernel/task/boot_sdf.hpp` (`CapTag`) and mirrored in
+`userspace/driver_pd.h` (`DRV_CAP_TAG_*`). KBD PD is compile-guarded x86_64-only.
+S0 contract details (normative; implemented per slice):
+- **Ownership:** single owner at compile time per device/service — serial-pd
+  UART, x86 kbd-pd IRQ33/port, rtc-pd RTC after boot, console PD
+  display/terminal, block-srv block, net-pd net, vfsd VFS
+  namespace/backends/policy; kernel keeps boot discovery metadata, cap/IRQ
+  delegation, PMM frame minting, panic/emergency raw paths only; no runtime
+  failback after flip; PD-dead is typed fail-closed/degraded.
+- **Deferred restart / lock:** timer-ISR tick tail only sets a lock-free
+  deferred restart flag and wakes init/service via safe Notify (never
+  `restart_stale_daemons`/compose/rebind/PMM/cap/blocking IPC);
+  `supervisor::service_pending()` stays a lock-free Notify poke; init/reaper
+  drains in task context without scheduler lock; compose/rebind serialized
+  boot/task-only; `g_pd_state_lock` is `LockRank::Leaf` with bounded
+  publication only (no PMM/cap allocation, IPC, `find_task`, reschedule);
+  lock order stays Sched -> Queue -> Leaf, never upward.
+- **Test verdict / input / RTC:** x86 test-active verdict uses debugcon
+  (`0xE9`) as the `serial.log` backend; normal wire TX/RX/input rides
+  serial-pd/kbd-pd rings; `serial_input.cpp`/`input_clients.hpp` are the sole
+  kernel input consumers; RTC boot discovery/cache (incl. riscv DTB Goldfish
+  fallback) feeds `rtc_client`; raw UART/debugcon and final system-reset
+  emergency (`src/lib/test.cpp` `0x64/0xFE`, `Shell::cmd_reboot`,
+  `Syscall::sys_reboot` after IRQ quiesce/scheduler stop) are explicit
+  final-exit paths only, never runtime ownership.
+- **FB tags:** `CONSOLE_RING`, `CONSOLE_STATUS`, up to four `SCANOUT` chunks
+  (row slots 2..5); x86 scanout MMIO only, no transport caps; aarch64/riscv
+  virtio-gpu `VIRTIO_MMIO` + `VIRTIO_IRQ` + `DMA_REGION` or ramfb
+  `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, size 0x1000) +
+  `DMA_REGION`; no fw_cfg I/O-port caps and no x86 fw_cfg/ramfb.
+- **DMA / no-SMMU:** x86_64 VT-d is the only probed DMA gate; aarch64 SMMU
+  (#168) and riscv64 IOMMU (#577) pending ⇒ DMA-owning PDs (block-srv,
+  net-pd, console virtio-gpu/ramfb) receive no DMA/IRQ/MMIO device caps and
+  run degraded/fail-closed (serial console text/no device) until those land.
+- **#517/VFSD ABI:** `VFS_SRV` TaskDef entry remains `"vfsd"`; kernel
+  `cap/fd_table` owns per-task fd→channel cap/ref/flags/offset, local
+  lseek/fstat/fcntl/dup/fork and special kinds `PIPE_CHANNEL`,
+  `DEV_NULL/TTY/CONSOLE/KBD/RANDOM`, `TIMERFD`; `VfsStat`, `Dirent`,
+  `OpenChannelDesc`, `VfsRpc` live in `ipc/vfs_types.hpp`; per-open SPSC
+  channels make map/read/write/fstat zero-RPC after map; close/revoke is
+  async and epoch invalidation wakes clients with typed errors; initrd is
+  chunked (`≤3×2 MiB`, symbols `_binary_initrd_cpio_start/_end`); see §8.5.

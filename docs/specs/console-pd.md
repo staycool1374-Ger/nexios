@@ -56,3 +56,17 @@ dispose revokes the dead PD's mappings but never frees the frames
 (the device stays programmed to them; the next epoch re-wraps). The
 mint fails closed on any non-user page in the span — wrapping kernel
 RAM would hand the PD supervisor memory.
+
+## #476 S0 console closure contract (planned; no default change)
+
+Approved `audits/plan-476.md` (r8): `userspace/console.c` becomes the single
+console/terminal/framebuffer PD on `PdRole::FB`, parsing tagged caps
+(`TAG_CONSOLE_RING`, `TAG_CONSOLE_STATUS`, `TAG_SCANOUT`, and per-arch transport:
+x86 scanout MMIO only; aarch64/riscv virtio-gpu `TAG_VIRTIO_MMIO`/`TAG_VIRTIO_IRQ`/
+`TAG_DMA_REGION`, or ramfb `TAG_FWCFG_MMIO` at 0x09020000/0x10100000 + DMA region;
+no fw_cfg I/O-port caps, x86 has no fw_cfg/ramfb). Kernel only discovers topology and
+mints PMM FRAME scanout caps; console PD owns all device programming/render/text/status
+and a capture seam for UI tests. `CONFIG_DRIVER_PD_MAX_CAPS` rises 8→16 in S2 with
+`test_sdf_bounds` migration; no-SMMU aarch64/riscv degrade to serial-only console
+text. `CONFIG_DRIVER_PD_FB` stays 0 in S0; legacy fb-pd/term-srv/parity artifacts are
+retired after console gates (S2/S5).
