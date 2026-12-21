@@ -46,13 +46,18 @@ test_file_list = configure_file(
   configuration : {'TEST_FILES' : '\n'.join(test_src_list)},
 )
 
+registry_build_args = []
+if get_option('buildtype') == 'release'
+  registry_build_args += ['--release']
+endif
+
 test_registry_gen = custom_target('test_registry_gen',
   input : test_src_files + [test_file_list],
   output : 'test_registry.gen.hpp',
   command : [py3, files('../tools/gen_test_registry.py'),
     test_src_dir, '@OUTPUT@',
     '--file-list', test_file_list,
-    '--arch', arch])
+    '--arch', arch] + registry_build_args)
 
 # --- Test class baked into the image (Phase 4 harness) ---
 test_config = custom_target('test_config',

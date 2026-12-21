@@ -182,6 +182,10 @@ def main():
             fn = match.group(1)
             continue
         stripped = ADDR_STRIP.sub("", line, count=1)
+        # Drop objdump trailing comments (e.g. "# f28 <symbol+0x...>"):
+        # address/hex digits inside them are not instructions and can
+        # false-match the register regexes (riscv64 "f28").
+        stripped = stripped.split("#", 1)[0]
         if not stripped.strip():
             continue
         saw_code = True
