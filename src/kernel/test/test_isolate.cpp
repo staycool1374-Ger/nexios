@@ -2225,6 +2225,27 @@ void snapshot_restore(const char *test_name) {
                     if (pd_phys == 0x3000ULL) {
                         auto *pd = reinterpret_cast<uint64_t *>(
                             arch::HHDM_OFFSET + pd_phys);
+                        // Saved not a table (huge block or absent) but live
+                        // is a table: a test split this entry after the
+                        // snapshot and the memcpy below drops the only
+                        // reference to the split PT.  Free it FIRST (this
+                        // also clears its post-snapshot pool overlay bit,
+                        // see PMM::free_page) - otherwise the PMM restore
+                        // re-marks it allocated and ResourceTracker reports
+                        // a permanent PMM +1 leak (#731).
+                        for (size_t i = 0; i < 512; ++i) {
+                            uint64_t s = saved_pd[i];
+                            uint64_t c = pd[i];
+#if defined(CONFIG_ARCH_X86_64)
+                            bool saved_table = (s & 1ULL) && !(s & (1ULL << 7));
+                            bool live_table = (c & 1ULL) && !(c & (1ULL << 7));
+#else
+                            bool saved_table = (s & 3ULL) == 3ULL;
+                            bool live_table = (c & 3ULL) == 3ULL;
+#endif
+                            if (!saved_table && live_table)
+                                PMM::free_page(c & ~0xFFFULL);
+                        }
                         __builtin_memcpy(pd, saved_pd,
                                          512 * sizeof(uint64_t));
                     }

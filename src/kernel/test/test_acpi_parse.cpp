@@ -22,6 +22,8 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <kernel/arch/x86_64/acpi.hpp>
+#include <kernel/arch/page_table.hpp>
+#include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/multiboot2.hpp>
 
@@ -45,6 +47,48 @@ constexpr size_t MB2_MAP_MAX_PAGES = 64;
 /// (same active-PML4 walk the mapping used).
 void drop_mb2_mapping(const uint64_t *mapped_pages, size_t count);
 
+/// @brief A first-touch split of a huge identity PD entry: the entry slot
+///        and the huge value it held before the split.
+struct Mb2Split {
+    uint64_t *slot;
+    uint64_t saved;
+};
+constexpr size_t MB2_SPLIT_MAX = 8;
+Mb2Split mb2_splits[MB2_SPLIT_MAX] = {};
+size_t mb2_split_count = 0;
+
+/// @brief PD entry for @p va in @p pml4 (low identity map), or nullptr
+///        when a level above is absent (no split can happen there).
+uint64_t *identity_pd_entry(uint64_t va, uint64_t pml4) {
+    auto *p4 =
+        reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + (pml4 & ~0xFFFULL));
+    if (!(p4[0] & 1ULL) || (p4[0] & (1ULL << 7)))
+        return nullptr;
+    auto *p3 =
+        reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + (p4[0] & ~0xFFFULL));
+    if (!(p3[0] & 1ULL) || (p3[0] & (1ULL << 7)))
+        return nullptr;
+    auto *pd =
+        reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + (p3[0] & ~0xFFFULL));
+    return &pd[(va >> 21) & 0x1FFULL];
+}
+
+/// @brief Records a huge PD entry that the next map_page_in_pml4 will split.
+void note_mb2_split(uint64_t va, uint64_t pml4) {
+    uint64_t *slot = identity_pd_entry(va, pml4);
+    if (slot == nullptr || !(*slot & (1ULL << 7)))
+        return;
+    for (size_t i = 0; i < mb2_split_count; ++i) {
+        if (mb2_splits[i].slot == slot)
+            return;
+    }
+    if (mb2_split_count >= MB2_SPLIT_MAX)
+        return;
+    mb2_splits[mb2_split_count].slot = slot;
+    mb2_splits[mb2_split_count].saved = *slot;
+    ++mb2_split_count;
+}
+
 bool ensure_mb2_readable(uint64_t *mapped_pages_out, size_t *count_out) {
     *count_out = 0;
     if (multiboot_magic != 0x36D76289 || multiboot_info_ptr == 0)
@@ -54,6 +98,7 @@ bool ensure_mb2_readable(uint64_t *mapped_pages_out, size_t *count_out) {
     // not the table the CPU is walking here).
     uint64_t active_pml4 = VMM::current_pml4();
     uint64_t base_page = multiboot_info_ptr & ~0xFFFULL;
+    note_mb2_split(base_page, active_pml4);
     VMM::map_page_in_pml4(base_page, base_page, false, false, active_pml4);
     uint64_t pt = VMM::virt_to_phys_in_pml4(base_page, active_pml4);
     if (pt != base_page)
@@ -76,6 +121,7 @@ bool ensure_mb2_readable(uint64_t *mapped_pages_out, size_t *count_out) {
             *count_out = 0;
             return false;
         }
+        note_mb2_split(page, active_pml4);
         VMM::map_page_in_pml4(page, page, false, false, active_pml4);
         uint64_t check = VMM::virt_to_phys_in_pml4(page, active_pml4);
         if (check != page) {
@@ -91,16 +137,32 @@ bool ensure_mb2_readable(uint64_t *mapped_pages_out, size_t *count_out) {
 /// @brief Drops the identity mapping re-established by ensure_mb2_readable
 /// (same active-PML4 walk the mapping used).
 /// @note Issue #180: uses the canonical VMM::unmap_page_in_pml4 (leaf
-///       clear + TLB flush). First-touch huge-page splits stay in place by
-///       design — the active table is shared across tests in the class, so
-///       freeing split tables explicitly could reuse a live page-table
-///       page; snapshot_restore rewinds PMM + PD state at the boundary.
+///       clear + TLB flush).
+/// @note Issue #731: a first-touch split of a huge PD entry (recorded by
+///       note_mb2_split) is undone HERE: the huge entry is written back and
+///       the split PT page is returned to the PMM.  Previously it stayed in
+///       place "by design", but the ResourceTracker check runs BEFORE
+///       snapshot_restore rewinds the PD, so every split was reported as a
+///       permanent PMM +1 leak on the acpi_parse tests.  The active table is
+///       this test task's private kernel-half PML4 and the entry was huge
+///       before we touched it, so the split PT is exclusively ours.
 void drop_mb2_mapping(const uint64_t *mapped_pages, size_t count) {
     if (count == 0)
         return;
     uint64_t active_pml4 = VMM::current_pml4();
     for (size_t i = 0; i < count; ++i)
         VMM::unmap_page_in_pml4(mapped_pages[i], active_pml4);
+    for (size_t i = 0; i < mb2_split_count; ++i) {
+        uint64_t *slot = mb2_splits[i].slot;
+        // Restore only when the live entry is still the split table.
+        if ((*slot & 1ULL) && !(*slot & (1ULL << 7))) {
+            PMM::free_page(*slot & ~0xFFFULL);
+            *slot = mb2_splits[i].saved;
+        }
+    }
+    if (mb2_split_count != 0)
+        arch::ArchPageTable::tlb_flush_all();
+    mb2_split_count = 0;
 }
 
 } // namespace
