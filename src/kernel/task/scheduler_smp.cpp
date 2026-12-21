@@ -208,7 +208,17 @@ void Scheduler::mailbox_drain() noexcept {
 
 void Scheduler::sched_ipi_handler() noexcept {
     mailbox_drain();
-    __atomic_store_n(&Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
+    __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+                     __ATOMIC_RELEASE);
+    // Issue #736: a cross-CPU reschedule IPI on an AP must dispatch the
+    // queued target now, not merely latch need_resched for a later timer
+    // tick.  The AP tick's scheduler_lock_ try_lock can lose to the BSP, so
+    // depending on the timer alone can starve remote enqueue dispatch
+    // indefinitely.  ap_tick is the established dispatch-only ISR entry
+    // (same try_lock discipline; quiesce parks it fail-closed).  BSP keeps
+    // its full tick path unchanged.
+    if (sched_cpu() != 0)
+        ap_tick();
 }
 
 void Scheduler::ap_tick() noexcept {

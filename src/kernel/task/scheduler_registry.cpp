@@ -178,6 +178,32 @@ static uint64_t affinity_allowed_mask(uint64_t up) noexcept {
     return (1ULL << up) - 1;
 }
 
+/// @brief Issue #736: send the arch reschedule IPI to a remote target CPU
+///        AFTER the enclosing scheduler_lock_ guard has been released.
+///        Declared before SchedulerLockGuard so its destructor runs after the
+///        lock guard's (reverse declaration order).  Unarmed (admission /
+///        early-return refusals) destruction is a no-op; no lock is held at
+///        send time (CROSS_CPU leaf, matching set_task_ready's contract).
+class RemoteReschedOnExit {
+  public:
+    RemoteReschedOnExit() noexcept = default;
+    void record_target(uint64_t cpu) noexcept {
+        target_ = cpu;
+        armed_ = true;
+    }
+    ~RemoteReschedOnExit() noexcept {
+        if (armed_ && target_ != Scheduler::sched_cpu() &&
+            target_ < sched_up_cpus())
+            (void)arch::send_resched_ipi(target_);
+    }
+    RemoteReschedOnExit(const RemoteReschedOnExit &) = delete;
+    RemoteReschedOnExit &operator=(const RemoteReschedOnExit &) = delete;
+
+  private:
+    uint64_t target_ = UINT64_MAX;
+    bool armed_ = false;
+};
+
 // Issue #323 watchdog strand: budget/watchdog predicates live in scheduler_watchdog.cpp (file-static there).
 
 errors::SchedulerError
@@ -755,6 +781,7 @@ void Scheduler::register_task(TaskControlBlock &task) {
 void Scheduler::add_task(TaskControlBlock &task) {
 
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
+    RemoteReschedOnExit wake{}; // #736: destructor runs after lock guard
     SchedulerLockGuard guard(scheduler_lock_);
     ENSURE(validate_task_ptr(&task, "add_task"));
     ENSURE(task.state == TaskState::READY);
@@ -771,6 +798,7 @@ void Scheduler::add_task(TaskControlBlock &task) {
     rq_for(queue_target(task)).detach(task);
     edf_detach(task);
     enqueue_ready(task);
+    wake.record_target(queue_target(task)); // #736: remote kick after lock release
     // Issue #542: no track_task_add here (see register_task).
 
     Logger::info("Scheduler: task '%s' (ID=%u, prio=%u) started", task.name,
@@ -952,6 +980,7 @@ SchedulerError Scheduler::add_task_err(TaskControlBlock &task) {
 
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
     ENSURE(validate_task_ptr(&task, "add_task_err"));
+    RemoteReschedOnExit wake{}; // #736: armed only on successful admission
     SchedulerLockGuard guard(scheduler_lock_);
     if (all_tasks_.size() >= MAX_TASKS) [[unlikely]]
         return SCHED_ERR_TABLE_FULL;
@@ -990,6 +1019,7 @@ SchedulerError Scheduler::add_task_err(TaskControlBlock &task) {
     rq_for(queue_target(task)).detach(task);
     edf_detach(task);
     enqueue_ready(task);
+    wake.record_target(queue_target(task)); // #736: remote kick after lock release
     // Issue #542: no track_task_add here (see register_task).
     return SCHED_ERR_OK;
 }

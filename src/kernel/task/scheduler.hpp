@@ -159,9 +159,13 @@ class Scheduler {
     /// test tree (and src/lib/test.cpp) and is statically enforced by
     /// tools/validate_style.py (admission_path). Retains advisory
     /// warn-only LUB logging for fixture observability. See deadline.md I-8.
+    /// Issue #736: a remote target CPU is kicked with the arch reschedule
+    /// IPI after the scheduler lock is released.
     /// @param task Reference to the task to add.
     static void add_task(TaskControlBlock &task);
     /// @brief Error-returning overload for add_task().
+    /// Issue #736: a remote target CPU is kicked with the arch reschedule
+    /// IPI after the scheduler lock is released (same contract as add_task).
     /// @return SCHED_ERR_OK on success, SCHED_ERR_TABLE_FULL if task table is
     /// full,
     ///         SCHED_ERR_DUPLICATE_ID if task ID already exists.
@@ -1584,9 +1588,13 @@ class Scheduler {
     static void note_block_transition(const char *site,
                                       TaskControlBlock *target) noexcept;
     /// @brief Cross-CPU wake handler (issue #25 C1): drains the calling
-    ///        CPU's mailbox (validated entries → own queue) and arms its
-    ///        reschedule flag.  Runs in the SCHED-IPI ISR (IF=0); takes
-    ///        only the mailbox leaf lock.  Must EOI via the caller.
+    ///        CPU's mailbox (validated entries → own queue), arms its
+    ///        reschedule flag, and on a non-BSP CPU dispatches immediately
+    ///        via ap_tick() (issue #736: remote enqueue/resume no longer
+    ///        depends on the next AP timer tick, whose try_lock can starve
+    ///        against the BSP).  Runs in the SCHED-IPI ISR (IF=0); takes
+    ///        only lock-try paths and the mailbox leaf lock.  Must EOI via
+    ///        the caller.
     static void sched_ipi_handler() noexcept;
     /// @brief Current CPU index for scheduler routing (arch::cpu_index()).
     static uint64_t sched_cpu() noexcept {
