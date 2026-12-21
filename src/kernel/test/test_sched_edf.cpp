@@ -274,11 +274,18 @@ JARVIS_TEST(edf_exempt_daemon_stays_fixed, "PRE: none | POST: none") {
     JARVIS_ASSERT(x != nullptr);
     JARVIS_ASSERT(y != nullptr);
     x->edf_exempt = true; // mirrors the taskdefs daemon spawn site
-    Scheduler::add_task(*x);
-    Scheduler::add_task(*y);
-    // White-box proof of the exemption: finite deadline, yet bitmap.
-    JARVIS_ASSERT(x->in_ready_queue_ == true);
-    JARVIS_ASSERT(x->in_edf_queue_ == false);
+    // IRQs off across add_task + the white-box asserts: a timer tick between
+    // them could dispatch x (empty body -> self-terminate), making
+    // in_ready_queue_ false and failing the assert intermittently
+    // (reproduced on aarch64 TCG).
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*x);
+        Scheduler::add_task(*y);
+        // White-box proof of the exemption: finite deadline, yet bitmap.
+        JARVIS_ASSERT(x->in_ready_queue_ == true);
+        JARVIS_ASSERT(x->in_edf_queue_ == false);
+    }
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(x);
     kernel::test::wait_for_termination_safe(y);
