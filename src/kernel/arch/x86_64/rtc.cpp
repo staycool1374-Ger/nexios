@@ -28,6 +28,11 @@ namespace arch {
 /// @brief Read a CMOS RTC register.
 /// @param reg Register index to read (with NMI disable bit set).
 /// @return The 8-bit value stored in the register.
+/// @brief Boot-latched seconds (#476 S1): runtime reads under RTC PD
+///        ownership return this cache only (no hardware access).
+static uint64_t s_boot_seconds = 0;
+static bool s_boot_latched = false;
+
 static uint8_t rtc_read_register(uint8_t reg) {
     outb(RTC::CMOS_INDEX, reg | 0x80); // Set NMI disable bit (bit 7)
     io_wait();
@@ -68,6 +73,21 @@ void RTC::init() {
 
     // Clear Status Register C (read to clear)
     (void)rtc_read_register(REG_STATUS_C);
+
+    // One-time boot discovery/latch (#476 S1): retained even under RTC PD
+    // ownership (the PD owns runtime reads after boot).
+    if (!s_boot_latched) {
+        uint8_t sec = 0;
+        uint8_t min = 0;
+        uint8_t hour = 0;
+        uint8_t day = 0;
+        uint8_t month = 0;
+        uint16_t year = 0;
+        if (read_time_raw(sec, min, hour, day, month, year)) {
+            s_boot_seconds = make_timestamp(year, month, day, hour, min, sec);
+        }
+        s_boot_latched = true;
+    }
 }
 
 /// @brief Read an RTC register through the public API.
@@ -223,6 +243,13 @@ uint64_t RTC::make_timestamp(uint16_t year, uint8_t month, uint8_t day,
 /// @brief Read the current RTC time as a Unix timestamp.
 /// @return Seconds since 1970-01-01 00:00:00 UTC, or 0 on failure.
 uint64_t RTC::read_seconds() {
+#if CONFIG_DRIVER_PD_RTC
+    // #476 S1: runtime RTC ownership is rtc-pd; the arch HAL exposes only
+    // the boot latch (no hardware access under PD ownership).
+    if (s_boot_latched) {
+        return s_boot_seconds;
+    }
+#endif
     uint8_t sec, min, hour, day, month;
     uint16_t year = 0;
 
@@ -239,6 +266,50 @@ uint64_t RTC::read_seconds() {
 void RTC::read_time(struct tm *out) {
     if (!out)
         return;
+#if CONFIG_DRIVER_PD_RTC
+    {
+        const uint64_t secs = read_seconds();
+        const uint64_t days = secs / 86400;
+        uint64_t rem = secs % 86400;
+        out->tm_hour = static_cast<int>(rem / 3600);
+        rem %= 3600;
+        out->tm_min = static_cast<int>(rem / 60);
+        out->tm_sec = static_cast<int>(rem % 60);
+        uint64_t day_count = days;
+        int year = 1970;
+        for (; year < 10000; ++year) {
+            const bool leap =
+                (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+            const uint64_t year_days = leap ? 366 : 365;
+            if (day_count < year_days) {
+                break;
+            }
+            day_count -= year_days;
+        }
+        out->tm_year = year - 1900;
+        const bool leap =
+            (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+        static const uint8_t mdays[12] = {31, 28, 31, 30, 31, 30,
+                                          31, 31, 30, 31, 30, 31};
+        int month = 0;
+        for (; month < 12; ++month) {
+            uint8_t dim = mdays[month];
+            if (month == 1 && leap) {
+                dim = 29;
+            }
+            if (day_count < dim) {
+                break;
+            }
+            day_count -= dim;
+        }
+        out->tm_mon = month;
+        out->tm_mday = static_cast<int>(day_count + 1);
+        out->tm_wday = 0;
+        out->tm_yday = 0;
+        out->tm_isdst = 0;
+        return;
+    }
+#endif
 
     uint8_t sec, min, hour, day, month;
     uint16_t year = 0;

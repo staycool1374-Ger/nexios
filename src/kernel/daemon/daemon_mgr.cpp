@@ -20,6 +20,7 @@
 /// @brief Daemon lifecycle manager implementation.
 
 #include <kernel/daemon/daemon_mgr.hpp>
+#include <kernel/daemon/supervisor.hpp>
 #include <kernel/ramdisk/ramdiskd.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
@@ -139,6 +140,13 @@ struct RestartClaim {
 /// teardown).
 static bool suppress_death_msg_ = false;
 
+/// @brief Lock-free deferred restart request flag (issue #476 S1): the
+/// timer-ISR tick tail only sets this bit + safe-Notify-pokes the init/
+/// service task; the task-context drain runs restart_stale_daemons().
+static uint8_t g_deferred_restart = 0;
+/// @brief Safe Notify pulse used to wake the init/service reaper task.
+inline constexpr uint64_t kDeferredRestartNotify = 0x4452; ///< "DR"
+
 /// @brief Initialize the daemon manager — clear all entries and reset count.
 void init() {
     for (uint64_t i = 0; i < MAX_DAEMONS; ++i) {
@@ -146,6 +154,7 @@ void init() {
         entries_[i].pid = 0;
     }
     num_daemons_ = 0;
+    __atomic_store_n(&g_deferred_restart, 0, __ATOMIC_RELEASE);
 }
 
 bool register_daemon(const char *name, const char *initrd_path,
@@ -204,6 +213,7 @@ void reset_clear_daemons() {
         }
     }
     num_daemons_ = 0;
+    __atomic_store_n(&g_deferred_restart, 0, __ATOMIC_RELEASE);
 #if defined(CONFIG_DEBUG)
     Logger::info("daemon_mgr: all daemon states reset");
 #endif
@@ -290,6 +300,7 @@ void restore_state(const DaemonEntry *entries_in, uint64_t num_in) {
         entries_[i] = entries_in[i];
     }
     num_daemons_ = (num_in > MAX_DAEMONS) ? MAX_DAEMONS : num_in;
+    __atomic_store_n(&g_deferred_restart, 0, __ATOMIC_RELEASE);
     // I7 snapshot symmetry: zero every restart-policy mask FIRST.  The
     // reconcile below may arm exactly the entries it clears, so an arm
     // inherited from the restored world (or from a capture) must be gone
@@ -581,6 +592,36 @@ void restart_stale_daemons() {
     for (uint64_t i = 0; i < num_daemons_; ++i) {
         (void)restart_index(i);
     }
+}
+
+void request_deferred_restart() noexcept {
+    if (__atomic_exchange_n(&g_deferred_restart, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    // Safe Notify poke: bounded id-table lookup + Notify::notify (the same
+    // lock-free wake shape supervisor::service_pending uses).  The reaper
+    // task drains in task context; a lost pulse is re-poked on the next
+    // tick because the flag stays set until the drain takes it.
+    auto *init_task = Scheduler::find_task(1);
+    if (init_task != nullptr && init_task->magic == TaskControlBlock::TCB_MAGIC) {
+        init_task->notify.notify(kDeferredRestartNotify);
+    }
+}
+
+bool deferred_restart_pending() noexcept {
+    return __atomic_load_n(&g_deferred_restart, __ATOMIC_ACQUIRE) != 0;
+}
+
+void service_deferred_restart() noexcept {
+    if (__atomic_exchange_n(&g_deferred_restart, 0, __ATOMIC_ACQ_REL) == 0) {
+        return;
+    }
+    // Single restart authority (INV-S1): a deferred request latched while
+    // the supervisor was not yet ready is dropped once it owns restarts.
+    if (kernel::supervisor::owns_restart()) {
+        return;
+    }
+    restart_stale_daemons();
 }
 
 uint64_t entry_count() {

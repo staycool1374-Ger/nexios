@@ -20,10 +20,16 @@
 /// @brief POSIX time/timer registries over the HRT clock + wheel (issue #76).
 
 #include <kernel/time/posix_time.hpp>
+#include <kernel/time/rtc_client.hpp>
+#include <kernel/arch/cpu_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/arch/hal/rtc.hpp>
+#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
+#include <kernel/sync/spinlock_order.hpp>
+#include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/park_trace.hpp> // issue #647 Phase-2 arm/fire witness
 #include <kernel/test/resource_tracker.hpp>
@@ -37,6 +43,174 @@ constexpr uint64_t kNsPerSec = 1000000000ULL;
 constexpr uint64_t kUint64Max = 0xFFFFFFFFFFFFFFFFULL;
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// RTC client (#476 S1): boot discovery/latched cache + task-context
+// rtc-pd read; ISR/early contexts read the cache only.
+// ---------------------------------------------------------------------------
+namespace rtc_client {
+namespace {
+
+bool g_booted = false;
+bool g_wall_available = false;
+uint64_t g_boot_epoch_sec = 0;
+uint64_t g_cached_secs = 0;
+const char *g_source = "none";
+#if CONFIG_DRIVER_PD_RTC
+bool g_rtc_bound = false;
+uint32_t g_rtc_bound_epoch = 0;
+#endif
+
+bool cache_only_context() noexcept {
+    if (!arch::interrupts_enabled()) {
+        return true;
+    }
+    if (kernel::isr_nesting_own() != 0) {
+        return true;
+    }
+    if (Scheduler::current_task() == nullptr) {
+        return true;
+    }
+    if (Scheduler::scheduler_lock_held()) {
+        return true;
+    }
+    if (sync::spinlock_held_by_current_count() != 0) {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+void boot_discover() noexcept {
+    if (g_booted) {
+        return;
+    }
+    g_booted = true;
+    arch::RTC::init();
+    const uint64_t secs = arch::RTC::read_seconds();
+    g_boot_epoch_sec = secs;
+    g_cached_secs = secs;
+#if defined(CONFIG_ARCH_X86_64)
+    g_wall_available = secs != 0;
+    g_source = "cmos";
+#else
+    g_wall_available = arch::RTC::available();
+    g_source = arch::RTC::source_name();
+#endif
+}
+
+const BootDescriptor &boot_descriptor() noexcept {
+    boot_discover();
+    static BootDescriptor desc{};
+    desc.wall_clock_available = g_wall_available;
+    desc.boot_epoch_sec = g_boot_epoch_sec;
+    desc.source = g_source;
+    return desc;
+}
+
+uint64_t boot_seconds() noexcept {
+    boot_discover();
+    return g_boot_epoch_sec;
+}
+
+bool wall_clock_available() noexcept {
+    boot_discover();
+    return g_wall_available;
+}
+
+const char *source_name() noexcept {
+    boot_discover();
+    return g_source;
+}
+
+uint64_t read_seconds() noexcept {
+    boot_discover();
+    if (cache_only_context()) {
+        return g_cached_secs;
+    }
+#if CONFIG_DRIVER_PD_RTC
+    if (sdf::pd_owns_device(sdf::PdRole::RTC)) {
+        const uint32_t epoch = pd_registry::epoch();
+        if (!pd_registry::role_alive(sdf::PdRole::RTC)) {
+            return g_cached_secs; // PD-dead: cached boot epoch (degraded)
+        }
+        if (!g_rtc_bound || g_rtc_bound_epoch != epoch) {
+            if (driver_pds::pd_bind_rtc()) {
+                g_rtc_bound = true;
+                g_rtc_bound_epoch = epoch;
+            }
+        }
+        if (!g_rtc_bound) {
+            return g_cached_secs;
+        }
+        auto *cur = Scheduler::current_task();
+        if (cur == nullptr) {
+            return g_cached_secs;
+        }
+        driver_pds::DriverRpc req{};
+        req.op = static_cast<uint8_t>(driver_pds::DrvOp::RTC_READ);
+        req.owner_id = static_cast<uint32_t>(cur->id);
+        req.owner_gen = cur->generation;
+        req.epoch = epoch;
+        driver_pds::DriverRpc reply{};
+        if (driver_pds::pd_rpc(sdf::PdRole::RTC, req, reply) &&
+            reply.status == 0 && reply.arg0 != 0) {
+            g_cached_secs = reply.arg0;
+            return g_cached_secs;
+        }
+        return g_cached_secs; // fail-closed/degraded
+    }
+#endif
+    const uint64_t secs = arch::RTC::read_seconds();
+    if (secs != 0) {
+        g_cached_secs = secs;
+    }
+    return secs;
+}
+
+void read_time(arch::tm &out) noexcept {
+    const uint64_t secs = read_seconds();
+    const uint64_t days = secs / 86400;
+    uint64_t rem = secs % 86400;
+    out.tm_hour = static_cast<int>(rem / 3600);
+    rem %= 3600;
+    out.tm_min = static_cast<int>(rem / 60);
+    out.tm_sec = static_cast<int>(rem % 60);
+    uint64_t day_count = days;
+    int year = 1970;
+    for (; year < 10000; ++year) {
+        const bool leap =
+            (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+        const uint64_t year_days = leap ? 366 : 365;
+        if (day_count < year_days) {
+            break;
+        }
+        day_count -= year_days;
+    }
+    out.tm_year = year - 1900;
+    const bool leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
+    static const uint8_t mdays[12] = {31, 28, 31, 30, 31, 30,
+                                      31, 31, 30, 31, 30, 31};
+    int month = 0;
+    for (; month < 12; ++month) {
+        uint8_t dim = mdays[month];
+        if (month == 1 && leap) {
+            dim = 29;
+        }
+        if (day_count < dim) {
+            break;
+        }
+        day_count -= dim;
+    }
+    out.tm_mon = month;
+    out.tm_mday = static_cast<int>(day_count + 1);
+    out.tm_wday = 0;
+    out.tm_yday = 0;
+    out.tm_isdst = 0;
+}
+
+} // namespace rtc_client
 
 sync::SpinLock PosixTime::lock_;
 PosixTime::TimerSlot PosixTime::timers_[kMaxPosixTimers];
@@ -132,7 +306,7 @@ uint64_t PosixTime::clock_monotonic_ns() noexcept {
 
 uint64_t PosixTime::clock_realtime_ns() noexcept {
     if (!anchor_latched_) {
-        boot_latch(arch::RTC::read_seconds());
+        boot_latch(rtc_client::read_seconds());
     }
     const uint64_t now = arch::Timer::ns_monotonic();
     uint64_t delta = 0;

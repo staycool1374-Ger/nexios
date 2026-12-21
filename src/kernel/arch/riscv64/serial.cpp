@@ -77,6 +77,11 @@ uint64_t Serial::write_count() noexcept {
 /// (FLAW-08 — never hangs). TX stays on the SBI ecall path.
 /// @return The received character, or '\0' on bounded-wait expiry.
 char Serial::getchar() {
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns the UART RX path; raw polling is PD-off
+    // only (emergency TX putchar/puts stay raw).
+    return '\0';
+#else
     const volatile void *lsr_addr = reinterpret_cast<const volatile void *>(
         RISCV_UART_BASE + RISCV_UART_LSR_OFF);
     int wait_idx = 0;
@@ -93,6 +98,7 @@ char Serial::getchar() {
     const volatile void *rbr_addr = reinterpret_cast<const volatile void *>(
         RISCV_UART_BASE + RISCV_UART_RBR_OFF);
     return static_cast<char>(arch::mmio_read8(rbr_addr));
+#endif
 }
 
 /// @brief Non-blocking receive poll (issue #247): the interactive shell's
@@ -103,6 +109,10 @@ char Serial::getchar() {
 ///        otherwise).
 /// @return True iff the LSR data-ready bit was set and c holds a byte.
 bool Serial::poll_getchar(char &c) {
+#if CONFIG_DRIVER_PD_SERIAL
+    (void)c;
+    return false;
+#else
     const volatile void *lsr_addr = reinterpret_cast<const volatile void *>(
         RISCV_UART_BASE + RISCV_UART_LSR_OFF);
     if ((arch::mmio_read8(lsr_addr) & RISCV_UART_LSR_DATA_READY) == 0) {
@@ -112,6 +122,7 @@ bool Serial::poll_getchar(char &c) {
         RISCV_UART_BASE + RISCV_UART_RBR_OFF);
     c = static_cast<char>(arch::mmio_read8(rbr_addr));
     return true;
+#endif
 }
 
 /// @brief Write a null-terminated string via SBI ecall.

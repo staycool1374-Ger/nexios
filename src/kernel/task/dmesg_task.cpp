@@ -10,6 +10,7 @@
 #include <kernel/log/dmesg.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/arch/serial.hpp>
+#include <kernel/log/console_client.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/sync/sync_errors.hpp>
 #include <kernel/vfs/vfs_errors.hpp>
@@ -37,7 +38,7 @@ void dmesg_task_main() {
         while (log::DmesgService::instance().pop(entry)) {
             // Canonical issue-#234 line format via the single renderer.
             log::format_dmesg_entry(buf, sizeof(buf), entry);
-            arch::Serial::puts(buf);
+            console_client::wire_write(buf, strlen(buf));
 #if CONFIG_LOG_SRV
             // F16 (#569): one-way NONBLOCK sink forward - a counted drop,
             // never a block (S7); counters only, no dmesg push from here

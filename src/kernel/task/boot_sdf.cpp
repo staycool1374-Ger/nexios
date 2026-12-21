@@ -17,6 +17,7 @@
 #include <constants.hpp>
 #include <kernel/task/task_fwd.hpp>
 #include <kernel/log/dmesg.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/arch/hal/device_regions.hpp>
 #include <kernel/arch/hal/irq_vectors.hpp>
@@ -40,12 +41,8 @@ namespace {
 
 } // namespace
 
-// Composed cap slots per role (unconditional, issue #655): external
-// linkage preserved. Written at boot compose + restart rebind, read by
-// the serial TX client and the compose refusal prologue.
-int g_role_slots[kPdRoleCount][kMaxCapsPerRole] = {};
-uint32_t g_role_gens[kPdRoleCount][kMaxCapsPerRole] = {};
-uint64_t g_role_slot_count[kPdRoleCount] = {};
+// Composed cap records moved to pd_registry (#476 S1): publication/read
+// runs under the dense Leaf lock and is generalized per role/cap.
 
 } // namespace sdf
 } // namespace kernel
@@ -84,21 +81,11 @@ bool g_block_dma = false;
 // found; the MSIX row variant conveys (bdf, entry 0).
 // (BDF/valid cells hoisted above the guard, issue #655.)
 
-// TX-ring backing store (issue #51 step-c-prime): per-role ring phys +
-// page count for the SDF-composed SHM channel. Written by the SHM mint
-// path at boot compose + restart rebind (fresh frames every time — never
-// inherited), read by the kernel TX producer. Roles ≥ 6 never carry SHM.
-uint64_t g_shm_tx_phys[6] = {};
-uint64_t g_shm_tx_pages[6] = {};
-// Composed DMA_REGION window records (issue #47 step-b1): (phys, pages)
-// per role+index, published only after the whole row composes; cleared
-// on any (re)compose start of that role.
-uint64_t g_role_frame_phys[kPdRoleCount][kMaxCapsPerRole] = {};
-uint64_t g_role_frame_pages[kPdRoleCount][kMaxCapsPerRole] = {};
 // Last SHM mint record: mint_one stages (phys, pages) here; sdf_compose
-// copies them into the role cells only after the whole row composes
-// (all-or-nothing — a failed row leaves the role cells cleared, and the
-// producer fail-closes to the raw path).
+// snapshots them per index and publishes the generalized role record set
+// into pd_registry only after the whole row composes (all-or-nothing — a
+// failed row leaves the role records cleared, and consumers fail-closed
+// to the raw path).
 uint64_t g_last_shm_phys = 0;
 uint64_t g_last_shm_pages = 0;
 // Last DMA_REGION mint record (issue #47 step-b1): same staging contract
@@ -335,33 +322,6 @@ void rollback(TaskControlBlock &task, const int *slots, uint64_t count) {
 
 } // namespace
 
-bool sdf_shm_tx_phys(PdRole role, uint64_t &phys_out, uint64_t &pages_out) {
-    const uint64_t role_idx = static_cast<uint64_t>(role);
-    if (role_idx >= 6 || g_shm_tx_pages[role_idx] == 0) {
-        return false;
-    }
-    phys_out = g_shm_tx_phys[role_idx];
-    pages_out = g_shm_tx_pages[role_idx];
-    return phys_out != 0;
-}
-
-bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
-                    uint64_t &pages_out) {
-    const uint64_t role_idx = static_cast<uint64_t>(role);
-    if (role_idx >= kPdRoleCount || idx >= kMaxCapsPerRole) {
-        return false;
-    }
-    if (g_role_frame_pages[role_idx][idx] == 0) {
-        return false;
-    }
-    phys_out = g_role_frame_phys[role_idx][idx];
-    pages_out = g_role_frame_pages[role_idx][idx];
-    return phys_out != 0;
-}
-
-
-
-
 bool capture_block_topology() {
     g_block_mmio_count = 0;
     g_block_dma = false;
@@ -423,16 +383,6 @@ bool capture_block_topology() {
     return true;
 }
 
-// Composed cap slots per role (issue #51 step-c): sdf_compose persists the
-// minted (slot, generation) pairs so kernel→PD BIND can convey the PD's own
-// cap handles back to it (the PD cannot scan its CSpace; slots are otherwise
-// undiscoverable). Written at boot compose + restart rebind, read by the
-// serial TX client. Boot-time only content; test snapshot/restore rewinds
-// MemPool but never recomposes PDs, so no stale-slot path exists.
-// (Slot tables hoisted above the guard, issue #655; external linkage
-// preserved by the hoist.)
-
-
 // The server-PD gate above covers compose machinery with server-type
 // dependencies. The two pure bound helpers below intentionally compile
 // unconditionally (F10 QE seam, testbed cap_sdf): values-only over header
@@ -451,41 +401,59 @@ bool capture_block_topology() {
 namespace kernel {
 namespace sdf {
 
+bool sdf_shm_tx_phys(PdRole role, uint64_t &phys_out, uint64_t &pages_out) {
+    return pd_registry::get_role_shm(role, phys_out, pages_out);
+}
+
+bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
+                    uint64_t &pages_out) {
+    return pd_registry::get_role_frame(role, idx, phys_out, pages_out);
+}
+
 uint64_t sdf_row(PdRole role, CapSpec *out) {
     if (out == nullptr) {
         return 0;
     }
     switch (role) {
     case PdRole::SERIAL: {
-        // Owned PD (issue #51 step-c): TX+RX via polled UART. The kernel
-        // keeps only the panic raw_write fallback (Logger::raw_write
-        // bypasses Terminal entirely, so panic never reaches the PD path).
+        // Owned PD (issue #476 S1): tagged UART + TX/RX SHM rings, in the
+        // published order [SERIAL_UART, SERIAL_TX, SERIAL_RX].  The
+        // kernel keeps only the panic raw_write fallback (Logger::
+        // raw_write bypasses Terminal entirely).
         uint64_t n = 0;
 #if defined(CONFIG_ARCH_X86_64)
-        out[n++] = CapSpec{CapKind::MMIO, arch::device::COM1_PORT, 8, 0, 1};
+        out[n++] = CapSpec{CapKind::MMIO, arch::device::COM1_PORT, 8, 0, 1,
+                           0, 0, CapTag::SERIAL_UART};
 #elif defined(CONFIG_ARCH_AARCH64)
         out[n++] = CapSpec{CapKind::MMIO, arch::device::PL011_BASE,
-                           arch::device::PL011_SIZE, 0, 0};
+                           arch::device::PL011_SIZE, 0, 0, 0, 0,
+                           CapTag::SERIAL_UART};
 #elif defined(CONFIG_ARCH_RISCV64)
         out[n++] = CapSpec{CapKind::MMIO, arch::device::UART0_BASE, 0x1000,
-                           0, 0};
+                           0, 0, 0, 0, CapTag::SERIAL_UART};
 #endif
 #if CONFIG_SERIAL_TX_SHM
-        // Step-c-prime: SHM TX-ring channel endpoint (issue #51 option A).
-        // The SHM spec is always last (index 1); pd_bind conveys the UART
-        // cap (index 0) while pd_bind_shm conveys the ring FrameCap
-        // (index 1) via a dedicated MAP_SHM round.
+        // Tagged SHM TX/RX ring endpoints (#476 S1).  The tag conveys
+        // purpose; BIND_CAP descriptors carry index/tag/kind/handle/phys/
+        // size so PDs parse by tag, not fixed padding.
         out[n++] = CapSpec{CapKind::SHM, 0,
-                           kSerialTxRingPages * arch::PAGE_SIZE, 0, 0};
+                           kSerialTxRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                           CapTag::SERIAL_TX};
+        out[n++] = CapSpec{CapKind::SHM, 0,
+                           kSerialRxRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                           CapTag::SERIAL_RX};
 #endif
         return n;
     }
     case PdRole::KBD: {
 #if defined(CONFIG_ARCH_X86_64)
-        out[0] = CapSpec{CapKind::IRQ, 0, 0, 33, 0};
+        out[0] = CapSpec{CapKind::IRQ, 0, 0, 33, 0, 0, 0, CapTag::KBD_IRQ};
         out[1] = CapSpec{CapKind::MMIO, arch::device::KBD_DATA_PORT, 5, 0,
-                         1};
-        return 2;
+                         1, 0, 0, CapTag::KBD_MMIO};
+        out[2] = CapSpec{CapKind::SHM, 0,
+                         kKbdInputRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                         CapTag::KBD_INPUT};
+        return 3;
 #else
         // No PS/2 off-x86: KBD row is x86_64-only and must stay disabled
         // off-x86 (CONFIG_DRIVER_PD_KBD compile guard); serial RX/input is
@@ -497,15 +465,17 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
     case PdRole::RTC: {
 #if defined(CONFIG_ARCH_X86_64)
         out[0] = CapSpec{CapKind::MMIO, arch::device::CMOS_INDEX_PORT, 2, 0,
-                         1};
+                         1, 0, 0, CapTag::RTC_MMIO};
         return 1;
 #elif defined(CONFIG_ARCH_AARCH64)
         out[0] = CapSpec{CapKind::MMIO, arch::device::PL031_BASE,
-                         arch::device::PL031_SIZE, 0, 0};
+                         arch::device::PL031_SIZE, 0, 0, 0, 0,
+                         CapTag::RTC_MMIO};
         return 1;
 #elif defined(CONFIG_ARCH_RISCV64)
         out[0] = CapSpec{CapKind::MMIO, arch::device::GOLDFISH_RTC_BASE,
-                         arch::device::GOLDFISH_RTC_SIZE, 0, 0};
+                         arch::device::GOLDFISH_RTC_SIZE, 0, 0, 0, 0,
+                         CapTag::RTC_MMIO};
         return 1;
 #else
         return 0;
@@ -784,18 +754,12 @@ bool sdf_policy_only(PdRole role) {
 }
 
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
-    const uint64_t role_idx = static_cast<uint64_t>(role);
-    if (role_idx >= kPdRoleCount || idx >= kMaxCapsPerRole) {
+    pd_registry::CapRecord rec{};
+    if (!pd_registry::get_role_cap(role, idx, rec)) {
         return false;
     }
-    if (idx >= g_role_slot_count[role_idx]) {
-        return false;
-    }
-    slot = g_role_slots[role_idx][idx];
-    if (slot < 0) {
-        return false;
-    }
-    gen = g_role_gens[role_idx][idx];
+    slot = rec.slot;
+    gen = rec.gen;
     return true;
 }
 
@@ -810,20 +774,11 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     // them to kernel→PD BIND; after any refused compose the role publishes
     // nothing and BIND keeps its raw fallback.
     // DO NOT move this below a refusal — that is the #191/#646 defect
-    // shape. Scope: slot/generation/count cells only; the TX-ring
-    // (g_shm_tx_*) and DMA-window (g_role_frame_*) clears stay lower in
-    // this function (moving them would change the zero-cap path —
-    // follow-up issue).
-    {
-        const uint64_t clear_idx = static_cast<uint64_t>(role);
-        if (clear_idx < kPdRoleCount) {
-            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
-                g_role_slots[clear_idx][i] = -1;
-                g_role_gens[clear_idx][i] = 0;
-            }
-            g_role_slot_count[clear_idx] = 0;
-        }
-    }
+    // shape.  #476 S1: the generalized pd_registry record set (slot/gen/
+    // tag/kind/phys/size/pages/vector/bdf/msix) is cleared as one unit
+    // under the registry's short Leaf lock; nothing is republished until
+    // the whole row composed.
+    pd_registry::clear_role_caps(role);
     const uint64_t count = sdf_row(role, specs);
     if (count > kMaxCapsPerRole) {
         return false;
@@ -878,29 +833,19 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         return sdf_zero_caps_allowed(role);
     }
 #if NEXIOS_SDF_COMPOSE_ENABLED
-    int slots[kMaxCapsPerRole] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int slots[kMaxCapsPerRole] = {};
+    for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+        slots[i] = -1;
+    }
     uint32_t gens[kMaxCapsPerRole] = {};
-    // Fail-closed TX-ring record (issue #51 step-c-prime): a fresh compose
-    // clears the role cells first; they are rewritten only after the whole
-    // row composes. A failed (re)compose therefore leaves no stale ring
-    // for the producer to push into.
-    const uint64_t role_idx0 = static_cast<uint64_t>(role);
-    if (role_idx0 < 6) {
-        g_shm_tx_phys[role_idx0] = 0;
-        g_shm_tx_pages[role_idx0] = 0;
-    }
-    if (role_idx0 < kPdRoleCount) {
-        for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
-            g_role_frame_phys[role_idx0][i] = 0;
-            g_role_frame_pages[role_idx0][i] = 0;
-        }
-    }
     g_last_shm_phys = 0;
     g_last_shm_pages = 0;
     g_last_dma_phys = 0;
     g_last_dma_pages = 0;
     uint64_t dma_phys[kMaxCapsPerRole] = {};
     uint64_t dma_pages[kMaxCapsPerRole] = {};
+    uint64_t shm_phys[kMaxCapsPerRole] = {};
+    uint64_t shm_pages[kMaxCapsPerRole] = {};
     for (uint64_t i = 0; i < count; ++i) {
         const int slot = mint_one(task, specs[i], &gens[i]);
         if (slot < 0) {
@@ -911,41 +856,44 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         if (specs[i].kind == CapKind::DMA_REGION) {
             dma_phys[i] = g_last_dma_phys;
             dma_pages[i] = g_last_dma_pages;
+        } else if (specs[i].kind == CapKind::SHM) {
+            shm_phys[i] = g_last_shm_phys;
+            shm_pages[i] = g_last_shm_pages;
         }
+    }
+    // Publish the generalized per-cap record set into pd_registry: (slot,
+    // gen, tag, kind, addr/phys, size, pages, vector, bdf, msix) per
+    // index, written only after the whole row composes (all-or-nothing —
+    // a failed row leaves the role records cleared).
+    pd_registry::CapRecord recs[kMaxCapsPerRole] = {};
+    for (uint64_t i = 0; i < count; ++i) {
+        pd_registry::CapRecord &rec = recs[i];
+        rec.slot = slots[i];
+        rec.gen = gens[i];
+        rec.tag = static_cast<uint8_t>(specs[i].tag);
+        rec.kind = static_cast<uint8_t>(specs[i].kind);
+        rec.vector = specs[i].vector;
+        rec.pci_bdf = specs[i].pci_bdf;
+        rec.msix_entry = specs[i].msix_entry;
+        rec.size = specs[i].size;
+        if (specs[i].kind == CapKind::SHM) {
+            rec.addr = shm_phys[i];
+            rec.pages = shm_pages[i];
+        } else if (specs[i].kind == CapKind::DMA_REGION) {
+            rec.addr = dma_phys[i];
+            rec.pages = dma_pages[i];
+        } else {
+            rec.addr = specs[i].addr;
+        }
+    }
+    if (!pd_registry::publish_role_caps(role, recs, count)) {
+        rollback(task, slots, count);
+        return false;
     }
     // Row budget installs on the composed task only after the
     // rollback-committed end of the mint loop (all-or-nothing: a failed
     // row never carries a raised budget).
     task.set_object_budget(sdf_role_bounds(role).object_budget);
-    // Persist the composed (slot, gen) pairs for kernel→PD BIND handle
-    // conveyance (issue #51 step-c, extended to all roles by #47
-    // step-b1: BLOCK_SRV at index 7 needs persistence for its CAP_GET
-    // rounds). Serial TX only needs roles 0..5, but persistence is
-    // uniform now — no per-role exception.
-    const uint64_t role_idx = static_cast<uint64_t>(role);
-    if (role_idx < kPdRoleCount) {
-        for (uint64_t i = 0; i < count; ++i) {
-            g_role_slots[role_idx][i] = slots[i];
-            g_role_gens[role_idx][i] = gens[i];
-            g_role_frame_phys[role_idx][i] = dma_phys[i];
-            g_role_frame_pages[role_idx][i] = dma_pages[i];
-        }
-        g_role_slot_count[role_idx] = count;
-        // Publish the TX-ring backing store (issue #51 step-c-prime):
-        // exactly one SHM spec per row, recorded only on full success.
-        // SIL3 audit #47 step-b1: g_shm_tx_* hold 6 entries (roles ≥ 6
-        // never carry SHM) while slot/frame tables span kPdRoleCount —
-        // keep the publish inside the 6-entry bound.
-        if (role_idx < 6) {
-            for (uint64_t i = 0; i < count; ++i) {
-                if (specs[i].kind == CapKind::SHM) {
-                    g_shm_tx_phys[role_idx] = g_last_shm_phys;
-                    g_shm_tx_pages[role_idx] = g_last_shm_pages;
-                    break;
-                }
-            }
-        }
-    }
     return true;
 #else
     // No PD/server knob set in this build: nothing can consume a minted

@@ -32,6 +32,7 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/time/posix_time.hpp>
+#include <kernel/time/rtc_client.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/vfs/vfs.hpp>
@@ -495,7 +496,7 @@ uint64_t anchor_realtime_ns() noexcept {
         // Boot fallback (open question default, #194): the kernel keeps
         // one RTC read until rtc-pd's first push, so early boot/dmesg
         // timestamps are not epoch-1970.
-        const uint64_t boot_sec = arch::RTC::read_seconds();
+        const uint64_t boot_sec = rtc_client::read_seconds();
         constexpr uint64_t NS_PER_SEC = 1000000000ULL;
         constexpr uint64_t MAX_U64 = 0xFFFFFFFFFFFFFFFFULL;
         const uint64_t boot_ns = (boot_sec > MAX_U64 / NS_PER_SEC)

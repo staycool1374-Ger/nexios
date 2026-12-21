@@ -228,6 +228,14 @@ inline constexpr uint64_t kSerialTxRingElemSize = 8;
 /// boot flood, small enough to waste nothing when idle.
 inline constexpr uint64_t kSerialTxRingPages = 4;
 
+/// @brief RX-ring backing pages (#476 S1): serial-pd produces raw UART RX
+/// bytes into this ring (word-for-word sibling of the TX ring wire).
+inline constexpr uint64_t kSerialRxRingPages = 4;
+
+/// @brief KBD input-ring backing pages (#476 S1): kbd-pd produces decoded
+/// input bytes into this ring (consumed by input_clients).
+inline constexpr uint64_t kKbdInputRingPages = 2;
+
 /// @brief Console PD text-ring pages (issue #51 console flip). Same wire
 /// and element shape as the serial TX ring; 4 pages keeps the same
 /// flooded-boot budget for the framebuffer console path.

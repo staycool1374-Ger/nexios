@@ -100,6 +100,11 @@ uint64_t Serial::write_count() noexcept {
 /// Waits (bounded) for RX FIFO data; returns '\0' when nothing arrives.
 /// @return The received character (lower 8 bits of data register).
 char Serial::getchar() {
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns the UART RX path; raw polling is PD-off
+    // only (emergency TX putchar/puts stay raw).
+    return '\0';
+#else
     int i = 0;
     for (i = 0; i < SERIAL_RX_WAIT_ITERS; ++i) {
         if ((mmio_read32(UART_BASE + UART_FR / 4) & (1 << 4)) == 0)
@@ -109,6 +114,7 @@ char Serial::getchar() {
     if (i >= SERIAL_RX_WAIT_ITERS)
         return '\0'; // no data (not a valid console character)
     return mmio_read32(UART_BASE + UART_DR / 4) & 0xFF;
+#endif
 }
 
 /// @brief Non-blocking receive poll (issue #245): the interactive shell's
@@ -118,10 +124,15 @@ char Serial::getchar() {
 /// @param[out] c Oldest pending RX byte when the FIFO is non-empty.
 /// @return True iff FR.RXFE was clear and c holds a byte.
 bool Serial::poll_getchar(char &c) {
+#if CONFIG_DRIVER_PD_SERIAL
+    (void)c;
+    return false;
+#else
     if ((mmio_read32(UART_BASE + UART_FR / 4) & (1 << 4)) != 0)
         return false; // RXFE: receive FIFO empty
     c = static_cast<char>(mmio_read32(UART_BASE + UART_DR / 4) & 0xFF);
     return true;
+#endif
 }
 
 /// @brief Write a null-terminated string to the serial port.

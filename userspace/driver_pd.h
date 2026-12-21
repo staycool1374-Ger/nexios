@@ -30,6 +30,9 @@ typedef enum {
      * WRITE=2, POLL=3 (driver_pds.hpp), so 2/3 would collide. */
     DRV_OP_RTC_EPOCH = 10,
     DRV_OP_RTC_READ = 11,
+    /* #476 S1: tagged multi-cap BIND_CAP descriptor + bounded flush/ack. */
+    DRV_OP_BIND_CAP = 12,
+    DRV_OP_FLUSH = 13,
     DRV_OP_INJECT_FAULT = 240,
 } drv_op_t;
 
@@ -81,9 +84,41 @@ enum drv_cap_tag {
     DRV_CAP_TAG_NET_SHARED_WINDOW = 26,
 };
 
+/* #476 S1 tagged multi-cap BIND_CAP descriptor (mirrors kernel
+ * driver_pds.hpp DriverCapDesc byte-for-byte).  Carries the semantic
+ * tag + kind so PDs parse capabilities by purpose, never fixed padding. */
+struct DriverCapDesc {
+    uint8_t op;          /* DRV_OP_BIND_CAP */
+    uint8_t index;       /* row index in the SDF row */
+    uint8_t tag;         /* DRV_CAP_TAG_* */
+    uint8_t kind;        /* kernel CapKind value */
+    uint16_t vector;     /* IRQ vector / MSI-X entry */
+    uint16_t rsvd;
+    uint32_t epoch;
+    uint32_t owner_id;
+    uint32_t owner_gen;
+    uint32_t pci_bdf;
+    uint16_t msix_entry;
+    uint16_t rsvd2;
+    uint64_t handle;
+    uint64_t phys;
+    uint64_t size;
+};
+
+/* Kernel CapKind values (mirror kernel sdf::CapKind). */
+#define DRV_CAP_KIND_IRQ 0
+#define DRV_CAP_KIND_MSIX 1
+#define DRV_CAP_KIND_MMIO 2
+#define DRV_CAP_KIND_DMA 3
+#define DRV_CAP_KIND_FRAME 4
+#define DRV_CAP_KIND_SHM 5
+#define DRV_CAP_KIND_DMA_REGION 6
+
 static void drv_assert_shape(void) {
     char check[sizeof(struct DriverRpc) <= 48 ? 1 : -1];
     (void)check;
+    char check_desc[sizeof(struct DriverCapDesc) <= 64 ? 1 : -1];
+    (void)check_desc;
 }
 
 static inline int drv_send(unsigned long dest, unsigned long type,
@@ -105,6 +140,99 @@ static inline int drv_recv(void *buf, unsigned long max_size,
 #define SERIAL_TX_RING_MAGIC 0x4E455852494E47UL
 #define SERIAL_TX_RING_VERSION 3
 #define SERIAL_TX_NOTIFY 0x5458
+
+/* Shared ring header mirror (kernel SharedRingHeader v3 wire).  PD-side
+ * producers/consumers use these bounded helpers; SPSC head/tail rules:
+ * producer writes head, consumer writes tail, 64 B cache-line offset
+ * layout matches the kernel struct byte-for-byte. */
+struct drv_ring_header {
+    uint64_t magic;
+    uint64_t version;
+    uint64_t capacity;
+    uint64_t element_size;
+    uint64_t epoch;
+    uint8_t pad0[24];
+    volatile uint64_t head;
+    uint8_t pad1[56];
+    volatile uint64_t tail;
+    uint8_t pad2[56];
+    volatile uint64_t drain_hold;
+    uint8_t pad3[56];
+};
+
+typedef char drv_ring_header_size_check[
+    sizeof(struct drv_ring_header) == 256 ? 1 : -1];
+
+static inline int drv_ring_valid(const struct drv_ring_header *h,
+                                 uint64_t esz) {
+    uint64_t magic;
+    uint64_t version;
+    uint64_t cap;
+    uint64_t elem;
+    if (!h)
+        return 0;
+    magic = __atomic_load_n(&h->magic, __ATOMIC_ACQUIRE);
+    version = __atomic_load_n(&h->version, __ATOMIC_ACQUIRE);
+    cap = __atomic_load_n(&h->capacity, __ATOMIC_ACQUIRE);
+    elem = __atomic_load_n(&h->element_size, __ATOMIC_ACQUIRE);
+    if (magic != SERIAL_TX_RING_MAGIC || version != SERIAL_TX_RING_VERSION)
+        return 0;
+    if (cap == 0 || (cap & (cap - 1)) != 0)
+        return 0;
+    if (elem != esz)
+        return 0;
+    return 1;
+}
+
+static inline int drv_ring_push(struct drv_ring_header *h, unsigned char *base,
+                                const unsigned char *src) {
+    uint64_t cap;
+    uint64_t esz;
+    uint64_t head;
+    uint64_t tail;
+    uint8_t *dst;
+    unsigned long i;
+    if (!h || !base || !src)
+        return 0;
+    cap = __atomic_load_n(&h->capacity, __ATOMIC_ACQUIRE);
+    esz = __atomic_load_n(&h->element_size, __ATOMIC_ACQUIRE);
+    if (cap == 0 || esz == 0)
+        return 0;
+    head = __atomic_load_n(&h->head, __ATOMIC_RELAXED);
+    tail = __atomic_load_n(&h->tail, __ATOMIC_ACQUIRE);
+    if (head - tail + esz > cap)
+        return 0;
+    dst = base + (((head / esz) * esz) & (cap - 1));
+    for (i = 0; i < esz; i++)
+        dst[i] = src[i];
+    __atomic_store_n(&h->head, head + esz, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static inline int drv_ring_pop(struct drv_ring_header *h, unsigned char *base,
+                               unsigned char *dst) {
+    uint64_t cap;
+    uint64_t esz;
+    uint64_t head;
+    uint64_t tail;
+    const unsigned char *src;
+    unsigned long i;
+    if (!h || !base || !dst)
+        return 0;
+    cap = __atomic_load_n(&h->capacity, __ATOMIC_ACQUIRE);
+    esz = __atomic_load_n(&h->element_size, __ATOMIC_ACQUIRE);
+    if (cap == 0 || esz == 0)
+        return 0;
+    head = __atomic_load_n(&h->head, __ATOMIC_ACQUIRE);
+    tail = __atomic_load_n(&h->tail, __ATOMIC_RELAXED);
+    if (head == tail)
+        return 0;
+    src = base + (((tail / esz) * esz) & (cap - 1));
+    for (i = 0; i < esz; i++)
+        dst[i] = src[i];
+    __atomic_store_n(&h->tail, tail + esz, __ATOMIC_RELEASE);
+    return 1;
+}
 
 /* Console PD bounded-render contract (issue #51). The text ring reuses the
  * SharedRingHeader wire (magic/version/capacity/element_size + 64 B-aligned

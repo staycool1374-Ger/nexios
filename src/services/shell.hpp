@@ -23,6 +23,7 @@
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
+#include <kernel/arch/serial.hpp> // arch serial seam constant (#476 S1 tests)
 
 namespace service {
 

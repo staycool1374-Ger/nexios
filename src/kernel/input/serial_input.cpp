@@ -24,14 +24,22 @@
 ///        Keyboard implementation).
 
 #include <kernel/input/serial_input.hpp>
+#include <kernel/input/input_clients.hpp>
 #include <kernel/arch/hal/serial.hpp>
+#include <kernel/arch/hal/keyboard.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/sync/spsc_ring.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/iocd_client.hpp>
+#include <kernel/ipc/ipc.hpp>
+#include <kernel/ipc/shm_ring.hpp>
+#include <kernel/driver/driver_pds.hpp>
+#include <kernel/memory/address.hpp>
+#include <kernel/task/boot_sdf.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
 #include <logger.hpp>
-
-#if !defined(CONFIG_ARCH_X86_64)
-#include <kernel/arch/hal/keyboard.hpp>
-#endif
 
 namespace kernel::input::serial {
 
@@ -47,7 +55,8 @@ static size_t s_overrun = 0;
 // (monotonic; reset() never zeroes this one, unlike dropped/overrun).
 static size_t s_discarded_on_reset = 0;
 static bool s_loopback_active = false;
-#if defined(CONFIG_DEBUG) && defined(CONFIG_ARCH_RISCV64)
+#if defined(CONFIG_DEBUG) && defined(CONFIG_ARCH_RISCV64) &&                \
+    !CONFIG_DRIVER_PD_SERIAL
 static uint8_t s_mcr_saved = 0;
 #endif
 
@@ -122,8 +131,15 @@ size_t pump() {
     size_t pushed = 0;
     for (size_t idx = 0; idx < kPumpBudget; ++idx) {
         char byte = 0;
+#if CONFIG_DRIVER_PD_SERIAL
+        // #476 S1: serial-pd owns the UART; consume its RX ring only
+        // (raw UART polling is PD-off/emergency only).
+        if (!kernel::serial_client::rx_poll_byte(byte))
+            break;
+#else
         if (!arch::Serial::poll_getchar(byte))
             break;
+#endif
         size_t before = s_dropped;
         push_decoded(static_cast<uint8_t>(byte));
         if (s_dropped == before)
@@ -168,7 +184,11 @@ size_t consume(size_t count) {
 }
 
 bool loopback_begin() {
-#if !defined(CONFIG_DEBUG)
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns the UART; the kernel MCR seam is gated off
+    // under PD ownership (PD loopback test RPC is the S1+ path).
+    return false;
+#elif !defined(CONFIG_DEBUG)
     return false;
 #elif !defined(CONFIG_ARCH_RISCV64)
     return false;
@@ -193,7 +213,8 @@ bool loopback_begin() {
 }
 
 void loopback_end() {
-#if defined(CONFIG_DEBUG) && defined(CONFIG_ARCH_RISCV64)
+#if defined(CONFIG_DEBUG) && defined(CONFIG_ARCH_RISCV64) &&                \
+    !CONFIG_DRIVER_PD_SERIAL
     if (!s_loopback_active)
         return;
     arch::Serial::uart_mcr_set(s_mcr_saved);
@@ -211,6 +232,224 @@ bool capture_suspended() {
 }
 
 } // namespace kernel::input::serial
+
+// ---------------------------------------------------------------------------
+// Canonical input clients (#476 S1): serial RX ring + keyboard input.
+// ---------------------------------------------------------------------------
+namespace kernel::input_clients {
+
+namespace {
+
+bool g_kbd_bound = false;
+uint32_t g_kbd_bind_epoch = 0;
+uint64_t g_kbd_phys = 0;
+uint64_t g_kbd_pages = 0;
+uint32_t g_kbd_epoch = 0;
+uint64_t g_kbd_bound_epoch = 0;
+bool g_kbd_ring_bound = false;
+uint8_t g_kbd_pending[sdf::kSerialTxRingElemSize] = {};
+uint8_t g_kbd_pending_len = 0;
+uint8_t g_kbd_pending_idx = 0;
+
+bool ensure_kbd_bound() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::KBD)) {
+        return false;
+    }
+    const uint32_t epoch = pd_registry::epoch();
+    if (g_kbd_bound && g_kbd_bind_epoch == epoch) {
+        return true;
+    }
+    if (Scheduler::current_task() == nullptr ||
+        kernel::isr_nesting_own() != 0) {
+        return false;
+    }
+    if (!driver_pds::pd_bind_caps(sdf::PdRole::KBD)) {
+        return false;
+    }
+    g_kbd_bound = true;
+    g_kbd_bind_epoch = epoch;
+    g_kbd_epoch = 0;
+    g_kbd_ring_bound = false;
+    g_kbd_pending_len = 0;
+    g_kbd_pending_idx = 0;
+    return true;
+}
+
+bool resolve_kbd_ring() noexcept {
+    const uint32_t epoch = pd_registry::epoch();
+    if (g_kbd_phys != 0 && g_kbd_epoch == epoch) {
+        return true;
+    }
+    g_kbd_phys = 0;
+    g_kbd_pages = 0;
+    g_kbd_ring_bound = false;
+    g_kbd_pending_len = 0;
+    g_kbd_pending_idx = 0;
+    uint64_t idx = 0;
+    pd_registry::CapRecord rec{};
+    if (!pd_registry::find_role_cap_by_tag(sdf::PdRole::KBD,
+                                           sdf::CapTag::KBD_INPUT, idx,
+                                           rec)) {
+        return false;
+    }
+    if (rec.addr == 0 || rec.pages == 0) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + rec.addr);
+    if (!shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    g_kbd_phys = rec.addr;
+    g_kbd_pages = rec.pages;
+    g_kbd_bound_epoch = shm::shm_ring_epoch(hdr);
+    g_kbd_epoch = epoch;
+    g_kbd_ring_bound = true;
+    return true;
+}
+
+bool kbd_pd_pop(char &out) noexcept {
+    if (!ensure_kbd_bound()) {
+        return false;
+    }
+    if (g_kbd_pending_idx < g_kbd_pending_len) {
+        out = static_cast<char>(g_kbd_pending[g_kbd_pending_idx++]);
+        return true;
+    }
+    if (!resolve_kbd_ring()) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + g_kbd_phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    if (!shm::shm_ring_epoch_ok(hdr, g_kbd_bound_epoch)) {
+        g_kbd_epoch = 0;
+        g_kbd_ring_bound = false;
+        g_kbd_pending_len = 0;
+        g_kbd_pending_idx = 0;
+        return false;
+    }
+    uint8_t elem[sdf::kSerialTxRingElemSize] = {};
+    uint8_t *data_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + g_kbd_phys + arch::PAGE_SIZE);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        if (!shm::shm_ring_pop(hdr, data_base, elem)) {
+            return false;
+        }
+        const uint8_t n = elem[0];
+        if (n == 0 || n > sdf::kSerialTxRingElemSize - 1) {
+            continue; // malformed element: skip (bounded)
+        }
+        for (uint8_t i = 0; i < n; ++i) {
+            g_kbd_pending[i] = elem[1 + i];
+        }
+        g_kbd_pending_len = n;
+        g_kbd_pending_idx = 1;
+        out = static_cast<char>(g_kbd_pending[0]);
+        return true;
+    }
+    return false;
+}
+
+bool legacy_iocd_keyboard_read(char &out, bool &daemon_up) noexcept {
+    daemon_up = false;
+    const uint64_t pid = iocd::get_iocd_pid();
+    if (pid == 0) {
+        return false;
+    }
+    iocd::Msg req{};
+    req.type = iocd::IOCD_KEYBOARD_READ;
+    auto *cur = Scheduler::current_task();
+    req.args[0] = cur ? cur->id : 0;
+    Message send{};
+    send.sender_id = req.args[0];
+    send.type = req.type;
+    send.data_size = sizeof(req);
+    __builtin_memcpy(send.data, &req, sizeof(req));
+    Message reply{};
+    if (!IPC::send_sync(pid, send, reply) ||
+        reply.data_size < sizeof(iocd::Reply)) {
+        return false; // daemon dying/unreachable: fall through to hardware
+    }
+    iocd::Reply rpl{};
+    __builtin_memcpy(&rpl, reply.data, sizeof(rpl));
+    daemon_up = true;
+    if (rpl.result == 1) {
+        out = static_cast<char>(rpl.data[0]);
+        return true;
+    }
+    return false;
+}
+
+void drain_kbd_pd_ring() noexcept {
+    if (!ensure_kbd_bound()) {
+        return;
+    }
+    if (!resolve_kbd_ring()) {
+        return;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + g_kbd_phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        return;
+    }
+    uint8_t elem[sdf::kSerialTxRingElemSize] = {};
+    uint8_t *data_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + g_kbd_phys + arch::PAGE_SIZE);
+    for (uint64_t i = 0; i < 4096; ++i) {
+        if (!shm::shm_ring_pop(hdr, data_base, elem)) {
+            break;
+        }
+    }
+    g_kbd_pending_len = 0;
+    g_kbd_pending_idx = 0;
+}
+
+} // namespace
+
+size_t pump() noexcept {
+    const size_t pushed = input::serial::pump();
+    if (sdf::pd_owns_device(sdf::PdRole::KBD)) {
+        (void)ensure_kbd_bound();
+    }
+    return pushed;
+}
+
+bool kbd_pop(char &out) noexcept {
+    if (sdf::pd_owns_device(sdf::PdRole::KBD)) {
+        return kbd_pd_pop(out);
+    }
+    bool daemon_up = false;
+    if (legacy_iocd_keyboard_read(out, daemon_up)) {
+        return true;
+    }
+    if (daemon_up) {
+        return false; // daemon up, queue empty: single-ownership invariant
+    }
+    return arch::Keyboard::getchar(out);
+}
+
+bool pop(char &out) noexcept {
+    if (input::serial::pop(out)) {
+        return true;
+    }
+    return kbd_pop(out);
+}
+
+void flush() noexcept {
+    input::serial::reset();
+    g_kbd_pending_len = 0;
+    g_kbd_pending_idx = 0;
+    if (sdf::pd_owns_device(sdf::PdRole::KBD)) {
+        drain_kbd_pd_ring();
+    } else {
+        arch::Keyboard::flush();
+    }
+}
+
+} // namespace kernel::input_clients
 
 #if !defined(CONFIG_ARCH_X86_64)
 // Non-x86 arch::Keyboard: one-line delegates onto the decoder (issue

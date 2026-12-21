@@ -72,7 +72,34 @@ enum class DrvOp : uint8_t {
     BIND_FRAME = 9,
     RTC_EPOCH = 10, ///< rtc-pd→timer-srv epoch feed rendezvous (issue #194)
     RTC_READ = 11,  ///< polled wall-clock read (rtc-pd serves, issue #194)
+    BIND_CAP = 12,  ///< tagged multi-cap descriptor conveyance (#476 S1)
+    FLUSH = 13,     ///< bounded TX-ring drain/ack (#476 S1)
 };
+
+/// @brief Tagged multi-cap BIND_CAP descriptor (issue #476 S1): carries
+///        index/tag/kind/handle/phys/size/vector/pci_bdf/msix_entry plus
+///        the validated-RPC header.  Mirrored byte-for-byte in
+///        userspace/driver_pd.h.
+struct DriverCapDesc {
+    uint8_t op = 0;          ///< DRV_OP_BIND_CAP
+    uint8_t index = 0;       ///< row index in the SDF row
+    uint8_t tag = 0;         ///< CapTag value
+    uint8_t kind = 0;        ///< CapKind value
+    uint16_t vector = 0;     ///< IRQ vector / MSI-X entry
+    uint16_t rsvd = 0;       ///< reserved (zero)
+    uint32_t epoch = 0;      ///< proxy epoch
+    uint32_t owner_id = 0;   ///< requester task id
+    uint32_t owner_gen = 0;  ///< requester generation
+    uint32_t pci_bdf = 0;    ///< packed PCI BDF
+    uint16_t msix_entry = 0; ///< MSI-X table entry index
+    uint16_t rsvd2 = 0;      ///< reserved (zero)
+    uint64_t handle = 0;     ///< encoded user cap handle
+    uint64_t phys = 0;       ///< MMIO base / SHM-DMA phys (0 if n/a)
+    uint64_t size = 0;       ///< byte size (ring bytes / window size)
+};
+
+static_assert(sizeof(DriverCapDesc) <= CONFIG_IPC_MAX_MSG_SIZE,
+              "DriverCapDesc must fit the IPC message payload");
 
 /// @brief Per-pass render budget enforced by the console PD (mirrors
 ///        userspace/driver_pd.h CONSOLE_CELLS_PER_PASS).
@@ -124,13 +151,16 @@ void pd_note_dead_owner(uint32_t owner_id, uint32_t owner_gen);
 [[nodiscard]] bool pd_rpc(sdf::PdRole role, const DriverRpc &req,
                           DriverRpc &reply);
 
+/// @brief BIND a driver PD, conveying all composed tagged caps via
+///        bounded BIND_CAP descriptors (#476 S1; index/tag/kind/handle/
+///        phys/size/vector/pci_bdf/msix_entry).  Task context only.
+/// @return true when every descriptor was acknowledged, false fail-closed.
+[[nodiscard]] bool pd_bind_caps(sdf::PdRole role);
+
 /// @brief BIND a driver PD, conveying its composed cap handles (issue #51
-///        step-c): the BIND request args carry the PD's own handles
-///        (arg0 = encoded MmioCap handle, arg1 = phys base, arg2 = size,
-///        flags = cap count) so the PD can map/grant without scanning its
-///        CSpace. Conveys row index 0 (the UART cap); the SHM ring handle
-///        (index 1) arrives via pd_bind_shm — never silent partial
-///        conveyance (a half-bound PD would misbehave).
+///        step-c).  #476 S1: forwards to pd_bind_caps (tag-based).  The
+///        legacy single-cap BIND wire remains for fb-pd/old PDs accessed
+///        through their dedicated binds.
 /// @return true on a validated BIND reply, false fail-closed (PD keeps
 ///         BIND-only behavior; kernel keeps the raw path).
 [[nodiscard]] bool pd_bind(sdf::PdRole role);
