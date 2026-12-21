@@ -656,8 +656,6 @@ extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept {
 
     uint64_t id = __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
 
-    __atomic_store_n(&Scheduler::SwSlots::next_task_id(), UINT64_MAX, __ATOMIC_RELEASE);
-
     if (id == UINT64_MAX)
 
         return;
@@ -893,7 +891,15 @@ extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept {
 
 #endif
 
-
+    // Issue #737: clear next_task_id LAST (after the commit above published
+    // this CPU's current task via set_current_task).  The arm target id then
+    // spans the whole in-flight window (publish -> pending -> commit ->
+    // clear) so a cross-CPU terminate check that sees no target id is
+    // guaranteed to observe the published current instead of racing the
+    // unset-before-publish window (which let a remote terminate mark a task
+    // TERMINATED and release it just as the apply committed it).
+    __atomic_store_n(&Scheduler::SwSlots::next_task_id(), UINT64_MAX,
+                     __ATOMIC_RELEASE);
 } // namespace gs
 
 

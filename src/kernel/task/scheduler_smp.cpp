@@ -75,23 +75,142 @@ void Scheduler::cancel_pending_switch_cpu(uint64_t cpu) noexcept {
     sched_switch::clear_pending_switch_atoms(cpu);
 }
 
+/// @brief Issue #737: true when a remote CPU's published current is a
+///        blocked/waiter task (non-idle) that has no runnable work left.
+///        Used by quiesce_enter's pre-freeze drain: such a current called
+///        reschedule() (need_resched only, no arm yet), so with quiesce set
+///        ap_tick() parks instead of switching it away.
+static bool quiesce_remote_nonrun_current(uint64_t cpu) noexcept {
+    auto *cur = Scheduler::current_on_cpu(cpu);
+    if (cur == nullptr || !TaskControlBlock::is_kernel_pointer(cur))
+        return false;
+    if (cur->magic != TaskControlBlock::TCB_MAGIC)
+        return false;
+    if (Scheduler::is_idle_task(cur))
+        return false;
+    return cur->state == TaskState::BLOCKED ||
+           cur->state == TaskState::WAITING;
+}
+
+/// @brief Issue #737: classify a remote CPU's published current for the
+///        quiesce drain decision.  True when the remote CPU must be allowed
+///        to finish its pending switch-away before quiesce cancels its arm:
+///        either the current is dead/removed (self-terminated corpse) or the
+///        current is a blocked/waiter task with an arm already pending (the
+///        arm IS its switch-away; cancelling it would strand a non-RUNNING
+///        current under freeze/foreign-task quarantine).
+static bool quiesce_remote_wait_needed(uint64_t cpu) noexcept {
+    auto *cur = Scheduler::current_on_cpu(cpu);
+    if (cur == nullptr || !TaskControlBlock::is_kernel_pointer(cur))
+        return false;
+    if (cur->magic != TaskControlBlock::TCB_MAGIC)
+        return false;
+    if (Scheduler::is_idle_task(cur))
+        return false;
+    const bool dead = cur->state == TaskState::TERMINATED ||
+                      cur->state == TaskState::REAPED ||
+                      Scheduler::find_task(cur->id) != cur;
+    if (dead)
+        return true;
+    const bool nonrun = cur->state == TaskState::BLOCKED ||
+                        cur->state == TaskState::WAITING;
+    if (!nonrun)
+        return false;
+    const bool armed =
+        __atomic_load_n(&scheduler_save_rsp_to[cpu], __ATOMIC_ACQUIRE) !=
+            nullptr ||
+        __atomic_load_n(&scheduler_next_task_id[cpu], __ATOMIC_ACQUIRE) !=
+            UINT64_MAX;
+    return armed;
+}
+
 void Scheduler::quiesce_enter() noexcept {
     // Issue #197: windows nest (an outer test/harness window brackets paths
     // like set_affinity_err that quiesce internally), so count the depth
     // and clear the flag only at the outermost exit — a bool would unpark
     // the AP mid-window.
-    __atomic_fetch_add(&sched_quiesce_depth_, 1, __ATOMIC_RELAXED);
+    const uint64_t quiesce_depth =
+        __atomic_fetch_add(&sched_quiesce_depth_, 1, __ATOMIC_RELAXED) + 1;
     __atomic_store_n(&sched_quiesced_, true, __ATOMIC_RELEASE);
+    const uint64_t own_cpu = sched_cpu() % CONFIG_MAX_CPUS;
+    // Issue #737: drain remote currents parked in a non-runnable state.
+    // A task that blocks in a wait sets BLOCKED and calls reschedule()
+    // (need_resched hint only, no arm published yet).  If a top-level
+    // boundary arrives before the AP tick switches it away, quiesce would
+    // park ap_tick() and freeze_remote_currents would classify the foreign
+    // current as a quarantined task that can never leave the RUNNING class
+    // (next boundary panics).  Temporarily release quiesce and kick the
+    // owning AP(s) so ap_tick() dispatches away; bounded wait, then
+    // re-assert quiesce and fall through to the arm-resolution pass.
+    // Nested entries (a harness SmpQuiesceGuard already parked AP dispatch)
+    // must NOT release the outer window: #706 relies on the AP staying on
+    // the blocked current across the nested snapshot so admission preserves
+    // the live BLOCKED label.
+    for (uint64_t attempt = 0; quiesce_depth == 1 && attempt < 8; ++attempt) {
+        bool any_nonrun = false;
+        for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+            if (c != own_cpu && quiesce_remote_nonrun_current(c)) {
+                any_nonrun = true;
+                break;
+            }
+        }
+        if (!any_nonrun)
+            break;
+        __atomic_store_n(&sched_quiesced_, false, __ATOMIC_RELEASE);
+        for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+            if (c != own_cpu && quiesce_remote_nonrun_current(c))
+                (void)arch::send_resched_ipi(c);
+        }
+        bool resolved = false;
+        for (uint64_t spin = 0; spin < 500000; ++spin) {
+            bool still_nonrun = false;
+            for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+                if (c != own_cpu && quiesce_remote_nonrun_current(c)) {
+                    still_nonrun = true;
+                    break;
+                }
+            }
+            if (!still_nonrun) {
+                resolved = true;
+                break;
+            }
+            if ((spin & 0x1FFFU) == 0) {
+                for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+                    if (c != own_cpu && quiesce_remote_nonrun_current(c))
+                        (void)arch::send_resched_ipi(c);
+                }
+            }
+            arch::pause();
+        }
+        __atomic_store_n(&sched_quiesced_, true, __ATOMIC_RELEASE);
+        if (resolved)
+            break;
+    }
     // Issue #730: capture this CPU's in-flight arm before cancelling.  The
     // cancel clears the arm atoms only; without the symmetry restore below
     // the preempted current stays READY+queued and the armed target stays
     // RUNNING+unlinked (timer-tick defer + balancer_tick quiesce left
     // init/reaper an orphaned RUNNING task and wedged early boot).
-    const uint64_t own_cpu = sched_cpu() % CONFIG_MAX_CPUS;
     const uint64_t armed_own =
         __atomic_load_n(&scheduler_next_task_id[own_cpu], __ATOMIC_ACQUIRE);
-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+        if (c != own_cpu && quiesce_remote_wait_needed(c)) {
+            // Issue #737: a remote current that is dead/removed (or a
+            // blocked/waiter task with a switch-away arm pending) must be
+            // allowed to finish leaving before quiesce cancels any arm.
+            // Bounded wait; reschedule IPIs return through the AP ISR
+            // epilogue, which applies the pending arm even while dispatch
+            // is quiesced.
+            for (uint64_t spin = 0; spin < 500000; ++spin) {
+                if (!quiesce_remote_wait_needed(c))
+                    break;
+                if ((spin & 0x1FFFU) == 0)
+                    (void)arch::send_resched_ipi(c);
+                arch::pause();
+            }
+        }
         cancel_pending_switch_cpu(c);
+    }
     if (armed_own != UINT64_MAX) {
         restore_preempted_current(Scheduler::current_task(), armed_own);
         // Issue #730: arm publication pre-bound TSS.RSP0 to the target;

@@ -222,9 +222,13 @@ bool Queue::send(const uint8_t *data, size_t size) {
             // H-7: perform the BLOCKED transition inside the lock so no
             // observer can see the waiter registered but still RUNNING, nor
             // a half-transitioned state between the unlocked store and the
-            // deferred switch.
+            // deferred switch.  Issue #737: the flip and unlock are one
+            // IF=0-atomic unit (lock taken with caller IF so contention can
+            // park; only flip+unlock mask IRQs).
+            arch::IrqGuard irq_guard{};
             task->state = TaskState::BLOCKED;
             Scheduler::note_block_transition("queue_send", task);
+            guard.release();
         }
 
         // Block OUTSIDE the queue lock so the receiver can drain the queue and
@@ -284,8 +288,11 @@ errors::SyncError Queue::send_err(const uint8_t *data, size_t size,
             // pre-ENSURE guard, kept without ENSURE for debug/release parity).
             add_send_waiter(*task);
             // H-7: BLOCKED transition inside the lock (see send()).
+            // Issue #737: IF=0-atomic flip + lock release.
+            arch::IrqGuard irq_guard{};
             task->state = TaskState::BLOCKED;
             Scheduler::note_block_transition("queue_send_err", task);
+            guard.release();
         }
 
         Scheduler::dequeue_ready(*task);
@@ -377,8 +384,11 @@ bool Queue::receive(uint8_t *buf, size_t *size) {
             if (!add_recv_waiter(*task))
                 return false;
             // H-7: BLOCKED transition inside the lock (see send()).
+            // Issue #737: IF=0-atomic flip + lock release.
+            arch::IrqGuard irq_guard{};
             task->state = TaskState::BLOCKED;
             Scheduler::note_block_transition("queue_recv", task);
+            guard.release();
         }
 
         // Block OUTSIDE the queue lock so a sender can enqueue and wake us.
@@ -442,8 +452,11 @@ errors::SyncError Queue::receive_err(uint8_t *buf, size_t *size,
             // the return is intentionally unchecked (see send_err).
             add_recv_waiter(*task);
             // H-7: BLOCKED transition inside the lock (see send()).
+            // Issue #737: IF=0-atomic flip + lock release.
+            arch::IrqGuard irq_guard{};
             task->state = TaskState::BLOCKED;
             Scheduler::note_block_transition("queue_recv_err", task);
+            guard.release();
         }
 
         Scheduler::dequeue_ready(*task);
