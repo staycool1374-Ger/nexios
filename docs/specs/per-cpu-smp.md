@@ -82,9 +82,10 @@ first `cli` region ends).
    GS_BASE = this PerCpu page (wr{fs,gs}base MSRs if available, else WRMSR
    path), load CR3 (shared kernel PML4 — see memory.md kernel-half rules),
    far-jump to `ap_main` (high half), unmap trampoline after all APs are up.
-4. `ap_main`: GDT/TSS per CPU (TSS registered in its own GDT slot), IDT is
-   shared/read-only, enable LAPIC, mark started, `sti`, enter idle loop that
-   pulls work via the (Phase 5) scheduler hook.
+4. `ap_main`: load the shared GDT base (no LTR — the single shared TSS is
+   BSP-owned; per-CPU TSS + AP user tasks remain future work per §3.4.7),
+   IDT is shared/read-only, enable LAPIC, mark started, `sti`, enter idle
+   loop that pulls work via the (Phase 5) scheduler hook.
 
 ### 3.3 Sequencing rule
 
@@ -354,13 +355,24 @@ scheduler statistics per CPU, FPU migration (#151).
   table also updates `rsp0`, and only a kernel target with
   `page_table_ == 0` skips it (ring-0 same-privilege interrupts do not use
   `rsp0`; the next ring-3 transition updates it first) - #722 Slice D.
-- Known hazard (#722 Slice D follow-up, tracked as #723): `elf.cpp` exec calls
-  `set_tss_rsp0(tcb->kernel_stack_top)` after `is_user_ = true` with **no
-  CPU0 gate**, unlike the two switch sites and `global_state.cpp`. The TSS
-  block is a single shared static (`gdt.cpp`), the AP loads the same GDT via
-  `GDT::load_ap()` and only the BSP executes `ltr`, so an AP-side exec writes
-  the BSP's ring-3 entry stack. Do not "fix" this by gating alone before the
-  shared-vs-per-CPU TSS ownership question is answered.
+- Issue #723 (resolved, shared-TSS ownership): the TSS block is a single
+  shared static (`gdt.cpp`), APs load the same GDT via `GDT::load_ap()` and
+  only the BSP executes `ltr`, so every `set_tss_rsp0` writer is CPU0-gated:
+  both `scheduler_switch.cpp` publish sites, `global_state.cpp`'s abort
+  fixup, and `elf.cpp` exec (after `is_user_ = true`). AP user tasks remain
+  unsupported until the per-CPU-TSS work in §3.4.7 lands.
+- Issue #730 (resolved, deferred-arm TSS invariance): the publish-time
+  `set_tss_rsp0` (#722 Slice D) remains the arm contract, but a published
+  arm that does not commit must leave `TSS.RSP0` on the still-running task:
+  the x86 apply validator restores `rsp0` to `current_task()` on every
+  non-commit exit (defer/skip/abort and before the commit path), pre-
+  validator asm early skips route through `scheduler_abort_switch_fixup`,
+  the cancel paths (`quiesce_enter`, `invalidate_pending_switch_to` own-CPU
+  branch) restore it after clearing, and `scheduler_on_context_switch`
+  rebinds the target's `kernel_stack_top` on actual commit. This keeps
+  ring-3→0 trap frames on the running task's kernel stack while an arm is
+  deferred or cancelled (fixes the early-boot init-stack TRAP-OWNER and
+  orphaned-RUNNING stall).
 - `validate_switch` never validates the CURRENT frame (only next) —
   first-dispatch relies on `create()`-built frames (verified); the AP
   idle MUST be built via `create()` (no hand-rolled TCB).

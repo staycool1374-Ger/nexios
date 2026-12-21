@@ -82,8 +82,23 @@ void Scheduler::quiesce_enter() noexcept {
     // the AP mid-window.
     __atomic_fetch_add(&sched_quiesce_depth_, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&sched_quiesced_, true, __ATOMIC_RELEASE);
+    // Issue #730: capture this CPU's in-flight arm before cancelling.  The
+    // cancel clears the arm atoms only; without the symmetry restore below
+    // the preempted current stays READY+queued and the armed target stays
+    // RUNNING+unlinked (timer-tick defer + balancer_tick quiesce left
+    // init/reaper an orphaned RUNNING task and wedged early boot).
+    const uint64_t own_cpu = sched_cpu() % CONFIG_MAX_CPUS;
+    const uint64_t armed_own =
+        __atomic_load_n(&scheduler_next_task_id[own_cpu], __ATOMIC_ACQUIRE);
     for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
         cancel_pending_switch_cpu(c);
+    if (armed_own != UINT64_MAX) {
+        restore_preempted_current(Scheduler::current_task(), armed_own);
+        // Issue #730: arm publication pre-bound TSS.RSP0 to the target;
+        // after a no-commit cancel rebind the shared BSP TSS to the
+        // still-running current task (CPU0-gated, no-op off x86).
+        kernel::gs::scheduler_abort_switch_fixup();
+    }
     // Issue #26: a quiesced world must not resume masked — re-assert the
     // calling CPU's class to ACCEPT_ALL (own-CPU only, INV-TPR1).
     // Arch-neutral call: x86 restores shadow + HW; other arches no-op.
