@@ -247,6 +247,9 @@ inline bool wait_cpu_leaves_current(const TaskControlBlock *task,
 ///        calling terminate() dereferences freed memory (ENSURE panic).  Guard
 ///        on magic (is_valid) FIRST, then live state — an already-reaped block
 ///        is skipped entirely.
+/// @note  #732: when the owning CPU is still on the task after the bounded
+///        join, this fails with the task identity instead of letting the
+///        next snapshot_restore panic in frozen_contract_violation().
 inline void terminate_and_drain(TaskControlBlock &task) {
     if (TaskControlBlock::is_valid(&task) &&
         task.state != TaskState::TERMINATED) {
@@ -258,8 +261,28 @@ inline void terminate_and_drain(TaskControlBlock &task) {
         if (term_err == errors::SCHED_ERR_REMOTE_CURRENT) {
             // #706: the refusal proves another CPU still runs it. Wait
             // (bounded, yielding) for that CPU to leave, then retry once.
-            (void)wait_cpu_leaves_current(&task);
+            const bool left = wait_cpu_leaves_current(&task);
             term_err = Scheduler::terminate_err(task, 0);
+            // #732: if the owning CPU is still on the task, the next
+            // snapshot_restore would hit the fail-closed
+            // frozen_contract_violation panic ("live AP task absent from
+            // the restored snapshot set").  Fail HERE with the identity
+            // instead, so the report names the task and the CPU.
+            if (!left && Scheduler::is_current_on_any_cpu(&task)) {
+                uint64_t owner = CONFIG_MAX_CPUS;
+                for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+                    if (Scheduler::current_on_cpu(c) == &task) {
+                        owner = c;
+                        break;
+                    }
+                }
+                JARVIS_ASSERT_FMT(
+                    false,
+                    "AP still current on terminated task id=%lu (cpu=%lu "
+                    "state=%lu running_on_cpu=%ld) after the bounded join",
+                    task.id, owner, static_cast<uint64_t>(task.state),
+                    static_cast<long>(task.running_on_cpu));
+            }
         }
         JARVIS_ASSERT(term_err == errors::SCHED_ERR_OK ||
                       term_err == errors::SCHED_ERR_REMOTE_CURRENT ||
