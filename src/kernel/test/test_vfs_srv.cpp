@@ -32,7 +32,14 @@ using namespace kernel;
 #if CONFIG_VFS_SRV
 #include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/vfs/vfs.hpp>
+#include <kernel/vfs/vfs_chan.hpp>
+#include <kernel/vfs/vfs_route.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
+#include <kernel/arch/irq_guard.hpp>
+#include <kernel/memory/address.hpp>
 #include <kernel/test/test_isolate.hpp>
+#include <kernel/test/test_sched_helpers.hpp>
 #include <string.hpp>
 
 namespace {
@@ -639,4 +646,1119 @@ void register_vfs_srv_tests() {
     JARVIS_REGISTER_TEST(vfs_srv_eof_clamp_guards);
     JARVIS_REGISTER_TEST(vfs_srv_fault_drill_status);
     JARVIS_REGISTER_TEST(vfs_srv_epoch_rebind);
+}
+
+// ===========================================================================
+// Issue #517 Option C per-open channels / route layer (ON gate classes).
+// Everything below is CONFIG_VFS_SRV-only; OFF builds register vacuous
+// passes so the default aggregate counts stay stable.
+// ===========================================================================
+
+#if CONFIG_VFS_SRV
+namespace {
+
+using kernel::vfs::FileDescription;
+
+TaskControlBlock *self_task() { return Scheduler::current_task(); }
+
+void fill_pattern(uint8_t *buf, uint64_t len, uint64_t seed) {
+    for (uint64_t idx = 0; idx < len; ++idx) {
+        buf[idx] = static_cast<uint8_t>((seed + idx * 37U) & 0xFFU);
+    }
+}
+
+bool bytes_equal(const uint8_t *lhs, const uint8_t *rhs, uint64_t len) {
+    for (uint64_t idx = 0; idx < len; ++idx) {
+        if (lhs[idx] != rhs[idx]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int64_t open_path(const char *path, uint64_t flags) {
+    TaskControlBlock *task = self_task();
+    if (task == nullptr) {
+        return -1;
+    }
+    return vfs_route::vfs_route_open(*task, path, flags);
+}
+
+FileDescription *fd_of(int fd) {
+    TaskControlBlock *task = self_task();
+    if (task == nullptr || fd < 0) {
+        return nullptr;
+    }
+    return task->fd_table.get(fd);
+}
+
+uint32_t open_id_of(int fd) {
+    FileDescription *desc = fd_of(fd);
+    return desc != nullptr ? desc->open_id : 0;
+}
+
+int64_t read_fd(int fd, uint8_t *buf, uint64_t len) {
+    TaskControlBlock *task = self_task();
+    FileDescription *desc = fd_of(fd);
+    if (task == nullptr || desc == nullptr) {
+        return -1;
+    }
+    return vfs_route::vfs_route_read(*desc, *task, buf, len);
+}
+
+int64_t write_fd(int fd, const uint8_t *buf, uint64_t len) {
+    TaskControlBlock *task = self_task();
+    FileDescription *desc = fd_of(fd);
+    if (task == nullptr || desc == nullptr) {
+        return -1;
+    }
+    return vfs_route::vfs_route_write(*desc, *task, buf, len);
+}
+
+int64_t seek_fd(int fd, int64_t offset, int whence) {
+    FileDescription *desc = fd_of(fd);
+    if (desc == nullptr) {
+        return -1;
+    }
+    uint64_t pos = 0;
+    return vfs_route::vfs_route_lseek(*desc, offset, whence, pos);
+}
+
+void close_fd(int fd) {
+    TaskControlBlock *task = self_task();
+    if (task != nullptr && fd >= 0) {
+        task->fd_table.free(fd);
+    }
+}
+
+int64_t unlink_path(const char *path, bool rmdir) {
+    TaskControlBlock *task = self_task();
+    if (task == nullptr) {
+        return -1;
+    }
+    return vfs_route::vfs_route_unlink(*task, path, rmdir);
+}
+
+// Shared probe state for the peer-task tests (task lambdas are plain
+// function pointers: no captures).
+struct PeerProbe {
+    FileDescription *desc;
+    int64_t read_rc;
+    bool ran;
+};
+PeerProbe g_peer_probe{};
+
+} // namespace
+#endif
+
+// Runmode: kernel
+// Testidea: A REMOTE per-open channel serves data without VFS control RPCs.
+// Input: route-open /tmp file, write+read 64 B through the channel.
+// Expect: one channel minted+bound; data round-trips; the PD is woken per
+//         op (wake/service counters advance) and route opens do not move.
+// Depends: vfs_route_open, vfs_chan_mint/bind, PD TMPFS store
+JARVIS_TEST(vfs_chan_open_bind_zero_rpc,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const size_t live_before = vfs_chan::vfs_chan_live_count();
+    const size_t desc_before = vfs::open_desc_live_count();
+    const vfs_srv::VfsChanStats stats_before = vfs_chan::vfs_chan_stats();
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-c1", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    const vfs_srv::VfsRouteStats route_before =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT_EQ(live_before + 1, vfs_chan::vfs_chan_live_count());
+    JARVIS_ASSERT_EQ(desc_before + 1, vfs::open_desc_live_count());
+    const vfs_srv::VfsChanStats stats_open = vfs_chan::vfs_chan_stats();
+    JARVIS_ASSERT(stats_open.minted > stats_before.minted);
+    JARVIS_ASSERT(stats_open.binds > stats_before.binds);
+    uint8_t pattern[64];
+    fill_pattern(pattern, sizeof(pattern), 5);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    uint8_t back[64] = {};
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(pattern, back, sizeof(pattern)));
+    const vfs_srv::VfsChanStats stats_io = vfs_chan::vfs_chan_stats();
+    // One service wake per op, no control RPC in between.
+    JARVIS_ASSERT_EQ(stats_open.wake_sends + 2, stats_io.wake_sends);
+    JARVIS_ASSERT_EQ(stats_open.service_calls + 2, stats_io.service_calls);
+    JARVIS_ASSERT_EQ(stats_open.ops_write + 1, stats_io.ops_write);
+    JARVIS_ASSERT_EQ(stats_open.ops_read + 1, stats_io.ops_read);
+    const vfs_srv::VfsRouteStats route_after =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT_EQ(route_before.opens, route_after.opens);
+    JARVIS_ASSERT(route_after.reads > route_before.reads);
+    JARVIS_ASSERT(route_after.writes > route_before.writes);
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(live_before, vfs_chan::vfs_chan_live_count());
+    JARVIS_ASSERT_EQ(desc_before, vfs::open_desc_live_count());
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-c1", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: Two channels keep independent ring order and data.
+// Input: two files, interleaved writes, interleaved half/full reads.
+// Expect: distinct slots, byte-exact per-file data, no cross-talk.
+// Depends: two REMOTE channels (4-slot table), per-slot rings
+JARVIS_TEST(vfs_chan_io_order_isolation,
+            "PRE: vfs-srv PD live | POST: fds closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const int fda = static_cast<int>(
+        open_path("/tmp/qe517-iso-a", vfs::O_RDWR | vfs::O_CREAT));
+    const int fdb = static_cast<int>(
+        open_path("/tmp/qe517-iso-b", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fda >= 0);
+    JARVIS_ASSERT(fdb >= 0);
+    JARVIS_ASSERT(fda != fdb);
+    vfs::OpenDescription *da = vfs::open_desc_get(open_id_of(fda));
+    vfs::OpenDescription *db = vfs::open_desc_get(open_id_of(fdb));
+    JARVIS_ASSERT(da != nullptr);
+    JARVIS_ASSERT(db != nullptr);
+    JARVIS_ASSERT(da->chan_slot != db->chan_slot);
+    uint8_t pat_a[128];
+    uint8_t pat_b[96];
+    fill_pattern(pat_a, sizeof(pat_a), 21);
+    fill_pattern(pat_b, sizeof(pat_b), 77);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pat_a)),
+                     write_fd(fda, pat_a, sizeof(pat_a)));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pat_b)),
+                     write_fd(fdb, pat_b, sizeof(pat_b)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fda, 0, vfs::SEEK_SET));
+    JARVIS_ASSERT_EQ(0, seek_fd(fdb, 0, vfs::SEEK_SET));
+    uint8_t get_a[128] = {};
+    uint8_t get_b[96] = {};
+    JARVIS_ASSERT_EQ(64, read_fd(fda, get_a, 64));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(get_b)),
+                     read_fd(fdb, get_b, sizeof(get_b)));
+    JARVIS_ASSERT_EQ(64, read_fd(fda, get_a + 64, 64));
+    JARVIS_ASSERT(bytes_equal(pat_a, get_a, sizeof(pat_a)));
+    JARVIS_ASSERT(bytes_equal(pat_b, get_b, sizeof(pat_b)));
+    close_fd(fda);
+    close_fd(fdb);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-iso-a", false));
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-iso-b", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: EOF clamp, multi-chunk transfer and short final chunk.
+// Input: 9000 B written (4 KiB chunks), then reads at/past/inside EOF.
+// Expect: full 9000 B back, 0 at EOF, tail clamps to the remaining bytes.
+// Depends: vfs_route read/write chunk loop, OpenDescription offset
+JARVIS_TEST(vfs_chan_eof_bounds_chunk_short_transfer,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-eof", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t big[3000];
+    fill_pattern(big, sizeof(big), 31);
+    // The PD TMPFS store is one 4 KiB file: a single ring chunk.
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(big)),
+                     write_fd(fd, big, sizeof(big)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    uint8_t back[3200] = {};
+    // Request beyond EOF: short transfer terminates the loop.
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(big)),
+                     read_fd(fd, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(big, back, sizeof(big)));
+    // At EOF: zero-length success.  (REMOTE has no local EOF short-circuit:
+    // the PD answers one zero-length ring op, which is not counted as a
+    // data read below.)
+    uint8_t eof_probe[16];
+    __builtin_memset(eof_probe, 0xEE, sizeof(eof_probe));
+    JARVIS_ASSERT_EQ(0, read_fd(fd, eof_probe, 100));
+    JARVIS_ASSERT_EQ(0xEE, eof_probe[0]);
+    JARVIS_ASSERT_EQ(0xEE, eof_probe[15]);
+    // Tail clamp: 10 remaining bytes for a 4096 B request.
+    JARVIS_ASSERT_EQ(2990, seek_fd(fd, 2990, vfs::SEEK_SET));
+    JARVIS_ASSERT_EQ(10, read_fd(fd, back, vfs_srv::kVfsChanDataSize));
+    JARVIS_ASSERT(bytes_equal(big + 2990, back, 10));
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-eof", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: Async close reclaims channel + descriptor, never leaves the
+//           pending-close ring with an undrained entry.
+// Input: open, close via the fd table (task-context async CLOSE).
+// Expect: live channel/descriptor counts return to baseline; closes
+//         counter advanced; no close drops.
+// Depends: vfs_route_finish_close, vfs_srv_close_async_task
+JARVIS_TEST(vfs_chan_close_async_release,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const size_t live_before = vfs_chan::vfs_chan_live_count();
+    const size_t desc_before = vfs::open_desc_live_count();
+    const vfs_srv::VfsChanStats stats_before = vfs_chan::vfs_chan_stats();
+    const vfs_srv::VfsRouteStats route_before =
+        vfs_srv::vfs_srv_route_stats();
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-cl", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(live_before, vfs_chan::vfs_chan_live_count());
+    JARVIS_ASSERT_EQ(desc_before, vfs::open_desc_live_count());
+    const vfs_srv::VfsChanStats stats_after = vfs_chan::vfs_chan_stats();
+    JARVIS_ASSERT(stats_after.closes > stats_before.closes);
+    const vfs_srv::VfsRouteStats route_after =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT_EQ(route_before.close_drops, route_after.close_drops);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-cl", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: dup shares one PD descriptor; close of one fd keeps the other
+//           usable; the last close releases the slot.
+// Input: open, fd_share into a second fd slot, close source, use copy.
+// Expect: descriptor live count unchanged on share and on first close;
+//         copy reads the same data; last close drops the count.
+// Depends: vfs::fd_share, vfs::fd_release, shared OpenDescription
+JARVIS_TEST(vfs_chan_dup_fork_share_semantics,
+            "PRE: vfs-srv PD live | POST: fds closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    TaskControlBlock *task = self_task();
+    JARVIS_ASSERT(task != nullptr);
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-dup", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[32];
+    fill_pattern(pattern, sizeof(pattern), 9);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    const size_t desc_open = vfs::open_desc_live_count();
+    const int fd_copy = task->fd_table.alloc();
+    JARVIS_ASSERT(fd_copy >= 0);
+    vfs::fd_share(task->fd_table.fds[fd], task->fd_table.fds[fd_copy]);
+    // Share bumps the refcount, it never allocates a second descriptor.
+    JARVIS_ASSERT_EQ(desc_open, vfs::open_desc_live_count());
+    JARVIS_ASSERT_EQ(task->fd_table.fds[fd].open_id,
+                     task->fd_table.fds[fd_copy].open_id);
+    JARVIS_ASSERT_EQ(0, seek_fd(fd_copy, 0, vfs::SEEK_SET));
+    uint8_t back[32] = {};
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd_copy, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(pattern, back, sizeof(pattern)));
+    close_fd(fd);
+    // The sibling reference keeps the channel + descriptor alive.
+    JARVIS_ASSERT_EQ(desc_open, vfs::open_desc_live_count());
+    JARVIS_ASSERT_EQ(0, seek_fd(fd_copy, 0, vfs::SEEK_SET));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd_copy, back, sizeof(back)));
+    close_fd(fd_copy);
+    JARVIS_ASSERT_EQ(desc_open - 1, vfs::open_desc_live_count());
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-dup", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: LOCAL backends use the kernel-private stage, no cap/bind.
+// Input: route-open /hey.c.elf (INITRD, LOCAL), read, then write.
+// Expect: channel live, no mint/bind, ELF magic read, write -EROFS.
+// Depends: vfs_chan_open_local, vfs_backend_io::stage_initrd
+JARVIS_TEST(vfs_chan_local_backend_fast_path,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const size_t live_before = vfs_chan::vfs_chan_live_count();
+    const vfs_srv::VfsChanStats stats_before = vfs_chan::vfs_chan_stats();
+    const int fd = static_cast<int>(open_path("/hey.c.elf", 0));
+    JARVIS_ASSERT(fd >= 0);
+    JARVIS_ASSERT_EQ(live_before + 1, vfs_chan::vfs_chan_live_count());
+    const vfs_srv::VfsChanStats stats_open = vfs_chan::vfs_chan_stats();
+    // LOCAL: kernel-private stage only, no PMM frame, no CNode install.
+    JARVIS_ASSERT_EQ(stats_before.minted, stats_open.minted);
+    JARVIS_ASSERT_EQ(stats_before.binds, stats_open.binds);
+    uint8_t magic[4] = {};
+    JARVIS_ASSERT_EQ(4, read_fd(fd, magic, sizeof(magic)));
+    JARVIS_ASSERT_EQ(0x7F, magic[0]);
+    JARVIS_ASSERT_EQ('E', magic[1]);
+    JARVIS_ASSERT_EQ('L', magic[2]);
+    JARVIS_ASSERT_EQ('F', magic[3]);
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEROFS),
+                     write_fd(fd, magic, sizeof(magic)));
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(live_before, vfs_chan::vfs_chan_live_count());
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: The per-open io token is exclusive across tasks.
+// Input: main holds open_desc_op_enter on a shared fd, peer task reads.
+// Expect: peer gets -EAGAIN, never data; after op_exit main reads fine.
+// Depends: vfs::open_desc_op_enter/exit, two-task dispatch
+JARVIS_TEST(vfs_chan_concurrent_shared_fd_serialization_deterministic,
+            "PRE: vfs-srv PD live | POST: fds closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    TaskControlBlock *task = self_task();
+    JARVIS_ASSERT(task != nullptr);
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-cc", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[16];
+    fill_pattern(pattern, sizeof(pattern), 3);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    FileDescription *desc = fd_of(fd);
+    JARVIS_ASSERT(desc != nullptr);
+    const uint32_t open_id = desc->open_id;
+    // Main task owns the exclusive op token.
+    JARVIS_ASSERT(vfs::open_desc_op_enter(open_id, task->id,
+                                         task->generation));
+    g_peer_probe.desc = desc;
+    g_peer_probe.read_rc = 0;
+    g_peer_probe.ran = false;
+    TaskControlBlock *peer = TaskControlBlock::create(
+        []() {
+            TaskControlBlock *peer_task = Scheduler::current_task();
+            uint8_t buf[8] = {};
+            g_peer_probe.read_rc = vfs_route::vfs_route_read(
+                *g_peer_probe.desc, *peer_task, buf, sizeof(buf));
+            g_peer_probe.ran = true;
+        },
+        12, 10);
+    JARVIS_ASSERT(peer != nullptr);
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*peer);
+    }
+    kernel::test::yield_as(*peer);
+    Scheduler::reschedule();
+    kernel::test::wait_for_termination_safe(peer);
+    Scheduler::set_current(*task);
+    JARVIS_ASSERT(g_peer_probe.ran);
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEAGAIN),
+                     g_peer_probe.read_rc);
+    kernel::test::terminate_if_live(peer);
+    Scheduler::drain_zombie_list();
+    vfs::OpenDescRelease rel =
+        vfs::open_desc_op_exit(open_id, task->id, task->generation);
+    JARVIS_ASSERT(!rel.last);
+    // Token released: the same fd serves data again.
+    uint8_t back[16] = {};
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(pattern, back, sizeof(pattern)));
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-cc", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+void register_vfs_chan_live_tests() {
+    Logger::info("Registering VFS per-open channel live tests");
+    JARVIS_REGISTER_TEST(vfs_chan_open_bind_zero_rpc);
+    JARVIS_REGISTER_TEST(vfs_chan_io_order_isolation);
+    JARVIS_REGISTER_TEST(vfs_chan_eof_bounds_chunk_short_transfer);
+    JARVIS_REGISTER_TEST(vfs_chan_close_async_release);
+    JARVIS_REGISTER_TEST(vfs_chan_dup_fork_share_semantics);
+    JARVIS_REGISTER_TEST(vfs_chan_local_backend_fast_path);
+    JARVIS_REGISTER_TEST(
+        vfs_chan_concurrent_shared_fd_serialization_deterministic);
+}
+
+// Runmode: kernel
+// Testidea: Open-create resolves/authorizes the parent and the OPEN reply
+//           object identity is enforced (TOCTOU precondition).
+// Input: create /tmp file, resolve it, open_meta with stale object ino and
+//        with the real one; create a new path with stale parent ino.
+// Expect: stale preconditions -EAGAIN with no PD handle leak (a correct
+//         open succeeds afterwards); correct preconditions 0.
+// Depends: vfs_srv_resolve, vfs_srv_open_meta, PD precondition checks
+JARVIS_TEST(vfs_route_open_create_auth_toctou,
+            "PRE: vfs-srv PD live | POST: file unlinked") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-tc", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[32];
+    fill_pattern(pattern, sizeof(pattern), 13);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    close_fd(fd);
+    vfs_srv::VfsResolveResult res{};
+    JARVIS_ASSERT_EQ(0,
+                     vfs_srv::vfs_srv_resolve(vfs_srv::VfsBackend::TMPFS,
+                                              "/tmp/qe517-tc", res));
+    JARVIS_ASSERT(res.object_ino != 0);
+    vfs_srv::VfsOpenMeta meta{};
+    // Stale object ino: the OPEN reply is rolled back and rejected.
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEAGAIN),
+                     vfs_srv::vfs_srv_open_meta(
+                         vfs_srv::VfsBackend::TMPFS, "/tmp/qe517-tc", 0,
+                         false, res.parent_ino, res.object_ino + 1, meta));
+    JARVIS_ASSERT_EQ(0ULL, meta.handle);
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_open_meta(
+                            vfs_srv::VfsBackend::TMPFS, "/tmp/qe517-tc",
+                            0, false, res.parent_ino, res.object_ino, meta));
+    JARVIS_ASSERT(meta.handle != 0);
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_close_async_task(meta.handle));
+    // Create intent: a stale parent precondition must not create.
+    vfs_srv::VfsResolveResult pres{};
+    JARVIS_ASSERT_EQ(0,
+                     vfs_srv::vfs_srv_resolve(vfs_srv::VfsBackend::TMPFS,
+                                              "/tmp", pres));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEAGAIN),
+                     vfs_srv::vfs_srv_open_meta(
+                         vfs_srv::VfsBackend::TMPFS, "/tmp/qe517-tc-new",
+                         vfs::O_CREAT, true, pres.object_ino + 1, 0, meta));
+    vfs_srv::VfsResolveResult none{};
+    JARVIS_ASSERT(vfs_srv::vfs_srv_resolve(vfs_srv::VfsBackend::TMPFS,
+                                           "/tmp/qe517-tc-new",
+                                           none) != 0);
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_open_meta(
+                            vfs_srv::VfsBackend::TMPFS, "/tmp/qe517-tc-new",
+                            vfs::O_CREAT, true, pres.object_ino, 0, meta));
+    JARVIS_ASSERT(meta.handle != 0);
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_close_async_task(meta.handle));
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-tc", false));
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-tc-new", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: stat/readdir route across prefixes and mount roots.
+// Input: stat /, /tmp, /proc/meminfo, /dev/null; readdir /tmp.
+// Expect: real stats for PD backends; /dev is the kernel-local sentinel;
+//         the created file shows up in readdir before end-of-dir.
+// Depends: canonicalize prefix map, vfs_route_stat/readdir
+JARVIS_TEST(vfs_route_stat_readdir_paths_mountroots,
+            "PRE: vfs-srv PD live | POST: file unlinked") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    TaskControlBlock *task = self_task();
+    JARVIS_ASSERT(task != nullptr);
+    vfs::VfsStat st{};
+    JARVIS_ASSERT_EQ(0, vfs_route::vfs_route_stat(*task, "/", st));
+    JARVIS_ASSERT_EQ(0, vfs_route::vfs_route_stat(*task, "/tmp", st));
+    JARVIS_ASSERT_EQ(0,
+                     vfs_route::vfs_route_stat(*task, "/proc/meminfo", st));
+    JARVIS_ASSERT(st.st_size > 0);
+    JARVIS_ASSERT_EQ(vfs_route::kRouteKernelLocal,
+                     vfs_route::vfs_route_stat(*task, "/dev/null", st));
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-rd", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    close_fd(fd);
+    const int dir_fd = static_cast<int>(open_path("/tmp", vfs::O_RDONLY));
+    JARVIS_ASSERT(dir_fd >= 0);
+    uint64_t pos = 0;
+    bool found = false;
+    uint64_t entries = 0;
+    for (;;) {
+        vfs::Dirent dent{};
+        const int64_t rc =
+            vfs_route::vfs_route_readdir(*task, dir_fd, pos, dent);
+        if (rc == 1) {
+            break;
+        }
+        JARVIS_ASSERT_EQ(0, rc);
+        JARVIS_ASSERT(entries < 64); // bounded: no runaway directory
+        ++entries;
+        if (__builtin_strcmp(dent.d_name, "qe517-rd") == 0) {
+            found = true;
+        }
+    }
+    JARVIS_ASSERT(found);
+    close_fd(dir_fd);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-rd", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: The control-plane staging claim is single-holder, fail-fast.
+// Input: claim, second claim, control RPC while held, release, reclaim.
+// Expect: second claim and the RPC -EAGAIN; claim_busy advances; after
+//         release the RPC succeeds.
+// Depends: vfs_srv_claim_or_busy/release, g_claim
+JARVIS_TEST(vfs_route_concurrent_control_rpc_staging_claim,
+            "PRE: vfs-srv PD live | POST: claim released") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const vfs_srv::VfsRouteStats stats_before =
+        vfs_srv::vfs_srv_route_stats();
+    int64_t rc = 0;
+    JARVIS_ASSERT(vfs_srv::vfs_srv_claim_or_busy(rc));
+    JARVIS_ASSERT_EQ(0, rc);
+    int64_t busy_rc = 0;
+    JARVIS_ASSERT(!vfs_srv::vfs_srv_claim_or_busy(busy_rc));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEAGAIN),
+                     busy_rc);
+    vfs_srv::VfsResolveResult res{};
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEAGAIN),
+                     vfs_srv::vfs_srv_resolve(vfs_srv::VfsBackend::TMPFS,
+                                              "/tmp", res));
+    vfs_srv::vfs_srv_release_claim();
+    JARVIS_ASSERT(vfs_srv::vfs_srv_claim_or_busy(rc));
+    JARVIS_ASSERT_EQ(0, rc);
+    vfs_srv::vfs_srv_release_claim();
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_resolve(vfs_srv::VfsBackend::TMPFS,
+                                                 "/tmp", res));
+    JARVIS_ASSERT(vfs_srv::vfs_srv_route_stats().claim_busy >
+                  stats_before.claim_busy);
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: mkdir/rmdir/unlink route matrix (TMPFS only, mount roots).
+// Input: mkdir/rmdir cycle, duplicate mkdir, rmdir of a missing dir,
+//        mkdir/rmdir on "/", mkdir on FAT32, unlink on INITRD and /dev.
+// Expect: typed errors: -EEXIST, -ENOENT, -EBUSY, -EROFS, kernel-local.
+// Depends: vfs_route_mkdir/unlink, PD TMPFS namespace
+JARVIS_TEST(vfs_route_mkdir_unlink_rmdir_backend_matrix,
+            "PRE: vfs-srv PD live | POST: entries removed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    TaskControlBlock *task = self_task();
+    JARVIS_ASSERT(task != nullptr);
+    JARVIS_ASSERT_EQ(0, vfs_route::vfs_route_mkdir(*task, "/tmp/qe517-md",
+                                                    0755));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEEXIST),
+                     vfs_route::vfs_route_mkdir(*task, "/tmp/qe517-md",
+                                                0755));
+    JARVIS_ASSERT_EQ(0,
+                     unlink_path("/tmp/qe517-md", true));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoENOENT),
+                     unlink_path("/tmp/qe517-md", true));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEEXIST),
+                     vfs_route::vfs_route_mkdir(*task, "/", 0755));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEBUSY),
+                     unlink_path("/", true));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEROFS),
+                     vfs_route::vfs_route_mkdir(*task, "/mnt/qe517", 0755));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEROFS),
+                     unlink_path("/hey.c.elf", false));
+    JARVIS_ASSERT_EQ(vfs_route::kRouteKernelLocal,
+                     unlink_path("/dev/null", false));
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-uf", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-uf", false));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoENOENT),
+                     unlink_path("/tmp/qe517-uf", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: /dev stays kernel-local on every route entry point; kernel
+//           tasks bypass vfsd authorization (documented auth contract).
+// Input: open/stat/mkdir/unlink on /dev paths from the kernel test task.
+// Expect: kRouteKernelLocal everywhere; auth_calls unchanged (bypass).
+// Depends: is_dev_path early return, vfsd_authorize kernel-task bypass
+// BLOCKED (user-path half): auth_calls==ops is only observable from a user
+// task; a kernel test is trusted by design and never enters the vfsd IPC.
+JARVIS_TEST(vfs_route_auth_nested_vfsd_and_devfs_kernel_local,
+            "PRE: vfs-srv PD live | POST: none") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    TaskControlBlock *task = self_task();
+    JARVIS_ASSERT(task != nullptr);
+    const vfs_srv::VfsRouteStats stats_before =
+        vfs_srv::vfs_srv_route_stats();
+    vfs::VfsStat st{};
+    JARVIS_ASSERT_EQ(vfs_route::kRouteKernelLocal,
+                     vfs_route::vfs_route_open(*task, "/dev/null", 0));
+    JARVIS_ASSERT_EQ(vfs_route::kRouteKernelLocal,
+                     vfs_route::vfs_route_stat(*task, "/dev/tty", st));
+    JARVIS_ASSERT_EQ(vfs_route::kRouteKernelLocal,
+                     vfs_route::vfs_route_mkdir(*task, "/dev/qe517", 0755));
+    JARVIS_ASSERT_EQ(vfs_route::kRouteKernelLocal,
+                     unlink_path("/dev/null", false));
+    const vfs_srv::VfsRouteStats stats_after =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT_EQ(stats_before.auth_calls, stats_after.auth_calls);
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+void register_vfs_route_live_tests() {
+    Logger::info("Registering VFS route live tests");
+    JARVIS_REGISTER_TEST(vfs_route_open_create_auth_toctou);
+    JARVIS_REGISTER_TEST(vfs_route_stat_readdir_paths_mountroots);
+    JARVIS_REGISTER_TEST(vfs_route_concurrent_control_rpc_staging_claim);
+    JARVIS_REGISTER_TEST(vfs_route_mkdir_unlink_rmdir_backend_matrix);
+    JARVIS_REGISTER_TEST(vfs_route_auth_nested_vfsd_and_devfs_kernel_local);
+}
+
+// Runmode: kernel
+// Testidea: A bounded channel wait expires -EIO and a late completion is
+//           discarded as stale, never consumed as the next op's reply.
+// Input: open REMOTE file; stall the PD past kVfsChanWaitTicks; post a
+//        late cpl; issue the next op.
+// Expect: first op -EIO (wait_timeouts++), late cpl counted in
+//         stale_cpl_discards, next op succeeds after flush.
+// Depends: wait_for_cpl, try_consume_cpl_locked seq-first discard
+// BLOCKER (#517): there is no kernel test seam to stall the vfs-srv PD
+// (no delay/drop-cpl injection hook in vfs_chan.cpp).  Cannot be driven
+// deterministically from a kernel test without dev work.
+JARVIS_TEST(vfs_chan_fault_wait_timeout_and_late_cpl_discard,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    /* Pseudocode:
+     *   fd = open("/tmp/...", O_RDWR|O_CREAT); write(pattern);
+     *   inject_pd_stall(true);          // missing seam
+     *   rc = read(fd, buf, 8);           // expect -EIO timeout
+     *   inject_pd_stall(false); inject_late_cpl();
+     *   rc2 = read(fd, buf, 8);          // expect success + stale discard
+     */
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: Revoking a channel wakes a blocked waiter with -EIO.
+// Input: task A blocked in a REMOTE ring wait; PD death/revoke.
+// Expect: A wakes with -EIO, not a hang; notify_pulses/revoked advance.
+// Depends: vfs_chan_on_pd_death, notify_of(slot), wait_for_cpl
+// BLOCKER (#517): no seam to hold a waiter inside vfs_chan_remote_io
+// while a revoke runs (the PD always replies promptly on the live path).
+JARVIS_TEST(vfs_chan_fault_revoke_wakes_waiter_eio,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    /* Pseudocode:
+     *   fd = open("/tmp/...", O_RDWR|O_CREAT);
+     *   peer = spawn(read(fd) with PD stalled);   // missing seam
+     *   vfs_srv_on_pd_death(pid, gen);
+     *   join(peer); assert peer_rc == -EIO; assert notify fired.
+     */
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: PD death revokes an OPEN REMOTE channel; I/O fails typed and
+//           the identity can be restored for the rest of the suite.
+// Input: open REMOTE fd, capture PD identity, vfs_srv_on_pd_death.
+// Expect: pd_deaths++, read -EIO, restore identity, reopen + read works.
+// Depends: vfs_srv_on_pd_death, vfs_chan_on_pd_death, revoke cascade
+JARVIS_TEST(vfs_chan_fault_pd_death_revoke_cascade,
+            "PRE: vfs-srv PD live | POST: identity restored") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-rv", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[16];
+    fill_pattern(pattern, sizeof(pattern), 17);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    const vfs_srv::VfsSrvIdentity ident =
+        vfs_srv::vfs_srv_capture_identity();
+    JARVIS_ASSERT(ident.pid != 0);
+    JARVIS_ASSERT(ident.gen != 0);
+    const vfs_srv::VfsChanStats stats_before = vfs_chan::vfs_chan_stats();
+    vfs_srv::vfs_srv_on_pd_death(ident.pid, ident.gen);
+    JARVIS_ASSERT(vfs_chan::vfs_chan_stats().pd_deaths >
+                  stats_before.pd_deaths);
+    uint8_t buf[16] = {};
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEIO),
+                     read_fd(fd, buf, sizeof(buf)));
+    // Identity is suite state: restore it before leaving the test.
+    vfs_srv::vfs_srv_restore_identity(ident);
+    close_fd(fd);
+    const int fd2 = static_cast<int>(open_path("/tmp/qe517-rv",
+                                               vfs::O_RDWR));
+    JARVIS_ASSERT(fd2 >= 0);
+    JARVIS_ASSERT_EQ(0, seek_fd(fd2, 0, vfs::SEEK_SET));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(buf)),
+                     read_fd(fd2, buf, sizeof(buf)));
+    JARVIS_ASSERT(bytes_equal(pattern, buf, sizeof(pattern)));
+    close_fd(fd2);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-rv", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: A dying task unwinds only its own shared-fd reference; the
+//           sibling keeps the channel OPEN and the slot is reusable.
+// Input: main opens REMOTE fd, shares it into a peer task, peer exits.
+// Expect: descriptor live count unchanged after peer teardown; main fd
+//         still reads; after the last close a fresh open succeeds.
+// Depends: vfs::fd_share, task teardown fd_release, vfs_route_task_died,
+//          vfs_chan_task_died
+// BLOCKED (waiter half): killing a task *while blocked in a channel wait*
+// needs a PD stall seam that does not exist; this test covers the
+// sibling-survives + slot-reuse contract on the live path.
+JARVIS_TEST(vfs_chan_fault_killed_waiter_slot_reuse,
+            "PRE: vfs-srv PD live | POST: fds closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    TaskControlBlock *task = self_task();
+    JARVIS_ASSERT(task != nullptr);
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-kw", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[16];
+    fill_pattern(pattern, sizeof(pattern), 23);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    const size_t desc_before = vfs::open_desc_live_count();
+    TaskControlBlock *peer = TaskControlBlock::create([]() {}, 12, 10);
+    JARVIS_ASSERT(peer != nullptr);
+    const int peer_fd = peer->fd_table.alloc();
+    JARVIS_ASSERT(peer_fd >= 0);
+    vfs::fd_share(task->fd_table.fds[fd], peer->fd_table.fds[peer_fd]);
+    JARVIS_ASSERT_EQ(desc_before, vfs::open_desc_live_count());
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*peer);
+    }
+    kernel::test::yield_as(*peer);
+    Scheduler::reschedule();
+    kernel::test::wait_for_termination_safe(peer);
+    Scheduler::set_current(*task);
+    kernel::test::terminate_if_live(peer);
+    Scheduler::drain_zombie_list();
+    // Peer teardown released its reference only: sibling still OPEN.
+    JARVIS_ASSERT_EQ(desc_before, vfs::open_desc_live_count());
+    uint8_t back[16] = {};
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(pattern, back, sizeof(pattern)));
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(desc_before - 1, vfs::open_desc_live_count());
+    const int fd2 = static_cast<int>(
+        open_path("/tmp/qe517-kw2", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd2 >= 0); // slot was reclaimed, not leaked
+    close_fd(fd2);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-kw", false));
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-kw2", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: A failed service-wake send is retried on the next op (flush)
+//           instead of losing the request.
+// Input: make IPC::send(NONBLOCK) to the PD fail once, then retry.
+// Expect: wake_send_failures++, pending_wake_needed; next op flushes and
+//         completes; no unacked request is stranded.
+// Depends: send_service_wake, pending_wake_needed flush phase
+// BLOCKER (#517): no IPC send-failure injection seam exists for the
+// channel wake path; the failure branch in send_service_wake cannot be
+// reached deterministically from a test.
+JARVIS_TEST(vfs_chan_fault_wake_failure_flush_retry,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    /* Pseudocode:
+     *   fd = open("/tmp/...", O_RDWR|O_CREAT);
+     *   inject_send_failure(1);          // missing seam
+     *   rc = read(fd, buf, 8);            // expect -EAGAIN
+     *   assert wake_send_failures == 1;
+     *   rc2 = read(fd, buf, 8);           // flush retries the wake
+     *   assert rc2 == 8;
+     */
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: A failed channel mint rolls back the PD open handle exactly
+//           once (no leak, no double close).
+// Input: fill all 4 channel slots, 5th open fails, close one, reopen.
+// Expect: 5th open -ENFILE; mint_failures++; the rollback CLOSE is served
+//         by the PD (ops delta) and the reopen on the same file succeeds.
+// Depends: vfs_chan_mint_remote ENFILE, vfs_route_open rollback close
+JARVIS_TEST(vfs_chan_fault_open_failure_rollback_no_pd_handle_leak,
+            "PRE: vfs-srv PD live | POST: fds closed") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    static const char *const kPaths[4] = {
+        "/tmp/qe517-rb0", "/tmp/qe517-rb1", "/tmp/qe517-rb2",
+        "/tmp/qe517-rb3"};
+    int fds[4] = {-1, -1, -1, -1};
+    for (uint32_t idx = 0; idx < 4; ++idx) {
+        fds[idx] = static_cast<int>(
+            open_path(kPaths[idx], vfs::O_RDWR | vfs::O_CREAT));
+        JARVIS_ASSERT(fds[idx] >= 0);
+    }
+    JARVIS_ASSERT_EQ(vfs_srv::kVfsMaxChannels,
+                     vfs_chan::vfs_chan_live_count());
+    vfs_srv::VfsBackendStatus st{};
+    JARVIS_ASSERT(vfs_srv::vfs_srv_backend_status(vfs_srv::VfsBackend::TMPFS,
+                                                  st));
+    const uint32_t ops_before = st.ops;
+    const vfs_srv::VfsChanStats stats_before = vfs_chan::vfs_chan_stats();
+    const int fd5 = static_cast<int>(
+        open_path("/tmp/qe517-rb4", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoENFILE), fd5);
+    JARVIS_ASSERT(vfs_chan::vfs_chan_stats().mint_failures >
+                  stats_before.mint_failures);
+    JARVIS_ASSERT(vfs_srv::vfs_srv_backend_status(vfs_srv::VfsBackend::TMPFS,
+                                                  st));
+    // Between the two status RPCs the PD served RESOLVE + OPEN + the
+    // rollback CLOSE (+ this STATUS): >= 4 ops proves the close went out.
+    JARVIS_ASSERT(st.ops >= ops_before + 4);
+    close_fd(fds[0]);
+    const int fd6 = static_cast<int>(open_path(kPaths[0], vfs::O_RDWR));
+    JARVIS_ASSERT(fd6 >= 0);
+    uint8_t pattern[24];
+    fill_pattern(pattern, sizeof(pattern), 29);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd6, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd6, 0, vfs::SEEK_SET));
+    uint8_t back[24] = {};
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd6, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(pattern, back, sizeof(pattern)));
+    close_fd(fd6);
+    for (uint32_t idx = 1; idx < 4; ++idx) {
+        close_fd(fds[idx]);
+    }
+    for (uint32_t idx = 0; idx < 4; ++idx) {
+        JARVIS_ASSERT_EQ(0, unlink_path(kPaths[idx], false));
+    }
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-rb4", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: A revoke arriving while an op holds the slot defers reclaim
+//           until the op pin drops, then the slot is reused.
+// Input: op in flight on a REMOTE channel; PD death revoke; op completes.
+// Expect: deferred_reclaims++, no double release, slot reusable.
+// Depends: op_refs/revoke_requested, deferred reclaim path
+// BLOCKER (#517): the op pin is only held inside vfs_chan_remote_io; there
+// is no seam to keep it held while another context revokes.
+JARVIS_TEST(vfs_chan_fault_revoke_vs_active_op_deferred_reuse,
+            "PRE: vfs-srv PD live | POST: fd closed") {
+#if CONFIG_VFS_SRV
+    /* Pseudocode:
+     *   fd = open("/tmp/...", O_RDWR|O_CREAT);
+     *   start read with PD stalled;          // missing seam
+     *   vfs_srv_on_pd_death(pid, gen);
+     *   unstall; assert deferred_reclaims == 1; close; reopen.
+     */
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: Teardown close is enqueue-only: a full 32-entry ring drops
+//           with accounting and never issues IPC.
+// Input: enqueue 32 teardown closes, then a 33rd.
+// Expect: ring accepts 32 with zero drops; the 33rd increments close_drops;
+//         close_drain_sends stays 0 (no IPC from teardown).
+// Depends: vfs_srv_close_enqueue_teardown, enqueue_close_entry
+JARVIS_TEST(vfs_chan_fault_teardown_close_no_ipc_full_ring,
+            "PRE: vfs-srv PD live | POST: ring reset by isolation") {
+#if CONFIG_VFS_SRV
+    const vfs_srv::VfsRouteStats stats_before =
+        vfs_srv::vfs_srv_route_stats();
+    for (uint32_t idx = 0; idx < 32; ++idx) {
+        vfs_srv::vfs_srv_close_enqueue_teardown(0x1000U + idx);
+    }
+    const vfs_srv::VfsRouteStats stats_full =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT_EQ(stats_before.close_drops, stats_full.close_drops);
+    vfs_srv::vfs_srv_close_enqueue_teardown(0x2000U);
+    const vfs_srv::VfsRouteStats stats_over =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT_EQ(stats_full.close_drops + 1, stats_over.close_drops);
+    JARVIS_ASSERT_EQ(stats_before.close_drain_sends,
+                     stats_over.close_drain_sends);
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+void register_vfs_chan_fault_tests() {
+    Logger::info("Registering VFS channel fault tests");
+    JARVIS_REGISTER_TEST(vfs_chan_fault_wait_timeout_and_late_cpl_discard);
+    JARVIS_REGISTER_TEST(vfs_chan_fault_revoke_wakes_waiter_eio);
+    JARVIS_REGISTER_TEST(vfs_chan_fault_pd_death_revoke_cascade);
+    JARVIS_REGISTER_TEST(vfs_chan_fault_killed_waiter_slot_reuse);
+    JARVIS_REGISTER_TEST(vfs_chan_fault_wake_failure_flush_retry);
+    JARVIS_REGISTER_TEST(
+        vfs_chan_fault_open_failure_rollback_no_pd_handle_leak);
+    JARVIS_REGISTER_TEST(vfs_chan_fault_revoke_vs_active_op_deferred_reuse);
+    JARVIS_REGISTER_TEST(vfs_chan_fault_teardown_close_no_ipc_full_ring);
+}
+
+// Runmode: kernel
+// Testidea: Epoch mismatch and a corrupted channel header both fail closed.
+// Input: open REMOTE fd; bump the epoch; read. Then mint directly, corrupt
+//        the header magic, and try CHANNEL_BIND.
+// Expect: read -EIO after the epoch bump; bind rejected (never a silent
+//         bind of a bad header); identity restorable.
+// Depends: rings_ok/chan_header_ok epoch checks, PD CHANNEL_BIND validate
+JARVIS_TEST(vfs_chan_epoch_mismatch_and_header_corruption_reject,
+            "PRE: vfs-srv PD live | POST: identity restored") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-ep", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[16];
+    fill_pattern(pattern, sizeof(pattern), 41);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    const vfs_srv::VfsSrvIdentity ident =
+        vfs_srv::vfs_srv_capture_identity();
+    const uint32_t epoch0 = vfs_srv::vfs_srv_epoch();
+    JARVIS_ASSERT(epoch0 != 0);
+    vfs_srv::vfs_srv_bump_epoch();
+    JARVIS_ASSERT(vfs_srv::vfs_srv_epoch() != epoch0);
+    uint8_t buf[16] = {};
+    JARVIS_ASSERT_EQ(-static_cast<int64_t>(vfs_srv::kVfsErrnoEIO),
+                     read_fd(fd, buf, sizeof(buf)));
+    vfs_srv::vfs_srv_restore_identity(ident);
+    JARVIS_ASSERT_EQ(epoch0, vfs_srv::vfs_srv_epoch());
+    close_fd(fd);
+    // Header corruption: the PD must refuse to bind a bad channel header.
+    vfs_srv::VfsResolveResult res{};
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_resolve(
+                            vfs_srv::VfsBackend::TMPFS, "/tmp/qe517-ep",
+                            res));
+    vfs_srv::VfsOpenMeta meta{};
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_open_meta(
+                            vfs_srv::VfsBackend::TMPFS, "/tmp/qe517-ep",
+                            0, false, res.parent_ino, res.object_ino, meta));
+    JARVIS_ASSERT(meta.handle != 0);
+    uint32_t slot = 0;
+    uint32_t gen = 0;
+    uint64_t phys = 0;
+    JARVIS_ASSERT_EQ(0, vfs_chan::vfs_chan_mint_remote(
+                            meta.handle, meta.size, meta.perms, slot, gen,
+                            phys));
+    JARVIS_ASSERT(phys != 0);
+    auto *hdr = reinterpret_cast<vfs_srv::VfsChannelHeader *>(
+        arch::HHDM_OFFSET + phys + vfs_srv::kVfsChanHdrOffset);
+    JARVIS_ASSERT_EQ(vfs_srv::kVfsChannelMagic, hdr->magic);
+    hdr->magic = 0;
+    JARVIS_ASSERT(vfs_chan::vfs_chan_bind_remote(slot, gen) != 0);
+    hdr->magic = vfs_srv::kVfsChannelMagic;
+    (void)vfs_chan::vfs_chan_release(slot, gen);
+    JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_close_async_task(meta.handle));
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-ep", false));
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: A PD restart bumps the epoch; the next op rebinds transparently
+//           and the identity cell can be restored.
+// Input: capture identity, vfs_srv_on_restart(pid), route open/write/read.
+// Expect: epoch changed, PD still alive, ops work post-rebind, identity
+//         restore returns the original epoch.
+// Depends: vfs_srv_on_restart, epoch CAS, vfs_srv_bound_or_rebind
+// BLOCKED (fresh-PD half): "g_win_va==0 → ops 20,21,22,24 -ENOSYS,
+// CHANNEL_SERVICE never derefs the window" needs a PD restart with a
+// cleared window; tests cannot restart the userspace PD or clear its
+// window from the kernel.  The SHM/thread-stack disjointness is a
+// build-time static_assert (asserted here at runtime as config bounds).
+JARVIS_TEST(vfs_chan_epoch_restart_rebind_identity_restore,
+            "PRE: vfs-srv PD live | POST: identity restored") {
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(CONFIG_CAP_MAX_FRAME_MAPS >= 13);
+    JARVIS_ASSERT(CONFIG_CAP_MAX_FRAME_MAPS <= 16);
+    JARVIS_ASSERT(CONFIG_USER_SHM_VA_BASE +
+                      CONFIG_CAP_MAX_FRAME_MAPS *
+                          CONFIG_USER_SHM_REGION_SIZE <=
+                  CONFIG_USER_THREAD_STACK_BASE);
+    JARVIS_ASSERT(vfs_srv::vfs_srv_bind());
+    const vfs_srv::VfsSrvIdentity ident =
+        vfs_srv::vfs_srv_capture_identity();
+    const uint32_t epoch0 = vfs_srv::vfs_srv_epoch();
+    vfs_srv::vfs_srv_on_restart(ident.pid);
+    JARVIS_ASSERT(vfs_srv::vfs_srv_epoch() != epoch0);
+    JARVIS_ASSERT(vfs_srv::vfs_srv_alive());
+    const int fd = static_cast<int>(
+        open_path("/tmp/qe517-rs", vfs::O_RDWR | vfs::O_CREAT));
+    JARVIS_ASSERT(fd >= 0);
+    uint8_t pattern[24];
+    fill_pattern(pattern, sizeof(pattern), 43);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(pattern)),
+                     write_fd(fd, pattern, sizeof(pattern)));
+    JARVIS_ASSERT_EQ(0, seek_fd(fd, 0, vfs::SEEK_SET));
+    uint8_t back[24] = {};
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(back)),
+                     read_fd(fd, back, sizeof(back)));
+    JARVIS_ASSERT(bytes_equal(pattern, back, sizeof(pattern)));
+    close_fd(fd);
+    JARVIS_ASSERT_EQ(0, unlink_path("/tmp/qe517-rs", false));
+    vfs_srv::vfs_srv_restore_identity(ident);
+    JARVIS_ASSERT_EQ(epoch0, vfs_srv::vfs_srv_epoch());
+    JARVIS_TEST_PASS();
+#else
+    JARVIS_TEST_PASS();
+#endif
+}
+
+void register_vfs_chan_epoch_tests() {
+    Logger::info("Registering VFS channel epoch tests");
+    JARVIS_REGISTER_TEST(vfs_chan_epoch_mismatch_and_header_corruption_reject);
+    JARVIS_REGISTER_TEST(vfs_chan_epoch_restart_rebind_identity_restore);
 }

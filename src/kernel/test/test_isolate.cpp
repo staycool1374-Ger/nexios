@@ -30,6 +30,7 @@
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/vfs/vfsd.hpp>
+#include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/vfs/tmpfs.hpp>
 #include <kernel/driver/iocd.hpp>
@@ -230,8 +231,22 @@ static size_t off_kbd_owned() {
     return off_watchdogd_pid() + sizeof(uint64_t);
 }
 
-static size_t off_bufpool() {
+#if CONFIG_VFS_SRV
+// Issue #517: the vfs-srv PD identity cell (pid/gen/epoch) is a TU static,
+// not snapshot content; saved/restored beside the daemon PIDs so a test that
+// bumps/revokes/restores it cannot leak into the next cycle.
+static size_t off_vfs_srv_identity() {
     return off_kbd_owned() + sizeof(uint64_t);
+}
+#endif
+
+static size_t off_bufpool() {
+#if CONFIG_VFS_SRV
+    return off_vfs_srv_identity() +
+           sizeof(kernel::vfs_srv::VfsSrvIdentity);
+#else
+    return off_kbd_owned() + sizeof(uint64_t);
+#endif
 }
 
 static constexpr uint64_t CANARY_BEFORE  = 0xCAFEBABE00000001ULL;
@@ -1614,6 +1629,12 @@ bool snapshot_create() {
         iocd::get_iocd_pid();
     *reinterpret_cast<uint64_t *>(g_snapshot + off_watchdogd_pid()) =
         watchdogd::get_watchdogd_pid();
+#if CONFIG_VFS_SRV
+    // Issue #517: vfs-srv PD identity beside the daemon PIDs.
+    *reinterpret_cast<kernel::vfs_srv::VfsSrvIdentity *>(
+        g_snapshot + off_vfs_srv_identity()) =
+        kernel::vfs_srv::vfs_srv_capture_identity();
+#endif
     // Issue #340 P1: snapshot the keyboard-ownership routing flag.
     *reinterpret_cast<uint64_t *>(g_snapshot + off_kbd_owned()) =
         iocd::is_keyboard_owned() ? 1ULL : 0ULL;
@@ -2337,6 +2358,14 @@ void snapshot_restore(const char *test_name) {
     cap::FrameUserMap::snapshot_reset();
     cap::MmioUserMap::snapshot_reset();
     kernel::ipc::PagerRegistry::snapshot_reset();
+#if CONFIG_VFS_SRV
+    // Issue #517: per-open channel slots, the route OpenDescription pool,
+    // the pending-close ring and the bound cache are TU statics outside the
+    // snapshot.  Reclaim them HERE, before the MemPool/PMM rewind below
+    // (same live-first order as the pin registries): CNode remove_if via the
+    // pinned PD CSpace, notify re-init, FrameCap revoke/release.
+    kernel::vfs_srv::vfs_srv_snapshot_reset();
+#endif
     // F2 (#555): the derivation table holds value-only edges keyed by CNode
     // serial. The rewind below restores slots/MemPool from baseline, so any
     // edge recorded after the snapshot would name a recycled slot or a stale
@@ -3232,6 +3261,12 @@ void snapshot_restore(const char *test_name) {
         *reinterpret_cast<uint64_t *>(g_snapshot + off_iocd_pid()));
     watchdogd::set_watchdogd_pid(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_watchdogd_pid()));
+#if CONFIG_VFS_SRV
+    // Issue #517: restore the PD identity captured at snapshot time.
+    kernel::vfs_srv::vfs_srv_restore_identity(
+        *reinterpret_cast<const kernel::vfs_srv::VfsSrvIdentity *>(
+            g_snapshot + off_vfs_srv_identity()));
+#endif
     // Issue #340 P1: restore input routing with the daemon PIDs (a test
     // aborting with ownership set must not reroute later tests).
     iocd::set_keyboard_owned(

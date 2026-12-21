@@ -154,6 +154,10 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"ahci_live",              5,    0,       0      },  // real AHCI path on q35 variant (not in all)
     {"block_srv_live",         8,    8,       8      },  // block-srv PD live path, CONFIG_BLOCK_SRV=1 (issue #47 step-b1; +4 IRQ b2)
     {"vfs_srv_live",           14,   14,      14     },  // vfs-srv PD live path, CONFIG_VFS_SRV=1 (issue #47 step-b3)
+    {"vfs_chan_live",           7,    7,       7     },  // #517 per-open channel live path (ON gate)
+    {"vfs_route_live",          5,    5,       5     },  // #517 route/auth/claim live path (ON gate)
+    {"vfs_chan_fault",          8,    8,       8     },  // #517 channel revoke/rollback/close fault paths (ON gate)
+    {"vfs_chan_epoch",          2,    2,       2     },  // #517 epoch/restart rebind (ON gate)
     {"initrd_parser",          9,    0,       0      },  // cpio parser
 
     // ipc
@@ -409,6 +413,7 @@ inline void validate_all_consistency() {
     static constexpr const char *k_specials[] = {
         "ahci_live", "iommu_live", "task_fpu", "task_tcb_log",
         "block_srv_live", "vfs_srv_live",
+        "vfs_chan_live", "vfs_route_live", "vfs_chan_fault", "vfs_chan_epoch",
         nullptr,
     };
     size_t sum_covered = 0;

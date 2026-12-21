@@ -126,6 +126,10 @@ void register_buffer_pool_tests();
 void register_block_device_tests();
 void register_block_srv_tests();
 void register_vfs_srv_tests();
+void register_vfs_chan_live_tests();
+void register_vfs_route_live_tests();
+void register_vfs_chan_fault_tests();
+void register_vfs_chan_epoch_tests();
 void register_fat32_tests();
 void register_vfs_fat32_tests();
 void register_ipc_blocking_tests();
@@ -634,6 +638,10 @@ static void run_drivers_core_group() { register_driver_tests(); }
 static void run_drivers_block_group() { register_block_device_tests(); }
 static void run_block_srv_live_group() { register_block_srv_tests(); }
 static void run_vfs_srv_live_group() { register_vfs_srv_tests(); }
+static void run_vfs_chan_live_group() { register_vfs_chan_live_tests(); }
+static void run_vfs_route_live_group() { register_vfs_route_live_tests(); }
+static void run_vfs_chan_fault_group() { register_vfs_chan_fault_tests(); }
+static void run_vfs_chan_epoch_group() { register_vfs_chan_epoch_tests(); }
 static void run_drivers_pci_group() { register_pci_tests(); }
 static void run_drivers_virtio_group() { register_virtio_tests(); }
 static void run_drivers_dma_group() { register_dma_tests(); }
@@ -1079,6 +1087,13 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     //    build plus the live vfs-srv PD (BIND/CAP_GET + shared window).
     //    Scripted runs use a dedicated -Dconfig_defs builddir.
     {"vfs_srv_live", []() { run_vfs_srv_live_group(); }},
+    // -- #517 Option C per-open channel/route classes (ON gate only) --
+    //    Same CONFIG_VFS_SRV=1 requirement as vfs_srv_live; with OFF they
+    //    register vacuous passes so the default aggregates stay green.
+    {"vfs_chan_live", []() { run_vfs_chan_live_group(); }},
+    {"vfs_route_live", []() { run_vfs_route_live_group(); }},
+    {"vfs_chan_fault", []() { run_vfs_chan_fault_group(); }},
+    {"vfs_chan_epoch", []() { run_vfs_chan_epoch_group(); }},
     {"drivers_pci", []() { run_drivers_pci_group(); }},
     {"drivers_virtio", []() { run_drivers_virtio_group(); }},
     {"drivers_dma", []() { run_drivers_dma_group(); }},
