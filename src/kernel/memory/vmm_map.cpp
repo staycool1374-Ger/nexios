@@ -431,6 +431,34 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
     tlb_shootdown(virt_addr, 0, false);
 }
 
+errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
+                                              uint64_t base_va,
+                                              uint64_t region_count,
+                                              uint64_t region_size) {
+    if (pml4_phys == 0 || region_count == 0 ||
+        region_size < arch::PAGE_SIZE || (region_size & (arch::PAGE_SIZE - 1)) != 0 ||
+        base_va + region_count * region_size < base_va) {
+        return errors::VMM_ERR_INVALID_ADDR;
+    }
+    const unsigned levels = vmm_arch_walk_levels();
+    for (uint64_t r = 0; r < region_count; ++r) {
+        const uint64_t va = base_va + r * region_size;
+        size_t idx[4] = {0, 0, 0, 0};
+        vmm_arch_walk_indices(va, idx);
+        uint64_t *table = reinterpret_cast<uint64_t *>(
+            arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
+        // Descend/create through the levels above the leaf table: each
+        // get_table call returns the child table and links it in place.
+        for (unsigned level = 0; level + 1 < levels; ++level) {
+            table = get_table(table, idx[level], true, true);
+            if (table == nullptr) {
+                return errors::VMM_ERR_PAGE_ALLOC;
+            }
+        }
+    }
+    return errors::VMM_ERR_OK;
+}
+
 errors::VmmError VMM::unmap_page_in_pml4_err(uint64_t virt_addr,
                                              uint64_t pml4_phys) {
     if ((virt_addr & (arch::PAGE_SIZE - 1)) != 0) {

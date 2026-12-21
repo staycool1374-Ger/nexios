@@ -45,7 +45,7 @@ namespace, handles and policy:
   chains the PD length-checks.
 - RAMDISK: kernel stages super + full dir region; the PD parses extents
   and packs (start_block, size); data reads are kernel-staged spans.
-- TMPFS/PIPE: PD-owned bounded stores (8×4 KiB files, 4×1 KiB rings);
+- TMPFS/PIPE: PD-owned bounded stores (8×16 KiB TMPFS files, 4×1 KiB rings);
   no staging, behavioral parity only.
 - DEVFS: static metadata table; data ops are `-ENOSYS` (device authority
   stays kernel-side — D3).
@@ -118,7 +118,10 @@ OFF emits zero new symbols/tables/fields (`FileDescription` keeps its
 (op@0, flags@1, rsvd@2, epoch@4, owner_id@8, owner_gen@12, ino@16,
 offset@24, size@32, status_op@40, status@42, rsvd2@44). Ops 0..19 are
 the #47 ABI; #517 appends `MKDIR=20`, `RMDIR=21`, `CHANNEL_BIND=22`,
-`CHANNEL_SERVICE=23`, `RESOLVE=24`. Flags are op-scoped:
+`CHANNEL_SERVICE=23`, `RESOLVE=24`, and the test-only seam
+`TEST_WINDOW_DROP=25` (clears the PD's `g_win_va` to emulate a fresh-PD
+window; window-gated ops reply `-ENOSYS`, the next CAP_GET remaps).
+Flags are op-scoped:
 `kVfsRpcFlagDegraded=0x01`, `kVfsFlagOpenCreate=0x40` (OPEN only),
 `kVfsFlagNoReply=0x80` (CLOSE/CHANNEL_SERVICE only). CAP_GET
 `flags=CapKind` 0..6 and never suppresses a reply; PD suppression is
@@ -264,12 +267,33 @@ helpers, `vfs_chan_live_count()`, `open_desc_live_count()`,
 unlinks/reads/writes/lseeks/fstats/closes/dup_shares/auth_calls/
 vfs_rpcs/channel_waits/notifies/block_calls/claim_busy/close_drops/
 close_drain_sends` and `minted/binds/revoked/reclaimed/task_died/
-wait_timeouts/wake_sends/wake_send_failures/service_calls/
+wait_timeouts/wake_sends/wake_send_failures/pending_wakes/service_calls/
 notify_pulses/stale_cpl_discards/forged_pulses_dropped/malformed_cpl/
-future_cpl/snapshot_resets/pd_deaths`. The overhead gate resets after
-open and asserts zero vfs/channel/wake/notify/auth on kernel-task LOCAL
-read, zero VFS RPC on REMOTE TMPFS read/write, `service==ops`,
-`notify==ops`, and `auth_calls==ops` separately on the user path.
+future_cpl/snapshot_resets/pd_deaths/rpc_claim_busy`. Wire points:
+`vfs_rpcs` per `vfs_srv_rpc`; `channel_waits` per channel wait;
+`notifies` per accepted wake pulse; `block_calls` per user-path vfsd
+authorize IPC; `reclaimed` per slot reclaim (remote `finish_reclaim` /
+LOCAL release); `rollbacks` per open/PD-handle rollback;
+`pending_wakes` per failed/suppressed service wake. The overhead gate
+resets after open and asserts zero vfs/channel/wake/notify/auth on
+kernel-task LOCAL read, zero VFS RPC on REMOTE TMPFS read/write,
+`service==ops`, `notify==ops`, and `auth_calls==ops` separately on the
+user path.
+
+**QE fault seams (issue #517 follow-up).** `vfs_chan_test_stall_service`:
+suppress PD wake delivery while reporting success (caller waits to
+`-EIO` timeout; `pending_wake_needed` forces flush on the next op).
+`vfs_chan_test_inject_send_failure(n)`: fail the next `n` wake sends
+(`-EAGAIN`, `wake_send_failures++`). `vfs_chan_test_inject_stale_cpl`:
+post a synthetic stale completion (`seq = req_seq - 1`) into the cpl
+ring (`stale_cpl_discards++`, then real cpl completes).
+`vfs_chan_test_waiter_present`: poll a registered channel waiter.
+`vfs_srv_test_drop_pd_window`: `TEST_WINDOW_DROP` span; all seams reset
+by `vfs_chan_snapshot_reset`. PD page-table spine for
+`CONFIG_USER_SHM_VA_BASE` (VFS_SRV and ramdiskd PDs) is pre-created at
+bring-up (outside test-active windows) before the first test snapshot so
+per-test window/channel maps never grow PD page tables inside a
+ResourceTracker window.
 
 **QE contract (#517, testbed lane):** add `vfs_chan_live` 7/7/7,
 `vfs_route_live` 5/5/5, `vfs_chan_fault` 8/8/8, `vfs_chan_epoch`

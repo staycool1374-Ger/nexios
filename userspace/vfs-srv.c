@@ -44,6 +44,7 @@ typedef enum {
     VFS_OP_CHANNEL_BIND = 22,
     VFS_OP_CHANNEL_SERVICE = 23,
     VFS_OP_RESOLVE = 24,
+    VFS_OP_TEST_WINDOW_DROP = 25,
 } vfs_srv_op_t;
 
 typedef enum {
@@ -263,9 +264,9 @@ static struct {
 } g_open[VFS_MAX_OPEN];
 static uint32_t g_open_gen;
 
-/* TMPFS arena: 8 entries x 4 KiB (files and directories, flat paths). */
+/* TMPFS arena: 8 entries x 16 KiB (4 x 4 KiB ring chunks; flat paths). */
 #define VFS_TMPFS_ENTRIES 8
-#define VFS_TMPFS_SIZE 4096
+#define VFS_TMPFS_SIZE 16384
 static struct {
     int used;
     int is_dir;
@@ -2003,6 +2004,14 @@ int main(void) {
         }
         case VFS_OP_INJECT_CORRUPT:
             g_corrupt_once = 1;
+            rep.status = 0;
+            break;
+        case VFS_OP_TEST_WINDOW_DROP:
+            /* Issue #517 QE seam: emulate a fresh PD with no mapped window
+             * (g_win_va == 0); window-gated ops then reply -ENOSYS until the
+             * next CAP_GET remaps the shared window. */
+            g_win_va = 0;
+            g_win_phys = 0;
             rep.status = 0;
             break;
         default:

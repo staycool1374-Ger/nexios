@@ -1,4 +1,5 @@
 #include <kernel/vfs/vfs_chan.hpp>
+#include <kernel/vfs/vfs_route.hpp>
 
 #if CONFIG_VFS_SRV
 
@@ -108,6 +109,13 @@ sync::SpinLock g_chan_lock{};
 uint8_t g_local_stage[vfs_srv::kVfsMaxChannels][vfs_srv::kVfsChanDataSize];
 uint32_t g_gen_counter = 0;
 vfs_srv::VfsChanStats g_stats{};
+
+/// @brief Issue #517 QE fault-injection seam state (reset on snapshot/init).
+struct ChanTestSeam {
+    uint32_t stall_service;
+    uint32_t send_fail_remaining;
+};
+ChanTestSeam g_seam{};
 
 struct PdIdent {
     uint64_t pid;
@@ -379,6 +387,7 @@ void finish_reclaim(uint32_t slot_idx, cap::FrameCap *fc, bool bind_pin,
         }
     }
     notify_of(slot_idx).init();
+    inc(g_stats.reclaimed);
 }
 
 /// @brief Roll back a bind that failed/revoked: consume the bind pin and
@@ -585,6 +594,28 @@ bool send_service_wake(uint32_t slot_idx, uint32_t chan_gen, uint32_t seq,
         return false;
     }
     Slot &s = g_slots[slot_idx];
+    // Issue #517 QE seam: IPC send-failure injection (NEXT count wakes).
+    uint32_t fail_left = __atomic_load_n(&g_seam.send_fail_remaining,
+                                         __ATOMIC_ACQUIRE);
+    while (fail_left != 0) {
+        if (__atomic_compare_exchange_n(&g_seam.send_fail_remaining,
+                                        &fail_left, fail_left - 1, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            inc(g_stats.wake_send_failures);
+            inc(g_stats.pending_wakes);
+            __atomic_store_n(&s.pending_wake_needed, 1, __ATOMIC_RELAXED);
+            return false;
+        }
+    }
+    // Issue #517 QE seam: stall PD service (no IPC delivered; caller waits
+    // until timeout; pending_wake_needed forces flush on the next op).
+    if (__atomic_load_n(&g_seam.stall_service, __ATOMIC_ACQUIRE) != 0) {
+        inc(g_stats.wake_sends);
+        inc(g_stats.service_calls);
+        inc(g_stats.pending_wakes);
+        __atomic_store_n(&s.pending_wake_needed, 1, __ATOMIC_RELAXED);
+        return true;
+    }
     vfs_srv::VfsRpc rpc{};
     rpc.op = static_cast<uint8_t>(vfs_srv::VfsSrvOp::CHANNEL_SERVICE);
     rpc.flags = vfs_srv::kVfsFlagNoReply;
@@ -611,6 +642,7 @@ bool send_service_wake(uint32_t slot_idx, uint32_t chan_gen, uint32_t seq,
         __atomic_store_n(&s.pending_wake_needed, 0, __ATOMIC_RELAXED);
     } else {
         inc(g_stats.wake_send_failures);
+        inc(g_stats.pending_wakes);
         __atomic_store_n(&s.pending_wake_needed, 1, __ATOMIC_RELAXED);
     }
     return ok;
@@ -626,6 +658,7 @@ int64_t wait_for_cpl(uint32_t slot_idx, uint32_t gen, uint32_t expect_seq,
     if (cur == nullptr) {
         return -static_cast<int64_t>(vfs_srv::kVfsErrnoEIO);
     }
+    vfs_route::vfs_route_note_channel_wait();
     const bool irq_on_entry = arch::interrupts_enabled();
     if (!IPC::recv_wait_arm(*cur, vfs_srv::kVfsChanWaitTicks)) {
         inc(g_stats.wait_errors);
@@ -732,6 +765,7 @@ void vfs_chan_init() {
     }
     g_gen_counter = 0;
     __builtin_memset(&g_stats, 0, sizeof(g_stats));
+    __builtin_memset(&g_seam, 0, sizeof(g_seam));
 }
 
 vfs_srv::VfsChanStats vfs_chan_stats() {
@@ -1291,6 +1325,7 @@ void vfs_chan_notify_pulse(TaskControlBlock &caller, uint64_t target_id,
         return;
     }
     inc(g_stats.notify_pulses);
+    vfs_route::vfs_route_note_notify();
     notify_obj->notify(value);
 }
 
@@ -1374,6 +1409,10 @@ void vfs_chan_on_pd_death(uint64_t pid, uint32_t gen) {
             s.revoke_requested = 1;
             if (s.mode == kModeRemote) {
                 if (s.state == SlotState::OPEN) {
+                    if (s.op_refs != 0) {
+                        s.deferred = 1;
+                        inc(g_stats.deferred_reclaims);
+                    }
                     s.state = SlotState::REVOKED;
                 }
                 if (s.fc != nullptr) {
@@ -1473,6 +1512,7 @@ int64_t vfs_chan_release(uint32_t slot, uint32_t gen) {
         if (notify_obj != nullptr) {
             notify_obj->init();
         }
+        inc(g_stats.reclaimed);
     }
     inc(g_stats.closes);
     return 0;
@@ -1529,6 +1569,81 @@ void vfs_chan_snapshot_reset() {
     }
     __builtin_memset(g_local_stage, 0, sizeof(g_local_stage));
     __builtin_memset(&g_stats, 0, sizeof(g_stats));
+    __builtin_memset(&g_seam, 0, sizeof(g_seam));
+    inc(g_stats.snapshot_resets);
+}
+
+void vfs_chan_test_stall_service(bool on) noexcept {
+    __atomic_store_n(&g_seam.stall_service, on ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+void vfs_chan_test_inject_send_failure(uint32_t count) noexcept {
+    __atomic_store_n(&g_seam.send_fail_remaining, count, __ATOMIC_RELEASE);
+}
+
+bool vfs_chan_test_inject_stale_cpl(uint32_t slot, uint32_t gen) noexcept {
+    if (slot >= vfs_srv::kVfsMaxChannels) {
+        return false;
+    }
+    uint64_t phys = 0;
+    uint32_t req_seq = 0;
+    uint32_t epoch = 0;
+    {
+        sync::IrqSpinLockGuard guard(g_chan_lock);
+        Slot &s = g_slots[slot];
+        if (s.state != SlotState::OPEN || s.mode != kModeRemote ||
+            s.chan_gen != gen || s.phys == 0) {
+            return false;
+        }
+        phys = s.phys;
+        req_seq = s.req_seq;
+        epoch = s.pd_epoch != 0 ? s.pd_epoch : vfs_srv::vfs_srv_epoch();
+    }
+    if (epoch == 0) {
+        return false;
+    }
+    uint8_t *base = frame_base(phys);
+    if (!rings_ok(base, epoch) ||
+        !chan_header_ok(chan_hdr_of(base), epoch, gen,
+                        vfs_srv::kVfsChanStateOpen)) {
+        return false;
+    }
+    auto *cpl_h = cpl_hdr_of(base);
+    const uint64_t head = __atomic_load_n(&cpl_h->head, __ATOMIC_ACQUIRE);
+    const uint64_t tail = __atomic_load_n(&cpl_h->tail, __ATOMIC_ACQUIRE);
+    if ((head % kChanElemSize) != 0 || (tail % kChanElemSize) != 0 ||
+        head < tail ||
+        (head - tail) + kChanElemSize > vfs_srv::kVfsChanRingCapacity) {
+        return false;
+    }
+    vfs_srv::VfsChanCpl cpl{};
+    cpl.seq = req_seq > 0 ? req_seq - 1 : 0;
+    cpl.status = 0;
+    cpl.flags = 0;
+    cpl.len = 0;
+    cpl.rsvd = 0;
+    cpl.file_size = 0;
+    cpl.rsvd2 = 0;
+    const uint64_t elem_off = head & (vfs_srv::kVfsChanRingCapacity - 1);
+    __builtin_memcpy(base + vfs_srv::kVfsChanCplDataOffset + elem_off, &cpl,
+                     sizeof(cpl));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&cpl_h->head, head + kChanElemSize, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool vfs_chan_test_waiter_present(uint32_t slot, uint32_t gen) noexcept {
+    if (slot >= vfs_srv::kVfsMaxChannels) {
+        return false;
+    }
+    sync::IrqSpinLockGuard guard(g_chan_lock);
+    const Slot &s = g_slots[slot];
+    return s.state == SlotState::OPEN && s.chan_gen == gen &&
+           s.waiter_id != 0;
+}
+
+void vfs_chan_note_rpc_claim_busy() noexcept {
+    inc(g_stats.rpc_claim_busy);
 }
 
 } // namespace kernel::vfs_chan

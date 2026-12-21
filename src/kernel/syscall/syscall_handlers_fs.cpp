@@ -105,6 +105,9 @@ static bool vfsd_authorize(uint64_t op_type, uint64_t pid, const char *path,
     __builtin_memcpy(send_msg.data, &msg, sizeof(vfsd::Msg));
 
     Message reply_msg{};
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_block_call();
+#endif
     if (!IPC::send_sync(vfsd_pid, send_msg, reply_msg))
         return false;
     if (reply_msg.data_size < sizeof(vfsd::Reply))
@@ -168,6 +171,9 @@ static bool vfsd_authorize_fd_op(uint64_t op_type, uint64_t pid, int fd) {
     __builtin_memcpy(send_msg.data, &msg, sizeof(vfsd::Msg));
 
     Message reply_msg{};
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_block_call();
+#endif
     if (!IPC::send_sync(vfsd_pid, send_msg, reply_msg))
         return false;
     if (reply_msg.data_size < sizeof(vfsd::Reply))

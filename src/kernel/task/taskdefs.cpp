@@ -55,6 +55,7 @@
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/memory/pmm.hpp>
+#include <kernel/memory/vmm.hpp>
 #include <kernel/memory/untyped_handover.hpp>
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/hal/smp.hpp>
@@ -240,6 +241,18 @@ void pd_restart_vfs_srv(uint64_t pid) {
         return;
     }
     kernel::vfs_srv::vfs_srv_on_restart(pid);
+    // Issue #517 QE follow-up: pre-create the PD's FrameUserMap leaf page
+    // tables for the fixed SHM VA window at bring-up (before the first test
+    // snapshot).  The shared staging window and per-open channel frames map
+    // into these regions on first use; with the spine already allocated at
+    // baseline, per-test maps never grow the PD page tables inside a
+    // ResourceTracker window (same rationale as the #51 console bind).
+    if (!kernel::Scheduler::is_test_active() &&
+        t->get_page_table() != 0) {
+        (void)kernel::VMM::preallocate_user_window(
+            t->get_page_table(), CONFIG_USER_SHM_VA_BASE,
+            CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
+    }
 }
 uint64_t pd_pid_vfs_srv() {
     return kernel::vfs_srv::get_vfs_srv_pid();
@@ -1075,6 +1088,20 @@ void reboot_from_table() {
                     TaskControlBlock::destroy(task);
                     task = nullptr;
                 }
+#if CONFIG_VFS_SRV
+                else if (role == sdf::PdRole::VFS_SRV &&
+                         !Scheduler::is_test_active() &&
+                         task->get_page_table() != 0) {
+                    // Issue #517 QE follow-up: pre-create the PD's
+                    // FrameUserMap leaf tables for the fixed SHM VA window
+                    // at boot, before the first test snapshot (the restart
+                    // hook below does the same after a PD respawn).
+                    (void)kernel::VMM::preallocate_user_window(
+                        task->get_page_table(), CONFIG_USER_SHM_VA_BASE,
+                        CONFIG_CAP_MAX_FRAME_MAPS,
+                        CONFIG_USER_SHM_REGION_SIZE);
+                }
+#endif
             }
 #endif // any PD knob (sdf_compose lives in boot_sdf.cpp)
         }

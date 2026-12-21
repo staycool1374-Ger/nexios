@@ -21,6 +21,7 @@
 /// grant into the daemon CSpace (issue #275).
 
 #include <kernel/ramdisk/ramdiskd.hpp>
+#include <kernel/memory/vmm.hpp>
 #include <kernel/cap/cap.hpp>
 #include <kernel/cap/cap_errors.hpp>
 #include <kernel/cap/untyped.hpp>
@@ -146,6 +147,17 @@ int64_t grant_storage(uint64_t daemon_pid, uint64_t *out_handles) {
     if (daemon == nullptr ||
         daemon->magic != TaskControlBlock::TCB_MAGIC)
         return RAMDISK_ERR_NOGRANT;
+#if CONFIG_VFS_SRV
+    // Issue #517 QE follow-up: pre-create the FrameUserMap leaf tables for
+    // ramdiskd's fixed SHM VA window before the first test snapshot so its
+    // lazy 2 MiB segment SYS_FRAME_MAP never grows page tables inside a
+    // per-test ResourceTracker window.
+    if (!Scheduler::is_test_active() && daemon->get_page_table() != 0) {
+        (void)VMM::preallocate_user_window(
+            daemon->get_page_table(), CONFIG_USER_SHM_VA_BASE,
+            CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
+    }
+#endif
     daemon->ensure_cspace();
     cap::CNode *cs = daemon->get_cspace();
     if (cs == nullptr)

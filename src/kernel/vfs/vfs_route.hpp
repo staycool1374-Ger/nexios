@@ -61,6 +61,16 @@ bool vfs_route_authorize(uint64_t op, uint64_t pid, const char *path,
 void vfs_route_note_auth();
 /// @brief Increment the route dup_shares counter (dup/dup2 hooks).
 void vfs_route_note_dup();
+/// @brief Increment the route vfs_rpcs counter (per PD RPC attempt).
+void vfs_route_note_rpc();
+/// @brief Increment the route channel_waits counter (per channel wait).
+void vfs_route_note_channel_wait();
+/// @brief Increment the route notifies counter (accepted wake pulse).
+void vfs_route_note_notify();
+/// @brief Increment the route block_calls counter (user-path vfsd IPC).
+void vfs_route_note_block_call();
+/// @brief Increment the route rollbacks counter (open/rollback close).
+void vfs_route_note_rollback();
 
 vfs_srv::VfsRouteStats vfs_route_stats();
 void vfs_route_stats_reset();

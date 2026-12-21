@@ -628,6 +628,17 @@ class VMM {
     ///       Context: kernel-only (shared-library RO unmap + teardown).
     ///       SMP: CPU0-pinned (same as the other unmaps).
     static void unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys);
+
+    /// @brief Pre-create user leaf page tables for @p region_count fixed
+    ///        FrameUserMap-style regions (each @p region_size bytes) starting
+    ///        at @p base_va in @p pml4_phys.  No leaf mapping is installed;
+    ///        only the page-table spine is allocated and linked.  Used at
+    ///        PD bring-up so later user-frame maps in those VA regions never
+    ///        grow page tables inside a test isolation window.  Boot-time /
+    ///        single-threaded or quiesced baseline context only.
+    [[nodiscard]] static errors::VmmError preallocate_user_window(
+        uint64_t pml4_phys, uint64_t base_va, uint64_t region_count,
+        uint64_t region_size);
     /// @brief Unmaps one user page with error code (issue #366 Q2b).
     /// @param virt_addr Page-aligned virtual address to unmap.
     /// @param pml4_phys Physical address of the target PML4.
