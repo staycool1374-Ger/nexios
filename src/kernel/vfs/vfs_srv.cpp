@@ -180,6 +180,7 @@ void vfs_srv_note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
 }
 
 bool vfs_srv_rpc(const VfsRpc &req, VfsRpc &reply) {
+    vfs_route::vfs_route_note_rpc();
     const uint64_t pid = get_vfs_srv_pid();
     if (pid == 0 || !vfs_srv_alive()) {
         return false;
@@ -215,6 +216,7 @@ bool vfs_srv_rpc(const VfsRpc &req, VfsRpc &reply) {
 bool vfs_srv_claim_or_busy(int64_t &rc) {
     if (__atomic_test_and_set(&g_claim, __ATOMIC_ACQUIRE) != 0) {
         __atomic_fetch_add(&g_claim_busy, 1ULL, __ATOMIC_RELAXED);
+        vfs_chan::vfs_chan_note_rpc_claim_busy();
         rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
         return false;
     }
@@ -411,6 +413,7 @@ void rollback_close_handle(uint64_t handle) {
     if (handle == 0) {
         return;
     }
+    vfs_route::vfs_route_note_rollback();
     if (send_noreply_close_locked(handle) != 0) {
         (void)enqueue_close_entry(handle);
     }
@@ -1366,6 +1369,29 @@ int64_t vfs_srv_channel_bind(uint32_t slot, uint64_t phys,
     } while (false);
     claim_release();
     return rc;
+}
+
+bool vfs_srv_test_drop_pd_window() {
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return false;
+    }
+    bool ok = false;
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::TEST_WINDOW_DROP);
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        ok = status_of(reply) == 0;
+    } while (false);
+    claim_release();
+    return ok;
 }
 
 void vfs_srv_snapshot_reset() {

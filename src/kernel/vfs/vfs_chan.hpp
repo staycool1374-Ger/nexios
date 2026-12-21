@@ -67,6 +67,8 @@ void vfs_chan_on_pd_death(uint64_t pid, uint32_t gen);
 
 /// @brief Snapshot isolation reset (reclaim all slots, notify.init).
 void vfs_chan_snapshot_reset();
+/// @brief Count a control-plane claim-busy refusal in channel stats.
+void vfs_chan_note_rpc_claim_busy() noexcept;
 
 /// @brief Reserve a LOCAL (kernel-private stage) channel slot.
 int64_t vfs_chan_open_local(uint8_t backend, uint32_t &out_slot,
@@ -97,6 +99,25 @@ int64_t vfs_chan_remote_io(uint32_t slot, uint32_t gen, bool is_write,
 /// @brief Release/reclaim a channel slot (single owner; LOCAL clear or
 ///        REMOTE remove_if/revoke/release).
 int64_t vfs_chan_release(uint32_t slot, uint32_t gen);
+
+// ---- QE fault-injection seams (issue #517 testbed gate) ----
+// Deterministic test controls for the REMOTE channel fault paths.  All
+// seam state is reset by vfs_chan_init() and vfs_chan_snapshot_reset().
+/// @brief Stall the PD service wake: send_service_wake reports success but
+///        delivers no IPC and sets pending_wake_needed (next op flushes).
+void vfs_chan_test_stall_service(bool on) noexcept;
+/// @brief Fail the next @p count CHANNEL_SERVICE wake sends (IPC send
+///        failure path: wake_send_failures++, pending_wake_needed=1).
+void vfs_chan_test_inject_send_failure(uint32_t count) noexcept;
+/// @brief Post a synthetic stale completion (seq = current req_seq - 1)
+///        into the slot's cpl ring; the next wait consumes/discards it
+///        (stale_cpl_discards++).  True when a cpl element was posted.
+[[nodiscard]] bool vfs_chan_test_inject_stale_cpl(uint32_t slot,
+                                                  uint32_t gen) noexcept;
+/// @brief True while a task is registered as the slot's channel waiter
+///        (peer blocked in wait_for_cpl; deterministic kill/revoke target).
+[[nodiscard]] bool vfs_chan_test_waiter_present(uint32_t slot,
+                                                uint32_t gen) noexcept;
 
 #endif // CONFIG_VFS_SRV
 

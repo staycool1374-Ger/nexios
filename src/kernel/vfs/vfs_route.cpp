@@ -347,6 +347,26 @@ void vfs_route_note_dup() {
     inc(g_stats.dup_shares);
 }
 
+void vfs_route_note_rpc() {
+    inc(g_stats.vfs_rpcs);
+}
+
+void vfs_route_note_channel_wait() {
+    inc(g_stats.channel_waits);
+}
+
+void vfs_route_note_notify() {
+    inc(g_stats.notifies);
+}
+
+void vfs_route_note_block_call() {
+    inc(g_stats.block_calls);
+}
+
+void vfs_route_note_rollback() {
+    inc(g_stats.rollbacks);
+}
+
 void vfs_route_snapshot_reset() {
     vfs::open_desc_snapshot_reset();
     vfs_srv_bound_clear();
@@ -484,6 +504,7 @@ int64_t vfs_route_open(TaskControlBlock &task, const char *path,
     }
     if (rc != 0) {
         if (meta.handle != 0) {
+            vfs_route_note_rollback();
             (void)vfs_srv::vfs_srv_close_async_task(meta.handle);
         }
         inc(g_stats.open_failures);
@@ -498,6 +519,7 @@ int64_t vfs_route_open(TaskControlBlock &task, const char *path,
         static_cast<uint8_t>(backend), meta.object_ino, meta.size, mode,
         flags, meta.handle, slot, gen, canon);
     if (oid == 0) {
+        vfs_route_note_rollback();
         (void)vfs_chan::vfs_chan_release(slot, gen);
         (void)vfs_srv::vfs_srv_close_async_task(meta.handle);
         inc(g_stats.open_failures);
@@ -794,7 +816,12 @@ int64_t vfs_route_read(vfs::FileDescription &f, TaskControlBlock &task,
         result = static_cast<int64_t>(done);
         goto exit;
     }
-    // REMOTE TMPFS ring chunks.
+    // REMOTE TMPFS ring chunks: local EOF short-circuit matches LOCAL (no
+    // zero-length ring op / PD wake when the offset is already at EOF).
+    if (offset >= file_size) {
+        result = 0;
+        goto exit;
+    }
     while (done < limit) {
         uint64_t want = limit - done;
         if (want > vfs_srv::kVfsChanDataSize) {

@@ -66,6 +66,7 @@ enum class VfsSrvOp : uint8_t {
     CHANNEL_BIND = 22, ///< bind a REMOTE shared-ring channel to the PD
     CHANNEL_SERVICE = 23, ///< wake/empty-wake pulse (no reply, no window)
     RESOLVE = 24,      ///< PD-mediated namespace resolution (ino/preconds)
+    TEST_WINDOW_DROP = 25, ///< test seam: emulate fresh PD with g_win_va=0
 };
 
 /// @brief Backends served by vfs-srv (step b3).
@@ -506,6 +507,12 @@ void vfs_srv_snapshot_reset();
 /// @brief Route stats (see vfs_route.hpp getter semantics).
 VfsRouteStats vfs_srv_route_stats();
 void vfs_srv_route_stats_reset();
+
+/// @brief Test seam (issue #517 QE): ask the live PD to clear its staging
+///        window (g_win_va=0) so window-gated ops reply -ENOSYS and the
+///        CHANNEL_SERVICE path is exercised without dereferencing it.
+///        The next vfs_srv_bind() (CAP_GET) remaps the window.
+bool vfs_srv_test_drop_pd_window();
 
 #endif // CONFIG_VFS_SRV
 
