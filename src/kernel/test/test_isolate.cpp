@@ -518,6 +518,12 @@ static uint64_t sweep_entry_child(uint64_t entry) noexcept {
 static uint64_t sweep_entry_base(uint64_t entry) noexcept {
     return entry & kSweepPhysMask;
 }
+// Only user-accessible entries can hold a restored user page.  The low
+// identity subtree under PML4[0] is kernel-only (U=0); clearing it when a
+// taken-over frame falls inside a huge kernel leaf broke the identity map.
+static bool sweep_entry_is_user(uint64_t entry) noexcept {
+    return (entry & (1ULL << 2)) != 0; // U/S bit
+}
 #elif defined(CONFIG_ARCH_AARCH64)
 static constexpr uint64_t kSweepLevels = 4;
 // Physical address field is bits [47:12]; UXN/PXN sit above it.
@@ -537,6 +543,10 @@ static uint64_t sweep_entry_child(uint64_t entry) noexcept {
 static uint64_t sweep_entry_base(uint64_t entry) noexcept {
     return entry & kSweepPhysMask;
 }
+// Only user-accessible entries can hold a restored user page (see x86 note).
+static bool sweep_entry_is_user(uint64_t entry) noexcept {
+    return (entry & (1ULL << 6)) != 0; // AP[1]: EL0 access
+}
 #elif defined(CONFIG_ARCH_RISCV64)
 static constexpr uint64_t kSweepLevels = 3; // Sv39: root = L2, leaf = L0
 static constexpr uint64_t kSweepLeafBits = (1ULL << 1) | (1ULL << 3); // R | X
@@ -551,6 +561,10 @@ static uint64_t sweep_entry_child(uint64_t entry) noexcept {
 }
 static uint64_t sweep_entry_base(uint64_t entry) noexcept {
     return (entry >> 10) << 12;
+}
+// Only user-accessible entries can hold a restored user page (see x86 note).
+static bool sweep_entry_is_user(uint64_t entry) noexcept {
+    return (entry & (1ULL << 4)) != 0; // U bit
 }
 #endif
 
@@ -587,6 +601,8 @@ static uint64_t sweep_table(uint64_t *table, uint64_t level,
             continue;
         if (++visits > kSweepVisitBudget)
             panic("snapshot_restore: entry sweep budget exceeded");
+        if (!sweep_entry_is_user(entry))
+            continue; // kernel-only entry: never a restored user page
         if (sweep_entry_is_leaf(entry, level)) {
             if (level != kSweepLevels - 1 && g_user_page_skip_overflow)
                 panic("snapshot_restore: huge leaf, skip list overflow");
