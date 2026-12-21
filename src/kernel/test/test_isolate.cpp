@@ -763,6 +763,22 @@ frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu,
                       "contract violation: AP-affine tasks must join/drain "
                       "before the test returns reason=");
     Logger::raw_write(reason ? reason : "?");
+    // #737 diagnostic: the task's own view plus every CPU's current, so a
+    // recurrence shows whether the AP is running it, blocked, or stale.
+    Logger::raw_write(" | t_state=");
+    Logger::print_dec(t ? static_cast<uint64_t>(t->state) : 0);
+    Logger::raw_write(" t_running_on_cpu=");
+    Logger::print_dec(
+        t ? static_cast<uint64_t>(static_cast<long>(t->running_on_cpu)) : 0);
+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+        auto *cur = Scheduler::current_on_cpu(c);
+        Logger::raw_write(" cpu");
+        Logger::print_dec(c);
+        Logger::raw_write("=");
+        Logger::print_dec(cur ? cur->id : 0);
+        Logger::raw_write("/");
+        Logger::print_dec(cur ? static_cast<uint64_t>(cur->state) : 0);
+    }
     Logger::raw_write("\n");
     panic("snapshot_restore: live AP task absent from restored snapshot set");
     for (;;) {
