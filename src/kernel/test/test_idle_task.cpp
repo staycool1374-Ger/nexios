@@ -206,9 +206,14 @@ JARVIS_TEST(multiple_idle_tasks_prevented, "PRE: none | POST: none") {
 // Testidea: Verifies integrity section markers are intact after boot:
 // the ten linker-placed marker words still hold distinct nonzero
 // tags, and the production check survives (it panics on any
-// mismatch, so returning is the intact verdict).
+// mismatch, so returning is the intact verdict).  Issue #327: on
+// aarch64 the two stack marker objects are unreachable via adrp from
+// higher-half .text, so their direct value assertions are skipped there;
+// the stack span is covered by integrity_stack_markers_span using
+// absolute symbols.
 // Input: The ten _m_* marker words plus check_section_markers().
-// Expect: Every marker nonzero with distinct start/end tags;
+// Expect: Every directly readable marker nonzero with distinct start/end
+// tags (the stack-marker value pair is checked off-aarch64 only);
 // check_section_markers() returns without panicking, indicating
 // no memory corruption across section boundaries.
 // Depends: kernel::integrity section markers, linker markers
@@ -221,8 +226,12 @@ JARVIS_TEST(idle_task_integrity_markers, "PRE: none | POST: none") {
     JARVIS_ASSERT(kernel::integrity::_m_data_end != 0);
     JARVIS_ASSERT(kernel::integrity::_m_bss_start != 0);
     JARVIS_ASSERT(kernel::integrity::_m_bss_end != 0);
+#if !defined(CONFIG_ARCH_AARCH64)
+    // Issue #327: these two low-VMA objects are not adrp-reachable from
+    // higher-half .text on aarch64; the span test covers them there.
     JARVIS_ASSERT(kernel::integrity::_m_stack_before != 0);
     JARVIS_ASSERT(kernel::integrity::_m_stack_after != 0);
+#endif
     JARVIS_ASSERT(kernel::integrity::_m_text_start !=
                    kernel::integrity::_m_text_end);
     JARVIS_ASSERT(kernel::integrity::_m_rodata_start !=
@@ -231,8 +240,10 @@ JARVIS_TEST(idle_task_integrity_markers, "PRE: none | POST: none") {
                    kernel::integrity::_m_data_end);
     JARVIS_ASSERT(kernel::integrity::_m_bss_start !=
                    kernel::integrity::_m_bss_end);
+#if !defined(CONFIG_ARCH_AARCH64)
     JARVIS_ASSERT(kernel::integrity::_m_stack_before !=
                    kernel::integrity::_m_stack_after);
+#endif
     kernel::integrity::check_section_markers();
     JARVIS_TEST_PASS();
 }
