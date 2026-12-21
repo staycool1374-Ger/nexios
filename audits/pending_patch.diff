@@ -1,348 +1,343 @@
-diff --git a/docs/specs/ipc.md b/docs/specs/ipc.md
-index 53b45db86..77bfaef36 100644
---- a/docs/specs/ipc.md
-+++ b/docs/specs/ipc.md
-@@ -207,7 +207,11 @@ mark-after-take / clear-before-release). A gated deny defers (return 2):
- the arm and the terminate-driven `force_apply` bit are retained for the
- next epilogue (deny-and-rearm; force never overrides). Deferral is
- tick-deadline bounded (>=1 warn once, >=8 + held fail-closed with dump +
--panic, >=8 + free re-arm with SCHED+19). Per-arch epilogues widen only
-+panic, >=8 + free re-arm with SCHED+19). The deferral streak is an episode
-+property of the never-rewound per-CPU arm epoch and resets on
-+apply/abort/rearm/no-arm/new epoch and on every scheduler arm clear/snapshot
-+restore; fail-closed (>=8 held ticks) applies only to continuous same-epoch
-+deferral. Per-arch epilogues widen only
- the return-value branch (x86 `cmp eax,2 / je .restore`, aa64
- `cmp w0,#2 / b.eq .restore`, rv64 `li t1,2 / beq a0,t1,8f`); no new
- calls, no new preserved registers; riscv64 force is peek-only (the C-side
-diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
-index 7a599bb1b..46e3453fc 100644
---- a/docs/specs/scheduler.md
-+++ b/docs/specs/scheduler.md
-@@ -107,11 +107,11 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
- | INV-4a | `reschedule()` never returns to a still-BLOCKED caller: a BLOCKED caller hlt-waits (timer wakes every tick) until dispatched instead of running on while BLOCKED+dequeued (F1 #545) | [IMPLEMENTED] |
- | INV-4b | A task with `state == BLOCKED` takes **no spinlock**.  The dequeue + BLOCKED marking + (where needed) unlock happen as one atomic IF=0 step; loops gate lock-taking paths on `state != BLOCKED` (F1 #545) | [IMPLEMENTED] |
- | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
--| INV-APPLY-2 | Deferral is non-destructive and tick-deadline bounded: >=1 tick warns once, >=8 ticks with the lock held fails closed (dump + panic), >=8 ticks with the lock free re-arms (SCHED+19). No arm is ever cancelled on a deferral streak (#582) | [IMPLEMENTED] |
-+| INV-APPLY-2 | Deferral is non-destructive and tick-deadline bounded. The deferral streak is an episode property of the never-rewound per-CPU arm epoch (monotonic fetch_add on arm publish, every scheduler arm clear, and snapshot restore/reset; not in `SchedPerCpuPod`); the gate loads `arm_epoch` -> `now` -> `since` -> `episode`, and an episode is trusted only while `since != 0 && episode == current_epoch`. A new epoch, clear, snapshot rewind, apply, abort, rearm, no-arm partial-clear/direct-call, or test reset clears/starts a fresh episode. >=1 tick warns once per episode (`s_apply_defer_announced` stays boot-global), >=8 ticks with the lock held fails closed (dump + panic), >=8 ticks with the lock free re-arms (SCHED+19). Fail-closed bounds continuous same-epoch deferral only; no arm is ever cancelled on a deferral streak (#582, #718) | [IMPLEMENTED] |
- | INV-APPLY-3 | Deny is absolute; `force_apply` (terminate-driven) is a selector to attempt an apply, never an override. On deny the arm AND the force bit are retained (deny-and-rearm) (#582) | [IMPLEMENTED] |
--| INV-CLR-1 | Every runtime arm clear (RMS tick, `cancel_pending_switch[_cpu]`, both `set_current` branches, task-removal paths, x86 apply-side abort) routes through the single helper `sched_switch::clear_pending_switch_atoms(cpu)`: `IrqGuard` inside (own CPU masked, not a lock-rank take), save-first fail-closed order (`save_rsp_to=nullptr` release first, release fence, then `load_rsp/cr3/tls=0`, `next_task_id=MAX`, `force=0`), generation bump LAST as a release RMW. Every publisher bump is also a release RMW fetch-add. No lock, allocation or logging (#718) | [IMPLEMENTED] |
-+| INV-CLR-1 | Every runtime arm clear (RMS tick, `cancel_pending_switch[_cpu]`, both `set_current` branches, task-removal paths, x86 apply-side abort) routes through the single helper `sched_switch::clear_pending_switch_atoms(cpu)`: `IrqGuard` inside (own CPU masked, not a lock-rank take), save-first fail-closed order (`save_rsp_to=nullptr` release first, release fence, then `load_rsp/cr3/tls=0`, `next_task_id=MAX`, `force=0`), then resets the CPU's apply-defer episode and bumps its never-rewound arm epoch (`apply_gate_episode_reset_cpu`), and generation bump LAST as a release RMW. Every publisher bump is also a release RMW fetch-add and bumps the arm epoch. No lock, allocation or logging (#718). The pre-existing shell self-test direct atom clear (`src/services/shell.cpp`) is out of the helper; it is benign-by-null-arm + next-publish epoch bump | [IMPLEMENTED] |
- | INV-CLR-2 | Arm publication normalizes the target before arming: detached from the bitmap ready queue AND the EDF list, state RUNNING and unqueued. Abandon paths (bad frame, restore, drop) re-enqueue at most once behind a both-flag guard. x86 published kstack bounds are harness-aware (boot-stack range when the target is the harness and its RSP lies in `[_stack_start,_stack_end)`) so the asm owner-range check and the C++ validator agree (#718) | [IMPLEMENTED] |
--| INV-APPLY-4 | Apply-time revalidation: the epilogue captures the arm generation; `scheduler_validate_pending_switch_gen(captured)` returns 0 (no arm / abort after state-symmetry drop), 1 (apply), 2 (defer, arm+force retained), 3 (non-destructive skip on save-zero or generation mismatch, entry or final pre-mutation recheck; no atom/TCB/queue/streak/force mutation). The target must be RUNNING and unqueued. After a 1, every arch epilogue rechecks generation, `save_rsp_to` and the candidate RSP (zero = fail-defer; out-of-range = safe abort) before loading RSP. The legacy no-arg `scheduler_validate_pending_switch` is a deprecated test-compat wrapper (sole caller `test_kernel_top.cpp:853`) | [IMPLEMENTED] |
-+| INV-APPLY-4 | Apply-time revalidation: the epilogue captures the arm generation; `scheduler_validate_pending_switch_gen(captured)` returns 0 (no arm / abort after state-symmetry drop), 1 (apply), 2 (defer, arm+force retained), 3 (non-destructive skip on save-zero or generation mismatch, entry or final pre-mutation recheck; no atom/TCB/queue/streak/force mutation). The no-arm return 0 also clears this CPU's orphaned apply-defer episode state (partial-clear/direct-call defense only; normal arch epilogues call the validator only with an arm). The target must be RUNNING and unqueued. After a 1, every arch epilogue rechecks generation, `save_rsp_to` and the candidate RSP (zero = fail-defer; out-of-range = safe abort) before loading RSP. The legacy no-arg `scheduler_validate_pending_switch` is a deprecated test-compat wrapper (sole caller `test_kernel_top.cpp:853`) | [IMPLEMENTED] |
- | INV-DS-10 | Direct-switch context admission is the single shared #583 predicate: `try_direct_switch` refuses only via `Scheduler::direct_switch_isr_context_denied(entry_if)` = `arch::isr_context_park_denied(entry_if)` with one pre-guard IF sample. Admitted: task context, owner+generation+depth-matched own syscall-trap level (`in_syscall_trap_level()`), or `entry_if == 1`. Refused fail-closed (tick path): hardware ISR, nested ISR inside a syscall, stale nesting/trap slot with IF==0. A local copy of the predicate is forbidden; the other conjuncts stay hard-first (#583/#645) | [IMPLEMENTED] |
- | INV-DS-11 | Apply-point preservation (INV-MK-5): the arm is never applied inline; it is applied only at a trap epilogue at its own depth - depth 1 at the syscall tail, or depth 2 at the nested timer/self-trigger epilogue. On every committed apply the #678 seam (guarded by `!interrupts_enabled()`) stores the outgoing live depth (1 or 2) in `isr_depth_save` and rebases to the incoming task's parked depth for the single tail dec (#645) | [IMPLEMENTED] |
- | INV-DS-12 | Arm publication contract unchanged: the only publisher is `switch_to_task` via `try_direct_switch`, under its `SchedulerLockGuard`; the guard is released on return before the caller's `sti()`/`sched_apply_trigger()`, so a lock-held apply defers (INV-APPLY-1/2/3) and the arm-side/apply-side re-checks (generation, `scheduler_validate_pending_switch_gen`, RSP owner) are untouched. No new lock, allocation or formatted logging on the path; DEBUG oracle notes stay post-decision and release-inert (#582/#645) | [IMPLEMENTED] |
-@@ -290,7 +290,14 @@ depth-dec only). `force_apply` (riscv64 peeks only; all clears are
- C-side) is retained on deny. Escalation: >=1 tick warns once
- (`[S582-APPLY-DEFER-STUCK]` + census), >=8 ticks with the lock held fails
- closed (SCHED+17 + §4.9 dump + panic), >=8 ticks with the lock free
--re-arms (SCHED+19, arm retained).
-+re-arms (SCHED+19, arm retained). The deferral streak is an episode property
-+of a never-rewound per-CPU arm epoch (monotonic fetch_add on arm publish,
-+every scheduler arm clear, and snapshot restore/reset; never in the snapshot
-+pod); the gate loads `arm_epoch` before `now` and trusts an episode only
-+while `since != 0 && episode == current_epoch`. A new epoch, arm clear,
-+snapshot generation/tick rewind, apply, abort, rearm, no-arm partial-clear/
-+direct-call, or test reset clears/starts a fresh episode, so a stale streak
-+from an abandoned arm cannot fire fail-closed on a later short hold.
- 
- Park latch (INV-PARK-2): a BLOCKED runner that `reschedule()` does not
- park latches `{task_id, generation, class, since_tick, covered_ticks,
-diff --git a/src/kernel/core/global_state.cpp b/src/kernel/core/global_state.cpp
-index ceb6bdc0d..b0868c70b 100644
---- a/src/kernel/core/global_state.cpp
-+++ b/src/kernel/core/global_state.cpp
-@@ -516,8 +516,13 @@ inline constexpr uint64_t kLockParkWarnTicks = 1;
- inline constexpr uint64_t kFailClosedCensusMax = 8;
- 
- // Apply-gate per-CPU defer windows: since_tick == 0 means no streak.
-+// s_apply_defer_epoch: monotonic per-CPU arm epoch (fetch_add only; never
-+// stored/rewound; not in SchedPerCpuPod/snapshot).  s_apply_defer_episode:
-+// epoch owning the current defer episode (0 with since_tick == 0 = none).
- uint64_t s_apply_defer_since_tick[CONFIG_MAX_CPUS] = {};
- uint64_t s_apply_defer_warned[CONFIG_MAX_CPUS] = {};
-+uint64_t s_apply_defer_epoch[CONFIG_MAX_CPUS] = {};
-+uint64_t s_apply_defer_episode[CONFIG_MAX_CPUS] = {};
- // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
- uint64_t s_apply_defer_count = 0;
- // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
-@@ -1153,8 +1158,13 @@ extern "C" int
- scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-     uint64_t id =
-         __atomic_load_n(&Scheduler::SwSlots::next_task_id(), __ATOMIC_ACQUIRE);
--    if (id == UINT64_MAX)
-+    if (id == UINT64_MAX) {
-+        // Issue #718 INV-APPLY-4: no arm -> no episode; clear this CPU's
-+        // orphaned episode state (partial-clear/direct-call defense only;
-+        // normal arch epilogues call the validator only with an arm).
-+        gs::apply_gate_episode_clear_cpu(arch::cpu_index());
-         return 0;
-+    }
- 
-     // Issue #718 INV-APPLY-4: load the CURRENT generation before any skip
-     // tag is emitted, then fail closed (return 3, non-destructive) when the
-@@ -1198,16 +1208,7 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-         // Issue #582: an aborted arm ends any defer streak on this CPU.
-         {
-             const uint64_t dcpu = arch::cpu_index() % CONFIG_MAX_CPUS;
--            if (__atomic_load_n(&s_apply_defer_since_tick[dcpu],
--                                __ATOMIC_ACQUIRE) != 0) {
--                __atomic_store_n(&s_apply_defer_since_tick[dcpu], (uint64_t)0,
--                                 __ATOMIC_RELEASE);
--            }
--            if (__atomic_load_n(&s_apply_defer_warned[dcpu],
--                                __ATOMIC_ACQUIRE) != 0) {
--                __atomic_store_n(&s_apply_defer_warned[dcpu], (uint64_t)0,
--                                 __ATOMIC_RELEASE);
--            }
-+            gs::apply_gate_episode_clear_cpu(dcpu);
+diff --git a/audits/sched-lock-classification-722.md b/audits/sched-lock-classification-722.md
+index 144d2bcbc..5710e9ea8 100644
+--- a/audits/sched-lock-classification-722.md
++++ b/audits/sched-lock-classification-722.md
+@@ -44,4 +44,8 @@ because DeadlineList::remove walks while the runq/registry removes are O(1).
+ Gate status: wired into `tools/meson/build.sh` (fails the build on a new
+ identity; self-tested 2026-12-19). `tools/sched_lock_scan.py --gate --baseline
+ audits/sched-lock-baseline-722.txt` exits 0 on the current tree; it becomes a
+-build error only after the remaining UNRESOLVED names are reviewed.
++build error only after the remaining UNRESOLVED names are reviewed. The scan
++covers production `src/kernel/**` only: `src/kernel/test/**` is excluded from
++both the scanned scopes and the call-graph index (test-local guards/locks are
++not `scheduler_lock_` critical sections and must not pollute production name
++resolution); baseline remains 112 identities / 39 scopes.
+diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
+index 7883ce15a..3dcb2dead 100644
+--- a/src/kernel/task/scheduler.hpp
++++ b/src/kernel/task/scheduler.hpp
+@@ -1067,18 +1067,23 @@ class Scheduler {
+     ///        epilogue's `mov [save], rsp` landing there is harmless), and the
+     ///        load target is the next runnable task's `context.rsp`.  The next
+     ///        ISR epilogue applies the switch.  Caller must hold no scheduler
+-    ///        lock; this takes scheduler_lock_ internally.
++    ///        lock; this takes scheduler_lock_ internally and masks IRQs
++    ///        across lock release + arm publication (issue #722
++    ///        INV-TERM-REL-1: caller IRQ state is restored, deferred hooks
++    ///        run after publish).
+     static void switch_away_from_terminating(TaskControlBlock &exiting) noexcept;
+     /// @brief Discard-frame variant of switch_away_from_terminating
+     ///        (issue #513 2.9). Identical arm, except the epilogue's save
+     ///        lands in a per-hart discard word instead of the exiting
+     ///        task's context — for foreign-frame kills where the live RSP
+     ///        belongs to a victim stack (INV-CTX-RSP). Caller: trap-entry
+-    ///        attribution repair only.
++    ///        attribution repair only. Same IRQ-masked release/publish
++    ///        contract as the plain variant (INV-TERM-REL-1).
+     static void switch_away_from_terminating_discard(TaskControlBlock &exiting) noexcept;
+     /// @brief Shared body of the plain and discard variants (#722
+-    ///        INV-H2-DISCARD-1): invocation-owned save-target selection,
+-    ///        no hart-global pending flag.
++    ///        INV-H2-DISCARD-1 / INV-TERM-REL-1): invocation-owned
++    ///        save-target selection, no hart-global pending flag, and
++    ///        IRQ-masked lock-release + arm publish.
+     /// @param exiting      Terminating task.
+     /// @param discard_save True: save into the per-hart discard word.
+     static void switch_away_from_terminating_impl(TaskControlBlock &exiting,
+diff --git a/src/kernel/task/scheduler_lock_guard.hpp b/src/kernel/task/scheduler_lock_guard.hpp
+index 314f0b36b..a37d1c057 100644
+--- a/src/kernel/task/scheduler_lock_guard.hpp
++++ b/src/kernel/task/scheduler_lock_guard.hpp
+@@ -114,11 +114,15 @@ class SchedulerLockGuard {
          }
-         kernel::Scheduler::cancel_pending_switch();
-         auto *cur = kernel::Scheduler::current_task();
-@@ -1364,9 +1365,16 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-     {
-         using namespace gs::s582;
-         const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
-+        // Issue #718: load order arm_epoch -> now -> since -> episode.  The
-+        // arm epoch is a never-rewound per-CPU counter (monotonic fetch_add
-+        // on publish/clear/restore); loading it BEFORE now ensures a
-+        // validator preempted across a snapshot tick rewind can never pair
-+        // a pre-rewind now with a post-rewind epoch.
-+        const uint64_t arm_epoch =
-+            __atomic_load_n(&s_apply_defer_epoch[cpu], __ATOMIC_ACQUIRE);
-+        const uint64_t now = arch::Timer::ticks();
-         const bool own_held = (kernel::scheduler_lock_depth_own() != 0);
-         const bool word_held = kernel::Scheduler::scheduler_lock_held();
--        const uint64_t now = arch::Timer::ticks();
-         if (own_held || word_held) {
-             __atomic_fetch_add(&s_apply_defer_count, 1ULL, __ATOMIC_RELAXED);
-             if (__atomic_load_n(&kernel::Scheduler::SwSlots::force_apply(),
-@@ -1388,9 +1396,18 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-             }
-             uint64_t since = __atomic_load_n(&s_apply_defer_since_tick[cpu],
-                                              __ATOMIC_ACQUIRE);
--            if (since == 0) {
-+            const uint64_t episode = __atomic_load_n(
-+                &s_apply_defer_episode[cpu], __ATOMIC_ACQUIRE);
-+            if (since == 0 || episode != arm_epoch) {
-+                // New arm episode: an abandoned episode's streak is never
-+                // trusted.  Record the owning epoch first, then its start
-+                // tick and per-episode warn latch.
-+                __atomic_store_n(&s_apply_defer_episode[cpu], arm_epoch,
-+                                 __ATOMIC_RELEASE);
-                 __atomic_store_n(&s_apply_defer_since_tick[cpu], now,
-                                  __ATOMIC_RELEASE);
-+                __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
-+                                 __ATOMIC_RELEASE);
-                 since = now;
-             }
-             const uint64_t streak = (now >= since) ? (now - since) : 0;
-@@ -1407,8 +1424,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-                                  __ATOMIC_RELEASE);
-                 __atomic_fetch_add(&s_apply_defer_warn_count, 1ULL,
-                                    __ATOMIC_RELAXED);
--                // Warn-once stuck notice: dmesg only, never the shell
--                // prompt (same rationale as the first-defer record).
-+                // Warn-once stuck notice (per episode): dmesg only, never
-+                // the shell prompt (same rationale as the first-defer record).
-                 kernel::log::dmesg_push_sev(
-                     kernel::log::ErrorSubsystem::SCHED,
-                     kernel::log::kDmesgBase_SCHED + 32,
-@@ -1423,7 +1440,9 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-         // rollback tripwire, §11): never cancel on a deferral streak.
-         const uint64_t since = __atomic_load_n(
-             &s_apply_defer_since_tick[cpu], __ATOMIC_ACQUIRE);
--        if (since != 0 &&
-+        const uint64_t episode = __atomic_load_n(
-+            &s_apply_defer_episode[cpu], __ATOMIC_ACQUIRE);
-+        if (since != 0 && episode == arm_epoch &&
-             ((now >= since) ? (now - since) : 0) >=
-                 kApplyDeferFailClosedTicks) {
-             __atomic_fetch_add(&s_apply_defer_rearm_count, 1ULL,
-@@ -1432,6 +1451,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-                              __ATOMIC_RELEASE);
-             __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
-                              __ATOMIC_RELEASE);
-+            __atomic_store_n(&s_apply_defer_episode[cpu], (uint64_t)0,
-+                             __ATOMIC_RELEASE);
-             kernel::log::dmesg_push_sev(
-                 kernel::log::ErrorSubsystem::SCHED,
-                 kernel::log::kDmesgBase_SCHED + 19,
-@@ -1440,8 +1461,8 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-             kernel::Logger::warn("sched: apply defer re-armed id=%lu", id);
-             return 2;
+         // Issue #722 Slice C: hooks deferred from unlock_defer_hooks() run
+         // here, exactly once, after the caller's IRQ guard has been
+-        // destroyed (reverse declaration order) - never while masked.
++        // destroyed (reverse declaration order) - never while masked and
++        // only when this CPU's scheduler_lock_ depth is still 0 (the
++        // approved remediation plan's depth-0 recheck).
+         if (hooks_deferred_) {
+             hooks_deferred_ = false;
+-            scheduler_park_service_latch();
+-            kernel::log::console_flush_safe_point();
++            if (scheduler_lock_depth[arch::cpu_index()] == 0) {
++                scheduler_park_service_latch();
++                kernel::log::console_flush_safe_point();
++            }
          }
--        // Healthy apply: end any streak, clear the one-shot force (C-side
--        // clear #1 of §B.5 — the arm is consumed), apply.
-+        // Healthy apply: end any streak/episode, clear the one-shot force
-+        // (C-side clear #1 of §B.5 — the arm is consumed), apply.
-         if (since != 0) {
-             __atomic_store_n(&s_apply_defer_since_tick[cpu], (uint64_t)0,
-                              __ATOMIC_RELEASE);
-@@ -1451,6 +1472,10 @@ scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept {
-             __atomic_store_n(&s_apply_defer_warned[cpu], (uint64_t)0,
-                              __ATOMIC_RELEASE);
-         }
-+        if (episode != 0) {
-+            __atomic_store_n(&s_apply_defer_episode[cpu], (uint64_t)0,
-+                             __ATOMIC_RELEASE);
-+        }
-         __atomic_store_n(&kernel::Scheduler::SwSlots::force_apply(),
-                          (uint64_t)0, __ATOMIC_RELEASE);
      }
-@@ -1703,13 +1728,43 @@ bool apply_term_hold_announced_swap() noexcept {
-                                 __ATOMIC_RELAXED);
- }
- 
--void apply_gate_reset_for_test() noexcept {
--    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
--        __atomic_store_n(&s582::s_apply_defer_since_tick[c], (uint64_t)0,
--                         __ATOMIC_RELAXED);
--        __atomic_store_n(&s582::s_apply_defer_warned[c], (uint64_t)0,
--                         __ATOMIC_RELAXED);
-+void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept {
-+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
-+    __atomic_fetch_add(&s582::s_apply_defer_epoch[slot], 1ULL,
-+                       __ATOMIC_RELEASE);
-+}
-+
-+void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept {
-+    const uint64_t slot = cpu % CONFIG_MAX_CPUS;
-+    if (__atomic_load_n(&s582::s_apply_defer_since_tick[slot],
-+                        __ATOMIC_ACQUIRE) != 0) {
-+        __atomic_store_n(&s582::s_apply_defer_since_tick[slot], (uint64_t)0,
-+                         __ATOMIC_RELEASE);
-+    }
-+    if (__atomic_load_n(&s582::s_apply_defer_warned[slot],
-+                        __ATOMIC_ACQUIRE) != 0) {
-+        __atomic_store_n(&s582::s_apply_defer_warned[slot], (uint64_t)0,
-+                         __ATOMIC_RELEASE);
-+    }
-+    if (__atomic_load_n(&s582::s_apply_defer_episode[slot],
-+                        __ATOMIC_ACQUIRE) != 0) {
-+        __atomic_store_n(&s582::s_apply_defer_episode[slot], (uint64_t)0,
-+                         __ATOMIC_RELEASE);
-     }
-+}
-+
-+void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept {
-+    apply_gate_arm_epoch_bump_cpu(cpu);
-+    apply_gate_episode_clear_cpu(cpu);
-+}
-+
-+void apply_gate_episode_reset_all() noexcept {
-+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
-+        apply_gate_episode_reset_cpu(c);
-+}
-+
-+void apply_gate_reset_for_test() noexcept {
-+    apply_gate_episode_reset_all();
-     __atomic_store_n(&s582::s_apply_defer_count, (uint64_t)0,
-                      __ATOMIC_RELAXED);
-     __atomic_store_n(&s582::s_apply_defer_warn_count, (uint64_t)0,
-diff --git a/src/kernel/core/global_state.hpp b/src/kernel/core/global_state.hpp
-index d576dec17..9b102e7e8 100644
---- a/src/kernel/core/global_state.hpp
-+++ b/src/kernel/core/global_state.hpp
-@@ -340,6 +340,19 @@ bool apply_term_hold_announced_swap() noexcept;
- /// @brief Reset apply-gate windows, warned latches and all §B counters.
- ///        Production definition; QE wires the call in test_isolate.cpp.
- void apply_gate_reset_for_test() noexcept;
-+/// @brief Bump this CPU's never-rewound apply-defer arm epoch (issue #718).
-+///        Monotonic fetch_add only; called on every arm publish.
-+void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept;
-+/// @brief Clear this CPU's apply-defer episode state (since/warned/episode)
-+///        only; no epoch bump, no arm/force/queue mutation.  Used for the
-+///        no-arm partial-clear/direct-call path and BSP drop_arm reset.
-+void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept;
-+/// @brief End this CPU's apply-defer episode and start a new arm epoch
-+///        (bump epoch, then clear episode state).  Used on every scheduler
-+///        arm clear and on snapshot restore/reset.
-+void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept;
-+/// @brief Reset every CPU's apply-defer episode and bump every arm epoch.
-+void apply_gate_episode_reset_all() noexcept;
- /// @brief Latch a BLOCKED runner that was not parked (issue #582 §4.2).
- ///        Always overwrites; a same-{id,generation} re-arm preserves the
- ///        monotonic covered clock and the free-lock one-shot (rearm can
-diff --git a/src/kernel/task/scheduler_snapshot.cpp b/src/kernel/task/scheduler_snapshot.cpp
-index b549eef09..3bfd8ccaf 100644
---- a/src/kernel/task/scheduler_snapshot.cpp
-+++ b/src/kernel/task/scheduler_snapshot.cpp
-@@ -21,6 +21,7 @@
- ///        Pure move out of scheduler.cpp: no logic changes.
- 
- #include <kernel/task/scheduler.hpp>
-+#include <kernel/core/global_state.hpp> // #718 apply-defer episode reset
- #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
- #include <kernel/task/scheduler_snapshot_internal.hpp>
- #include <kernel/task/scheduler_integrity.hpp>      // #718 task_stack_ptr
-@@ -184,6 +185,10 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
-                          __ATOMIC_RELEASE);
-         uint64_t *save = reinterpret_cast<uint64_t *>(src.save_rsp_to[c]);
-         scheduler_save_rsp_to[c] = save;
-+        // Issue #718 INV-APPLY-2: restore rewrites the AP arm/generation
-+        // (after the snapshot tick rewind); bump/clear the apply-defer
-+        // episode so a pre-rewind validator store cannot be trusted.
-+        gs::apply_gate_episode_reset_cpu(c);
-         // #718 INV-SAVE-OWNER-1: re-validate the restored arm against the
-         // restored current's saved RSP (0 = fail closed -> discard).
-         {
-@@ -274,6 +279,10 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
-     // trap time (validate_trap_frame).
-     __atomic_store_n(&scheduler_switch_generation[0], (uint64_t)0,
-                      __ATOMIC_RELEASE);
-+    // Issue #718 INV-APPLY-2: the snapshot rewind (generation + ticks)
-+    // invalidates every in-flight apply-defer episode on all CPUs; reset
-+    // state and bump every never-rewound arm epoch.
-+    gs::apply_gate_episode_reset_all();
-     // Issue #514: do NOT zero isr_nesting_own here. Depth counts
-     // outstanding trap frames (blocked daemon syscalls/hlts); a teardown
-     // zero between a frame's entry-inc and its exit-dec corrupts the
-@@ -304,6 +313,9 @@ void Scheduler::clear_switch_globals() noexcept {
-         __atomic_store_n(&scheduler_save_stack_top[c], (uint64_t)0,
-                          __ATOMIC_RELAXED);
-     }
-+    // Issue #718 INV-APPLY-2: direct atom clear without a generation bump
-+    // also ends every apply-defer episode and bumps the arm epochs.
-+    gs::apply_gate_episode_reset_all();
- }
- 
- void Scheduler::rebuild_all_tasks() noexcept {
+     /// @brief Release now, deferring the depth-0 release hooks (park
 diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
-index 597adba1e..940b143e0 100644
+index 940b143e0..0e26fbf8b 100644
 --- a/src/kernel/task/scheduler_switch.cpp
 +++ b/src/kernel/task/scheduler_switch.cpp
-@@ -162,6 +162,10 @@ void sched_switch::clear_pending_switch_atoms(uint64_t cpu) noexcept {
-     // behind, or a terminate-era force survives onto the next arm.
-     __atomic_store_n(&scheduler_force_apply[slot], (uint64_t)0,
-                      __ATOMIC_RELEASE);
-+    // Issue #718 INV-APPLY-2: every scheduler arm clear also ends this
-+    // CPU's apply-defer episode and bumps its never-rewound arm epoch
-+    // before the generation bump LAST.
-+    kernel::gs::apply_gate_episode_reset_cpu(slot);
-     __atomic_fetch_add(&scheduler_switch_generation[slot], 1ULL,
-                        __ATOMIC_RELEASE);
- }
-@@ -1124,6 +1128,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
-         // with every clear path, so no read-modify-write can lose a bump.
-         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
-                            __ATOMIC_RELEASE);
-+        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound); any
-+        // in-flight stale episode key cannot match a later epoch.
-+        kernel::gs::apply_gate_arm_epoch_bump_cpu(
-+            Scheduler::SwSlots::this_cpu());
-         // #718 INV-SAVE-OWNER-1: window first, then the arm (release).
-         __atomic_store_n(&Scheduler::SwSlots::save_stack_base(), save_base,
-                          __ATOMIC_RELAXED);
-@@ -1316,6 +1324,9 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
-         // Issue #718: RELEASE RMW, uniform with every clear path.
-         __atomic_fetch_add(&Scheduler::SwSlots::generation(), 1ULL,
-                            __ATOMIC_RELEASE);
-+        // Issue #718 INV-APPLY-2: new arm epoch (never-rewound).
-+        kernel::gs::apply_gate_arm_epoch_bump_cpu(
-+            Scheduler::SwSlots::this_cpu());
-         // Issue #513 2.9: a foreign-frame termination saves into the
-         // discard area instead of the exiting task's context — the live
-         // RSP belongs to a victim stack and must never be published as
+@@ -1160,7 +1160,9 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
+ /// @brief Discard-frame variant of switch_away_from_terminating (issue #513
+ ///        2.9). Same arm, except the epilogue's save lands in the per-hart
+ ///        discard word. Caller must hold no scheduler lock (same contract
+-///        as the plain variant); trap-IRQ-masked is sufficient.
++///        as the plain variant); issue #722 INV-TERM-REL-1 masks IRQs
++///        internally across lock release + arm publish and preserves the
++///        caller's IRQ state, with deferred hooks after publish.
+ void Scheduler::switch_away_from_terminating_discard(
+     TaskControlBlock &exiting) noexcept {
+     switch_away_from_terminating_impl(exiting, true);
+@@ -1173,7 +1175,10 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
+ /// @brief Shared body of the plain and discard variants (issue #722
+ ///        INV-H2-DISCARD-1). The save-target selection is owned by this
+ ///        invocation - there is no hart-global pending flag that an early
+-///        return could leave armed for a later termination.
++///        return could leave armed for a later termination. Lock release
++///        and arm publication run inside one IRQ-off region (INV-TERM-REL-1);
++///        deferred park/console hooks run only after publish and caller-IF
++///        restore.
+ /// @param exiting      Terminating task.
+ /// @param discard_save True: the epilogue's save lands in the per-hart
+ ///                     discard word instead of @p exiting 's context.
+diff --git a/src/meson.build b/src/meson.build
+index 82c54f5a1..bab419159 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -46,13 +46,18 @@ test_file_list = configure_file(
+   configuration : {'TEST_FILES' : '\n'.join(test_src_list)},
+ )
+ 
++registry_build_args = []
++if get_option('buildtype') == 'release'
++  registry_build_args += ['--release']
++endif
++
+ test_registry_gen = custom_target('test_registry_gen',
+   input : test_src_files + [test_file_list],
+   output : 'test_registry.gen.hpp',
+   command : [py3, files('../tools/gen_test_registry.py'),
+     test_src_dir, '@OUTPUT@',
+     '--file-list', test_file_list,
+-    '--arch', arch])
++    '--arch', arch] + registry_build_args)
+ 
+ # --- Test class baked into the image (Phase 4 harness) ---
+ test_config = custom_target('test_config',
+diff --git a/tools/gen_test_registry.py b/tools/gen_test_registry.py
+index a2fc2bf7d..680616a42 100644
+--- a/tools/gen_test_registry.py
++++ b/tools/gen_test_registry.py
+@@ -195,7 +195,62 @@ def _eval_arch_condition(cond: str, target_arch: str) -> tuple[bool, bool]:
+     return (False, False)
+ 
+ 
+-def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
++_DEBUG_DEFINED_RE = re.compile(
++    r'defined\s*\(\s*CONFIG_DEBUG\s*\)|defined\s+CONFIG_DEBUG')
++
++
++def _eval_debug_condition(cond: str, target_arch: str,
++                          release: bool) -> tuple[bool, bool]:
++    """Evaluate a condition that references defined(CONFIG_DEBUG).
++
++    Returns (is_evaluable, result).  Only simple &&/|| chains of arch terms
++    and defined(CONFIG_DEBUG) are evaluated; anything else falls back to the
++    legacy conservative keep.
++    """
++    if not _DEBUG_DEFINED_RE.search(cond):
++        return (False, False)
++    debug_defined = not release
++    own = "CONFIG_ARCH_" + target_arch.upper()
++    # Normalise defined(CONFIG_DEBUG) to a literal 0/1 term.
++    norm = _DEBUG_DEFINED_RE.sub("1" if debug_defined else "0", cond)
++    # Strip defined(...) wrappers for arch terms so the term parser below
++    # sees plain macro names; reject any other parentheses conservatively.
++    norm = re.sub(r'defined\s*\(\s*([A-Za-z0-9_]+)\s*\)', r'\1', norm)
++    if "(" in norm or ")" in norm:
++        return (False, False)
++    parts = re.split(r'\s*(&&|\|\|)\s*', norm)
++    ops = [p for p in parts if p in ("&&", "||")]
++    terms = [p.strip() for p in parts if p not in ("&&", "||") and p.strip()]
++    if not terms:
++        return (False, False)
++    vals: list[bool] = []
++    for t in terms:
++        neg = False
++        if t.startswith("!"):
++            neg = True
++            t = t[1:].strip()
++        if t in ("0", "1"):
++            v = t == "1"
++        else:
++            m = _ARCH_TERM_RE.match(t)
++            if m is not None:
++                name = m.group(2) or m.group(3)
++                v = (name == own)
++                if m.group(1):
++                    v = not v
++            else:
++                return (False, False)
++        if neg:
++            v = not v
++        vals.append(v)
++    result = vals[0]
++    for i, op in enumerate(ops):
++        result = (result and vals[i + 1]) if op == "&&" else (result or vals[i + 1])
++    return (True, result)
++
++
++def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
++                          release: bool = False) -> str:
+     """Remove disabled preprocessor blocks (#if 0, #if CONFIG_0, foreign-arch
+     #if defined(CONFIG_ARCH_*) blocks, etc.) from C++ source.
+ 
+@@ -219,6 +274,14 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
+             if any(mode == "drop" for mode, _ in stack):
+                 stack.append(("drop", False))
+                 continue
++            # Build-type-aware CONFIG_DEBUG handling: release builds do not
++            # define CONFIG_DEBUG, so `#if defined(CONFIG_DEBUG)` blocks must
++            # not emit tests whose definitions are compiled out.
++            is_dbg, dbg_val = _eval_debug_condition(raw_cond, target_arch,
++                                                    release)
++            if is_dbg:
++                stack.append(("arch", dbg_val))
++                continue
+             # Legacy disabled check first (matches original tool).
+             if _is_config_disabled(raw_cond):
+                 stack.append(("drop", False))
+@@ -237,6 +300,15 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
+             # defined(CONFIG_ARCH_X); #ifndef to !defined(...).  Treat them
+             # as arch conditions when the macro is a CONFIG_ARCH_* macro.
+             macro = stripped.split(None, 1)[1].strip()
++            if macro == "CONFIG_DEBUG":
++                is_defined = stripped.startswith("#ifdef")
++                # Release has no CONFIG_DEBUG: #ifdef is dropped, #ifndef
++                # is active.  Debug keeps the legacy SCAN behavior.
++                if release:
++                    stack.append(("arch", not is_defined))
++                    continue
++                stack.append(("scan", True))
++                continue
+             if macro.startswith("CONFIG_ARCH_"):
+                 is_defined = stripped.startswith("#ifdef")
+                 cond = ("defined(" + macro + ")" if is_defined
+@@ -291,7 +363,7 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
+ 
+ 
+ def scan_tests(root_dir: str, file_list: list[str] | None = None,
+-               target_arch: str = "x86_64"):
++               target_arch: str = "x86_64", release: bool = False):
+     tests = []
+     sources: list[str] = []
+     if file_list:
+@@ -316,7 +388,7 @@ def scan_tests(root_dir: str, file_list: list[str] | None = None,
+             print(f"error: cannot read {path}: {e}", file=sys.stderr)
+             continue
+         content = strip_comments(content)
+-        content = strip_disabled_blocks(content, target_arch)
++        content = strip_disabled_blocks(content, target_arch, release)
+         for m in RE_TEST.finditer(content):
+             name = m.group(1)
+             meta_raw = m.group(2)
+@@ -418,6 +490,13 @@ def main():
+              "foreign-arch #if defined(CONFIG_ARCH_*) blocks are not emitted "
+              "into the registry, since they are not compiled on this arch.",
+     )
++    ap.add_argument(
++        "--release",
++        action="store_true",
++        help="Release build: CONFIG_DEBUG is not defined, so tests inside "
++             "#if defined(CONFIG_DEBUG) / #ifdef CONFIG_DEBUG blocks are "
++             "not emitted into the registry.",
++    )
+     args = ap.parse_args()
+ 
+     if not os.path.isdir(args.input_dir):
+@@ -434,7 +513,7 @@ def main():
+                   file=sys.stderr)
+             sys.exit(1)
+ 
+-    tests = scan_tests(args.input_dir, file_list, args.arch)
++    tests = scan_tests(args.input_dir, file_list, args.arch, args.release)
+     tests.sort(key=lambda t: t[0])
+     generate(tests, args.output_file)
+ 
+diff --git a/tools/meson/check_no_kernel_fp.py b/tools/meson/check_no_kernel_fp.py
+index 5d7073b21..33669427d 100644
+--- a/tools/meson/check_no_kernel_fp.py
++++ b/tools/meson/check_no_kernel_fp.py
+@@ -182,6 +182,10 @@ def main():
+             fn = match.group(1)
+             continue
+         stripped = ADDR_STRIP.sub("", line, count=1)
++        # Drop objdump trailing comments (e.g. "# f28 <symbol+0x...>"):
++        # address/hex digits inside them are not instructions and can
++        # false-match the register regexes (riscv64 "f28").
++        stripped = stripped.split("#", 1)[0]
+         if not stripped.strip():
+             continue
+         saw_code = True
+diff --git a/tools/meson/tests/test_gen_registry.py b/tools/meson/tests/test_gen_registry.py
+index b48f006f9..b6e528a45 100644
+--- a/tools/meson/tests/test_gen_registry.py
++++ b/tools/meson/tests/test_gen_registry.py
+@@ -89,15 +89,22 @@ def main():
+               % builddir)
+         return 2
+     meson_header = headers[0]
++    release = False
++    buildoptions = builddir / "meson-info" / "intro-buildoptions.json"
++    if buildoptions.exists():
++        import json
++        for opt in json.loads(buildoptions.read_text(encoding="utf-8")):
++            if opt.get("name") == "buildtype":
++                release = opt.get("value") == "release"
+     with tempfile.TemporaryDirectory() as tmp:
+         ref_list = Path(tmp) / "file-list.txt"
+         ref_list.write_text("\n".join(make_list) + "\n", encoding="utf-8")
+         ref_header = Path(tmp) / "test_registry.gen.hpp"
+-        subprocess.run(
+-            [sys.executable, str(GEN), str(TEST_SRC_DIR), str(ref_header),
+-             "--file-list", str(ref_list), "--arch", arch],
+-            check=True,
+-        )
++        cmd = [sys.executable, str(GEN), str(TEST_SRC_DIR), str(ref_header),
++               "--file-list", str(ref_list), "--arch", arch]
++        if release:
++            cmd.append("--release")
++        subprocess.run(cmd, check=True)
+         built = meson_header.read_bytes()
+         expected = ref_header.read_bytes()
+     if built != expected:
+diff --git a/tools/sched_lock_scan.py b/tools/sched_lock_scan.py
+index d1693ec0e..87ec8fc8a 100644
+--- a/tools/sched_lock_scan.py
++++ b/tools/sched_lock_scan.py
+@@ -1,8 +1,9 @@
+ #!/usr/bin/env python3
+ """Report-only / gate scan of SchedulerLockGuard critical sections (#722).
+ 
+-Extracts every `SchedulerLockGuard` scope from src/kernel/**/*.cpp,
+-resolves calls transitively through the in-tree call graph and reports
++Extracts every `SchedulerLockGuard` scope from production
++src/kernel/**/*.cpp (excluding src/kernel/test/**), resolves calls
++transitively through the in-tree production call graph and reports
+ calls that reach a blocking, I/O, cross-CPU, allocation,
+ context-switch or unbounded-traversal primitive.
+ 
+@@ -144,6 +145,10 @@ def source_files(root):
+ def build_index(root):
+     index = collections.defaultdict(list)
+     for path in source_files(root):
++        # Test-local guards/locks are not production scheduler_lock_ scopes;
++        # keep test definitions out of the call graph too.
++        if os.sep + 'test' + os.sep in path:
++            continue
+         lines = strip_source(open(path, encoding='utf-8', errors='replace')
+                              .read()).split('\n')
+         for i, line in enumerate(lines):
+@@ -267,6 +272,8 @@ def scan(root, depth):
+     for path in sorted(glob.glob(os.path.join(
+             root, 'src', 'kernel', '**', '*.cpp'), recursive=True)):
+         rel = os.path.relpath(path, root)
++        if rel.startswith(os.path.join('src', 'kernel', 'test') + os.sep):
++            continue
+         lines = strip_source(open(path, encoding='utf-8',
+                                   errors='replace').read()).split('\n')
+         for i, line in enumerate(lines):
