@@ -27,6 +27,9 @@
 #include <services/terminal/terminal.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/keyboard.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/input/input_clients.hpp>
+#include <kernel/log/console_client.hpp>
 #include <constants.hpp>
 #include <string.hpp>
 
@@ -34,18 +37,19 @@ namespace kernel {
 namespace vfs {
 
 // ── serial helpers (COM1) ──
-/// @brief Check if the serial port has data available.
+/// @brief Check if the serial port has data available (PD-off raw path).
 [[gnu::always_inline]] static inline bool serial_has_data() {
-#if defined(CONFIG_ARCH_X86_64)
+#if defined(CONFIG_ARCH_X86_64) && !CONFIG_DRIVER_PD_SERIAL
     return arch::inb(arch::COM1_LSR) & 1;
 #else
     return false;
 #endif
 }
 
-/// @brief Initialize the device filesystem, flushing keyboard buffer.
+/// @brief Initialize the device filesystem, draining input clients
+///        (serial decoder + keyboard source) so no stale keys survive.
 void devfs_init() {
-    arch::Keyboard::flush();
+    kernel::input_clients::flush();
 }
 
 // ── tty vnode (serial + keyboard console) ──
@@ -66,6 +70,24 @@ static int64_t tty_read(Vnode &self, uint8_t *buffer, uint64_t count,
     // treats -1 as try-again; the shell never uses this path (it polls
     // the UART directly via arch::Serial::poll_getchar), so nothing
     // needs blocking tty reads.
+    const bool raw =
+        self.private_data &&
+        (reinterpret_cast<uint64_t>(self.private_data) & O_RAWTTY);
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns COM1; consume its raw RX ring via the
+    // serial client only (never arch::inb(COM1)).
+    {
+        char character = 0;
+        if (kernel::serial_client::rx_poll_byte(character)) {
+            if (raw) {
+                buffer[0] = static_cast<uint8_t>(character);
+                return 1;
+            }
+            buffer[0] = (character == '\r') ? '\n' : character;
+            return 1;
+        }
+    }
+#else
     if (serial_has_data()) {
 #if defined(CONFIG_ARCH_X86_64)
         char character = static_cast<char>(arch::inb(arch::COM1));
@@ -73,8 +95,7 @@ static int64_t tty_read(Vnode &self, uint8_t *buffer, uint64_t count,
         // framing); cooked mode keeps the historic CR->LF mapping.
         // Raw mode also skips the keyboard merge below: during a GDB
         // session any console byte would invalidate framing.
-        if (self.private_data &&
-            (reinterpret_cast<uint64_t>(self.private_data) & O_RAWTTY)) {
+        if (raw) {
             buffer[0] = static_cast<uint8_t>(character);
             return 1;
         }
@@ -82,21 +103,20 @@ static int64_t tty_read(Vnode &self, uint8_t *buffer, uint64_t count,
         return 1;
 #endif
     }
+#endif
     char key_char = 0;
-    const bool raw =
-        self.private_data &&
-        (reinterpret_cast<uint64_t>(self.private_data) & O_RAWTTY);
-    if (!raw && arch::Keyboard::getchar(key_char)) {
+    if (!raw && kernel::input_clients::kbd_pop(key_char)) {
         buffer[0] = static_cast<uint8_t>(key_char);
         return 1;
     }
     return VFS_INVALID;
 }
 
-/// @brief Write to the tty device (serial output).
+/// @brief Write to the tty device (serial output via console client).
 static int64_t tty_write(Vnode &, const uint8_t *buf, uint64_t count,
                          uint64_t) {
-    service::Terminal::write(reinterpret_cast<const char *>(buf), count);
+    (void)kernel::console_client::write(
+        reinterpret_cast<const char *>(buf), count);
     return static_cast<int64_t>(count);
 }
 
@@ -218,7 +238,8 @@ static int64_t console_read(Vnode &, uint8_t *, uint64_t, uint64_t) {
 /// @brief Write to console (terminal output).
 static int64_t console_write(Vnode &, const uint8_t *buf, uint64_t count,
                              uint64_t) {
-    service::Terminal::write(reinterpret_cast<const char *>(buf), count);
+    (void)kernel::console_client::write(
+        reinterpret_cast<const char *>(buf), count);
     return static_cast<int64_t>(count);
 }
 /// @brief Open the console device.
@@ -272,7 +293,7 @@ static int64_t kbd_read(Vnode &self, uint8_t *buffer, uint64_t count,
     // VULN-W2: cooperative blocking (see tty_read) instead of UINT64_MAX spin.
     while (true) {
         kernel::tick_watchdog::checkpoint("devfs:kbd_wait");
-        if (arch::Keyboard::getchar(key_char)) {
+        if (kernel::input_clients::kbd_pop(key_char)) {
             buffer[0] = static_cast<uint8_t>(key_char);
             return 1;
         }

@@ -103,6 +103,12 @@ ANNOTATIONS = {
     'move_priority': 'bounded',    # runq re-bucket
     'park_trace_record': 'bounded',
     'park_ctx_window_open': 'bounded',
+    # Reviewed 2026-12-21 (#476 S1): lock-free console debug/verdict sinks
+    # (x86 debugcon outb, cached SPSC ring push without Notify, bounded
+    # raw-UART emergency fallback) used by ipc_sched_trace::trace under the
+    # scheduler lock.
+    'debug_write': 'bounded',
+    'debug_putc': 'bounded',
     'note_arm_under_lock': 'bounded',  # counter
     'fmt_str': 'bounded',         # fixed-buffer formatting
     'current_sp': 'bounded',      # reads the live RSP

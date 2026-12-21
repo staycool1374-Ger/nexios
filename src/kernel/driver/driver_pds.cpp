@@ -1,11 +1,30 @@
+/*
+ * NexIOS RTOS — Development Roadmap / Kernel Core
+ * Copyright (C) 2026 Arnold Hasshold
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+/// @file driver_pds.cpp
+/// @brief Driver PD role client (issue #48 / #476 S1): role state lives
+///        in pd_registry; BIND_CAP conveys tagged multi-cap descriptors;
+///        RPC helpers/legacy exports preserved for existing callers.
+
 #include <kernel/driver/driver_pds.hpp>
-
-#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
-    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                             \
-    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                          \
-    CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV
-
 #include <kernel/ipc/ipc.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/serial_client.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/boot_sdf.hpp>
@@ -14,85 +33,69 @@
 #include <kernel/cap/cap_types.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/ipc/shm_ring.hpp>
+#include <logger.hpp>
 #include <services/terminal/framebuffer.hpp>
 
 namespace kernel {
 namespace driver_pds {
 namespace {
 
-/// @brief Number of PD roles tracked in g_role_pids (the first N roles;
-///        roles at/after this index report pid 0 / fail closed).
-inline constexpr uint64_t kMaxTrackedPdRoles = 6;
-uint64_t g_role_pids[kMaxTrackedPdRoles] = {};
-uint32_t g_epoch = 1;
+[[maybe_unused]] uint64_t g_console_epoch_rejects = 0;
 
-struct Tombstone {
-    uint32_t owner_id;
-    uint32_t owner_gen;
-};
-
-/// @brief Tombstone table capacity (dead-owner records per epoch).
-inline constexpr uint64_t kMaxTombstones = 16;
-Tombstone g_tombstones[kMaxTombstones] = {};
-uint64_t g_tombstone_count = 0;
-
-uint64_t role_index(sdf::PdRole role) {
-    return static_cast<uint64_t>(role);
+bool send_rpc_desc(sdf::PdRole role, uint64_t pid, const DriverCapDesc &desc,
+                   uint32_t owner_id, uint32_t owner_gen) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return false;
+    }
+    Message msg{};
+    msg.type = static_cast<uint64_t>(DrvOp::BIND_CAP);
+    msg.priority = cur->priority;
+    __builtin_memcpy(msg.data, &desc, sizeof(desc));
+    msg.data_size = sizeof(desc);
+    Message raw{};
+    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks)) {
+        return false;
+    }
+    if (raw.data_size < sizeof(DriverRpc)) {
+        return false;
+    }
+    DriverRpc reply{};
+    __builtin_memcpy(&reply, raw.data, sizeof(reply));
+    if (raw.sender_id != pid || reply.epoch != pd_registry::epoch() ||
+        reply.owner_id != owner_id || reply.owner_gen != owner_gen ||
+        reply.status != 0) {
+        return false;
+    }
+    (void)role;
+    return true;
 }
 
 } // namespace
 
 void set_pd_pid(sdf::PdRole role, uint64_t pid) {
-    const uint64_t idx = role_index(role);
-    if (idx < kMaxTrackedPdRoles) {
-        __atomic_store_n(&g_role_pids[idx], pid, __ATOMIC_RELAXED);
-    }
+    pd_registry::set_role_pid(role, pid);
 }
 
 uint64_t get_pd_pid(sdf::PdRole role) {
-    const uint64_t idx = role_index(role);
-    if (idx >= kMaxTrackedPdRoles) {
-        return 0;
-    }
-    return __atomic_load_n(&g_role_pids[idx], __ATOMIC_RELAXED);
+    return pd_registry::role_pid(role);
 }
 
 bool pd_alive(sdf::PdRole role) {
-    const uint64_t pid = get_pd_pid(role);
-    if (pid == 0) {
-        return false;
-    }
-    auto *srv = Scheduler::find_task(pid);
-    if (srv == nullptr) {
-        return false;
-    }
-    return srv->state != TaskState::TERMINATED &&
-           srv->state != TaskState::REAPED;
+    return pd_registry::role_alive(role);
 }
 
-uint32_t pd_epoch() {
-    return __atomic_load_n(&g_epoch, __ATOMIC_RELAXED);
-}
+uint32_t pd_epoch() { return pd_registry::epoch(); }
 
-void pd_bump_epoch() {
-    __atomic_fetch_add(&g_epoch, 1U, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_tombstone_count, 0, __ATOMIC_RELAXED);
-}
+void pd_bump_epoch() { pd_registry::bump_epoch(); }
 
 void pd_on_restart(sdf::PdRole role, uint64_t pid) {
-    set_pd_pid(role, pid);
-    pd_bump_epoch();
+    pd_registry::set_role_pid(role, pid);
+    pd_registry::bump_epoch();
 }
 
 void pd_note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
-    uint64_t count =
-        __atomic_load_n(&g_tombstone_count, __ATOMIC_RELAXED);
-    if (count >= kMaxTombstones) {
-        return; // bounded residual drop (documented, ≤ table size)
-    }
-    g_tombstones[count].owner_id = owner_id;
-    g_tombstones[count].owner_gen = owner_gen;
-    __atomic_store_n(&g_tombstone_count, count + 1, __ATOMIC_RELAXED);
+    pd_registry::note_dead_owner(owner_id, owner_gen);
 }
 
 bool pd_rpc(sdf::PdRole role, const DriverRpc &req, DriverRpc &reply) {
@@ -117,7 +120,7 @@ bool pd_rpc(sdf::PdRole role, const DriverRpc &req, DriverRpc &reply) {
         return false;
     }
     __builtin_memcpy(&reply, raw.data, sizeof(reply));
-    if (raw.sender_id != pid || reply.epoch != pd_epoch() ||
+    if (raw.sender_id != pid || reply.epoch != pd_registry::epoch() ||
         reply.owner_id != req.owner_id ||
         reply.owner_gen != req.owner_gen) {
         return false;
@@ -125,7 +128,7 @@ bool pd_rpc(sdf::PdRole role, const DriverRpc &req, DriverRpc &reply) {
     return true;
 }
 
-bool pd_bind(sdf::PdRole role) {
+bool pd_bind_caps(sdf::PdRole role) {
     const uint64_t pid = get_pd_pid(role);
     if (pid == 0 || !pd_alive(role)) {
         return false;
@@ -142,34 +145,43 @@ bool pd_bind(sdf::PdRole role) {
     if (cur == nullptr) {
         return false;
     }
-    // Convey the PD's composed caps: re-derive the row (pure function of
-    // role+arch) for phys/size, pair with the persisted (slot, gen) for
-    // the encoded handle. BIND conveys row index 0 (the UART cap:
-    // arg0 = handle, arg1 = phys, arg2 = size, flags = row cap count);
-    // the SHM ring handle (index 1) arrives via pd_bind_shm — never
-    // silent partial conveyance (a half-bound PD would misbehave).
-    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
-    const uint64_t count = sdf::sdf_row(role, specs);
-    if (count < 1) {
+    const uint64_t count = pd_registry::role_cap_count(role);
+    if (count == 0 || count > sdf::kMaxCapsPerRole) {
         return false;
     }
-    int slot = -1;
-    uint32_t cap_gen = 0;
-    if (!sdf::sdf_role_cap(role, 0, slot, cap_gen)) {
-        return false;
+    const uint32_t epoch = pd_registry::epoch();
+    for (uint64_t i = 0; i < count; ++i) {
+        pd_registry::CapRecord rec{};
+        if (!pd_registry::get_role_cap(role, i, rec) || rec.slot < 0) {
+            return false;
+        }
+        DriverCapDesc desc{};
+        desc.op = static_cast<uint8_t>(DrvOp::BIND_CAP);
+        desc.index = static_cast<uint8_t>(i);
+        desc.tag = rec.tag;
+        desc.kind = rec.kind;
+        desc.vector = static_cast<uint16_t>(
+            rec.vector > 0xFFFFUL ? 0xFFFFUL : rec.vector);
+        desc.rsvd = 0;
+        desc.epoch = epoch;
+        desc.owner_id = static_cast<uint32_t>(cur->id);
+        desc.owner_gen = cur->generation;
+        desc.pci_bdf = rec.pci_bdf;
+        desc.msix_entry = static_cast<uint16_t>(
+            rec.msix_entry > 0xFFFFUL ? 0xFFFFUL : rec.msix_entry);
+        desc.rsvd2 = 0;
+        desc.handle = cap::encode_user_handle(space->cspace_id, rec.slot,
+                                              rec.gen);
+        desc.phys = rec.addr;
+        desc.size = rec.size;
+        if (!send_rpc_desc(role, pid, desc, desc.owner_id, desc.owner_gen)) {
+            return false;
+        }
     }
-    DriverRpc req{};
-    req.op = static_cast<uint8_t>(DrvOp::BIND);
-    req.owner_id = static_cast<uint32_t>(cur->id);
-    req.owner_gen = cur->generation;
-    req.epoch = pd_epoch();
-    req.flags = static_cast<uint8_t>(count);
-    req.arg0 = cap::encode_user_handle(space->cspace_id, slot, cap_gen);
-    req.arg1 = specs[0].addr;
-    req.arg2 = specs[0].size;
-    DriverRpc reply{};
-    return pd_rpc(role, req, reply);
+    return true;
 }
+
+bool pd_bind(sdf::PdRole role) { return pd_bind_caps(role); }
 
 bool pd_bind_rtc() {
     const uint64_t pid = get_pd_pid(sdf::PdRole::RTC);
@@ -188,15 +200,14 @@ bool pd_bind_rtc() {
     if (cur == nullptr) {
         return false;
     }
-    // Convey the composed row (index 0: RTC MMIO/IO-port cap) plus the
-    // timer-srv rendezvous: arg1 = server PID (0 = absent, PD degrades),
-    // arg2 = timer wire version (S2-4 gate, same as TimerRpc BIND).
+    if (!pd_bind_caps(sdf::PdRole::RTC)) {
+        return false;
+    }
     sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
     const uint64_t count = sdf::sdf_row(sdf::PdRole::RTC, specs);
     if (count < 1) {
         return false;
     }
-    // The window itself is spec-fixed (see below); only the count rides.
     (void)specs;
     int slot = -1;
     uint32_t cap_gen = 0;
@@ -211,18 +222,13 @@ bool pd_bind_rtc() {
     req.op = static_cast<uint8_t>(DrvOp::BIND);
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
-    req.epoch = pd_epoch();
+    req.epoch = pd_registry::epoch();
     req.flags = static_cast<uint8_t>(count);
     req.arg0 = cap::encode_user_handle(space->cspace_id, slot, cap_gen);
-    // Rendezvous override (issue #194 step 29/31): arg1 carries the
-    // timer-srv PID (0 = server absent, PD stays degraded) and arg2 the
-    // timer wire version. The MMIO window itself is spec-fixed per arch
-    // (rtc-pd.c mirrors device_regions.hpp; same precedent as the
-    // serial-pd port literals), so no phys/size args are needed.
     req.arg1 = server_pid;
     req.arg2 = 2; // timer wire version (mirrors kSrvWireVersion)
     DriverRpc reply{};
-    return pd_rpc(sdf::PdRole::RTC, req, reply);
+    return pd_rpc(sdf::PdRole::RTC, req, reply) && reply.status == 0;
 }
 
 bool pd_rtc_push_epoch() {
@@ -235,7 +241,7 @@ bool pd_rtc_push_epoch() {
     req.op = static_cast<uint8_t>(DrvOp::RTC_EPOCH);
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
-    req.epoch = pd_epoch();
+    req.epoch = pd_registry::epoch();
     DriverRpc reply{};
     return pd_rpc(sdf::PdRole::RTC, req, reply) && reply.status == 0;
 #else
@@ -260,10 +266,6 @@ bool pd_bind_shm(sdf::PdRole role) {
     if (cur == nullptr) {
         return false;
     }
-    // The ring handle lives at row index 1 (index 0 is the UART cap).
-    // Both the row shape and the composed record must agree — a knob
-    // skew (row without SHM, or compose without SHM) fail-closes here,
-    // never conveys a wrong cap.
     sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
     const uint64_t count = sdf::sdf_row(role, specs);
     if (count < 2 || specs[1].kind != sdf::CapKind::SHM) {
@@ -284,7 +286,7 @@ bool pd_bind_shm(sdf::PdRole role) {
     req.op = static_cast<uint8_t>(DrvOp::MAP_SHM);
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
-    req.epoch = pd_epoch();
+    req.epoch = pd_registry::epoch();
     req.arg0 = cap::encode_user_handle(space->cspace_id, slot, cap_gen);
     req.arg1 = pages;
     req.arg2 = sdf::kSerialTxRingElemSize;
@@ -296,151 +298,27 @@ bool pd_bind_shm(sdf::PdRole role) {
 }
 
 #if CONFIG_SERIAL_TX_SHM
-namespace {
-
-// TX-ring producer record (issue #51 step-c-prime): the SDF-composed
-// ring backing store, re-resolved whenever the proxy epoch moves (fresh
-// frames every rebind — never a stale ring). Written on the TX path
-// only; the PD side owns head/tail progress via the shared header.
-uint64_t g_tx_phys = 0;
-uint64_t g_tx_pages = 0;
-uint32_t g_tx_epoch = 0;
-uint64_t g_tx_dropped = 0;
-// Issue #567 F14: bound ring epoch (D5 peer rebind). Set at resolve from
-// the header the producer will write; checked at batch entry. Shared
-// reject counter for the serial + console paths (diagnostics only).
-uint64_t g_tx_bound_epoch = 0;
-uint64_t g_epoch_rejects = 0;
-
-bool serial_tx_resolve() {
-    if (g_tx_phys != 0 && g_tx_epoch == pd_epoch()) {
-        return true;
-    }
-    uint64_t phys = 0;
-    uint64_t pages = 0;
-    if (!sdf::sdf_shm_tx_phys(sdf::PdRole::SERIAL, phys, pages) ||
-        phys == 0 || pages == 0) {
-        return false;
-    }
-    g_tx_phys = phys;
-    g_tx_pages = pages;
-    // Bind the current header epoch (read-only; resolve changes no
-    // header state). A later bump is observed at batch entry below.
-    g_tx_bound_epoch = shm::shm_ring_epoch(
-        reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                  phys));
-    g_tx_epoch = pd_epoch();
-    return true;
-}
-
-} // namespace
-
 bool serial_tx_write(const char *data, uint64_t len) {
-    if (!sdf::pd_owns_device(sdf::PdRole::SERIAL)) {
-        return false;
-    }
-    if (len == 0) {
-        return serial_tx_resolve();
-    }
-    if (data == nullptr) {
-        return false;
-    }
-    if (!serial_tx_resolve()) {
-        return false;
-    }
-    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                           g_tx_phys);
-    if (!shm::shm_ring_valid(hdr)) {
-        return false;
-    }
-    // Issue #567 F14: D5 peer rebind. A bumped header epoch (owner death,
-    // revoke/dispose) rejects this batch: count it, force one re-resolve
-    // on the next call, and drop (never push into a re-epoch'd ring).
-    if (!shm::shm_ring_epoch_ok(hdr, g_tx_bound_epoch)) {
-        __atomic_fetch_add(&g_epoch_rejects, 1, __ATOMIC_RELAXED);
-        g_tx_epoch = 0;
-        return false;
-    }
-    uint8_t *data_base = reinterpret_cast<uint8_t *>(kernel::HHDM_OFFSET +
-                                                     g_tx_phys +
-                                                     arch::PAGE_SIZE);
-    const bool was_empty = !shm::shm_ring_has_data(hdr);
-    uint64_t off = 0;
-    while (off < len) {
-        uint8_t elem[sdf::kSerialTxRingElemSize] = {};
-        uint64_t chunk = len - off;
-        if (chunk > sdf::kSerialTxRingElemSize - 1) {
-            chunk = sdf::kSerialTxRingElemSize - 1;
-        }
-        elem[0] = static_cast<uint8_t>(chunk);
-        for (uint64_t i = 0; i < chunk; ++i) {
-            elem[1 + i] = static_cast<uint8_t>(data[off + i]);
-        }
-        if (!shm::shm_ring_push(hdr, data_base, elem)) {
-            __atomic_fetch_add(&g_tx_dropped, len - off, __ATOMIC_RELAXED);
-            break;
-        }
-        off += chunk;
-    }
-    // Empty→nonempty NOTIFY is a latency optimization, not the liveness
-    // mechanism: the PD polls with a 1-tick recv timeout, so a lost or
-    // reordered notify costs one tick, never a stall. Skip the wakeup
-    // when the ring was already draining (no thundering herd per char).
-    if (off > 0 && was_empty) {
-        const uint64_t tx_pid = get_pd_pid(sdf::PdRole::SERIAL);
-        if (tx_pid != 0) {
-            auto *srv = Scheduler::find_task(tx_pid);
-            if (srv != nullptr) {
-                srv->notify.notify(kSerialTxNotify);
-            }
-        }
-    }
-    // Live channel takes over the byte stream unconditionally: drops are
-    // counted backpressure, while a raw-path fallback would duplicate
-    // bytes and reintroduce the 51c garble.
-    return true;
+    return serial_client::tx_write(data, len);
 }
 
-uint64_t serial_tx_dropped() {
-    return __atomic_load_n(&g_tx_dropped, __ATOMIC_RELAXED);
-}
+uint64_t serial_tx_dropped() { return serial_client::tx_dropped(); }
 
 uint64_t shm_epoch_rejects() {
-    return __atomic_load_n(&g_epoch_rejects, __ATOMIC_RELAXED);
+    return serial_client::shm_epoch_rejects() +
+           __atomic_load_n(&g_console_epoch_rejects, __ATOMIC_RELAXED);
 }
 
 bool serial_tx_test_hold(bool hold) {
-    if (!serial_tx_resolve()) {
-        return false;
-    }
-    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                           g_tx_phys);
-    if (!shm::shm_ring_valid(hdr)) {
-        return false;
-    }
-    __atomic_store_n(&hdr->drain_hold, hold ? 1ULL : 0ULL, __ATOMIC_RELEASE);
-    return true;
+    return serial_client::tx_test_hold(hold);
 }
 
-uint64_t serial_tx_test_phys() {
-    if (!serial_tx_resolve()) {
-        return 0;
-    }
-    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                           g_tx_phys);
-    if (!shm::shm_ring_valid(hdr)) {
-        return 0;
-    }
-    return g_tx_phys;
-}
+uint64_t serial_tx_test_phys() { return serial_client::tx_test_phys(); }
 #endif // CONFIG_SERIAL_TX_SHM
 
 #if CONFIG_DRIVER_PD_FB
 namespace {
 
-// Console channel record (issue #51): the composed ring/status backing
-// store re-resolved whenever the proxy epoch moves (fresh frames every
-// rebind — never a stale ring or a stale counter page).
 uint64_t g_con_ring_phys = 0;
 uint64_t g_con_ring_pages = 0;
 uint64_t g_con_status_phys = 0;
@@ -448,9 +326,6 @@ uint64_t g_con_status_pages = 0;
 uint32_t g_con_epoch = 0;
 bool g_con_bound = false;
 uint64_t g_con_dropped = 0;
-// Issue #567 F14: bound ring epoch for the console ring (D5 peer
-// rebind). Set at resolve from the validated header; checked at batch
-// entry on the drain path.
 uint64_t g_con_bound_epoch = 0;
 
 bool console_resolve() {
@@ -468,15 +343,13 @@ bool console_resolve() {
     }
     g_con_ring_phys = rphys;
     g_con_ring_pages = rpages;
-    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                           rphys);
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        kernel::HHDM_OFFSET + rphys);
     if (!shm::shm_ring_valid(hdr)) {
         g_con_ring_phys = 0;
         return false;
     }
     g_con_epoch = pd_epoch();
-    // Issue #567 F14: bind the validated header epoch (D5). A later
-    // bump is observed at the drain batch entry below.
     g_con_bound_epoch = shm::shm_ring_epoch(hdr);
     g_con_bound = true;
     return true;
@@ -506,14 +379,9 @@ bool pd_bind_console() {
     }
     sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
     const uint64_t count = sdf::sdf_row(sdf::PdRole::FB, specs);
-    // Fail-closed before ANY side effect: a console PD without a scanout
-    // is a blind sink — never bind it (the kernel keeps its own path).
-    // Scanout chunks are MMIO (true device memory) or FRAME (RAM-backed
-    // scanout — SYS_MMIO_MAP refuses RAM, SYS_FRAME_MAP refuses kernel
-    // pages, so the row kind must match the backend backing).
     if (count < 3 || specs[0].kind != sdf::CapKind::SHM ||
         specs[1].kind != sdf::CapKind::DMA_REGION) {
-        return false; /* knob skew, degraded frame, or failed compose */
+        return false;
     }
     const bool ram = service::Framebuffer::scanout_ram_backed();
     const sdf::CapKind chunk_kind =
@@ -524,9 +392,6 @@ bool pd_bind_console() {
     }
     const uint32_t epoch = pd_epoch();
     {
-        // BIND first: one RPC per scanout chunk (flags = chunk index,
-        // handles/index-band unchanged on rebind = idempotent in the PD;
-        // a changed handle fails closed, never a double grant).
         const uint64_t phys0 = service::Framebuffer::scanout_phys();
         const uint64_t chunk =
             ram ? sdf::kConsoleFrameChunk : sdf::kConsoleMmioChunk;
@@ -536,7 +401,7 @@ bool pd_bind_console() {
                 specs[i].addr == phys0 + (i - 2) * chunk &&
                 specs[i].size != 0 && specs[i].size <= chunk;
             if (!shape_ok) {
-                return false; /* row shape skew: never bind a guess */
+                return false;
             }
         }
         for (uint64_t i = 2; i < count; ++i) {
@@ -550,7 +415,7 @@ bool pd_bind_console() {
             DriverRpc req{};
             req.op = static_cast<uint8_t>(ram ? DrvOp::BIND_FRAME
                                               : DrvOp::BIND);
-            req.flags = static_cast<uint8_t>(i - 2); /* chunk index */
+            req.flags = static_cast<uint8_t>(i - 2);
             req.owner_id = static_cast<uint32_t>(cur->id);
             req.owner_gen = cur->generation;
             req.epoch = epoch;
@@ -565,7 +430,6 @@ bool pd_bind_console() {
                 return false;
             }
         }
-        // Live geometry rides CONSOLE_MODE (pitch/width/height + bpp).
         service::FramebufferInfo info = service::Framebuffer::info();
         DriverRpc mode{};
         mode.op = static_cast<uint8_t>(DrvOp::CONSOLE_MODE);
@@ -585,7 +449,6 @@ bool pd_bind_console() {
             return false;
         }
     }
-    // Text ring (row index 0).
     uint64_t rphys = 0;
     uint64_t rpages = 0;
     if (!sdf::sdf_shm_tx_phys(sdf::PdRole::FB, rphys, rpages) || rphys == 0 ||
@@ -604,16 +467,14 @@ bool pd_bind_console() {
     shm.epoch = epoch;
     shm.arg0 = cap::encode_user_handle(space->cspace_id, slot0, gen0);
     shm.arg1 = rpages;
-    shm.arg2 = sdf::kSerialTxRingElemSize; /* same 8 B element wire */
+    shm.arg2 = sdf::kSerialTxRingElemSize;
     DriverRpc shm_reply{};
     if (!pd_rpc(sdf::PdRole::FB, shm, shm_reply) || shm_reply.status != 0 ||
         shm_reply.arg0 != 1) {
         Logger::warn("console bind: MAP_SHM st=%d",
-                         (int)shm_reply.status,
-                     (unsigned long)shm_reply.arg0);
+                     (int)shm_reply.status);
         return false;
     }
-    // Status page (row index 1, raw window).
     uint64_t sphys = 0;
     uint64_t spages = 0;
     if (!sdf::sdf_role_frame(sdf::PdRole::FB, 1, sphys, spages) ||
@@ -636,7 +497,7 @@ bool pd_bind_console() {
     if (!pd_rpc(sdf::PdRole::FB, st, st_reply) || st_reply.status != 0 ||
         st_reply.arg0 != 1) {
         Logger::warn("console bind: MAP_STATUS st=%d",
-                             (int)st_reply.status);
+                     (int)st_reply.status);
         return false;
     }
     g_con_ring_phys = rphys;
@@ -655,21 +516,18 @@ uint64_t console_write(const char *data, uint64_t len) {
     if (len == 0 || data == nullptr) {
         return 0;
     }
-    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                           g_con_ring_phys);
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        kernel::HHDM_OFFSET + g_con_ring_phys);
     if (!shm::shm_ring_valid(hdr)) {
         return 0;
     }
-    // Issue #567 F14: D5 peer rebind — same contract as the serial TX
-    // path (reject the batch, force one re-resolve, drop counted).
     if (!shm::shm_ring_epoch_ok(hdr, g_con_bound_epoch)) {
-        __atomic_fetch_add(&g_epoch_rejects, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_console_epoch_rejects, 1, __ATOMIC_RELAXED);
         g_con_bound = false;
         return 0;
     }
-    uint8_t *data_base = reinterpret_cast<uint8_t *>(kernel::HHDM_OFFSET +
-                                                     g_con_ring_phys +
-                                                     arch::PAGE_SIZE);
+    uint8_t *data_base = reinterpret_cast<uint8_t *>(
+        kernel::HHDM_OFFSET + g_con_ring_phys + arch::PAGE_SIZE);
     uint64_t off = 0;
     while (off < len) {
         uint8_t elem[sdf::kSerialTxRingElemSize] = {};
@@ -722,8 +580,8 @@ bool console_test_hold(bool hold) {
     if (!console_resolve()) {
         return false;
     }
-    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(kernel::HHDM_OFFSET +
-                                                           g_con_ring_phys);
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        kernel::HHDM_OFFSET + g_con_ring_phys);
     if (!shm::shm_ring_valid(hdr)) {
         return false;
     }
@@ -743,11 +601,13 @@ bool console_test_pump() {
         return false;
     }
     const uint64_t pid = get_pd_pid(sdf::PdRole::FB);
-    if (pid == 0 || !pd_alive(sdf::PdRole::FB))
+    if (pid == 0 || !pd_alive(sdf::PdRole::FB)) {
         return false;
+    }
     auto *cur = Scheduler::current_task();
-    if (cur == nullptr)
+    if (cur == nullptr) {
         return false;
+    }
     DriverRpc req{};
     req.op = static_cast<uint8_t>(DrvOp::PRESENT);
     req.owner_id = static_cast<uint32_t>(cur->id);
@@ -761,5 +621,3 @@ bool console_test_pump() {
 
 } // namespace driver_pds
 } // namespace kernel
-
-#endif // any CONFIG_DRIVER_PD_* / CONFIG_TIMER_SRV / CONFIG_SYNC_SRV

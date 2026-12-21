@@ -66,6 +66,11 @@ void emit_str(const char *s) noexcept;
 ///        No-op otherwise.  Takes no lock.
 void console_flush_safe_point() noexcept;
 
+/// @brief Bounded task-context pre-exit flush (#476 S1): drains the
+///        deferred ring and flushes/acks the serial-pd TX ring; must run
+///        with interrupts enabled before qemu_debug_exit/arch::cli().
+void console_flush_before_exit() noexcept;
+
 /// @brief Panic/halt path (calling CPU only): latch direct output for this
 ///        CPU and reclaim its queued bytes without waiting for the ordinary
 ///        drainer.  Other CPUs keep their normal deferral behaviour.

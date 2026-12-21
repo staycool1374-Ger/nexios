@@ -54,6 +54,10 @@ inline constexpr uint64_t kDmesgDriverRtcSource = 950;
 
 /// @brief Runtime PL031 base (0 = uninitialized → PL031_BASE).
 static uint64_t s_pl031_base = 0;
+/// @brief Boot-latched seconds (#476 S1): runtime reads under RTC PD
+///        ownership return this cache only (no hardware access).
+static uint64_t s_boot_seconds = 0;
+static bool s_boot_latched = false;
 
 /// @brief 32-bit MMIO read through the HHDM alias.
 static uint32_t pl031_read32(uint64_t phys, uint32_t reg) {
@@ -98,6 +102,11 @@ void RTC::init() {
                                 kernel::log::kDmesgBase_DRIVER + 950,
                                 kernel::log::LogSeverity::INFO,
                                 "rtc source pl031", 0);
+    if (!s_boot_latched) {
+        s_boot_seconds = static_cast<uint64_t>(
+            pl031_read32(base, PL031_DATA));
+        s_boot_latched = true;
+    }
 }
 
 /// @brief PL031 is boot-mapped by construction (2 MiB Device leaf).
@@ -112,6 +121,13 @@ const char *RTC::source_name() {
 /// @brief Read the wall-clock time in seconds since the Unix epoch.
 /// @return Seconds since 1970-01-01 (Unix epoch).
 uint64_t RTC::read_seconds() {
+#if CONFIG_DRIVER_PD_RTC
+    // #476 S1: runtime RTC ownership is rtc-pd; arch HAL exposes the boot
+    // latch only (no hardware access under PD ownership).
+    if (s_boot_latched) {
+        return s_boot_seconds;
+    }
+#endif
     // PL031 RTCDR is one 32-bit seconds counter — no latch, no tear.
     uint64_t base = (s_pl031_base != 0) ? s_pl031_base : PL031_BASE;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)

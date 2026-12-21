@@ -17,52 +17,7 @@
  */
 
 /// @file iocd.cpp
-/// @brief I/O Controller Daemon IPC implementation.
+/// @brief Empty compatibility TU (issue #476 S1): the kernel iocd client
+///        implementation now lives in ipc/pd_registry.cpp; deleted in S5.
 
-#include <kernel/driver/iocd.hpp>
-#include <kernel/task/scheduler.hpp>
-
-namespace kernel {
-namespace iocd {
-
-static uint64_t g_iocd_pid = 0;
-
-/// @brief Record the PID of the I/O Controller Daemon.
-/// @param pid The IOCD task PID.
-void set_iocd_pid(uint64_t pid) {
-    g_iocd_pid = pid;
-}
-
-/// @brief Retrieve the recorded IOCD PID.
-/// @return The PID, or 0 if not yet registered.
-uint64_t get_iocd_pid() {
-    return g_iocd_pid;
-}
-
-/// @brief Check whether the currently running task is the IOCD.
-/// @return true if the current task PID matches the recorded IOCD PID.
-bool is_iocd_task() {
-    auto *cur = Scheduler::current_task();
-    return cur && cur->id == g_iocd_pid;
-}
-
-namespace {
-
-// Keyboard ownership cell (issue #340 P1): atomic access everywhere,
-// including the handle_irq read side. Snapshot-covered.
-bool g_keyboard_owned = false;
-
-} // namespace
-
-/// @brief Keyboard ownership for input routing (issue #340 P1).
-bool is_keyboard_owned() {
-    return __atomic_load_n(&g_keyboard_owned, __ATOMIC_ACQUIRE);
-}
-
-/// @brief Set or clear keyboard ownership.
-void set_keyboard_owned(bool owned) {
-    __atomic_store_n(&g_keyboard_owned, owned, __ATOMIC_RELEASE);
-}
-
-} // namespace iocd
-} // namespace kernel
+#include <kernel/ipc/iocd_client.hpp>

@@ -1,3 +1,11 @@
+/* I/O Controller Daemon (issue #340 / #476 S1 compatibility).
+ *
+ * Policy/registration/synthetic compatibility only: device registration,
+ * MMIO bar grant policy, and software-only IRQ_EVENT / KEYBOARD_READ /
+ * SERIAL_READ / SERIAL_WRITE compatibility over IPC.  No hardware
+ * ownership after the #476 S1 split — real UART/keyboard/RTC hardware is
+ * owned by serial-pd / kbd-pd / rtc-pd; all tables are statically bounded.
+ */
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>

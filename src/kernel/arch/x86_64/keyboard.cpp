@@ -37,7 +37,7 @@ constinit uint8_t Keyboard::mods_ = 0;
 /// @brief Scancode-to-ASCII lookup table for unshifted (lowercase) keys.
 /// @note Indexed by scancode & 0x7F. Zero entries indicate unmapped or special
 /// keys.
-static const char scancode_lower[128] = {
+[[maybe_unused]] static const char scancode_lower[128] = {
     0,   0,   '1', '2', '3', '4', '5', '6', '7', '8', '9',  '0', '-', '=',  0,
     0,   'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',  '[', ']', 0,    0,
     'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0,   '\\', 'z',
@@ -52,7 +52,7 @@ static const char scancode_lower[128] = {
 /// @brief Scancode-to-ASCII lookup table for shifted (uppercase) keys.
 /// @note Indexed by scancode & 0x7F. Zero entries indicate unmapped or special
 /// keys.
-static const char scancode_upper[128] = {
+[[maybe_unused]] static const char scancode_upper[128] = {
     0,   0,   '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 0,
     0,   'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', 0,   0,
     'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0,   '|', 'Z',
@@ -71,6 +71,11 @@ void Keyboard::init() {
     ring_.reset();
     __atomic_store_n(&mods_, 0, __ATOMIC_RELEASE);
 
+#if CONFIG_DRIVER_PD_KBD
+    // #476 S1: kbd-pd owns IRQ33/ports 0x60..0x64; the kernel keeps the
+    // ring/modifier reset seam only (no controller port access).
+    return;
+#else
     outb(0x64, 0xAE);
     io_wait();
     // Drain any pending output (e.g. an ACK to a prior command) so the first
@@ -93,6 +98,7 @@ void Keyboard::init() {
         inb(DATA_PORT);
         arch::pause();
     }
+#endif
 }
 
 /// @brief Push a single character onto the input ring buffer.
@@ -108,6 +114,11 @@ bool Keyboard::push_ring(char c) {
 /// translates the scancode to an ASCII character, and pushes it onto the ring
 /// buffer.
 void Keyboard::handle_irq() {
+#if CONFIG_DRIVER_PD_KBD
+    // #476 S1: kbd-pd owns the PS/2 port + IRQ33; the kernel never reads
+    // the controller ports under KBD PD ownership.
+    return;
+#else
     uint8_t status = inb(STATUS_PORT);
     if (!(status & 0x01))
         return;
@@ -149,6 +160,7 @@ void Keyboard::handle_irq() {
     char c = use_shift ? scancode_upper[code] : scancode_lower[code];
     if (c)
         push_ring(c);
+#endif
 }
 
 /// @brief Forward a raw scancode to the iocd daemon (issue #340 P1).

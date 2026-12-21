@@ -53,6 +53,10 @@ static bool s_available = false;
 static bool s_ready = false;
 /// @brief Latch-exhaustion warning emitted (warn-once).
 static bool s_latch_warned = false;
+/// @brief Boot-latched seconds (#476 S1): runtime reads under RTC PD
+///        ownership return this cache only (no hardware access).
+static uint64_t s_boot_seconds = 0;
+static bool s_boot_latched = false;
 
 /// @brief Read uptime seconds (mtime ticks / frequency).
 static uint64_t read_seconds_mtime() {
@@ -112,6 +116,10 @@ void RTC::init() {
                 continue;
             s_base = base;
             __atomic_store_n(&s_available, true, __ATOMIC_RELEASE);
+            if (!s_boot_latched) {
+                s_boot_seconds = nanos / 1000000000ULL;
+                s_boot_latched = true;
+            }
             Logger::info("rtc: source=goldfish base=0x%lx",
                          static_cast<uint64_t>(base));
             kernel::log::dmesg_push_sev(
@@ -122,6 +130,10 @@ void RTC::init() {
         }
     }
     __atomic_store_n(&s_available, false, __ATOMIC_RELEASE);
+    if (!s_boot_latched) {
+        s_boot_seconds = read_seconds_mtime();
+        s_boot_latched = true;
+    }
     Logger::warn("rtc: goldfish-rtc not found/valid — wall clock "
                  "unavailable, mtime uptime fallback (epoch 1970)");
     kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::DRIVER,
@@ -141,6 +153,13 @@ const char *RTC::source_name() {
 /// @brief Read seconds: Goldfish wall clock when available, else mtime
 ///        uptime rendered from the 1970 epoch (documented fallback).
 uint64_t RTC::read_seconds() {
+#if CONFIG_DRIVER_PD_RTC
+    // #476 S1: runtime RTC ownership is rtc-pd; arch HAL exposes the boot
+    // latch only (no hardware access under PD ownership).
+    if (s_boot_latched) {
+        return s_boot_seconds;
+    }
+#endif
     if (available()) {
         uint64_t base = s_base;
         if (base != 0)

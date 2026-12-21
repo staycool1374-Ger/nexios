@@ -338,6 +338,31 @@ int main(void) {
             rep.arg0 = 1;
             rtc_push_feed();
             break;
+        case DRV_OP_BIND_CAP: {
+            struct DriverCapDesc desc;
+            memset(&desc, 0, sizeof(desc));
+            {
+                unsigned long copy =
+                    sizeof(desc) < sizeof(rbuf) ? sizeof(desc) : sizeof(rbuf);
+                memcpy(&desc, rbuf, copy);
+            }
+            rep.epoch = desc.epoch;
+            rep.owner_id = desc.owner_id;
+            rep.owner_gen = desc.owner_gen;
+            if (desc.op != DRV_OP_BIND_CAP ||
+                desc.tag != DRV_CAP_TAG_RTC_MMIO) {
+                rep.status = (uint16_t)-RTC_EINVAL;
+                break;
+            }
+            if (rtc_map((unsigned long)desc.handle) != 0) {
+                g_rtc_never = 1;
+                rep.status = (uint16_t)-RTC_ENODEV;
+                break;
+            }
+            g_rtc_never = 0;
+            rep.arg0 = 1;
+            break;
+        }
         case DRV_OP_RTC_EPOCH:
             /* Restart/commanded resync: re-push the feed to the stored
              * server PID (fail-closed when unbound). */
@@ -362,7 +387,8 @@ int main(void) {
         /* Reply to the requester (owner_id carried in the RPC body):
          * send_sync_bounded waits on the REQUESTER's own queue, so a
          * reply to PID 1 (init) is a dead letter (issue #441). */
-        ipc_send(req.owner_id, MSG_TYPE_REPLY, &rep, sizeof(rep), 0);
+        ipc_send(rep.owner_id != 0 ? rep.owner_id : 1, MSG_TYPE_REPLY, &rep,
+                 sizeof(rep), 0);
     }
     return 0;
 }

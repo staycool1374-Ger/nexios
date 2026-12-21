@@ -1246,12 +1246,14 @@ void Scheduler::on_tick() noexcept {
             if (zcount > CONFIG_ZOMBIE_STARVATION_LIMIT) {
                 flush_zombies(CONFIG_ZOMBIE_STARVATION_LIMIT / 2);
             }
-            // Issue #191 (INV-S1): single restart authority — while the
-            // supervisor owns restarts, the legacy tick poll must not run
-            // (a double respawn would double-bump epochs). One atomic
-            // read, never a lock.
+            // Issue #191 (INV-S1) + #476 S1: the tick tail never runs
+            // restart_stale_daemons (compose/rebind/PMM/cap/blocking IPC is
+            // task context only).  With the supervisor live, preserve the
+            // lock-free Notify poke; otherwise issue the lock-free deferred
+            // request flag + safe init-task Notify, drained by the init/
+            // reaper task in task context.
             if (!kernel::supervisor::owns_restart()) {
-                daemon::restart_stale_daemons();
+                daemon::request_deferred_restart();
             } else {
                 // Backstop cadence (100 ticks, legacy-poll parity): the
                 // poke only re-covers a lost death pulse or a

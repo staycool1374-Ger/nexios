@@ -27,6 +27,10 @@
 #include <kernel/core/global_state.hpp>
 #include <kernel/elf/elf_loader.hpp>
 #include <kernel/input/serial_input.hpp>
+#include <kernel/input/input_clients.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/log/console_client.hpp>
+#include <kernel/time/rtc_client.hpp>
 #include <kernel/console/urc.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
@@ -45,7 +49,7 @@
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/task/exit_record.hpp>
 #include <initrd/initrd.hpp>
@@ -175,37 +179,9 @@ void shell_input_timeout_fire(void *context) {
 // so the P2 key-delivery path is automatable by a shell-level test.
 // Zero logic change on the move out of the anonymous namespace.
 bool shell_try_get_key_after_pump(char &out) {
-    if (kernel::input::serial::pop(out))
-        return true;
-    uint64_t pid = kernel::iocd::get_iocd_pid();
-    if (pid != 0) {
-        kernel::iocd::Msg req{};
-        req.type = kernel::iocd::IOCD_KEYBOARD_READ;
-        auto *cur = kernel::Scheduler::current_task();
-        req.args[0] = cur ? cur->id : 0;
-        kernel::Message send{};
-        send.sender_id = req.args[0];
-        send.type = kernel::iocd::IOCD_KEYBOARD_READ;
-        send.data_size = sizeof(req);
-        __builtin_memcpy(send.data, &req, sizeof(req));
-        kernel::Message reply{};
-        if (kernel::IPC::send_sync(pid, send, reply) &&
-            reply.data_size >= sizeof(kernel::iocd::Reply)) {
-            kernel::iocd::Reply rpl{};
-            __builtin_memcpy(&rpl, reply.data, sizeof(rpl));
-            if (rpl.result == 1) {
-                out = static_cast<char>(rpl.data[0]);
-                return true;
-            }
-            return false; // daemon up, queue empty: ring empty by invariant
-        }
-        // send_sync refused (daemon dying): fall through to hardware.
-    }
-#if defined(CONFIG_ARCH_X86_64)
-    return arch::Keyboard::getchar(out);
-#else
-    return false;
-#endif
+    // #476 S1: single canonical input client path (serial RX ring +
+    // kbd-pd input ring / legacy KBD/iocd fallback inside input_clients).
+    return kernel::input_clients::pop(out);
 }
 
 void shell_idle_nap(uint64_t timeout_us) {
@@ -247,12 +223,12 @@ void shell_idle_nap(uint64_t timeout_us) {
 ///        shell-level test can drive the exact production path (RX ring →
 ///        iocd daemon → hardware ring). Pumps the UART (bounded) first.
 bool shell_try_get_key(char &out) {
-    (void)kernel::input::serial::pump();
+    (void)kernel::input_clients::pump();
     return shell_try_get_key_after_pump(out);
 }
 
 bool shell_peek_input(const char *&data, size_t &len) {
-    (void)kernel::input::serial::pump();
+    (void)kernel::input_clients::pump();
     return kernel::input::serial::peek_slice(data, len);
 }
 
@@ -720,7 +696,7 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
     // background task (e.g. the ELF loader) writes to the console while we
     // wait for input, the count advances; we then end the async line and
     // redraw the prompt on a fresh line so its output does not glue onto it.
-    uint64_t prompt_serial = arch::Serial::write_count();
+    uint64_t prompt_serial = kernel::console_client::tx_sequence();
 
     for (;;) {
         uint64_t now = arch::Timer::ticks();
@@ -755,7 +731,7 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
                     Terminal::putchar(slice[idx]);
                     // Issue #248: this echo is ours, not async
                     // background output — re-sync per character.
-                    prompt_serial = arch::Serial::write_count();
+                    prompt_serial = kernel::console_client::tx_sequence();
                 }
                 pos += copy;
                 // Consume the whole scanned run, including any
@@ -779,10 +755,10 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
             // and redraw the prompt + any input typed so far.
             const bool urc_printed = flush_urcs();
             const bool legacy_async =
-                arch::Serial::write_count() != prompt_serial;
+                kernel::console_client::tx_sequence() != prompt_serial;
             if (urc_printed || legacy_async) {
                 redraw_after_async(exit_code, buf, pos);
-                prompt_serial = arch::Serial::write_count();
+                prompt_serial = kernel::console_client::tx_sequence();
             }
             // Idle nap instead of pause-spin (shell efficiency): sleep
             // in Notify::wait up to 20ms, woken by the wheel timeout.
@@ -839,14 +815,14 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
                 Terminal::putchar('\b');
                 // Issue #248: this echo is ours, not async background
                 // output — re-sync so the guard above does not redraw.
-                prompt_serial = arch::Serial::write_count();
+                prompt_serial = kernel::console_client::tx_sequence();
             }
             continue;
         }
         if (pos < max_len - 1) {
             buf[pos++] = c;
             Terminal::putchar(c);
-            prompt_serial = arch::Serial::write_count(); // issue #248
+            prompt_serial = kernel::console_client::tx_sequence(); // #248
         }
     }
 }
@@ -887,8 +863,8 @@ static void update_status_bar() {
     char right[96];
     char* rp = right;
 
-    arch::tm tm;
-    arch::RTC::read_time(&tm);
+    arch::tm tm{};
+    kernel::time::rtc_client::read_time(tm);
 
     uint16_t year = static_cast<uint16_t>(tm.tm_year + 1900);
     append_four_digit(rp, year);
@@ -968,11 +944,8 @@ void Shell::shell_task_main() {
     // Boot-only RX drain (#545 follow-up input-loss hunt): the prompt path
     // never resets RX (type-ahead typed during a command survives to the
     // next readline — POSIX line discipline).  Boot is the single quiescent
-    // point where a drain is safe.
-    arch::Keyboard::flush();
-#if defined(CONFIG_ARCH_X86_64)
-    kernel::input::serial::reset();
-#endif
+    // point where a drain is safe; #476 S1 drains both input clients.
+    kernel::input_clients::flush();
 
     char line[BUF_SIZE];
 
@@ -2888,6 +2861,10 @@ void Shell::cmd_logfault(int, const char**) {
 
 void Shell::cmd_reboot(int, const char**) {
     Terminal::write("Reboot...\n");
+    // #476 S1 final system-reset emergency exception: quiesce IRQs and
+    // stop preemptive scheduling before the 0x64/0xFE controller reset.
+    kernel::Scheduler::set_preemptible(false);
+    arch::cli();
     uint8_t good;
     do {
         good = arch::inb(0x64);

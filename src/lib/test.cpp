@@ -27,6 +27,7 @@
 #include <kernel/test/park_seam.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
+#include <kernel/log/test_verdict.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/test/test_cleanup.hpp>
@@ -523,7 +524,7 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
         // happens below, after this early return).  Mirror the notice to
         // the debugcon so the empty-class detector can see it (no-op off
         // x86_64, where the harness already watches serial).
-        arch::QemuDebugcon::write("No tests registered\n");
+        kernel::log::test_verdict::puts("No tests registered\n");
         return;
     }
 
@@ -665,20 +666,10 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
 
     Scheduler::set_test_active(false);
 
-    // Drain serial TX FIFO so the full test report is flushed to the
-    // expect script before QEMU exits (fixes BUGS.md #012).
-    {
-        static constexpr uint16_t COM1       = 0x3F8;
-        static constexpr uint16_t COM1_LSR   = 0x3FD;
-        // Write a final newline so any buffered line is emitted.
-        while ((arch::inb(COM1_LSR) & 0x20) == 0) { }
-        arch::outb(COM1, '\n');
-        while ((arch::inb(COM1_LSR) & 0x20) == 0) { }
-        arch::outb(COM1, '\r');
-        // Wait for THR empty (bit 5) then TSR empty (bit 6).
-        while ((arch::inb(COM1_LSR) & 0x20) == 0) { }
-        while ((arch::inb(COM1_LSR) & 0x40) == 0) { }
-    }
+    // #476 S1: flush the verdict/console sink (x86 sync debugcon; off-x86
+    // serial-pd ring + bounded flush/ack) before QEMU exits.
+    kernel::log::test_verdict::write("\n\r", 2);
+    kernel::log::test_verdict::flush_before_exit();
 }
 
 void run_debug() {
@@ -694,20 +685,13 @@ void run_release() {
 }
 
 [[noreturn]] void shutdown_kernel(uint64_t result) {
+    // #476 S1: bounded verdict flush/ack runs in task context while
+    // interrupts are still enabled (task-context RPC for serial-pd ack).
+    kernel::log::test_verdict::write("\n\r", 2);
+    kernel::log::test_verdict::flush_before_exit();
     // Disable interrupts so no timer/IRQ can fire and produce more
     // serial output after the summary.
     arch::cli();
-    // Drain serial TX FIFO before signalling QEMU to exit.
-    {
-        static constexpr uint16_t COM1       = 0x3F8;
-        static constexpr uint16_t COM1_LSR   = 0x3FD;
-        while ((arch::inb(COM1_LSR) & 0x20) == 0) { }
-        arch::outb(COM1, '\n');
-        while ((arch::inb(COM1_LSR) & 0x20) == 0) { }
-        arch::outb(COM1, '\r');
-        while ((arch::inb(COM1_LSR) & 0x20) == 0) { }
-        while ((arch::inb(COM1_LSR) & 0x40) == 0) { }
-    }
 #ifdef CONFIG_COVERAGE
     // Dump the executed-function set BEFORE QEMU is signalled to exit: the
     // ACPI sleep write below tears the VM down immediately (the dump would
@@ -731,32 +715,13 @@ void run_release() {
 #endif
 
 #ifdef CONFIG_PROFILING
-    // Debug marker before dump
-    arch::outb(0x3F8, '[');
-    arch::outb(0x3F8, 'D');
-    arch::outb(0x3F8, 'U');
-    arch::outb(0x3F8, 'M');
-    arch::outb(0x3F8, 'P');
-    arch::outb(0x3F8, ']');
-    // Add timeout to prevent infinite blocking
-    for (int timeout = 0; timeout < 10000 && ((arch::inb(0x3FD) & 0x20) == 0); ++timeout) { arch::io_wait(); }
-    
+    // Debug marker before dump (#476 S1: verdict sink, no direct COM1)
+    kernel::log::test_verdict::puts("[DUMP]");
     gcov_flush_to_serial();
     kernel::profiling::Sampler::dump_to_serial();
-    // Drain serial TX FIFO after dumping samples to ensure output is flushed
-    for (int timeout = 0; timeout < 10000 && ((arch::inb(0x3FD) & 0x40) == 0); ++timeout) { arch::io_wait(); }
-    // Reduced delay
-    for (int i = 0; i < 50000; ++i) { arch::io_wait(); }
-    
+    kernel::log::test_verdict::flush_before_exit();
     // Debug marker after dump
-    arch::outb(0x3F8, '[');
-    arch::outb(0x3F8, 'D');
-    arch::outb(0x3F8, 'O');
-    arch::outb(0x3F8, 'N');
-    arch::outb(0x3F8, 'E');
-    arch::outb(0x3F8, ']');
-    for (int timeout = 0; timeout < 10000 && ((arch::inb(0x3FD) & 0x40) == 0); ++timeout) { arch::io_wait(); }
-    for (int i = 0; i < 50000; ++i) { arch::io_wait(); }
+    kernel::log::test_verdict::puts("[DONE]");
 #endif
 
     // Signal QEMU to exit via multiple methods with io_wait() between
@@ -813,108 +778,16 @@ void run_registered(uint8_t required_flags) {
 /// @brief Dump profiling samples to debugcon (0xE9) which is muxed with COM1.
 /// Can be called explicitly by test framework when test class completes.
 void profiling_dump_samples() {
-    // Also write to COM1 so it appears in serial capture
-    static constexpr uint16_t COM1 = 0x3F8;
-    static constexpr uint16_t COM1_LSR = 0x3FD;
-    static constexpr uint32_t SERIAL_DRAIN_POLL_LIMIT = 100000;
-    
-    // Wait for COM1 TX FIFO ready (bounded: a stalled UART must never hang
-    // the shutdown path; CODING_STYLE section 6 fully-bounded loops).
-    for (uint32_t poll = 0;
-         poll < SERIAL_DRAIN_POLL_LIMIT &&
-             ((arch::inb(COM1_LSR) & 0x20) == 0);
-         ++poll) {
-        arch::io_wait();
-    }
-    
-    // Very visible marker before dump
-    arch::outb(COM1, '\\');
-    arch::outb(COM1, 'n');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, 'P');
-    arch::outb(COM1, 'R');
-    arch::outb(COM1, 'O');
-    arch::outb(COM1, 'F');
-    arch::outb(COM1, 'I');
-    arch::outb(COM1, 'L');
-    arch::outb(COM1, 'I');
-    arch::outb(COM1, 'N');
-    arch::outb(COM1, 'G');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, 'D');
-    arch::outb(COM1, 'U');
-    arch::outb(COM1, 'M');
-    arch::outb(COM1, 'P');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, 'S');
-    arch::outb(COM1, 'T');
-    arch::outb(COM1, 'A');
-    arch::outb(COM1, 'R');
-    arch::outb(COM1, 'T');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '\\');
-    arch::outb(COM1, 'n');
-    
-    arch::outb(0xE9, '[');
-    arch::outb(0xE9, 'D');
-    arch::outb(0xE9, 'U');
-    arch::outb(0xE9, 'M');
-    arch::outb(0xE9, 'P');
-    arch::outb(0xE9, ']');
-    
+    // #476 S1: markers/flush go through the test-verdict sink (x86 sync
+    // debugcon; off-x86 serial-pd ring + bounded pre-exit flush/ack).
+    kernel::log::test_verdict::write("\\n=== PROFILING DUMP START ===\\n",
+                                     32);
+    kernel::log::test_verdict::puts("[DUMP]");
     gcov_flush_to_serial();
     kernel::profiling::Sampler::dump_to_serial();
-    
-    // Very visible marker after dump
-    for (uint32_t poll = 0;
-         poll < SERIAL_DRAIN_POLL_LIMIT &&
-             ((arch::inb(COM1_LSR) & 0x20) == 0);
-         ++poll) {
-        arch::io_wait();
-    }
-    arch::outb(COM1, '\\');
-    arch::outb(COM1, 'n');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, 'P');
-    arch::outb(COM1, 'R');
-    arch::outb(COM1, 'O');
-    arch::outb(COM1, 'F');
-    arch::outb(COM1, 'I');
-    arch::outb(COM1, 'L');
-    arch::outb(COM1, 'I');
-    arch::outb(COM1, 'N');
-    arch::outb(COM1, 'G');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, 'D');
-    arch::outb(COM1, 'U');
-    arch::outb(COM1, 'M');
-    arch::outb(COM1, 'P');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, 'E');
-    arch::outb(COM1, 'N');
-    arch::outb(COM1, 'D');
-    arch::outb(COM1, ' ');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '=');
-    arch::outb(COM1, '\\');
-    arch::outb(COM1, 'n');
-    
-    arch::outb(0xE9, '[');
-    arch::outb(0xE9, 'D');
-    arch::outb(0xE9, 'O');
-    arch::outb(0xE9, 'N');
-    arch::outb(0xE9, 'E');
-    arch::outb(0xE9, ']');
+    kernel::log::test_verdict::flush_before_exit();
+    kernel::log::test_verdict::write("\\n=== PROFILING DUMP END ===\\n", 30);
+    kernel::log::test_verdict::puts("[DONE]");
 }
 #endif
 

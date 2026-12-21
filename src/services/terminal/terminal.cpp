@@ -22,118 +22,13 @@
 #include <kernel/arch/serial.hpp>
 #include <kernel/arch/qemu_debugcon.hpp>
 #include <kernel/arch/keyboard.hpp>
+#include <kernel/ipc/serial_client.hpp>
 #include <services/terminal/font.hpp>
 #include <version.hpp>
 #include <string.hpp>
 #include <constants.hpp>
-#if CONFIG_DRIVER_PD_SERIAL || CONFIG_SERIAL_TX_SHM
-#include <kernel/arch/cpu_context.hpp>
-#include <kernel/driver/driver_pds.hpp>
-#include <kernel/ipc/ipc.hpp>
-#include <kernel/task/boot_sdf.hpp>
-#include <kernel/task/scheduler.hpp>
-#include <kernel/task/task.hpp>
-#include <logger.hpp>
-#endif
 
 namespace service {
-
-#if CONFIG_DRIVER_PD_SERIAL
-namespace {
-// Lazy serial-PD bind (issue #51 step-c): the first TX attempt binds the
-// PD (conveying its UART cap handle), and every PD restart (epoch bump)
-// re-binds. A failed bind retries on the next char — each attempt is one
-// bounded RPC, fail-closed to the raw path below.
-bool g_serial_pd_bound = false;
-uint32_t g_serial_pd_bound_epoch = 0;
-
-/// @brief Transmit one char via drv-serial (bounded, fail-closed).
-/// @return true when the PD accepted the byte, false for the raw path.
-bool serial_pd_try_putchar(char c) {
-    using kernel::sdf::PdRole;
-    if (!kernel::sdf::pd_owns_device(PdRole::SERIAL)) {
-        return false;
-    }
-    if (kernel::driver_pds::pd_epoch() != g_serial_pd_bound_epoch) {
-        g_serial_pd_bound = false;
-    }
-    if (kernel::isr_nesting_own() != 0) {
-        return false; // ISR context must never block (§11.1)
-    }
-    auto *cur = kernel::Scheduler::current_task();
-    if (cur == nullptr) {
-        return false;
-    }
-    if (!g_serial_pd_bound) {
-        // Reentrancy note: pd_bind blocks (scheduler-mediated), so a
-        // second task's first putchar may enter here before the first
-        // bind completes and issue its own BIND. Benign by design: BIND
-        // is idempotent (same-handle re-map is a skip+ack) and each reply
-        // is owner-validated; duplicates are bounded by task count and
-        // occur only in the first-bind window.
-        if (!kernel::driver_pds::pd_bind(PdRole::SERIAL)) {
-            return false;
-        }
-        g_serial_pd_bound = true;
-        g_serial_pd_bound_epoch = kernel::driver_pds::pd_epoch();
-        kernel::Logger::info("terminal: serial TX via drv-serial PD");
-    }
-    kernel::driver_pds::DriverRpc req{};
-    req.op = static_cast<uint8_t>(kernel::driver_pds::DrvOp::WRITE);
-    req.owner_id = static_cast<uint32_t>(cur->id);
-    req.owner_gen = cur->generation;
-    req.epoch = kernel::driver_pds::pd_epoch();
-    req.arg0 = static_cast<uint64_t>(static_cast<unsigned char>(c));
-    kernel::driver_pds::DriverRpc reply{};
-    if (!kernel::driver_pds::pd_rpc(PdRole::SERIAL, req, reply)) {
-        return false;
-    }
-    return reply.status == 0;
-}
-
-} // namespace
-#endif
-
-#if CONFIG_SERIAL_TX_SHM
-namespace {
-// Lazy SHM-ring bind (issue #51 step-c-prime): the first TX attempt binds
-// the PD (UART conveyance) and maps the ring (FrameCap conveyance), and
-// every PD restart (epoch bump) re-binds + re-maps. BIND/MAP are bounded
-// RPCs — needed only on epoch change; the steady-state push is
-// lock-free and ISR-safe (SPSC push + Notify, both IRQ-path proven).
-bool g_shm_bound = false;
-uint32_t g_shm_bound_epoch = 0;
-
-/// @brief Transmit one char via the SHM TX ring (bounded, fail-closed).
-/// @return true when the ring channel is live (PD owns the byte stream
-/// from here — drops are counted, never duplicated to the raw path),
-/// false for the 51c/raw fallback below.
-bool serial_tx_try_putchar(char c) {
-    using kernel::sdf::PdRole;
-    if (!kernel::sdf::pd_owns_device(PdRole::SERIAL)) {
-        return false;
-    }
-    const uint32_t epoch = kernel::driver_pds::pd_epoch();
-    if (!g_shm_bound || epoch != g_shm_bound_epoch) {
-        if (kernel::isr_nesting_own() != 0) {
-            return false; // bind RPCs block (§11.1); push alone is ISR-safe
-        }
-        if (!kernel::driver_pds::pd_bind(PdRole::SERIAL)) {
-            return false;
-        }
-        if (!kernel::driver_pds::pd_bind_shm(PdRole::SERIAL)) {
-            g_shm_bound = false;
-            return false;
-        }
-        g_shm_bound = true;
-        g_shm_bound_epoch = epoch;
-        kernel::Logger::info("terminal: serial TX via SHM ring");
-    }
-    return kernel::driver_pds::serial_tx_write(&c, 1);
-}
-
-} // namespace
-#endif
 
 Terminal* Terminal::instance_ = nullptr;
 
@@ -216,24 +111,13 @@ static void serial_tx_trip_diag(uint8_t lsr, uint8_t ier, uint8_t mcr,
 #endif
 
 static void serial_putchar(char c) {
-#if CONFIG_SERIAL_TX_SHM
-    // Issue #51 step-c-prime: SHM-ring bulk TX first (lock-free push,
-    // PD drains to UART); on a dead/uncomposed ring falls through to the
-    // 51c per-char RPC, then raw. The raw path stays the panic/ISR
-    // fallback (Logger::raw_write bypasses Terminal entirely, so panic
-    // never reaches any PD path).
-    if (serial_tx_try_putchar(c)) {
+    // #476 S1: route serial TX via the canonical serial client (tagged
+    // BIND_CAP + TX SHM ring; epoch bind/rebind).  The raw path below is
+    // the PD-off / boot / PD-dead fallback; local bind/RPC duplication is
+    // removed from this TU.
+    if (kernel::serial_client::tx_write(&c, 1)) {
         return;
     }
-#endif
-#if CONFIG_DRIVER_PD_SERIAL
-    // Issue #51 step-c: PD-owned TX when safe to block; the raw path
-    // below stays the panic/ISR fallback (Logger::raw_write bypasses
-    // Terminal entirely, so panic never reaches the PD RPC).
-    if (serial_pd_try_putchar(c)) {
-        return;
-    }
-#endif
 #if defined(CONFIG_ARCH_X86_64)
     // Bounded THRE poll (FLAW-08). Fail-open: drop byte on expiry,
     // one-shot diagnostic via debugcon. NOT rerouted to
@@ -274,6 +158,7 @@ static void serial_putchar(char c) {
 #else
     arch::Serial::putchar(c);
 #endif
+    kernel::serial_client::note_wire_bytes(1);
 }
 
 void Terminal::putchar(char c) {
@@ -375,7 +260,14 @@ bool Terminal::readline(char* buf, size_t max_len) {
     instance_->line_pos_ = 0;
 
     while (true) {
-#if defined(CONFIG_ARCH_X86_64)
+#if CONFIG_DRIVER_PD_SERIAL
+        // #476 S1: serial-pd owns the UART; consume its RX ring.
+        char c = 0;
+        if (!kernel::serial_client::rx_poll_byte(c)) {
+            arch::pause();
+            continue;
+        }
+#elif defined(CONFIG_ARCH_X86_64)
         // intentional blocking read (not a FLAW-08 poll); bounded only
         // if a production caller appears — keep byte-identical for now.
         while (!(arch::inb(arch::COM1_LSR) & 1)) {

@@ -40,6 +40,7 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/arch/hal/irq_storm.hpp>
@@ -62,6 +63,10 @@
 #include <kernel/ramdisk/ramdiskd.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/log/console_tx.hpp> // issue #718 panic emergency latch
+#include <kernel/log/console_client.hpp>
+#include <kernel/log/test_verdict.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/time/rtc_client.hpp>
 #include <kernel/driver/iocd.hpp>
 #include <kernel/driver/ata_pio.hpp>
 #include <kernel/driver/ahci.hpp>
@@ -130,12 +135,14 @@ using namespace arch;
 // the boot context (IF=0, where reschedule()+hlt() would hang).
 static bool g_run_tests = false;
 
-#if defined(CONFIG_ARCH_X86_64) && CONFIG_THREADED_IRQS
+#if defined(CONFIG_ARCH_X86_64) && CONFIG_THREADED_IRQS &&                   \
+    !CONFIG_DRIVER_PD_KBD
 // Issue #340 P1: threaded keyboard handler (IrqThread task context —
 // the ONLY context in which handle_irq may IPC-forward to iocd).
 // Named (not a lambda) so the single IPC-capable call site stays
 // grep-visible for audit. The non-threaded IDT path below runs in
 // ISR context where try_forward_to_iocd refuses by isr_nesting.
+// #476 S1: gated off when kbd-pd owns IRQ33/port 0x60.
 static void keyboard_threaded_handler(uint64_t, uint64_t, uint64_t) {
     arch::Keyboard::handle_irq();
 }
@@ -681,6 +688,12 @@ void init_task_main() {
                              (unsigned)kernel::test::Registry::count(),
                              (unsigned)kernel::test::Registry::class_count());
         kernel::test::set_class_auto_shutdown(true);
+#if CONFIG_DRIVER_PD_SERIAL
+        // #476 S1: bind the serial-PD channel before the first test
+        // snapshot so the lazy BIND_CAP RPC never lands inside a test's
+        // ResourceTracker window. Best-effort (dead PD -> raw path).
+        (void)kernel::serial_client::ensure_bound();
+#endif
 #if CONFIG_DRIVER_PD_FB
         // Issue #51: establish the console channel before the first test
         // snapshot. The first SYS_MMIO_MAP of the scanout chunks grows the
@@ -758,6 +771,7 @@ void init_task_main() {
     // straight into the hardware ring); the cross_boundary test sets
     // ownership explicitly (snapshot-restored).
     if (!g_run_tests) {
+#if !CONFIG_DRIVER_PD_KBD
     kernel::iocd::set_keyboard_owned(true);
 #if defined(CONFIG_ARCH_X86_64) && CONFIG_THREADED_IRQS
     kernel::IrqThread::create(33, 50, keyboard_threaded_handler,
@@ -774,6 +788,7 @@ void init_task_main() {
                                     outb(arch::PIC1_CMD, 0x20);
                                 });
 #endif
+#endif // !CONFIG_DRIVER_PD_KBD (kbd-pd owns IRQ33/port 0x60)
     }
 
     // ── Reap loop — block until a child exits ───────────────────
@@ -810,6 +825,9 @@ void init_task_main() {
         }
         uint64_t zombies_before = kernel::Scheduler::zombie_count();
         kernel::Scheduler::drain_zombie_list();
+        // #476 S1: task-context drain of the deferred restart request
+        // (timer-ISR tick tail only sets the lock-free flag + Notify).
+        kernel::daemon::service_deferred_restart();
         bool worked =
             (kernel::Scheduler::zombie_count() != zombies_before);
 
@@ -843,25 +861,10 @@ void init_task_main() {
 }
 
 static void debug_putchar(char c) {
-#if defined(CONFIG_ARCH_X86_64)
-    // Debugcon (port 0xE9): lock-free, single-digit ns per byte.  The UART
-    // path below busy-waits on LSR.THRE for ~87us/byte at 115200 baud, which
-    // measurably warps scheduler/IPC timing (H2 investigation) — but ONLY
-    // while the test suite is actively running.  When the suite is done (the
-    // intended post-selftest interactive shell) route to the UART: the QEMU
-    // mux chardev gives input focus to the frontend that last wrote, and
-    // constant debugcon writes steal the keystroke stream from the shell's
-    // COM1 polling (run-release-mode input-dead regression, 2026-08-08).
-#if CONFIG_DEADLINE_MONITOR_TASK
-    if (kernel::Scheduler::is_test_active()) {
-        arch::QemuDebugcon::putc(c);
-        return;
-    }
-#endif
-    arch::Serial::putchar(c);
-#else
-    arch::Serial::putchar(c);
-#endif
+    // #476 S1: route through the console/test-verdict sink: x86 test-active
+    // sync debugcon, serial-pd TX ring when live, raw UART emergency/boot/
+    // PD-dead (console_tx.cpp owns the single routing predicate).
+    kernel::console_client::debug_putc(c);
 }
 
 extern "C" void debug_write(const char *s) {
@@ -1529,6 +1532,7 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     kernel::Syscall::init();
     // PfA-A: scheduler boot configuration flows down from kernel_init instead
     // of being hardcoded defaults reachable as globals.
+    kernel::sched_context_init();
     kernel::Scheduler::init(kernel::SchedulerConfig{});
 #if CONFIG_ADMISSION_SELFTEST
     // Issue #24: boot-time admission self-test — read-only probes of the
@@ -1792,13 +1796,13 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     kernel::IrqLatencyHistogram::init();
 #endif
 
-#if !CONFIG_DRIVER_PD_RTC
-    // Issue #48: with the RTC PD live, the PD owns the RTC; the kernel
-    // falls back to the documented available()==false path.
-    arch::RTC::init();
-#endif
+    // #476 S1: one-time boot discovery/latch (all arches, incl. riscv DTB
+    // Goldfish fallback) via rtc_client; runtime reads go through rtc-pd
+    // when RTC PD owns the device (arch::RTC HAL exposes cache only then).
+    kernel::time::rtc_client::boot_discover();
     kernel::gs::WriteContext bctx{kernel::gs::StatePhase::BOOT, 0};
-    kernel::gs::try_set_boot_epoch(arch::RTC::read_seconds(), bctx);
+    kernel::gs::try_set_boot_epoch(kernel::time::rtc_client::boot_seconds(),
+                                   bctx);
     kernel::random_init();
     debug_write("[BOOT] Hardware init done\n");
     boot_mark(kernel::BootStage::TIMER_CALIBRATE);

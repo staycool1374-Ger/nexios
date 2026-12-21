@@ -105,7 +105,19 @@ void notify_death(uint64_t pid, bool log_only = false);
 ///        Used by reboot_from_table() to avoid noise during teardown.
 void set_suppress_death_msg(bool v);
 /// @brief Restart any daemons that have died (up to MAX_RESTART_COUNT each).
+/// Task-context API (tests/supervisor/service drain); ISR/tick paths must
+/// issue request_deferred_restart() instead (issue #476 S1).
 void restart_stale_daemons();
+/// @brief Lock-free deferred restart request (timer-ISR tick tail): sets
+/// the deferred flag and Notify-pokes the init/service task exactly once
+/// on the 0→1 transition.  Never calls restart_stale_daemons/compose/
+/// rebind/PMM/cap/blocking IPC from ISR context.
+void request_deferred_restart() noexcept;
+/// @brief True when a deferred restart request is pending (diagnostic).
+bool deferred_restart_pending() noexcept;
+/// @brief Task-context drain: take the deferred flag and run the existing
+/// restart loop (init/reaper task before wait; no scheduler lock held).
+void service_deferred_restart() noexcept;
 /// @brief Restart the entry at @p index (issue #191): the single restart
 /// mutator — both the tick poll and the supervisor call this; there is
 /// no second copy of the body. Re-entrancy is benign: a live entry

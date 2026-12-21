@@ -94,6 +94,11 @@ uint64_t Serial::write_count() noexcept {
 /// @return The received character, or '\\0' when no data arrives within the
 ///         bounded wait (FLAW-08 — never hangs).
 char Serial::getchar() {
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns the UART RX path; raw polling is PD-off
+    // only (emergency TX putchar/puts stay raw).
+    return '\0';
+#else
     int i = 0;
     for (i = 0; i < SERIAL_RX_WAIT_ITERS; ++i) {
         if ((inb(arch::COM1 + 5) & 0x01) != 0)
@@ -103,16 +108,22 @@ char Serial::getchar() {
     if (i >= SERIAL_RX_WAIT_ITERS)
         return '\0'; // no data (not a valid console character)
     return static_cast<char>(inb(arch::COM1));
+#endif
 }
 
 /// @brief Non-blocking receive poll (issue #245).
 /// @param[out] c Oldest pending RX byte when data is ready.
 /// @return True iff the LSR data-ready bit was set and c holds a byte.
 bool Serial::poll_getchar(char &c) {
+#if CONFIG_DRIVER_PD_SERIAL
+    (void)c;
+    return false;
+#else
     if ((inb(arch::COM1 + 5) & 0x01) == 0)
         return false;
     c = static_cast<char>(inb(arch::COM1));
     return true;
+#endif
 }
 
 /// @brief Write a null-terminated string to the serial port.

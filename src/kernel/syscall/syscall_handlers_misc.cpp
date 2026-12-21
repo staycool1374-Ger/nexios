@@ -40,6 +40,7 @@
 // shared wait_pid_slot proof owns the per-arch frame offsets.)
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/rtc.hpp>
+#include <kernel/time/rtc_client.hpp>
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
@@ -227,7 +228,9 @@ uint64_t Syscall::sys_gettod(uint64_t arg0, uint64_t, uint64_t, uint64_t,
     // published anchor cell (boot fallback retained inside the cell).
     secs = time::timer_srv::anchor_realtime_ns() / 1000000000ULL;
 #else
-    secs = arch::RTC::read_seconds();
+    // #476 S1: runtime RTC consumers go through rtc_client (rtc-pd read
+    // in task context when RTC PD owns the device; ISR/early cache only).
+    secs = time::rtc_client::read_seconds();
 #endif
     Timeval tv = {};
     tv.tv_sec = static_cast<int64_t>(secs);
@@ -276,11 +279,13 @@ uint64_t Syscall::sys_uname(uint64_t arg0, uint64_t, uint64_t, uint64_t,
 
 uint64_t Syscall::sys_reboot(uint64_t, uint64_t, uint64_t, uint64_t,
                              uint64_t *) {
+    // #476 S1 final system-reset emergency exception: quiesce IRQs and
+    // stop preemptive scheduling before the 0x64/0xFE controller reset.
+    Scheduler::set_preemptible(false);
+    arch::cli();
     // PS/2 controller CPU reset: write 0xFE to port 0x64
     arch::outb(0x64, 0xFE);
     arch::io_wait();
-    // If reset fails, halt
-    arch::cli();
     for (;;) {
         arch::hlt();
     }
