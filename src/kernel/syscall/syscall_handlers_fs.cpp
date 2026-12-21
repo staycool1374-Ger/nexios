@@ -28,6 +28,9 @@
 #include <kernel/cap/cap_broker.hpp>
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/vfs/vfsd.hpp>
+#if CONFIG_VFS_SRV
+#include <kernel/vfs/vfs_route.hpp>
+#endif
 #include <kernel/vfs/pipe.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/memory/checked_ptr.hpp>
@@ -65,6 +68,9 @@ static bool vfsd_authorize(uint64_t op_type, uint64_t pid, const char *path,
     auto *cur = kernel::Scheduler::current_task();
     if (cur && !cur->is_user_)
         return true;
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_auth();
+#endif
     if (!broker_allows_vfs())
         return false;
 
@@ -132,6 +138,9 @@ static bool vfsd_authorize_fd_op(uint64_t op_type, uint64_t pid, int fd) {
     auto *cur = kernel::Scheduler::current_task();
     if (cur && !cur->is_user_)
         return true;
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_auth();
+#endif
     if (!broker_allows_vfs())
         return false;
 
@@ -246,6 +255,17 @@ uint64_t Syscall::sys_open(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         path = path_buf;
     }
+#if CONFIG_VFS_SRV
+    if (auto *route_task = syscall_task()) {
+        const int64_t routed =
+            vfs_route::vfs_route_open(*route_task, path, arg1);
+        if (routed != vfs_route::kRouteKernelLocal) {
+            if (routed < 0)
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            return static_cast<uint64_t>(routed);
+        }
+    }
+#endif
     vfs::Vnode *vn = nullptr;
     if (resolve_then_authorize(vfsd::VFS_OPEN, pid, path, vn)) {
         // Ownership transfers to the fd slot on success; release when
@@ -297,6 +317,15 @@ uint64_t Syscall::sys_read(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     auto buf = checked(reinterpret_cast<uint8_t *>(arg1), count);
     if (syscall_is_user_task() && !buf.valid())
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_VFS_SRV
+    if (f->vnode == nullptr) {
+        const int64_t routed =
+            vfs_route::vfs_route_read(*f, *cur, buf.unsafe_ptr(), count);
+        if (routed >= 0)
+            return static_cast<uint64_t>(routed);
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+#endif
     // Issue #76: timerfd read bypasses the vnode ops table (the counter
     // lives in the PosixTime registry, not in a filesystem backend).
     if (is_timerfd_vnode(f->vnode)) {
@@ -352,6 +381,26 @@ uint64_t Syscall::sys_fstat(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
     if (!vfsd_authorize_fd_op(vfsd::VFS_FSTAT, cur->id, static_cast<int>(arg0)))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     auto *f = cur->fd_table.get(static_cast<int>(arg0));
+    if (!f)
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_VFS_SRV
+    if (f->vnode == nullptr) {
+        vfs::VfsStat kst{};
+        if (!vfs_route::vfs_route_fstat(*f, kst))
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto st = checked(reinterpret_cast<vfs::VfsStat *>(arg1));
+        if (syscall_is_user_task() && !st.valid())
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        if (syscall_is_user_task()) {
+            if (!safe_copy_to_user(st.unsafe_ptr(), &kst, 1))
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        } else {
+            *st.unsafe_ptr() = kst;
+        }
+        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+    }
+#endif
     if (!f || !f->vnode || !f->vnode->ops->fstat)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -384,7 +433,23 @@ uint64_t Syscall::sys_write(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     if (!vfsd_authorize_fd_op(vfsd::VFS_WRITE, cur->id, static_cast<int>(arg0)))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     auto *f = cur->fd_table.get(static_cast<int>(arg0));
-    if (!f || !f->vnode || !f->vnode->ops->write)
+    if (!f)
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_VFS_SRV
+    if (f->vnode == nullptr) {
+        uint64_t count = arg2;
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto buf = checked(reinterpret_cast<const uint8_t *>(arg1), count);
+        if (syscall_is_user_task() && !buf.valid())
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        if (count == 0)
+            return static_cast<uint64_t>(errors::SYS_ERR_OK);
+        const int64_t routed = vfs_route::vfs_route_write(
+            *f, *cur, buf.unsafe_ptr(), count);
+        return static_cast<uint64_t>(routed >= 0 ? routed : 0);
+    }
+#endif
+    if (!f->vnode || !f->vnode->ops->write)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     uint64_t count = arg2;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -449,7 +514,19 @@ uint64_t Syscall::sys_lseek(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     if (!cur)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     auto *f = cur->fd_table.get(static_cast<int>(arg0));
-    if (!f || !f->vnode || !f->vnode->ops->lseek)
+    if (!f)
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_VFS_SRV
+    if (f->vnode == nullptr) {
+        uint64_t pos = 0;
+        const int64_t routed = vfs_route::vfs_route_lseek(
+            *f, static_cast<int64_t>(arg1), static_cast<int>(arg2), pos);
+        if (routed < 0)
+            return static_cast<uint64_t>(-1);
+        return static_cast<uint64_t>(routed);
+    }
+#endif
+    if (!f->vnode || !f->vnode->ops->lseek)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // Issue #176: validate whence at dispatch — backends historically
     // accepted bogus values silently (null_lseek fell through with a stale
@@ -489,7 +566,7 @@ uint64_t Syscall::sys_readdir(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     if (!cur)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     auto *f = cur->fd_table.get(static_cast<int>(arg0));
-    if (!f || !f->vnode || !f->vnode->ops)
+    if (!f)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto pos_chk = checked(reinterpret_cast<uint64_t *>(arg1));
@@ -504,6 +581,26 @@ uint64_t Syscall::sys_readdir(uint64_t arg0, uint64_t arg1, uint64_t arg2,
         position = pos_chk.read();
     else
         position = *pos_chk.unsafe_ptr();
+#if CONFIG_VFS_SRV
+    if (f->vnode == nullptr) {
+        vfs::Dirent kdent{};
+        const int64_t routed = vfs_route::vfs_route_readdir(
+            *cur, static_cast<int>(arg0), position, kdent);
+        if (routed != 0)
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        if (syscall_is_user_task()) {
+            if (!safe_copy_to_user(dent_chk.unsafe_ptr(), &kdent, 1))
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            pos_chk.write(position);
+        } else {
+            *dent_chk.unsafe_ptr() = kdent;
+            *pos_chk.unsafe_ptr() = position;
+        }
+        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+    }
+#endif
+    if (!f->vnode || !f->vnode->ops)
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // MP-4 (SMAP): readdir writes the Dirent through a generic vnode op; build
     // into a kernel local, then safe_copy to user (stac-wrapped). The
     // merged helper overlays child mount points (#346) and tolerates a
@@ -538,6 +635,28 @@ uint64_t Syscall::sys_stat(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         path = path_buf;
     }
+#if CONFIG_VFS_SRV
+    if (auto *route_task = syscall_task()) {
+        vfs::VfsStat kst_route{};
+        const int64_t routed =
+            vfs_route::vfs_route_stat(*route_task, path, kst_route);
+        if (routed != vfs_route::kRouteKernelLocal) {
+            if (routed < 0)
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto st_r = checked(reinterpret_cast<vfs::VfsStat *>(arg1));
+            if (syscall_is_user_task() && !st_r.valid())
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            if (syscall_is_user_task()) {
+                if (!safe_copy_to_user(st_r.unsafe_ptr(), &kst_route, 1))
+                    return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            } else {
+                *st_r.unsafe_ptr() = kst_route;
+            }
+            return static_cast<uint64_t>(errors::SYS_ERR_OK);
+        }
+    }
+#endif
     vfs::Vnode *vn = nullptr;
     if (!resolve_then_authorize(vfsd::VFS_STAT, pid, path, vn) || !vn ||
         !vn->ops->fstat) {
@@ -583,8 +702,13 @@ uint64_t Syscall::sys_dup(uint64_t arg0, uint64_t, uint64_t, uint64_t,
     int new_fd = cur->fd_table.alloc();
     if (new_fd < 0)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_VFS_SRV
+    vfs::fd_share(cur->fd_table.fds[old_fd], cur->fd_table.fds[new_fd]);
+    vfs_route::vfs_route_note_dup();
+#else
     cur->fd_table.fds[new_fd] = cur->fd_table.fds[old_fd];
     vfs::vnode_ref_inc(old->vnode);
+#endif
     return static_cast<uint64_t>(new_fd);
 }
 
@@ -678,9 +802,15 @@ uint64_t Syscall::sys_dup2(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
     if (new_fd < 0 || static_cast<size_t>(new_fd) >= vfs::MAX_FDS)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     t->fd_table.free(new_fd);
+#if CONFIG_VFS_SRV
+    vfs::fd_share(*old_desc, t->fd_table.fds[new_fd]);
+    t->fd_table.fds[new_fd].used = true;
+    vfs_route::vfs_route_note_dup();
+#else
     t->fd_table.fds[new_fd] = *old_desc;
     t->fd_table.fds[new_fd].used = true;
     vfs::vnode_ref_inc(old_desc->vnode);
+#endif
     return static_cast<uint64_t>(new_fd);
 }
 
@@ -697,6 +827,16 @@ uint64_t Syscall::sys_mkdir(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         path = path_buf;
     }
+#if CONFIG_VFS_SRV
+    if (auto *route_task = syscall_task()) {
+        const int64_t routed = vfs_route::vfs_route_mkdir(
+            *route_task, path, static_cast<uint16_t>(arg1));
+        if (routed != vfs_route::kRouteKernelLocal)
+            return routed == 0
+                       ? static_cast<uint64_t>(errors::SYS_ERR_OK)
+                       : static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+#endif
     const char *name = nullptr;
     vfs::Vnode *parent = nullptr;
     if (!resolve_parent_then_authorize(vfsd::VFS_MKDIR, pid, path, name,
@@ -726,6 +866,16 @@ uint64_t Syscall::sys_unlink(uint64_t arg0, uint64_t, uint64_t, uint64_t,
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         path = path_buf;
     }
+#if CONFIG_VFS_SRV
+    if (auto *route_task = syscall_task()) {
+        const int64_t routed =
+            vfs_route::vfs_route_unlink(*route_task, path, false);
+        if (routed != vfs_route::kRouteKernelLocal)
+            return routed == 0
+                       ? static_cast<uint64_t>(errors::SYS_ERR_OK)
+                       : static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+#endif
     const char *name = nullptr;
     vfs::Vnode *parent = nullptr;
     if (!resolve_parent_then_authorize(vfsd::VFS_UNLINK, pid, path, name,
@@ -756,6 +906,16 @@ uint64_t Syscall::sys_rmdir(uint64_t arg0, uint64_t, uint64_t, uint64_t,
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         path = path_buf;
     }
+#if CONFIG_VFS_SRV
+    if (auto *route_task = syscall_task()) {
+        const int64_t routed =
+            vfs_route::vfs_route_unlink(*route_task, path, true);
+        if (routed != vfs_route::kRouteKernelLocal)
+            return routed == 0
+                       ? static_cast<uint64_t>(errors::SYS_ERR_OK)
+                       : static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+#endif
     const char *name = nullptr;
     vfs::Vnode *parent = nullptr;
     if (!resolve_parent_then_authorize(vfsd::VFS_RMDIR, pid, path, name,
@@ -773,3 +933,15 @@ uint64_t Syscall::sys_rmdir(uint64_t arg0, uint64_t, uint64_t, uint64_t,
 }
 
 } // namespace kernel
+
+#if CONFIG_VFS_SRV
+namespace kernel::vfs_route {
+
+/// @brief Unchanged kernel authorization hook (broker + vfsd).
+bool vfs_route_authorize(uint64_t op, uint64_t pid, const char *path,
+                         uint64_t ino) {
+    return vfsd_authorize(op, pid, path, ino);
+}
+
+} // namespace kernel::vfs_route
+#endif

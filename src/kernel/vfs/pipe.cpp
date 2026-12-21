@@ -329,6 +329,10 @@ int create_pipe(int fds[2]) {
     pb->acquire(); // read end
     pb->acquire(); // write end
 
+#if CONFIG_VFS_SRV
+    vfs::fd_install_kernel(task->fd_table.fds[rfd], rnode, 0);
+    vfs::fd_install_kernel(task->fd_table.fds[wfd], wnode, 0);
+#else
     task->fd_table.fds[rfd].vnode = rnode;
     task->fd_table.fds[rfd].offset = 0;
     task->fd_table.fds[rfd].flags = 0;
@@ -336,6 +340,7 @@ int create_pipe(int fds[2]) {
     task->fd_table.fds[wfd].vnode = wnode;
     task->fd_table.fds[wfd].offset = 0;
     task->fd_table.fds[wfd].flags = 0;
+#endif
 
     fds[0] = rfd;
     fds[1] = wfd;

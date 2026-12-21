@@ -38,6 +38,12 @@ enum class LockRank : uint8_t {
     Leaf = 3,  // DeathNotify::s_lock_, g_iopb_lock, ... (innermost)
 };
 
+// #476 S0 contract: the PD/SDF role-state lock (g_pd_state_lock, introduced
+// in S1) uses LockRank::Leaf.  Its critical section is bounded field/table
+// publication only: never PMM/cap allocation, IPC, find_task, or reschedule.
+// Lock order remains Sched -> Queue -> Leaf; never take Sched/Queue while
+// holding Leaf.
+
 /// @brief Always-on per-CPU held-lock depth (both builds).  SpinLock
 ///        take/release paths bump/drop it so the M2 park predicate and
 ///        the INV-C1 check work in release builds where the HeldLock

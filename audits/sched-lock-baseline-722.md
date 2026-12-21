@@ -8,6 +8,18 @@ Invariant: scheduler.md `INV-SCHED-LOCK-BOUND`. Classification:
 
 ---
 
+## Gate-prep refresh 2026-12-21 (pre-existing #730 drift; no code change)
+
+Baseline refreshed from HEAD `5ece756c2` to include 22 identities that predate
+this work: `scheduler_registry.cpp` `remove_task`/`unregister_task`/
+`remove_task_err` and `scheduler_terminate.cpp` `terminate_err`/
+`terminate_err_from_trap`, all from post-baseline #730
+`invalidate_pending_switch_to` (which reaches queue/EDF/IPI/serial paths).
+No source change was made for this refresh; M13 (#190) and #476 must still add
+zero baseline identities and use only reviewed bounded annotations where the
+approved plans state them.
+
+---
 
 Report-only. Scope count: 39
 

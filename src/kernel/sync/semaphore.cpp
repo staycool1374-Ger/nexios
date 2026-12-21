@@ -215,8 +215,16 @@ void Semaphore::wait() {
             inherit_priority(*task);
             added = add_waiter(*task);
             if (added) {
+                // Issue #737: the BLOCKED flip and lock release form one
+                // IF=0-atomic unit (IPC::block_sender precedent).  A tick
+                // between them would switch the AP away while this task
+                // still holds lock_ and strand the lock (BSP post() spins
+                // forever).  The lock itself is acquired with the caller's
+                // IF so contention can still park; only flip+unlock mask.
+                arch::IrqGuard irq_guard{};
                 task->state = TaskState::BLOCKED;
                 Scheduler::note_block_transition("semaphore_wait", task);
+                guard.release();
             }
         }
 
@@ -273,8 +281,12 @@ errors::SyncError Semaphore::wait_err() {
 
         added = add_waiter(*task);
         if (added) {
+            // Issue #737: IF=0-atomic BLOCKED flip + lock release (see
+            // wait()).
+            arch::IrqGuard irq_guard{};
             task->state = TaskState::BLOCKED;
             Scheduler::note_block_transition("semaphore_wait_err", task);
+            guard.release();
         }
     }
 

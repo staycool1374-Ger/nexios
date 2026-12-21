@@ -993,12 +993,16 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
         // post-op generation (STALE_TOKEN cancel marker on disarm).
         const int timerfd_fd = static_cast<int>(arg1);
         auto *desc = cur->fd_table.get(timerfd_fd);
-        if (desc == nullptr || !is_timerfd_vnode(desc->vnode)) {
+        if (desc == nullptr || !vfs::fd_is_kernel_kind(*desc)) {
+            return -kPosixErrBadFd;
+        }
+        auto *tnode = vfs::fd_vnode(*desc);
+        if (!is_timerfd_vnode(tnode)) {
             return -kPosixErrBadFd;
         }
         // The vnode tag is (slot_gen << 32) | index (handlers TU layout).
         const uint64_t tag =
-            reinterpret_cast<uint64_t>(desc->vnode->private_data);
+            reinterpret_cast<uint64_t>(tnode->private_data);
         const uint32_t resolved_index =
             static_cast<uint32_t>(tag & 0xFFFFFFFFULL);
         const uint32_t resolved_gen =
@@ -1011,7 +1015,7 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
             return armed;
         }
         if (new_gen != resolved_gen) {
-            desc->vnode->private_data = reinterpret_cast<void *>(
+            tnode->private_data = reinterpret_cast<void *>(
                 (static_cast<uint64_t>(new_gen) << 32) | resolved_index);
         }
         return 0;

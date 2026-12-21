@@ -169,3 +169,14 @@ are reclaimed via `FrameUserMap::drain_task` (already in the dying task's
 `cleanup()`) before `free_user_pages` — no stale PTEs, no leaked frames.
 - SMP multi-producer/multi-consumer rings — the protocol is SPSC; the cache-line
   alignment of head/tail prepares for a future SMP migration.
+
+## #476 S0 mapping-budget plan (planned for S4; current defaults unchanged)
+
+Approved `audits/plan-476.md` (r8): S0 keeps `CONFIG_CAP_MAX_FRAME_MAPS=8`,
+`CONFIG_SHM_MGR_MAX_RINGS` derived from 8, and thread-stack base `0x64000000`.
+S4 flips, together with `test_shm_mgr_live.cpp` and capacity-test migration, to
+64 FrameUserMap slots (2 MiB per region; SHM VA window `0x62000000..0x6A000000`),
+64 SHM rings, 128 `FrameForeignMap` slots, thread-stack base `0x6C000000`, and
+`CONFIG_VFS_MAX_CHANNELS=16` (2 maps per per-open channel: 13 static maps + 32
+channel maps = 45 <= 64, 19 spare). Static assertions pin VA/thread disjointness;
+no DMA_REGION exceeds 2 MiB (VFSD initrd copy chunks `≤3×2 MiB`).

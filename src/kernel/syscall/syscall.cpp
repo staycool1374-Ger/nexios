@@ -113,6 +113,9 @@ int syscall_task_open(vfs::Vnode *vn, uint64_t flags) {
     syscall_task()->fd_table.fds[fd].vnode = vn;
     syscall_task()->fd_table.fds[fd].offset = 0;
     syscall_task()->fd_table.fds[fd].flags = flags;
+#if CONFIG_VFS_SRV
+    syscall_task()->fd_table.fds[fd].open_id = 0;
+#endif
     if (vn->ops->open)
         vn->ops->open(*vn, flags);
     return fd;

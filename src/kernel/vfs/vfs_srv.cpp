@@ -3,18 +3,19 @@
 #if CONFIG_VFS_SRV
 
 /*
- * NexIOS RTOS — VFS server proxy (issue #47).
+ * NexIOS RTOS — VFS server proxy (issue #47; #517 Option C completion).
  * Whole TU is `#if CONFIG_VFS_SRV`-guarded: the OFF build (`0`, shipped
  * default) yields an empty TU (no symbols), so the link is
- * byte-identical to the pre-#47 tree. Authorize stays kernel-side: this
- * proxy is diagnostic/parity only until the flip.
+ * byte-identical to the pre-#47 tree.
  *
- * Step b3 split of duties: the kernel stages RAW backend bytes (cpio
- * image slices, FAT sectors, ramdisk blocks) into the shared window;
- * the PD parses and owns namespace, handles and policy. POSIX routing
- * stays kernel-side (no sys_* flip in b3).
+ * Serialized control plane: one fail-fast `g_claim` around staging +
+ * one bounded RPC. Per-open data channels live in vfs_chan.cpp; the
+ * syscall routes/auth/TOCTOU live in vfs_route.cpp.
  */
 
+#include <kernel/vfs/vfs_backend_io.hpp>
+#include <kernel/vfs/vfs_chan.hpp>
+#include <kernel/vfs/vfs_route.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -23,22 +24,16 @@
 #include <kernel/cap/cap_types.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/core/global_state.hpp>
-#include <kernel/vfs/fat32.hpp>
-#include <kernel/vfs/ramdisk_fs.hpp>
 #include <kernel/ramdisk/ramdiskd.hpp>
+#include <kernel/arch/io.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp>
 
-extern "C" uint8_t _binary_initrd_cpio_start[];
-extern "C" uint8_t _binary_initrd_cpio_end[];
+namespace kernel::vfs_srv {
 
-#include <kernel/ipc/ipc.hpp>
-#include <kernel/task/scheduler.hpp>
-#include <kernel/task/task.hpp>
-
-namespace kernel {
-namespace vfs_srv {
 namespace {
 
 uint64_t g_vfs_srv_pid = 0;
+uint32_t g_pd_gen = 0;
 uint32_t g_vfs_srv_epoch = 1;
 
 struct Tombstone {
@@ -50,13 +45,37 @@ Tombstone g_tombstones[16] = {};
 uint64_t g_tombstone_count = 0;
 
 /// @brief Bounded wait budget for one server RPC (coarse ticks).
-/// Fail-closed `-EAGAIN` past this; never parks a kernel task forever.
 constexpr uint64_t kRpcGuardTicks = 5000;
+
+// Single in-flight RPC claim: fail-fast (-EAGAIN), never spun on.
+uint8_t g_claim = 0;
+uint64_t g_claim_busy = 0;
+
+// Pending-close ring (32): teardown enqueue-only, task-context drain.
+constexpr uint32_t kCloseRingCap = 32;
+struct CloseEntry {
+    uint64_t handle;
+    uint32_t epoch;
+    uint32_t rsvd;
+};
+CloseEntry g_close_ring[kCloseRingCap] = {};
+uint32_t g_close_head = 0;
+uint32_t g_close_tail = 0;
+uint32_t g_close_count = 0;
+sync::SpinLock g_close_lock{};
+uint64_t g_close_drops = 0;
+uint64_t g_close_drain_sends = 0;
 
 } // namespace
 
 void set_vfs_srv_pid(uint64_t pid) {
-    g_vfs_srv_pid = pid;
+    __atomic_store_n(&g_vfs_srv_pid, pid, __ATOMIC_RELAXED);
+    auto *srv = pid != 0 ? Scheduler::find_task(pid) : nullptr;
+    __atomic_store_n(&g_pd_gen,
+                     (srv != nullptr && TaskControlBlock::is_valid(srv))
+                         ? srv->generation
+                         : 0U,
+                     __ATOMIC_RELEASE);
 }
 
 uint64_t get_vfs_srv_pid() {
@@ -69,37 +88,95 @@ bool vfs_srv_alive() {
         return false;
     }
     auto *srv = Scheduler::find_task(pid);
-    if (srv == nullptr) {
+    if (srv == nullptr || !TaskControlBlock::is_valid(srv)) {
         return false;
     }
-    return srv->state != TaskState::TERMINATED &&
-           srv->state != TaskState::REAPED;
+    if (srv->state == TaskState::TERMINATED ||
+        srv->state == TaskState::REAPED) {
+        return false;
+    }
+    const uint32_t want_gen = __atomic_load_n(&g_pd_gen, __ATOMIC_ACQUIRE);
+    if (want_gen != 0 && srv->generation != want_gen) {
+        return false;
+    }
+    return true;
 }
 
 uint32_t vfs_srv_epoch() {
-    return __atomic_load_n(&g_vfs_srv_epoch, __ATOMIC_RELAXED);
+    return __atomic_load_n(&g_vfs_srv_epoch, __ATOMIC_ACQUIRE);
 }
 
 void vfs_srv_bump_epoch() {
-    __atomic_fetch_add(&g_vfs_srv_epoch, 1U, __ATOMIC_RELAXED);
+    // Epoch CAS loop skips 0 (never rewind to 0 / unmanaged sentinel).
+    uint32_t cur = __atomic_load_n(&g_vfs_srv_epoch, __ATOMIC_RELAXED);
+    for (;;) {
+        uint32_t next = cur + 1;
+        if (next == 0) {
+            next = 1;
+        }
+        if (__atomic_compare_exchange_n(&g_vfs_srv_epoch, &cur, next, false,
+                                        __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
     __atomic_store_n(&g_tombstone_count, 0, __ATOMIC_RELAXED);
 }
 
+void vfs_srv_record_pd_identity(uint64_t pid, uint32_t gen, uint32_t epoch) {
+    __atomic_store_n(&g_vfs_srv_pid, pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pd_gen, gen, __ATOMIC_RELEASE);
+    if (epoch != 0) {
+        __atomic_store_n(&g_vfs_srv_epoch, epoch, __ATOMIC_RELEASE);
+    }
+}
+
+VfsSrvIdentity vfs_srv_capture_identity() {
+    VfsSrvIdentity id{};
+    id.pid = __atomic_load_n(&g_vfs_srv_pid, __ATOMIC_ACQUIRE);
+    id.gen = __atomic_load_n(&g_pd_gen, __ATOMIC_ACQUIRE);
+    id.epoch = __atomic_load_n(&g_vfs_srv_epoch, __ATOMIC_ACQUIRE);
+    return id;
+}
+
+void vfs_srv_restore_identity(const VfsSrvIdentity &identity) {
+    __atomic_store_n(&g_vfs_srv_pid, identity.pid, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pd_gen, identity.gen, __ATOMIC_RELEASE);
+    uint32_t ep = identity.epoch != 0 ? identity.epoch : 1;
+    __atomic_store_n(&g_vfs_srv_epoch, ep, __ATOMIC_RELEASE);
+    vfs_route::vfs_srv_bound_clear();
+}
+
 void vfs_srv_on_restart(uint64_t pid) {
+    const VfsSrvIdentity old = vfs_srv_capture_identity();
+    if (old.pid != 0 && old.gen != 0) {
+        vfs_chan::vfs_chan_on_pd_death(old.pid, old.gen);
+    }
     set_vfs_srv_pid(pid);
     vfs_srv_bump_epoch();
+    __atomic_store_n(&g_vfs_srv_epoch, vfs_srv_epoch(), __ATOMIC_RELEASE);
+}
+
+void vfs_srv_on_pd_death(uint64_t pid, uint32_t gen) {
+    const VfsSrvIdentity id = vfs_srv_capture_identity();
+    if (id.pid == 0 || id.pid != pid ||
+        (id.gen != 0 && id.gen != gen)) {
+        return;
+    }
+    vfs_chan::vfs_chan_on_pd_death(pid, gen);
+    __atomic_store_n(&g_pd_gen, 0U, __ATOMIC_RELEASE);
 }
 
 void vfs_srv_note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
     // Lock-free ring write (teardown context: no locks, no IPC).
-    uint64_t count =
+    const uint64_t count =
         __atomic_load_n(&g_tombstone_count, __ATOMIC_RELAXED);
     if (count >= 16) {
         return; // bounded residual drop (documented, ≤ table size)
     }
     g_tombstones[count].owner_id = owner_id;
     g_tombstones[count].owner_gen = owner_gen;
-    __atomic_store_n(&g_tombstone_count, count + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_tombstone_count, count + 1, __ATOMIC_RELEASE);
 }
 
 bool vfs_srv_rpc(const VfsRpc &req, VfsRpc &reply) {
@@ -114,6 +191,7 @@ bool vfs_srv_rpc(const VfsRpc &req, VfsRpc &reply) {
     Message msg{};
     msg.type = static_cast<uint64_t>(req.op);
     msg.priority = cur->priority;
+    msg.sender_id = cur->id;
     __builtin_memcpy(msg.data, &req, sizeof(req));
     msg.data_size = sizeof(req);
     Message raw{};
@@ -124,63 +202,49 @@ bool vfs_srv_rpc(const VfsRpc &req, VfsRpc &reply) {
         return false;
     }
     __builtin_memcpy(&reply, raw.data, sizeof(reply));
-    // Reply identity: server, epoch, owner (id+gen). A mismatch is
-    // dropped by the caller (bounded re-wait), never consumed.
+    // Reply identity: server, epoch, owner (id+gen), op/status_op table.
     if (raw.sender_id != pid || reply.epoch != vfs_srv_epoch() ||
         reply.owner_id != req.owner_id ||
-        reply.owner_gen != req.owner_gen) {
+        reply.owner_gen != req.owner_gen || reply.op != req.op ||
+        reply.status_op != vfs_reply_status_op(req.op, req.status_op)) {
         return false;
     }
     return true;
 }
 
-int64_t vfs_srv_fault_corrupt() {
-    VfsRpc req{};
-    req.op = static_cast<uint8_t>(VfsSrvOp::INJECT_CORRUPT);
-    auto *cur = Scheduler::current_task();
-    if (cur == nullptr) {
-        return -38; // -ENOSYS: no task context, fail closed
+bool vfs_srv_claim_or_busy(int64_t &rc) {
+    if (__atomic_test_and_set(&g_claim, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_fetch_add(&g_claim_busy, 1ULL, __ATOMIC_RELAXED);
+        rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
+        return false;
     }
-    req.owner_id = static_cast<uint32_t>(cur->id);
-    req.owner_gen = cur->generation;
-    req.epoch = vfs_srv_epoch();
-    VfsRpc reply{};
-    if (!vfs_srv_rpc(req, reply)) {
-        return -38; // -ENOSYS: server unavailable pre-flip
-    }
-    return reply.status;
+    rc = 0;
+    return true;
+}
+
+void vfs_srv_release_claim() {
+    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
 }
 
 namespace {
 
-// Bound cache (issue #47 step-b3, block_srv_bind precedent): cached at
-// bind, valid only when g_bound_epoch == vfs_srv_epoch(). Every field is
-// atomic-only (SMP tasks may bind concurrently; values are idempotent
-// but plain/atomic mixing is UB — step-b1 audit S2).
-uint32_t g_bound_epoch = 0;
-uint8_t g_backend_mask = 0;
-uint64_t g_data_phys = 0;
-uint64_t g_data_pages = 0;
-// Single in-flight RPC claim: fail-fast (-EAGAIN), never spun on, so
-// there is no lock-order edge and no spin-across-reschedule (§11.1).
-uint8_t g_claim = 0;
+bool claim_acquire(int64_t &busy) {
+    return vfs_srv_claim_or_busy(busy);
+}
 
-void clear_bound() {
-    __atomic_store_n(&g_bound_epoch, 0U, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_backend_mask, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_data_phys, 0ULL, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_data_pages, 0ULL, __ATOMIC_RELAXED);
+void claim_release() {
+    vfs_srv_release_claim();
 }
 
 void fill_identity(VfsRpc &req) {
     auto *cur = Scheduler::current_task();
-    req.owner_id = static_cast<uint32_t>(cur->id);
-    req.owner_gen = cur->generation;
+    if (cur != nullptr) {
+        req.owner_id = static_cast<uint32_t>(cur->id);
+        req.owner_gen = cur->generation;
+    }
     req.epoch = vfs_srv_epoch();
 }
 
-// Encode one row cap for conveyance, cross-checked against the SDF
-// record (slot, gen, phys/size). Fail-closed: any mismatch returns 0.
 uint64_t encode_row_handle(TaskControlBlock &srv, uint64_t idx,
                            const sdf::CapSpec &spec) {
     int slot = -1;
@@ -200,8 +264,7 @@ uint64_t encode_row_handle(TaskControlBlock &srv, uint64_t idx,
     if (spec.kind == sdf::CapKind::DMA_REGION) {
         uint64_t phys = 0;
         uint64_t pages = 0;
-        if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, idx, phys,
-                                 pages) ||
+        if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, idx, phys, pages) ||
             phys == 0 || pages == 0) {
             return 0;
         }
@@ -209,21 +272,15 @@ uint64_t encode_row_handle(TaskControlBlock &srv, uint64_t idx,
     return handle;
 }
 
-// Window accessors. The claim must be held; copies are plain memcpy
-// pairs fenced with acquire/release (UP-only; no spinlock and no
-// IrqGuard is taken — nothing here may sleep, and the claim is never
-// held across a blocking RPC, so no guard would add safety).
+} // namespace
+
+// Window accessors (legacy proxy staging window).
+namespace {
+
 uint8_t *window_base() {
-    const uint64_t phys =
-        __atomic_load_n(&g_data_phys, __ATOMIC_RELAXED);
-    if (phys == 0) {
-        return nullptr;
-    }
-    return reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + phys);
+    return vfs_route::vfs_srv_window_base();
 }
 
-// Stage a NUL-terminated path into the name slot (kernel → PD).
-// Rejects over-long names before touching the window.
 bool stage_name(const char *path) {
     if (path == nullptr) {
         return false;
@@ -244,7 +301,6 @@ bool stage_name(const char *path) {
     return true;
 }
 
-// Copy caller bytes into the data region (kernel → PD, WRITE path).
 bool stage_bytes_in(const uint8_t *in, uint64_t size) {
     if (size > kVfsDataSize) {
         return false;
@@ -260,7 +316,6 @@ bool stage_bytes_in(const uint8_t *in, uint64_t size) {
     return true;
 }
 
-// Copy staged bytes out of the data region (PD → kernel, READ path).
 bool fetch_bytes_out(uint8_t *out, uint64_t size) {
     if (size > kVfsDataSize) {
         return false;
@@ -276,7 +331,6 @@ bool fetch_bytes_out(uint8_t *out, uint64_t size) {
     return true;
 }
 
-// Fetch the PD-written dirent name from the data region (READDIR path).
 bool fetch_name_out(char *name_out) {
     auto *win = window_base();
     if (win == nullptr || name_out == nullptr) {
@@ -294,31 +348,72 @@ bool fetch_name_out(char *name_out) {
     return true;
 }
 
-// Raw-byte staging (step b3 split of duties): copy backend image bytes
-// into the data region. Initrd slices come from the linked image;
-// FAT32 slices are raw device sectors past the partition base.
-bool stage_initrd(uint64_t img_off, uint64_t size) {
-    const uint64_t img_size = static_cast<uint64_t>(
-        _binary_initrd_cpio_end - _binary_initrd_cpio_start);
-    if (size > kVfsDataSize || img_off > img_size ||
-        size > img_size - img_off) {
-        return false;
-    }
+bool stage_dir_region(VfsBackend backend, const char *path) {
     auto *win = window_base();
     if (win == nullptr) {
         return false;
     }
-    __builtin_memcpy(win + kVfsDataOffset,
-                     _binary_initrd_cpio_start + img_off, size);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint64_t len = 0;
+    return vfs_backend_io::stage_dir_region(static_cast<uint8_t>(backend),
+                                            path, win + kVfsDataOffset,
+                                            kVfsDataSize, len);
+}
+
+bool rpc_once(VfsRpc &req, VfsRpc &rep) {
+    fill_identity(req);
+    return vfs_srv_rpc(req, rep);
+}
+
+int64_t send_noreply_close_locked(uint64_t handle) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return -static_cast<int64_t>(kVfsErrnoEIO);
+    }
+    VfsRpc req{};
+    req.op = static_cast<uint8_t>(VfsSrvOp::CLOSE);
+    req.flags = kVfsFlagNoReply;
+    req.owner_id = static_cast<uint32_t>(cur->id);
+    req.owner_gen = cur->generation;
+    req.epoch = vfs_srv_epoch();
+    req.ino = handle;
+    Message msg{};
+    msg.type = req.op;
+    msg.priority = cur->priority;
+    msg.sender_id = cur->id;
+    msg.data_size = sizeof(req);
+    __builtin_memcpy(msg.data, &req, sizeof(req));
+    const uint64_t pid = get_vfs_srv_pid();
+    if (pid == 0 || !vfs_srv_alive()) {
+        return -static_cast<int64_t>(kVfsErrnoEIO);
+    }
+    return IPC::send(pid, msg, IpcFlags::NONBLOCK)
+               ? 0
+               : -static_cast<int64_t>(kVfsErrnoEAGAIN);
+}
+
+bool enqueue_close_entry(uint64_t handle) {
+    sync::IrqSpinLockGuard guard(g_close_lock);
+    if (g_close_count >= kCloseRingCap) {
+        __atomic_fetch_add(&g_close_drops, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    g_close_ring[g_close_tail].handle = handle;
+    g_close_ring[g_close_tail].epoch = vfs_srv_epoch();
+    g_close_ring[g_close_tail].rsvd = 0;
+    g_close_tail = (g_close_tail + 1) % kCloseRingCap;
+    g_close_count++;
     return true;
 }
 
-// Single RPC with the claim held. Thin wrapper: identity envelope is
-// filled by the caller, reply validated by vfs_srv_rpc.
-bool rpc_once(VfsRpc &req, VfsRpc &reply) {
-    fill_identity(req);
-    return vfs_srv_rpc(req, reply);
+// Open-meta rollback close: nonblocking send first, ring fallback when the
+// PD queue is full so a failed OPEN never leaks the PD-side handle.
+void rollback_close_handle(uint64_t handle) {
+    if (handle == 0) {
+        return;
+    }
+    if (send_noreply_close_locked(handle) != 0) {
+        (void)enqueue_close_entry(handle);
+    }
 }
 
 } // namespace
@@ -336,17 +431,13 @@ bool vfs_srv_bind() {
     if (cur == nullptr) {
         return false;
     }
+    vfs_srv_record_pd_identity(pid, srv->generation, vfs_srv_epoch());
     sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
     const uint64_t count = sdf::sdf_row(sdf::PdRole::VFS_SRV, specs);
     if (count > sdf::kMaxCapsPerRole) {
         return false;
     }
-    // CAP_GET rounds convey one cap each (index order): the PD maps and
-    // echoes. BIND goes last so the PD probes with every cap present.
-    // Restore tolerance: a snapshot rewind can stale the composed slots
-    // (encode fails) while the PD survives. Retry once via a fresh
-    // re-compose (re-mints the window + slots), then re-convey.
-    for (uint64_t attempt = 0; ; ++attempt) {
+    for (uint64_t attempt = 0;; ++attempt) {
         bool ok = true;
         for (uint64_t i = 0; i < count && ok; ++i) {
             const uint64_t handle = encode_row_handle(*srv, i, specs[i]);
@@ -357,10 +448,8 @@ bool vfs_srv_bind() {
             uint64_t cap_phys = specs[i].addr;
             uint64_t cap_size = specs[i].size;
             if (specs[i].kind == sdf::CapKind::DMA_REGION) {
-                // sdf_role_frame returns (phys, pages); the size gate
-                // is in bytes (block_srv_bind precedent).
-                if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, i,
-                                         cap_phys, cap_size) ||
+                if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, i, cap_phys,
+                                         cap_size) ||
                     cap_phys == 0) {
                     return false;
                 }
@@ -376,34 +465,24 @@ bool vfs_srv_bind() {
             get.epoch = vfs_srv_epoch();
             get.ino = cap_phys;
             get.offset = cap_size;
-            // 48 B budget: kind rides flags, the encoded row handle
-            // rides size (the PD needs the handle for SYS_FRAME_MAP;
-            // phys/size alone do not resolve a CSpace slot).
             get.size = handle;
             get.flags = static_cast<uint8_t>(specs[i].kind);
             get.status_op = static_cast<uint16_t>(i);
             VfsRpc got{};
             if (!vfs_srv_rpc(get, got)) {
-                clear_bound();
                 return false;
             }
-            if (got.op != get.op || got.epoch != get.epoch ||
-                got.owner_id != get.owner_id ||
-                got.owner_gen != get.owner_gen ||
-                got.ino != get.ino || got.offset != get.offset ||
-                got.size != get.size || got.flags != get.flags ||
-                got.status_op != get.status_op || got.status != 0) {
-                clear_bound();
+            if (got.status != 0 || got.ino != get.ino ||
+                got.offset != get.offset || got.size != get.size ||
+                got.flags != get.flags ||
+                got.status_op != get.status_op) {
                 return false;
             }
         }
         if (ok) {
             break;
         }
-        // Stale compose: re-mint once, then re-convey. A second stale
-        // round is a real defect, not restore skew — fail closed.
         if (attempt > 0 || !sdf::sdf_rebind(*srv, sdf::PdRole::VFS_SRV)) {
-            clear_bound();
             return false;
         }
     }
@@ -417,21 +496,15 @@ bool vfs_srv_bind() {
     if (!vfs_srv_rpc(req, reply)) {
         return false;
     }
-    if (reply.op != req.op || reply.epoch != req.epoch ||
-        reply.owner_id != req.owner_id ||
-        reply.owner_gen != req.owner_gen) {
-        return false;
-    }
     if (reply.status != 0 || reply.offset != count) {
         return false;
     }
-    // Resolve the shared data window (exactly one DMA_REGION per row).
     uint64_t data_phys = 0;
     uint64_t data_pages = 0;
     for (uint64_t i = 0; i < count; ++i) {
         if (specs[i].kind == sdf::CapKind::DMA_REGION) {
             if (data_phys != 0) {
-                return false; // two windows: row malformed
+                return false;
             }
             if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, i, data_phys,
                                      data_pages)) {
@@ -442,9 +515,6 @@ bool vfs_srv_bind() {
     if (data_phys == 0) {
         return false;
     }
-    // Live-topology mask (step b3 degraded path): the PD reports what
-    // it implements; the kernel clears backends with no live backing
-    // (FAT32 needs a mounted partition, RAMDISK a live daemon).
     uint8_t live = static_cast<uint8_t>(reply.size & 0x7FU);
     if (kernel::gs::get_fat32_partition() == nullptr) {
         live &= static_cast<uint8_t>(
@@ -454,448 +524,148 @@ bool vfs_srv_bind() {
         live &= static_cast<uint8_t>(
             ~(1U << static_cast<uint8_t>(VfsBackend::RAMDISK)));
     }
-    __atomic_store_n(&g_data_phys, data_phys, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_data_pages, data_pages, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_backend_mask, live, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_bound_epoch, vfs_srv_epoch(), __ATOMIC_RELAXED);
+    vfs_route::vfs_srv_record_bound(data_phys, data_pages, live,
+                                    vfs_srv_epoch());
     return true;
 }
 
 uint8_t vfs_srv_backend_mask() {
-    if (__atomic_load_n(&g_bound_epoch, __ATOMIC_RELAXED) !=
-        vfs_srv_epoch()) {
-        return 0;
-    }
-    return __atomic_load_n(&g_backend_mask, __ATOMIC_RELAXED);
+    return vfs_route::vfs_srv_bound_mask(vfs_srv_epoch());
 }
 
 bool vfs_srv_backend_available(VfsBackend backend) {
-    const uint8_t bit = static_cast<uint8_t>(1U << static_cast<uint8_t>(backend));
+    const uint8_t bit =
+        static_cast<uint8_t>(1U << static_cast<uint8_t>(backend));
     return (vfs_srv_backend_mask() & bit) != 0;
 }
 
-// Claim guard: try-claim, fail-fast -EAGAIN, release on every exit.
-namespace {
+// ---------------------------------------------------------------------------
+// Pending-close ring (teardown enqueue-only; task-context drain)
+// ---------------------------------------------------------------------------
 
-bool claim_or_busy(int64_t &busy) {
-    if (__atomic_test_and_set(&g_claim, __ATOMIC_ACQUIRE) != 0) {
-        busy = -11; // -EAGAIN: one in-flight RPC, never spun on
-        return false;
-    }
-    busy = 0;
-    return true;
+void vfs_srv_close_enqueue_teardown(uint64_t pd_handle) {
+    (void)enqueue_close_entry(pd_handle);
 }
 
-bool bound_or_rebind() {
-    if (__atomic_load_n(&g_bound_epoch, __ATOMIC_RELAXED) ==
-        vfs_srv_epoch()) {
-        return true;
+void vfs_srv_drain_pending_close() {
+    // Runs under g_claim in task context. Pop ≤2 entries under the leaf
+    // lock, then send outside the lock; epoch/dead entries drop+count.
+    for (uint32_t budget = 0; budget < 2; ++budget) {
+        uint64_t handle = 0;
+        bool have = false;
+        {
+            sync::IrqSpinLockGuard guard(g_close_lock);
+            if (g_close_count == 0) {
+                return;
+            }
+            CloseEntry e = g_close_ring[g_close_head];
+            g_close_head = (g_close_head + 1) % kCloseRingCap;
+            g_close_count--;
+            if (e.epoch != vfs_srv_epoch() || !vfs_srv_alive()) {
+                __atomic_fetch_add(&g_close_drops, 1ULL, __ATOMIC_RELAXED);
+            } else {
+                handle = e.handle;
+                have = true;
+            }
+        }
+        if (!have) {
+            continue;
+        }
+        const int64_t rc = send_noreply_close_locked(handle);
+        if (rc == 0) {
+            __atomic_fetch_add(&g_close_drain_sends, 1ULL,
+                               __ATOMIC_RELAXED);
+        } else if (!enqueue_close_entry(handle)) {
+            return; // ring full: close_drops++ already counted, stop
+        }
     }
-    clear_bound();
-    return vfs_srv_bind();
 }
 
-} // namespace
+int64_t vfs_srv_close_async_task(uint64_t pd_handle) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        vfs_srv_close_enqueue_teardown(pd_handle);
+        return 0;
+    }
+    int64_t busy = 0;
+    const bool claimed = claim_acquire(busy);
+    if (claimed) {
+        vfs_srv_drain_pending_close();
+    }
+    const int64_t rc = send_noreply_close_locked(pd_handle);
+    if (rc == 0) {
+        if (claimed) {
+            claim_release();
+        }
+        return 0;
+    }
+    if (enqueue_close_entry(pd_handle)) {
+        if (claimed) {
+            claim_release();
+        }
+        return 0;
+    }
+    if (claimed) {
+        claim_release();
+    }
+    // Ring full: task-context bounded sync CLOSE fallback (outside locks).
+    return vfs_srv_close(pd_handle);
+}
 
-// Directory-region staging (step b3): the kernel ships the metadata
-// bytes the PD parses. All spans are window-bounded and fail-closed.
+// ---------------------------------------------------------------------------
+// Legacy proxy ops (parity / diagnostics)
+// ---------------------------------------------------------------------------
 
-// Compact cpio index record (PD parses this, never the raw image).
-struct CpioIndexEntry {
-    char name[48];
-    uint32_t data_off;
-    uint32_t size;
-    uint32_t mode;
-};
-
-// Cached cpio index (step b3 performance): walking the ~2.3 MiB image
-// per op costs seconds under TCG and trips the 5000-tick RPC bound.
-// Build once per epoch into .bss (not a pooled resource — no tracker
-// entry; snapshot rewind simply triggers a lazy rebuild).
-namespace {
-constexpr uint64_t kCpioIndexCap = 128;
-CpioIndexEntry g_cpio_index[kCpioIndexCap] = {};
-uint64_t g_cpio_index_count = 0;
-uint32_t g_cpio_index_epoch = 0;
-bool g_cpio_index_truncated = false;
-} // namespace
-
-// Build the compact index of the linked initrd image into the .bss
-// cache (one walk per epoch; see g_cpio_index_* above). Returns the
-// entry count, or -1 when the image is malformed or the table
-// overflows (fail-closed, PD sees no index).
-int64_t build_cpio_cache() {
-    const uint8_t *img = _binary_initrd_cpio_start;
-    const uint64_t img_size = static_cast<uint64_t>(
-        _binary_initrd_cpio_end - _binary_initrd_cpio_start);
-    constexpr uint64_t kMaxEntries = 128;
-    constexpr uint64_t kHdrLen = 110; // "070701" + 13x8 hex
-    auto *table = g_cpio_index;
-    const uint64_t cap = kMaxEntries;
-    uint64_t off = 0;
-    uint64_t count = 0;
-    while (true) {
-        if (off + kHdrLen > img_size) {
-            return -1;
-        }
-        // Freestanding-safe magic compare (no memcmp libcall on rv64).
-        if (img[off + 0] != '0' || img[off + 1] != '7' ||
-            img[off + 2] != '0' || img[off + 3] != '7' ||
-            img[off + 4] != '0' || img[off + 5] != '1') {
-            return -1;
-        }
-        // Parse the 13 hex fields (namesize @ field 11, filesize @ 6,
-        // mode @ 1). Bounded: fixed offsets, no scanning.
-        auto hex8 = [&](uint64_t at, uint32_t &out) {
-            uint32_t v = 0;
-            for (uint64_t i = 0; i < 8; ++i) {
-                const uint8_t c = img[off + at + i];
-                uint32_t d = 0;
-                if (c >= '0' && c <= '9') {
-                    d = static_cast<uint32_t>(c - '0');
-                } else if (c >= 'a' && c <= 'f') {
-                    d = static_cast<uint32_t>(c - 'a' + 10);
-                } else if (c >= 'A' && c <= 'F') {
-                    d = static_cast<uint32_t>(c - 'A' + 10);
-                } else {
-                    return false;
-                }
-                v = (v << 4) | d;
-            }
-            out = v;
-            return true;
-        };
-        uint32_t mode = 0;
-        uint32_t filesize = 0;
-        uint32_t namesize = 0;
-        if (!hex8(6 + 8, mode) || !hex8(6 + 6 * 8, filesize) ||
-            !hex8(6 + 11 * 8, namesize)) {
-            return -1;
-        }
-        const uint64_t name_off = off + kHdrLen;
-        if (namesize == 0 || namesize > 64 ||
-            name_off + namesize > img_size) {
-            return -1;
-        }
-        const uint64_t data_off =
-            (name_off + namesize + 3) & ~static_cast<uint64_t>(3);
-        if (data_off > img_size || filesize > img_size - data_off) {
-            return -1;
-        }
-        char name[64] = {};
-        __builtin_memcpy(name, img + name_off,
-                         namesize < 64 ? namesize : 64);
-        // Freestanding-safe trailer compare (no memcmp libcall).
-        static const char kTrailer[10] = {'T', 'R', 'A', 'I', 'L', 'E',
-                                          'R', '!', '!', '!'};
-        bool is_trailer = true;
-        for (uint64_t i = 0; i < 10; ++i) {
-            if (name[i] != kTrailer[i]) {
-                is_trailer = false;
-                break;
-            }
-        }
-        if (is_trailer) {
+int64_t vfs_srv_fault_corrupt() {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return -static_cast<int64_t>(kVfsErrnoENOSYS);
+    }
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::INJECT_CORRUPT);
+        req.owner_id = static_cast<uint32_t>(cur->id);
+        req.owner_gen = cur->generation;
+        req.epoch = vfs_srv_epoch();
+        VfsRpc reply{};
+        if (!vfs_srv_rpc(req, reply)) {
             break;
         }
-        if (count >= cap) {
-            return -1;
-        }
-        __builtin_memset(table[count].name, 0,
-                         sizeof(table[count].name));
-        uint64_t nl = 0;
-        while (nl + 1 < sizeof(table[count].name) && name[nl] != '\0') {
-            table[count].name[nl] = name[nl];
-            ++nl;
-        }
-        table[count].data_off = static_cast<uint32_t>(data_off);
-        table[count].size = filesize;
-        table[count].mode = mode;
-        ++count;
-        off = (data_off + filesize + 3) & ~static_cast<uint64_t>(3);
-        if (off >= img_size) {
-            return -1;
-        }
-    }
-    g_cpio_index_count = count;
-    g_cpio_index_truncated = false;
-    g_cpio_index_epoch = vfs_srv_epoch();
-    return static_cast<int64_t>(count);
-}
-
-// Stage the cached cpio index into the data region (fast memcpy; the
-// walk happens once per epoch in build_cpio_cache).
-bool stage_cpio_index() {
-    if (g_cpio_index_epoch != vfs_srv_epoch() || g_cpio_index_truncated) {
-        g_cpio_index_count = 0;
-        g_cpio_index_truncated = false;
-        if (build_cpio_cache() < 0) {
-            g_cpio_index_truncated = true;
-            return false;
-        }
-    }
-    auto *win = window_base();
-    if (win == nullptr || g_cpio_index_count == 0) {
-        return false;
-    }
-    const uint64_t bytes =
-        g_cpio_index_count * sizeof(CpioIndexEntry);
-    if (bytes > kVfsDataSize) {
-        return false;
-    }
-    __builtin_memcpy(win + kVfsDataOffset, g_cpio_index, bytes);
-    // Zero the tail so the PD's empty-name scan terminates even if a
-    // previous op left a longer table staged.
-    __builtin_memset(win + kVfsDataOffset + bytes, 0,
-                     kVfsDataSize - bytes);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    return true;
-}
-
-// Stage BPB + first root-dir cluster for FAT32 (PD parses both).
-bool stage_fat32_dir() {
-    constexpr uint64_t kSector = 512;
-    auto *part = kernel::gs::get_fat32_partition();
-    if (part == nullptr) {
-        return false;
-    }
-    if (!part->bpb().valid) {
-        return false;
-    }
-    auto *win = window_base();
-    if (win == nullptr) {
-        return false;
-    }
-    const uint64_t base = part->partition_lba();
-    if (!part->device().read_sector(base, win + kVfsDataOffset)) {
-        return false;
-    }
-    const uint64_t cluster_lba =
-        part->cluster_to_lba(part->bpb().root_cluster);
-    const uint64_t cluster_bytes =
-        static_cast<uint64_t>(part->bpb().sectors_per_cluster) * kSector;
-    if (kSector + cluster_bytes > kVfsDataSize) {
-        return false;
-    }
-    const uint64_t nsec = cluster_bytes / kSector;
-    for (uint64_t i = 0; i < nsec; ++i) {
-        if (!part->device().read_sector(
-                cluster_lba + i,
-                win + kVfsDataOffset + kSector + i * kSector)) {
-            return false;
-        }
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    return true;
-}
-
-// Stage one FAT32 cluster chain as contiguous bytes (mechanical walk;
-// the PD validates the staged length against its parsed dirent).
-bool stage_fat32_chain(uint32_t start_cluster, uint64_t file_size,
-                        uint64_t skip, uint64_t want) {
-    constexpr uint64_t kSector = 512;
-    auto *part = kernel::gs::get_fat32_partition();
-    if (part == nullptr || !part->bpb().valid || want > kVfsDataSize ||
-        skip > file_size || want > file_size - skip) {
-        return false;
-    }
-    auto *win = window_base();
-    if (win == nullptr) {
-        return false;
-    }
-    const uint64_t cluster_bytes =
-        static_cast<uint64_t>(part->bpb().sectors_per_cluster) * kSector;
-    uint32_t cluster = start_cluster;
-    uint64_t file_off = 0;
-    uint64_t staged = 0;
-    uint8_t *dst = win + kVfsDataOffset;
-    uint64_t trips = 0;
-    while (staged < want) {
-        if (++trips > 64 || kernel::fat32::Fat32Partition::is_eof(cluster)) {
-            return false;
-        }
-        const uint64_t cluster_lba = part->cluster_to_lba(cluster);
-        const uint64_t nsec = cluster_bytes / kSector;
-        for (uint64_t i = 0; i < nsec && staged < want; ++i) {
-            uint8_t sec[kSector];
-            if (!part->device().read_sector(cluster_lba + i, sec)) {
-                return false;
-            }
-            for (uint64_t b = 0; b < kSector && staged < want; ++b) {
-                if (file_off >= skip) {
-                    dst[staged++] = sec[b];
-                }
-                ++file_off;
-                if (file_off >= file_size) {
-                    break;
-                }
-            }
-        }
-        if (file_off >= file_size) {
-            break;
-        }
-        uint32_t next = 0;
-        if (!part->read_fat_entry(cluster, next)) {
-            return false;
-        }
-        cluster = next;
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    return staged == want;
-}
-
-// Stage a ramdisk byte span contiguously at the data region head,
-// chunked so no single block read overruns the window (alignment
-// overhang can push span+pad past 24 blocks for a 12 KiB read).
-bool stage_ramdisk_span(uint64_t start_block, uint64_t file_size,
-                        uint64_t offset, uint64_t size) {
-    auto *win = window_base();
-    if (win == nullptr || offset > file_size ||
-        size > file_size - offset || size > kVfsDataSize) {
-        return false;
-    }
-    uint64_t done = 0;
-    uint64_t trips = 0;
-    uint8_t sec[512];
-    while (done < size) {
-        if (++trips > 32) {
-            return false; // bounded: 12 KiB needs ≤ 25 blocks
-        }
-        const uint64_t cur = offset + done;
-        const uint64_t blk = start_block + cur / 512;
-        const uint64_t blk_off = cur % 512;
-        if (!kernel::vfs::ramdisk_fs_read_blocks(blk, 1, sec)) {
-            return false;
-        }
-        uint64_t take = 512 - blk_off;
-        if (take > size - done) {
-            take = size - done;
-        }
-        __builtin_memcpy(win + kVfsDataOffset + done, sec + blk_off,
-                         take);
-        done += take;
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    return done == size;
-}
-bool stage_ramdisk_dir() {
-    auto *win = window_base();
-    if (win == nullptr) {
-        return false;
-    }
-    // Superblock (block 0) + full dir region (blocks 1..10); the PD
-    // parses entries. 11 x 512 B = 5632 B, fits the data region.
-    for (uint64_t b = 0; b <= 10; ++b) {
-        if (!kernel::vfs::ramdisk_fs_read_blocks(
-                b, 1, win + kVfsDataOffset + b * 512)) {
-            return false;
-        }
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    return true;
-}
-
-bool stage_procfs_path(const char *path) {
-    auto *win = window_base();
-    if (win == nullptr || path == nullptr || path[0] == '\0') {
-        return false;
-    }
-    kernel::vfs::Vnode *vn = kernel::vfs::resolve(path);
-    if (vn == nullptr || vn->ops == nullptr ||
-        vn->ops->read == nullptr) {
-        if (vn != nullptr) {
-            kernel::vfs::release(vn);
-        }
-        return false;
-    }
-    const int64_t got =
-        vn->ops->read(*vn, win + kVfsDataOffset, kVfsDataSize, 0);
-    kernel::vfs::release(vn);
-    if (got < 0 || static_cast<uint64_t>(got) > kVfsDataSize) {
-        return false;
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    return true;
-}
-
-// Stage a /proc file render via the in-kernel procfs (D6 validator:
-// the kernel renders through its own VnodeOps; the PD validates format
-// + digest, never renders). Two entry points sharing one helper:
-// - OPEN/STAT/READDIR: path comes from the name slot (staged under the
-//   same claim, so no cross-op race).
-// - READ: the locator base carries the shared-table index
-//   (VFS_PROC_* — must match userspace/vfs-srv.c), no name slot use.
-// fd-table untouched: resolve + ops->read directly, release after.
-bool stage_procfs(uint64_t idx) {
-    static const char *const kProcFiles[] = {"/proc/meminfo",
-                                             "/proc/stat"};
-    if (idx >= 2) {
-        return false;
-    }
-    return stage_procfs_path(kProcFiles[idx]);
-}
-
-// Stage the directory region for an OPEN/STAT/READDIR path op. Returns
-// false when the backend needs no staging (PD-owned stores) — the
-// caller treats that as "proceed without staging".
-bool stage_dir_region(VfsBackend backend) {
-    switch (backend) {
-    case VfsBackend::INITRD:
-        return stage_cpio_index();
-    case VfsBackend::FAT32:
-        return stage_fat32_dir();
-    case VfsBackend::RAMDISK:
-        return stage_ramdisk_dir();
-    case VfsBackend::TMPFS:
-    case VfsBackend::DEVFS:
-    case VfsBackend::PIPE:
-        return true; // PD-owned/static: nothing to stage
-    case VfsBackend::PROCFS: {
-        // Render by name-slot path (same claim, no race); the PD
-        // matches the path against its VFS_PROC_* table for the
-        // READ-time index.
-        auto *win = window_base();
-        if (win == nullptr) {
-            return false;
-        }
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        char path[kVfsMaxName];
-        uint64_t len = 0;
-        while (len < kVfsMaxName - 1 &&
-               win[kVfsNameOffset + len] != '\0') {
-            path[len] = static_cast<char>(win[kVfsNameOffset + len]);
-            ++len;
-        }
-        path[len] = '\0';
-        return len != 0 && stage_procfs_path(path);
-    }
-    case VfsBackend::COUNT:
-        break;
-    }
-    return false;
+        rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
+    } while (false);
+    claim_release();
+    return rc;
 }
 
 int64_t vfs_srv_open(VfsBackend backend, const char *path, uint64_t flags,
                      uint64_t &handle) {
     handle = 0;
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || !stage_name(path) ||
-            !stage_dir_region(backend)) {
-            rc = -38;
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() || !stage_name(path) ||
+            !stage_dir_region(backend, path)) {
+            rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
             break;
         }
         VfsRpc req{};
         req.op = static_cast<uint8_t>(VfsSrvOp::OPEN);
         req.offset = static_cast<uint64_t>(backend);
         req.size = flags;
+        req.status_op = 0;
         VfsRpc reply{};
         if (!rpc_once(req, reply)) {
-            rc = -38;
+            rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
             break;
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
@@ -903,18 +673,19 @@ int64_t vfs_srv_open(VfsBackend backend, const char *path, uint64_t flags,
             handle = reply.ino;
         }
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
 int64_t vfs_srv_close(uint64_t handle) {
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind()) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
             break;
         }
         VfsRpc req{};
@@ -926,48 +697,41 @@ int64_t vfs_srv_close(uint64_t handle) {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
-// Locator convention (step b3): for image-backed backends the PD passes
-// the raw locator back in ino/offset — initrd image byte offset in ino,
-// FAT32 start cluster in ino (file size in the PD handle, re-passed via
-// size hi/lo? no: size carries the read length; the PD validates the
-// range against its open-handle table and fails closed on overrun).
-// The kernel bounds every stage against the image/device size.
 int64_t vfs_srv_read(uint64_t handle, uint64_t offset, uint8_t *out,
                      uint64_t size) {
     if (size == 0) {
-        return 0; // POSIX: zero-length reads succeed with no bytes
+        return 0;
     }
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || out == nullptr ||
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() || out == nullptr ||
             size > kVfsDataSize) {
             break;
         }
+        auto *win = window_base();
+        if (win == nullptr) {
+            break;
+        }
         const uint64_t locator = handle;
-        // The locator kind rides the top byte (PD-assigned at OPEN).
-        // Direct-handle layout (PD packs, kernel decodes): low 56 bits
-        // = (locator24 << 32 | size32); the size caps reads (EOF clamp).
-        // PD-owned stores (tmpfs/pipe) use table slots instead.
         const auto backend =
             static_cast<VfsBackend>((locator >> 56) & 0x7FU);
         const uint64_t base = locator & 0x00FFFFFFFFFFFFFFULL;
-        // Clamp the request to the file size carried in the handle
-        // (image-backed backends); PD-owned stores serve whole windows.
         uint64_t want = size;
         if (backend == VfsBackend::INITRD ||
             backend == VfsBackend::FAT32 ||
             backend == VfsBackend::RAMDISK) {
             const uint64_t file_size = base & 0xFFFFFFFFULL;
             if (offset >= file_size) {
-                rc = 0; // EOF: zero-length read, no staging, no RPC
+                rc = 0;
                 break;
             }
             if (want > file_size - offset) {
@@ -975,37 +739,41 @@ int64_t vfs_srv_read(uint64_t handle, uint64_t offset, uint8_t *out,
             }
         }
         if (want == 0 || want > kVfsDataSize) {
-            rc = (want == 0) ? 0 : -38;
+            rc = want == 0 ? 0 : -static_cast<int64_t>(kVfsErrnoENOSYS);
             break;
         }
         bool staged = false;
+        uint64_t staged_len = 0;
+        uint8_t *dst = win + kVfsDataOffset;
         if (backend == VfsBackend::INITRD) {
             const uint64_t data_off = (base >> 32) & 0xFFFFFFULL;
-            staged = stage_initrd(data_off + offset, want);
+            staged = vfs_backend_io::stage_initrd(data_off + offset, want,
+                                                  dst, kVfsDataSize,
+                                                  staged_len);
         } else if (backend == VfsBackend::FAT32) {
-            // Base packs (start_cluster << 32 | file_size); the skip
-            // is the read offset. Chain walk is mechanical transport;
-            // the PD validates the staged length at serve.
             const uint32_t start_cluster =
                 static_cast<uint32_t>((base >> 32) & 0xFFFFFFULL);
             const uint64_t file_size = base & 0xFFFFFFFFULL;
-            staged = stage_fat32_chain(start_cluster, file_size, offset,
-                                       want);
+            staged = vfs_backend_io::stage_fat32_chain(
+                start_cluster, file_size, offset, want, dst, kVfsDataSize,
+                staged_len);
         } else if (backend == VfsBackend::RAMDISK) {
-            // Base packs (start_block << 32 | file_size).
             const uint64_t start_block = (base >> 32) & 0xFFFFFFULL;
             const uint64_t file_size = base & 0xFFFFFFFFULL;
-            staged = stage_ramdisk_span(start_block, file_size, offset,
-                                        want);
+            staged = vfs_backend_io::stage_ramdisk_span(
+                start_block, file_size, offset, want, dst, kVfsDataSize,
+                staged_len);
         } else if (backend == VfsBackend::PROCFS) {
-            staged = stage_procfs(base);
+            staged = vfs_backend_io::stage_procfs_render(
+                base, dst, kVfsDataSize, staged_len);
         } else {
-            // PD-owned stores serve from their own arenas (WRITE-path
-            // mirror): stage nothing, let the PD fill the window.
             staged = true;
+            staged_len = want;
         }
-        if (!staged) {
-            rc = -5; // -EIO: staging failed, fail closed
+        if (!staged ||
+            (backend != VfsBackend::PROCFS && staged_len != want) ||
+            (backend == VfsBackend::PROCFS && staged_len == 0)) {
+            rc = -static_cast<int64_t>(kVfsErrnoEIO);
             break;
         }
         VfsRpc req{};
@@ -1023,28 +791,30 @@ int64_t vfs_srv_read(uint64_t handle, uint64_t offset, uint8_t *out,
         }
         const uint64_t got = reply.size;
         if (got > want) {
-            rc = -5;
+            rc = -static_cast<int64_t>(kVfsErrnoEIO);
             break;
         }
         if (!fetch_bytes_out(out, got)) {
-            rc = -5;
+            rc = -static_cast<int64_t>(kVfsErrnoEIO);
             break;
         }
         rc = static_cast<int64_t>(got);
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
 int64_t vfs_srv_write(uint64_t handle, uint64_t offset, const uint8_t *in,
                       uint64_t size) {
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || !stage_bytes_in(in, size)) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() ||
+            !stage_bytes_in(in, size)) {
             break;
         }
         VfsRpc req{};
@@ -1058,15 +828,14 @@ int64_t vfs_srv_write(uint64_t handle, uint64_t offset, const uint8_t *in,
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
         if (rc == 0) {
-            // POSIX write semantics: return the validated byte count.
             if (reply.size > size) {
-                rc = -5; // PD echoes more than staged: fail closed
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
             } else {
                 rc = static_cast<int64_t>(reply.size);
             }
         }
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
@@ -1075,13 +844,14 @@ int64_t vfs_srv_stat(VfsBackend backend, const char *path,
     st_size = 0;
     st_mode = 0;
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || !stage_name(path) ||
-            !stage_dir_region(backend)) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() || !stage_name(path) ||
+            !stage_dir_region(backend, path)) {
             break;
         }
         VfsRpc req{};
@@ -1097,20 +867,21 @@ int64_t vfs_srv_stat(VfsBackend backend, const char *path,
             st_mode = reply.size;
         }
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
 int64_t vfs_srv_readdir(VfsBackend backend, const char *path,
                         uint64_t &next_ino, char *name_out) {
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || !stage_name(path) ||
-            !stage_dir_region(backend)) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() || !stage_name(path) ||
+            !stage_dir_region(backend, path)) {
             break;
         }
         VfsRpc req{};
@@ -1123,32 +894,31 @@ int64_t vfs_srv_readdir(VfsBackend backend, const char *path,
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
         if (rc == 0) {
-            // 0 = entry (name in data region, next ino echoed),
-            // 1 = end of dir.
             if (reply.size == 1) {
                 rc = 1;
                 break;
             }
             if (name_out == nullptr || !fetch_name_out(name_out)) {
-                rc = -5;
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
                 break;
             }
             next_ino = reply.ino;
         }
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
 int64_t vfs_srv_create(VfsBackend backend, const char *path,
                        uint64_t mode) {
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || !stage_name(path)) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() || !stage_name(path)) {
             break;
         }
         VfsRpc req{};
@@ -1161,18 +931,19 @@ int64_t vfs_srv_create(VfsBackend backend, const char *path,
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
 int64_t vfs_srv_unlink(VfsBackend backend, const char *path) {
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind() || !stage_name(path)) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind() || !stage_name(path)) {
             break;
         }
         VfsRpc req{};
@@ -1184,33 +955,23 @@ int64_t vfs_srv_unlink(VfsBackend backend, const char *path) {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
 bool vfs_srv_backend_status(VfsBackend backend, VfsBackendStatus &out) {
     __builtin_memset(&out, 0, sizeof(out));
-    if (__atomic_load_n(&g_bound_epoch, __ATOMIC_RELAXED) !=
-        vfs_srv_epoch()) {
-        return false;
-    }
-    // Publish the request first (PD fills the stats slot), then read
-    // the slot with magic/version validation (block_srv_irq_stats
-    // shape). Claim serializes against concurrent op windows.
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return false;
     }
     bool ok = false;
     do {
-        if (!bound_or_rebind()) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
             break;
         }
-        // Re-load the window phys after bind: a re-compose mints a
-        // fresh window, and a stale HHDM read would only pass on
-        // magic-gated luck (SIL3 audit #47 step-b3 S3).
-        const uint64_t phys =
-            __atomic_load_n(&g_data_phys, __ATOMIC_RELAXED);
+        const uint64_t phys = vfs_route::vfs_srv_bound_phys();
         if (phys == 0) {
             break;
         }
@@ -1234,18 +995,19 @@ bool vfs_srv_backend_status(VfsBackend backend, VfsBackendStatus &out) {
         out = local;
         ok = true;
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return ok;
 }
 
 int64_t vfs_srv_fault_backend(VfsBackend backend) {
     int64_t busy = 0;
-    if (!claim_or_busy(busy)) {
+    if (!claim_acquire(busy)) {
         return busy;
     }
-    int64_t rc = -38;
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
     do {
-        if (!bound_or_rebind()) {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
             break;
         }
         VfsRpc req{};
@@ -1257,11 +1019,388 @@ int64_t vfs_srv_fault_backend(VfsBackend backend) {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    __atomic_clear(&g_claim, __ATOMIC_RELEASE);
+    claim_release();
     return rc;
 }
 
-} // namespace vfs_srv
-} // namespace kernel
+// ---------------------------------------------------------------------------
+// #517 Option C control-plane wrappers (claim + bounded one-RPC)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int64_t status_of(const VfsRpc &reply) {
+    return static_cast<int64_t>(static_cast<int16_t>(reply.status));
+}
+
+bool stage_control_path(VfsBackend backend, const char *path) {
+    if (!stage_name(path)) {
+        return false;
+    }
+    // The PROCFS mount root is a virtual directory: no render to stage.
+    if (backend == VfsBackend::PROCFS && path != nullptr) {
+        const char *p = path;
+        if (p[0] == '/') {
+            ++p;
+        }
+        if (p[0] == 'p' && p[1] == 'r' && p[2] == 'o' && p[3] == 'c' &&
+            p[4] == '\0') {
+            return true;
+        }
+    }
+    return stage_dir_region(backend, path);
+}
+
+} // namespace
+
+int64_t vfs_srv_resolve(VfsBackend backend, const char *path,
+                        VfsResolveResult &out) {
+    __builtin_memset(&out, 0, sizeof(out));
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        if (!stage_control_path(backend, path)) {
+            rc = -static_cast<int64_t>(kVfsErrnoENAMETOOLONG);
+            break;
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::RESOLVE);
+        req.offset = static_cast<uint64_t>(backend);
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        rc = status_of(reply);
+        if (rc == 0) {
+            if ((reply.ino >> 32) != 0 ||
+                reply.flags != static_cast<uint8_t>(backend)) {
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
+                break;
+            }
+            out.object_ino = static_cast<uint32_t>(reply.ino);
+            out.parent_ino = reply.rsvd2;
+            out.size = reply.offset;
+            out.mode = static_cast<uint16_t>(reply.size);
+            out.backend = reply.flags;
+        }
+    } while (false);
+    claim_release();
+    return rc;
+}
+
+int64_t vfs_srv_open_meta(VfsBackend backend, const char *path,
+                          uint64_t flags, bool create,
+                          uint32_t expected_parent_ino,
+                          uint32_t expected_object_ino, VfsOpenMeta &out) {
+    __builtin_memset(&out, 0, sizeof(out));
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        if (!stage_control_path(backend, path)) {
+            rc = -static_cast<int64_t>(kVfsErrnoENAMETOOLONG);
+            break;
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::OPEN);
+        req.offset = static_cast<uint64_t>(backend);
+        req.size = flags;
+        if (create) {
+            req.flags |= kVfsFlagOpenCreate;
+        }
+        req.ino = expected_parent_ino;
+        req.rsvd2 = expected_object_ino;
+        req.status_op = 0;
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        rc = status_of(reply);
+        if (rc != 0) {
+            break;
+        }
+        if (reply.flags != static_cast<uint8_t>(backend)) {
+            rollback_close_handle(reply.ino);
+            rc = -static_cast<int64_t>(kVfsErrnoEIO);
+            break;
+        }
+        out.handle = reply.ino;
+        out.object_ino = reply.rsvd2;
+        out.perms = static_cast<uint32_t>(reply.size);
+        out.size = reply.offset;
+        out.backend = reply.flags;
+        if (expected_object_ino != 0 &&
+            out.object_ino != expected_object_ino) {
+            rollback_close_handle(out.handle);
+            out.handle = 0;
+            rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
+        }
+    } while (false);
+    claim_release();
+    return rc;
+}
+
+int64_t vfs_srv_stat_meta(VfsBackend backend, const char *path,
+                          uint32_t expected_ino, VfsStatMeta &out) {
+    __builtin_memset(&out, 0, sizeof(out));
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        if (!stage_control_path(backend, path)) {
+            rc = -static_cast<int64_t>(kVfsErrnoENAMETOOLONG);
+            break;
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::STAT);
+        req.offset = static_cast<uint64_t>(backend);
+        req.ino = expected_ino;
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        rc = status_of(reply);
+        if (rc == 0) {
+            if (reply.flags != static_cast<uint8_t>(backend)) {
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
+                break;
+            }
+            out.size = reply.offset;
+            out.mode = static_cast<uint32_t>(reply.size);
+            out.ino = reply.rsvd2;
+            out.backend = reply.flags;
+            if (expected_ino != 0 && out.ino != expected_ino) {
+                rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
+            }
+        }
+    } while (false);
+    claim_release();
+    return rc;
+}
+
+int64_t vfs_srv_readdir_meta(VfsBackend backend, const char *path,
+                             uint64_t &next_ino, char *name_out) {
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        if (!stage_control_path(backend, path)) {
+            rc = -static_cast<int64_t>(kVfsErrnoENAMETOOLONG);
+            break;
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::READDIR);
+        req.offset = static_cast<uint64_t>(backend);
+        req.ino = next_ino;
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        rc = status_of(reply);
+        if (rc == 0) {
+            if (reply.flags != static_cast<uint8_t>(backend)) {
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
+                break;
+            }
+            if (reply.size == 1) {
+                rc = 1;
+                break;
+            }
+            if (name_out == nullptr || !fetch_name_out(name_out)) {
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
+                break;
+            }
+            next_ino = reply.ino;
+        }
+    } while (false);
+    claim_release();
+    return rc;
+}
+
+namespace {
+
+int64_t mutate_meta(VfsSrvOp op, VfsBackend backend, const char *path,
+                    uint32_t mode, uint32_t expected_parent_ino,
+                    uint32_t expected_object_ino, VfsMutateResult &out) {
+    __builtin_memset(&out, 0, sizeof(out));
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        if (!stage_name(path)) {
+            rc = -static_cast<int64_t>(kVfsErrnoENAMETOOLONG);
+            break;
+        }
+        if (op == VfsSrvOp::UNLINK || op == VfsSrvOp::RMDIR) {
+            auto *win = window_base();
+            uint64_t len = 0;
+            if (win == nullptr ||
+                !vfs_backend_io::stage_dir_region(
+                    static_cast<uint8_t>(backend), path,
+                    win + kVfsDataOffset, kVfsDataSize, len)) {
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
+                break;
+            }
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(op);
+        req.offset = static_cast<uint64_t>(backend);
+        req.size = mode;
+        req.ino = expected_object_ino;
+        req.rsvd2 = expected_parent_ino;
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        rc = status_of(reply);
+        if (rc != 0) {
+            break;
+        }
+        if ((reply.ino >> 32) != 0) {
+            rc = -static_cast<int64_t>(kVfsErrnoEIO);
+            break;
+        }
+        out.ino = static_cast<uint32_t>(reply.ino);
+        out.observed_parent_ino = reply.rsvd2;
+        if ((expected_object_ino != 0 &&
+             out.ino != expected_object_ino) ||
+            (expected_parent_ino != 0 &&
+             out.observed_parent_ino != expected_parent_ino)) {
+            rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
+        }
+    } while (false);
+    claim_release();
+    return rc;
+}
+
+} // namespace
+
+int64_t vfs_srv_mkdir(VfsBackend backend, const char *path, uint32_t mode,
+                      uint32_t expected_parent_ino,
+                      uint32_t expected_object_ino,
+                      VfsMutateResult &out) {
+    return mutate_meta(VfsSrvOp::MKDIR, backend, path, mode,
+                       expected_parent_ino, expected_object_ino, out);
+}
+
+int64_t vfs_srv_rmdir(VfsBackend backend, const char *path,
+                      uint32_t expected_parent_ino,
+                      uint32_t expected_object_ino,
+                      VfsMutateResult &out) {
+    return mutate_meta(VfsSrvOp::RMDIR, backend, path, 0,
+                       expected_parent_ino, expected_object_ino, out);
+}
+
+int64_t vfs_srv_unlink_meta(VfsBackend backend, const char *path,
+                            uint32_t expected_parent_ino,
+                            uint32_t expected_object_ino,
+                            VfsMutateResult &out) {
+    return mutate_meta(VfsSrvOp::UNLINK, backend, path, 0,
+                       expected_parent_ino, expected_object_ino, out);
+}
+
+int64_t vfs_srv_channel_bind(uint32_t slot, uint64_t phys,
+                             uint64_t frame_handle, uint32_t chan_gen) {
+    int64_t busy = 0;
+    if (!claim_acquire(busy)) {
+        return busy;
+    }
+    int64_t rc = -static_cast<int64_t>(kVfsErrnoENOSYS);
+    do {
+        vfs_srv_drain_pending_close();
+        if (!vfs_route::vfs_srv_bound_or_rebind()) {
+            break;
+        }
+        VfsRpc req{};
+        req.op = static_cast<uint8_t>(VfsSrvOp::CHANNEL_BIND);
+        req.flags = static_cast<uint8_t>(slot & 0x3U);
+        req.status_op = 0;
+        req.rsvd = 0;
+        req.ino = phys;
+        req.offset = kVfsChanSize;
+        req.size = frame_handle;
+        req.rsvd2 = chan_gen;
+        VfsRpc reply{};
+        if (!rpc_once(req, reply)) {
+            break;
+        }
+        rc = status_of(reply);
+        if (rc == 0) {
+            if (reply.flags != req.flags || reply.ino != req.ino ||
+                reply.offset != req.offset || reply.size != req.size ||
+                reply.rsvd != req.rsvd || reply.rsvd2 != req.rsvd2) {
+                rc = -static_cast<int64_t>(kVfsErrnoEIO);
+            }
+        }
+    } while (false);
+    claim_release();
+    return rc;
+}
+
+void vfs_srv_snapshot_reset() {
+    vfs_route::vfs_route_snapshot_reset();
+    vfs_chan::vfs_chan_snapshot_reset();
+    vfs_backend_io::snapshot_reset();
+    {
+        sync::IrqSpinLockGuard guard(g_close_lock);
+        g_close_head = 0;
+        g_close_tail = 0;
+        g_close_count = 0;
+        __builtin_memset(g_close_ring, 0, sizeof(g_close_ring));
+    }
+    __atomic_store_n(&g_close_drops, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_close_drain_sends, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_claim_busy, 0ULL, __ATOMIC_RELAXED);
+    vfs_route::vfs_srv_bound_clear();
+}
+
+VfsRouteStats vfs_srv_route_stats() {
+    VfsRouteStats out = vfs_route::vfs_route_stats();
+    out.claim_busy = __atomic_load_n(&g_claim_busy, __ATOMIC_RELAXED);
+    out.close_drops = __atomic_load_n(&g_close_drops, __ATOMIC_RELAXED);
+    out.close_drain_sends =
+        __atomic_load_n(&g_close_drain_sends, __ATOMIC_RELAXED);
+    return out;
+}
+
+void vfs_srv_route_stats_reset() {
+    vfs_route::vfs_route_stats_reset();
+    __atomic_store_n(&g_close_drops, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_close_drain_sends, 0ULL, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_claim_busy, 0ULL, __ATOMIC_RELAXED);
+}
+
+} // namespace kernel::vfs_srv
 
 #endif // CONFIG_VFS_SRV

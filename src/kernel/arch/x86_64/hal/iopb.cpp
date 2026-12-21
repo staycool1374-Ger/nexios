@@ -39,7 +39,10 @@
 namespace arch {
 
 /// @brief I/O port bitmap pool (default-deny).  Static .bss — no dynamic
-/// allocation on real-time paths.
+/// allocation on real-time paths.  CONFIG_IOPB_MAX_TASKS is the x86_64-only
+/// bound on this static pool (one 8 KiB TSS bitmap per port-owning PD/task);
+/// it is not an SDF RowBounds field.  #476: port-owning PD rows (serial/kbd)
+/// must fit this bound; sdf_check_bounds checks cap counts, not this pool.
 static uint8_t g_iopb_pool[CONFIG_IOPB_MAX_TASKS][8192];
 
 /// @brief Slot-claim bitmask (bit i set = slot i in use).

@@ -26,6 +26,9 @@
 #include <kernel/sync/sync_srv.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/memory/checked_ptr.hpp>
+#if CONFIG_VFS_SRV
+#include <kernel/vfs/vfs_chan.hpp>
+#endif
 
 namespace kernel {
 
@@ -33,6 +36,17 @@ uint64_t Syscall::sys_notify(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
                              uint64_t *) {
     uint64_t target_id = arg0;
     uint64_t value = arg1;
+#if CONFIG_VFS_SRV
+    // Issue #517: channel wake pulses carry the magic tag; authenticate the
+    // caller (recorded vfs-srv PD id+gen) + waiter tuple in vfs_chan and
+    // notify the channel waiter's Notify outside locks. Rejected pulses are
+    // diagnostic-only (forged_pulses_dropped++), never a generic wake.
+    if (auto *caller = syscall_task();
+        caller != nullptr && vfs_srv::vfs_wake_is_chan(value)) {
+        vfs_chan::vfs_chan_notify_pulse(*caller, target_id, value);
+        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+    }
+#endif
     // Issue #374: fail fast on never-issued IDs without probing.
     if (!Scheduler::validate_id(target_id))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);

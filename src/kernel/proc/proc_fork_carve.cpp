@@ -596,10 +596,15 @@ TaskControlBlock *carve_fork(uint64_t *regs) noexcept {
     // value in create_carved.  Nothing here is deep-copied: no page
     // tables, no vnodes, no CNode.
     for (size_t fd_idx = 0; fd_idx < vfs::MAX_FDS; ++fd_idx) {
+#if CONFIG_VFS_SRV
+        vfs::fd_share(parent->fd_table.fds[fd_idx],
+                      child->fd_table.fds[fd_idx]);
+#else
         child->fd_table.fds[fd_idx] = parent->fd_table.fds[fd_idx];
         if (child->fd_table.fds[fd_idx].used &&
             child->fd_table.fds[fd_idx].vnode)
             vfs::vnode_ref_inc(child->fd_table.fds[fd_idx].vnode);
+#endif
     }
     size_t cwd_len = 0;
     while (parent->cwd[cwd_len] && cwd_len < 255)

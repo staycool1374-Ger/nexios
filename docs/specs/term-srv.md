@@ -45,3 +45,12 @@ ON build boots both PDs (daemon PIDs live); parity
 `tools/term-srv-parity.sh` OFF == ON S TM sets; fault demo
 `tools/term-srv-fault-mon.sh` kill → restart → rebind → re-run with
 no admission wedge (serial artifacts under the tool's outdir).
+
+## #476 S0 retirement contract (planned; no default change)
+
+Approved `audits/plan-476.md` (r8): S2 moves terminal/console policy to the single
+`userspace/console.c` PD on `PdRole::FB`; `TERM_SRV` TaskDef/hooks
+(`pd_restart_term_srv`/`pd_pid_term_srv`/`pd_set_term_srv`) retire, shell
+`termprobe`/`termfault` migrate to console diagnostics, and legacy
+`fb-pd.c`/`term-srv.c`/`term-srv-parity.c` plus term parity/fault scripts are
+retired after gates. S0 changes no knob (`CONFIG_TERM_SRV=0` unchanged).

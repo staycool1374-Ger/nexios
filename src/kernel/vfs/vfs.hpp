@@ -165,7 +165,102 @@ struct FileDescription {
     uint64_t offset; ///< Current read/write offset.
     uint64_t flags;  ///< Open flags (e.g. O_NONBLOCK).
     bool used;       ///< Whether this descriptor slot is in use.
+#if CONFIG_VFS_SRV
+    /// @brief PD open-description id at offset 28 in the existing padding
+    ///        (1-based pool index+1; 0 = none/reserved; PD-kind id 0 fails
+    ///        closed). ON-only so the OFF field set is byte-identical.
+    uint32_t open_id;
+#endif
 };
+
+static_assert(sizeof(FileDescription) == 32,
+              "FileDescription layout must stay 32 bytes");
+/// @brief fd field access helpers (issue #517: PD desc has vnode == nullptr;
+///        timerfd/stdio kernel-kind checks stay vnode-based).
+static inline Vnode *fd_vnode(const FileDescription &fd) noexcept {
+    return fd.vnode;
+}
+static inline bool fd_is_kernel_kind(const FileDescription &fd) noexcept {
+    return fd.vnode != nullptr;
+}
+#if CONFIG_VFS_SRV
+static_assert(__builtin_offsetof(FileDescription, open_id) == 28,
+              "FileDescription::open_id must sit at offset 28 (padding)");
+#endif
+
+#if CONFIG_VFS_SRV
+/// @brief Static .bss PD open-description pool (issue #517 Option C):
+///        1-based id, shared refcounted across dup/fork, fixed 128 max
+///        with no heap/MemPool.
+constexpr size_t OPEN_DESC_MAX = CONFIG_MAX_FDS * 4;
+
+enum class OpenKind : uint8_t {
+    NONE = 0,
+    LOCAL = 1,
+    REMOTE = 2,
+};
+
+struct OpenDescription {
+    uint32_t refcount;  ///< fd refs + op temp refs
+    uint32_t op_pin;    ///< active op temp refs
+    uint32_t io_busy;   ///< exclusive op token (0 free / 1 busy)
+    uint32_t owner_id;  ///< op owner task id
+    uint32_t owner_gen; ///< op owner task generation
+    uint32_t object_ino; ///< PD object inode
+    uint32_t mode;      ///< perms
+    uint32_t chan_slot; ///< channel slot 0..3
+    uint32_t chan_gen;  ///< channel generation
+    uint32_t pd_ino;    ///< PD handle high/ino metadata
+    uint64_t file_size; ///< file size (updated from PD/cpl)
+    uint64_t pd_handle; ///< PD open handle (0 = none)
+    uint64_t offset;    ///< shared atomic file offset
+    uint64_t flags;     ///< open flags
+    char path[64];      ///< canonical path (≤ 63 B + NUL)
+    uint8_t backend;    ///< VfsBackend value
+    uint8_t kind;       ///< OpenKind
+    uint8_t live;       ///< slot in use
+    uint8_t rsvd;
+};
+
+struct OpenDescRelease {
+    bool last;          ///< true when this was the final reference
+    uint8_t kind;       ///< OpenKind snapshot
+    uint8_t backend;    ///< backend snapshot
+    uint32_t chan_slot; ///< channel slot snapshot
+    uint32_t chan_gen;  ///< channel generation snapshot
+    uint64_t pd_handle; ///< PD open handle snapshot
+    uint64_t offset;    ///< shared offset snapshot
+    uint64_t file_size; ///< file size snapshot
+    uint32_t object_ino; ///< PD object inode snapshot
+    uint32_t mode;      ///< perms snapshot
+    char path[64];      ///< canonical path snapshot
+};
+
+OpenDescription *open_desc_get(uint32_t open_id);
+uint32_t open_desc_alloc(uint8_t kind, uint8_t backend, uint32_t object_ino,
+                         uint64_t file_size, uint32_t mode, uint64_t flags,
+                         uint64_t pd_handle, uint32_t chan_slot,
+                         uint32_t chan_gen, const char *path);
+bool open_desc_op_enter(uint32_t open_id, uint64_t id, uint32_t gen);
+OpenDescRelease open_desc_op_exit(uint32_t open_id, uint64_t id,
+                                  uint32_t gen);
+OpenDescRelease open_desc_fd_unref(uint32_t open_id);
+bool open_desc_task_died(uint64_t id, uint32_t gen, OpenDescRelease &out);
+bool open_desc_has_ref(uint32_t open_id);
+size_t open_desc_live_count();
+void open_desc_snapshot_reset();
+
+struct FdTable;
+/// @brief Install a kernel-vnode fd entry (open_id = 0).
+void fd_install_kernel(FileDescription &desc, Vnode *vnode, uint64_t flags);
+/// @brief Share one descriptor (dup/fork/thread clone) with refcount bump.
+void fd_share(const FileDescription &src, FileDescription &dst);
+/// @brief Release one fd (PD-backed route close or kernel vnode close).
+void fd_release(FdTable &table, int fd, bool allow_ipc);
+/// @brief Loader cleanup: close the vnode op + tracker/fd clear WITHOUT a
+///        vnode refcount decrement (std-fd shared /dev/tty discipline).
+void fd_release_noref(FdTable &table, int fd);
+#endif // CONFIG_VFS_SRV
 
 struct FdTable {
     FileDescription fds[MAX_FDS]; ///< Array of file descriptor entries.

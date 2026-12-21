@@ -25,6 +25,7 @@
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
 #include <kernel/arch/io.hpp>
+#include <kernel/arch/hal/irq_guard.hpp>
 #include <assert.hpp>
 
 namespace kernel {
@@ -171,8 +172,13 @@ uint64_t EventGroup::wait_bits(uint64_t wanted, bool clear_on_exit) {
             }
             added = add_waiter(*task, wanted, clear_on_exit);
             if (added) {
+                // Issue #737: IF=0-atomic BLOCKED flip + lock release (see
+                // Semaphore::wait; lock taken with caller IF so contention
+                // can park).
+                arch::IrqGuard irq_guard{};
                 task->state = TaskState::BLOCKED;
                 Scheduler::note_block_transition("eventgroup_wait", task);
+                guard.release();
             }
         }
 
@@ -225,8 +231,11 @@ errors::SyncError EventGroup::wait_bits_err(uint64_t wanted, bool clear_on_exit,
 
         added = add_waiter(*task, wanted, clear_on_exit);
         if (added) {
+            // Issue #737: IF=0-atomic BLOCKED flip + lock release.
+            arch::IrqGuard irq_guard{};
             task->state = TaskState::BLOCKED;
             Scheduler::note_block_transition("eventgroup_wait_err", task);
+            guard.release();
         }
     }
 

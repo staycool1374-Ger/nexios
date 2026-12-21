@@ -292,3 +292,23 @@ exactly as a knob-on build and can never install a cap.
 `CONFIG_TERM_SRV_FAULT_INJECT` (0) · `CONFIG_LOG_SRV_FAULT_INJECT` (0).
 Same discipline as §1.12 (OFF = bit-identical in-kernel behavior;
 fault-inject requires its server knob).
+
+### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)
+
+Approved `audits/plan-476.md` (r8) leaves all current defaults unchanged in S0.
+Planned by slice: S1 enables `CONFIG_DRIVER_PD_SERIAL=1`/`CONFIG_DRIVER_PD_RTC=1`
+debug all arches and `CONFIG_DRIVER_PD_KBD=1` debug x86_64 only (off-x86 compile
+guard; requires `CONFIG_SERIAL_TX_SHM=1`); S2 raises
+`CONFIG_DRIVER_PD_MAX_CAPS` 8→16 with `test_sdf_bounds` migration and flips
+`CONFIG_DRIVER_PD_FB`; S3 removes NET placeholder errors and retires
+`CONFIG_DRIVER_PD_BLOCK` (directs to `CONFIG_BLOCK_SRV`); S4 flips
+`CONFIG_CAP_MAX_FRAME_MAPS` 8→64, `CONFIG_SHM_MGR_MAX_RINGS` 8→64,
+`CONFIG_USER_THREAD_STACK_BASE` 0x64000000→0x6C000000, adds
+`CONFIG_VFS_INITRD_MAX_BYTES=0x600000` (`CONFIG_VFS_INITRD_MAX_CHUNKS=3`)/`CONFIG_VFS_MAX_CHANNELS=16`, sets
+`CONFIG_VFS_SRV`/`CONFIG_BLOCK_SRV` defaults after gates (legacy vfsd config
+retired); S5 removes `CONFIG_TERM_SRV` and lands final release defaults
+(`CONFIG_VFS_SRV=1`, `CONFIG_BLOCK_SRV=1`, `CONFIG_DRIVER_PD_SERIAL/RTC/FB/NET=1`,
+`CONFIG_DRIVER_PD_KBD=1` x86-only/0 off-x86, `CONFIG_SERIAL_TX_SHM=1`;
+`CONFIG_DRIVER_PD_BLOCK` removed/error; `CONFIG_DRIVER_PD_MAX_CAPS=16`, frame
+maps 64, SHM rings 64, VFS channels 16, initrd max 6 MiB). Each flip lands with
+its test migration and 2×3 + style/sched-lock gates.

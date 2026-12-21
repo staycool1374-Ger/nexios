@@ -939,6 +939,8 @@
 /// registry (issue #106 Part B).  Each entry reserves one slot in a fixed
 /// user VA window (CONFIG_USER_SHM_VA_BASE + slot*CONFIG_USER_SHM_REGION_SIZE).
 /// Static bounded array — no dynamic allocation on real-time paths.
+/// #476 S4 plan: raise to 64 (2 MiB/slot; SHM VA window 0x62000000..0x6A000000)
+/// together with the SHM ring capacity and test migration; S0 keeps 8.
 #ifndef CONFIG_CAP_MAX_FRAME_MAPS
 #define CONFIG_CAP_MAX_FRAME_MAPS 8
 #endif
@@ -1022,6 +1024,8 @@
 /// the SHM window (0x62000000 + 8*2MiB = 0x63000000) and below
 /// mem::STACK_VADDR (0x70000000); a static_assert in task.cpp pins the
 /// window bounds (disjoint from HEAP/MMIO/SHM/STACK, no wrap).
+/// #476 S4 plan: raise to 0x6C000000 when frame maps become 64
+/// (0x62000000 + 64*2MiB = 0x6A000000); S0 keeps 0x64000000.
 #ifndef CONFIG_USER_THREAD_STACK_BASE
 #define CONFIG_USER_THREAD_STACK_BASE 0x64000000ULL
 #endif
@@ -1857,6 +1861,12 @@ extern "C" void panic(const char *msg);
 #if CONFIG_DRIVER_PD_KBD != 0 && CONFIG_DRIVER_PD_KBD != 1
 #error "CONFIG_DRIVER_PD_KBD must be 0 or 1 (default 0)"
 #endif
+// #476: KBD PD ownership is x86_64-only (no PS/2-equivalent off-x86 hardware);
+// off-x86 input uses the all-arch serial RX/input client path.  Fail closed
+// at compile time rather than composing an empty KBD row off-x86.
+#if CONFIG_DRIVER_PD_KBD != 0 && !defined(CONFIG_ARCH_X86_64)
+#error "CONFIG_DRIVER_PD_KBD requires CONFIG_ARCH_X86_64 (#476)"
+#endif
 #if CONFIG_DRIVER_PD_RTC != 0 && CONFIG_DRIVER_PD_RTC != 1
 #error "CONFIG_DRIVER_PD_RTC must be 0 or 1 (default 0)"
 #endif
@@ -2239,6 +2249,30 @@ extern "C" void panic(const char *msg);
 /// when 0); no runtime `if` on this knob. Default: 0.
 #ifndef CONFIG_VFS_SRV
 #define CONFIG_VFS_SRV 0
+#endif
+
+// Issue #517 (Option C VFS microkernel completion): when the vfs-srv PD is
+// authoritative the kernel pins four per-open channels (kVfsMaxChannels=4 /
+// the PD's VFS_MAX_CHANNELS=4 — no channel-count knob, the wire ABI literal
+// is 4 on both sides).  Each REMOTE channel occupies one FrameUserMap slot
+// (a 4-page shared ring), one SDF staging window is reserved, and the
+// ramdiskd segment reserve holds eight more: 4 + 1 + 8 = 13 slots minimum.
+// The 16-slot recipe (16 * 2 MiB = 32 MiB, window ends at
+// CONFIG_USER_THREAD_STACK_BASE exactly) is the ON gate configuration:
+//   meson setup build/meson-<arch>-vfssrv --cross-file cross/<arch>-elf.txt
+//       -Darch=<arch>
+//       "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=16"
+// The SHM window (CONFIG_USER_SHM_VA_BASE + maps * CONFIG_USER_SHM_REGION_SIZE)
+// must never overlap the thread-stack window base.
+#if CONFIG_VFS_SRV
+#if CONFIG_CAP_MAX_FRAME_MAPS < 13 || CONFIG_CAP_MAX_FRAME_MAPS > 16
+#error "CONFIG_VFS_SRV requires 13 <= CONFIG_CAP_MAX_FRAME_MAPS <= 16 (use =16; 4 channels + 1 staging + 8 ramdiskd reserve)"
+#endif
+#if CONFIG_USER_SHM_VA_BASE + \
+        CONFIG_CAP_MAX_FRAME_MAPS * CONFIG_USER_SHM_REGION_SIZE > \
+    CONFIG_USER_THREAD_STACK_BASE
+#error "CONFIG_VFS_SRV requires the user SHM window to end at/below CONFIG_USER_THREAD_STACK_BASE"
+#endif
 #endif
 
 /// block-srv externalization master switch (issue #47, strangler step a).

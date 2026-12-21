@@ -147,14 +147,24 @@ aarch64 (FRAME); riscv64 blocked by a platform scheduler/timer issue
 
 ## VFS/block rows (#47, issue #47 PDs share this SDF)
 
-- `VFS_SRV` (vfs-srv PD, issue #47 step-b3): one 4-page shared window
-  (`CapKind::DMA_REGION`, raw backend bytes in / parsed results out,
-  kernel HHDM alias) + `FRAME` initrd pin is NOT conveyed (images live
-  in kernel pages, rejected by the FRAME mint; D5 mandates a private
-  copy — the kernel stages per-op instead). No device caps
-  (MMIO/IRQ/DMA-device), so `sdf_policy_only` still holds; the compose
-  gate rejects device kinds for policy roles. Composes with the window
-  only; the PD talks to clients over its endpoint.
+- `VFS_SRV` (vfs-srv PD, issue #47 b3 + #517 Option C): one 4-page
+  staging window (`CapKind::DMA_REGION`, claim-serialized control-plane
+  bytes, kernel HHDM alias) + dynamic per-open REMOTE channels: up to 4
+  slots (`kVfsMaxChannels=4` / `VFS_MAX_CHANNELS=4`), each a 4-page
+  user-contiguous frame wrapped in a `FrameCap` and installed into the
+  PD CSpace on `CHANNEL_BIND` (FrameUserMap slot; released on close/
+  revoke/task death; TMPFS only; LOCAL backends use a kernel-private
+  4 KiB stage with no cap). No MMIO/IRQ/DMA-device caps:
+  `sdf_policy_only` still holds; device kinds are rejected for policy
+  roles. `CONFIG_VFS_SRV=1` requires `13 <= CONFIG_CAP_MAX_FRAME_MAPS
+  <= 16` (4 channels + 1 staging + 8 ramdiskd reserve) and the SHM VA
+  window end `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
+  CONFIG_USER_SHM_REGION_SIZE <= CONFIG_USER_THREAD_STACK_BASE`; the ON
+  gate recipe uses `-DCONFIG_CAP_MAX_FRAME_MAPS=16` (32 MiB, ends at
+  `0x64000000 == CONFIG_USER_THREAD_STACK_BASE <= mem::STACK_VADDR
+  0x70000000`, 3 spares). `task.cpp` pins the derived disjointness
+  bounds (no hardcoded `0x63000000`).
+  Details in `vfs-srv.md` §#517 Option C.
 - `BLOCK_SRV` (block-srv PD, issue #47 step-b1/b2): static
   arch-switched row + one 4-page shared window (`CapKind::DMA_REGION`,
   raw sector/queue area, kernel HHDM alias) + IRQ caps (step-b2:
@@ -187,3 +197,24 @@ rows: `sdf_policy_only()` is true, `sdf_compose` rejects any non-empty
 variant, and `pd_owns_device` is unconditionally false for both. The
 #48 SDF boundary test asserts this: no device cap may name a term/log
 role. See `docs/specs/term-srv.md` for the wire/lifecycle contract.
+
+## #476 S0 per-role closure contract (planned; no default change)
+
+The approved `#476` plan (`audits/plan-476.md` r8) keeps the per-role PD family
+(no consolidated driver-pd binary), with `CONFIG_DRIVER_PD_KBD` compile-guarded
+x86_64-only and all-arch serial RX/input as the arch-equivalent off-x86 path
+(historical parity reference #355). Per-cap semantic tags are published in
+`src/kernel/task/boot_sdf.hpp` (`CapTag`) and mirrored in `userspace/driver_pd.h`
+(`DRV_CAP_TAG_*`); BIND_CAP descriptors carry tags in S1-S4. `userspace/iocd.c`
+keeps policy/registration plus synthetic compatibility; kernel iocd protocol/PID
+moves to `ipc/iocd_client.hpp` + `pd_registry`; `DriverRegistry` retires in S5.
+DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
+RISC-V IOMMU (#577). S0 changes no runtime knob/default.
+Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;
+mirrored tags (`DRV_CAP_TAG_*`, values 0..26): NONE, SERIAL_UART/SERIAL_TX/
+SERIAL_RX, KBD_IRQ/KBD_MMIO/KBD_INPUT, RTC_MMIO/RTC_IRQ, CONSOLE_RING/
+CONSOLE_STATUS/SCANOUT, VIRTIO_MMIO/VIRTIO_IRQ/FWCFG_MMIO, DMA_REGION,
+VFS_CONTROL/VFS_INITRD_CHUNK, BLOCK_SHARED/BLOCK_MMIO/BLOCK_IRQ, NET_MMIO/
+NET_IRQ/NET_DMA/NET_RX_RING/NET_TX_RING/NET_SHARED_WINDOW.
+`CONFIG_DRIVER_PD_MAX_CAPS=8` in S0 (S2 raises to 16 with `test_sdf_bounds`
+migration) bounds `kMaxCapsPerRole`/`RowBounds`; S0 publishes no runtime flip.

@@ -33,6 +33,7 @@
 #include <assert.hpp>                              // issue #369 T1b ENSURE
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
+#include <kernel/arch/hal/ipi.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <lib/logger.hpp>
 #include <kernel/log/dmesg.hpp>
@@ -41,6 +42,76 @@ namespace kernel {
 
 using sched_queue::edf_peek_valid_own;
 using sched_verify::validate_task_ptr;
+
+/// @brief Issue #737: true when another CPU has an in-flight deferred-switch
+///        arm targeting @p task.  next_task_id is written before the arm is
+///        publishable and cleared LAST by both the clear path and the apply
+///        commit (scheduler_on_context_switch), so it covers the whole
+///        in-flight window: publish, pending, commit and clear.  save_rsp_to
+///        is cleared earlier and must not gate detection.  @p cpu_out names
+///        the owning CPU when true.
+static bool remote_dispatch_arm_targets(const TaskControlBlock &task,
+                                        uint64_t &cpu_out) noexcept {
+    const uint64_t here = Scheduler::sched_cpu() % CONFIG_MAX_CPUS;
+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+        if (c == here)
+            continue;
+        if (__atomic_load_n(&scheduler_next_task_id[c], __ATOMIC_ACQUIRE) ==
+            task.id) {
+            cpu_out = c;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// @brief Issue #737: bounded wait + reschedule-IPI kick until no remote CPU
+///        still has an in-flight dispatch arm targeting @p task.  True when
+///        the arm resolved (committed to remote-current or cleared/aborted)
+///        within budget; false when it is still in flight (caller fails
+///        closed; no mutation may run while an AP can still commit the arm).
+static bool wait_remote_dispatch_arm_clear(
+    const TaskControlBlock &task) noexcept {
+    uint64_t armed_cpu = CONFIG_MAX_CPUS;
+    if (!remote_dispatch_arm_targets(task, armed_cpu))
+        return true;
+    (void)arch::send_resched_ipi(armed_cpu);
+    for (uint64_t spin = 0; spin < 500000; ++spin) {
+        if (!remote_dispatch_arm_targets(task, armed_cpu))
+            return true;
+        if ((spin & 0x1FFFU) == 0)
+            (void)arch::send_resched_ipi(armed_cpu);
+        arch::pause();
+    }
+    return !remote_dispatch_arm_targets(task, armed_cpu);
+}
+
+/// @brief Issue #737: snapshot the caller-supplied task label at funnel
+///        entry so a long bounded wait cannot leave refusal logging reading
+///        a stale/recycled TCB (#668 stale-ref tolerance).
+static void snapshot_task_label(const TaskControlBlock &task, uint64_t &id_out,
+                                char (&name_out)[CONFIG_TASK_NAME_LEN]) noexcept {
+    id_out = task.id;
+    uint64_t i = 0;
+    for (; i + 1 < CONFIG_TASK_NAME_LEN && task.name[i] != '\0'; ++i)
+        name_out[i] = task.name[i];
+    for (; i < CONFIG_TASK_NAME_LEN; ++i)
+        name_out[i] = '\0';
+}
+
+/// @brief Issue #737: fail-closed refusal shared by the pre-lock and
+///        in-lock remote-dispatch guards (terminate_err / trap funnel).
+static errors::SchedulerError refuse_remote_dispatch(
+    uint64_t task_id, const char *task_name, uint64_t armed_cpu) noexcept {
+    if (armed_cpu < CONFIG_MAX_CPUS)
+        (void)arch::send_resched_ipi(armed_cpu);
+    kernel::Logger::warn("sched: terminate id=%u refused (remote-current)",
+                         static_cast<unsigned>(task_id));
+    log::dmesg_push_sev(log::ErrorSubsystem::SCHED,
+                        log::kDmesgBase_SCHED + 14, log::LogSeverity::WARN,
+                        task_name, task_id);
+    return errors::SCHED_ERR_REMOTE_CURRENT;
+}
 
 /// @brief First-writer-wins death-cause store (issue #516).
 ///        Single CAS on the zero sentinel; recycled TCBs start at 0
@@ -154,23 +225,10 @@ Scheduler::terminate_err(TaskControlBlock &task,
         sched_verify::note_stale_task_ref(pre, "terminate_err");
         return sched_verify::task_ref_class_error(pre);
     }
+    uint64_t task_label_id = 0;
+    char task_label_name[CONFIG_TASK_NAME_LEN];
+    snapshot_task_label(task, task_label_id, task_label_name);
     arch::IrqGuard irq_guard{};
-    // Issue #197: refuse to terminate a task that is current on ANOTHER
-    // CPU (evaluated before taking scheduler_lock_ — leaf-only reads, no
-    // new lock takes). Freeing an AP-live stack poisons the running task
-    // (GPF in edf_remove / switch-corruption ENSURE under -smp 2).
-    // Self-termination always succeeds (exempted below). No mutation on
-    // refusal: no dequeue, no state write, no release, no reaper poke.
-    // Issue #324 Tick 14: refusal leg is cold (fail-closed exception).
-    if (is_current_on_any_cpu(&task) && &task != current_task()) [[unlikely]] {
-        kernel::Logger::warn("sched: terminate id=%u refused (remote-current)",
-                             static_cast<unsigned>(task.id));
-        // Issue #234: fail-closed refusal enters the ring as WARN.
-        log::dmesg_push_sev(log::ErrorSubsystem::SCHED,
-                            log::kDmesgBase_SCHED + 14, log::LogSeverity::WARN,
-                            task.name, task.id);
-        return errors::SCHED_ERR_REMOTE_CURRENT;
-    }
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take (non-recursive)
     // Issue #672: late-corpse flag — set ONLY inside the locked phase-2
     // gate below (phase-1 pre_classify never returns kDead, so triage above
@@ -179,126 +237,183 @@ Scheduler::terminate_err(TaskControlBlock &task,
     // Issue #665: poke list derived inside the latch critical section;
     // delivered after scope A closes (must stay outside the lock).
     ipc::DeathNotify::DeathPokes death_pokes{};
-    // M1 scope A: termination mutations under the lock (unchanged order).
-    {
-        SchedulerLockGuard guard(scheduler_lock_);
-        // Issue #668 phase 2: authoritative re-classification under the
-        // global lock - closes the triage->mutate window (a cross-CPU
-        // terminate+flush can complete between phase 1 and this take).
-        const auto v = sched_verify::classify_task_ref(&task);
-        // Issue #672 INV-672-1 (locked phase-2 only): a kDead verdict with
-        // state == TERMINATED is a registered corpse sys_exit left behind
-        // (magic ok + find_task(id) == t already proved by kDead). REAPED
-        // is excluded by the state test — cleanup owns that block.
-        late_corpse =
-            (v.cls == sched_verify::TaskRefClass::kDead) &&
-            (task.state == TaskState::TERMINATED);
-        if (v.cls != sched_verify::TaskRefClass::kLive &&
-            !late_corpse) [[unlikely]] {
-            sched_verify::note_stale_task_ref(v, "terminate_err/locked");
-            return sched_verify::task_ref_class_error(v);  // zero mutation
+    // Issue #737: a task can be the target of an in-flight deferred switch
+    // on another CPU (armed, not yet published as current).  Terminating it
+    // in that window races the AP apply path: the AP may still iret into a
+    // TERMINATED/removed TCB, leaving the AP's published current dead with no
+    // switch-away arm.  Every attempt waits (bounded, IPI-kicked) for the
+    // remote arm to resolve outside the lock, then re-checks remote-current
+    // and takes the lock for a target-aware re-check before mutating.  A
+    // contention in the lock gap retries (never refuses while the task is
+    // still merely armed: the owning CPU resolves the arm to a real
+    // remote-current or clears it, and only the real current refusal is
+    // returned to callers).  Four attempts bound the loop; a persistent
+    // contention fails closed.
+    bool arm_race = false;
+    uint64_t arm_race_cpu = CONFIG_MAX_CPUS;
+    for (uint64_t attempt = 0; attempt < 4; ++attempt) {
+        arm_race = false;
+        arm_race_cpu = CONFIG_MAX_CPUS;
+        if (!wait_remote_dispatch_arm_clear(task)) {
+            uint64_t stuck_cpu = CONFIG_MAX_CPUS;
+            (void)remote_dispatch_arm_targets(task, stuck_cpu);
+            return refuse_remote_dispatch(task_label_id, task_label_name,
+                                          stuck_cpu);
         }
-        if (late_corpse) [[unlikely]] {
-            // Issue #672 INV-672-2 (idempotent re-entry, no origin
-            // assumption): sys_exit already owns state/exit_code/admin
-            // latches and the first death-cause write, so this leg writes
-            // none of those. wake_waiting_parent + deliver_task_death run
-            // below (wake inline, delivery after scope close) — both are
-            // idempotent (no-waiter wake -> NO_WAITER; publish ACTIVE->
-            // PENDING exactly-once), closing the parent-waitpid-after-scan
-            // race the sys_exit inline wake can miss. INV-672-7: no
-            // note_stale_task_ref here — INFO latch only.
-            sched_verify::note_late_corpse_release(v.id, "terminate_err");
-            dequeue_ready(task);
-            // Issue #665 INV-665-1 (latch precedes removal): latch the death
-            // record BEFORE release_zombie makes the TCB unresolvable.  No-op
-            // here in practice (sys_exit already flipped the slot), but the
-            // ordering is unconditional — no origin assumption.
-            latch_task_death(task, cause, death_pokes);
-            // Release-before-wake (INV-593-2): the corpse leaves the live
-            // tables before any parent is readied, so a woken parent can
-            // never free a live stack via sys_waitpid's in-table branch.
-            release_zombie(task);
-            // Wake a waitpid-blocked parent (closes the #672 late-waiter
-            // race; harmless if sys_exit already woke — NO_WAITER).
-            wake_waiting_parent(task);
-            // Issue #155: prompt the PID 1 reaper after the list push
-            // (same placement as the live path — wake-then-miss is
-            // impossible).
-            if (task.id != 1) {
-                if (auto *reaper = Scheduler::find_task(1))
-                    reaper->notify.notify(1);
+        // Issue #197: refuse to terminate a task that is current on ANOTHER
+        // CPU (evaluated before taking scheduler_lock_ — leaf-only reads, no
+        // new lock takes). Freeing an AP-live stack poisons the running task
+        // (GPF in edf_remove / switch-corruption ENSURE under -smp 2).
+        // Self-termination always succeeds (exempted below). No mutation on
+        // refusal: no dequeue, no state write, no release, no reaper poke.
+        // Issue #324 Tick 14: refusal leg is cold (fail-closed exception).
+        if (is_current_on_any_cpu(&task) && &task != current_task()) [[unlikely]] {
+            kernel::Logger::warn("sched: terminate id=%u refused (remote-current)",
+                                 static_cast<unsigned>(task.id));
+            // Issue #234: fail-closed refusal enters the ring as WARN.
+            log::dmesg_push_sev(log::ErrorSubsystem::SCHED,
+                                log::kDmesgBase_SCHED + 14,
+                                log::LogSeverity::WARN, task.name, task.id);
+            return errors::SCHED_ERR_REMOTE_CURRENT;
+        }
+        // M1 scope A: termination mutations under the lock (unchanged order).
+        {
+            SchedulerLockGuard guard(scheduler_lock_);
+            // Issue #737: re-check under scheduler_lock_.  All arm publishers
+            // hold this lock, so no NEW arm can be published while it is
+            // held.  An arm or remote-current that appeared in the gap since
+            // the pre-lock check sets arm_race: drop the lock and retry the
+            // pre-lock resolution (never mutate while an AP can still commit
+            // the arm).
+            if (remote_dispatch_arm_targets(task, arm_race_cpu) ||
+                (is_current_on_any_cpu(&task) && &task != current_task()))
+                [[unlikely]] {
+                arm_race = true;
+            } else {
+            // Issue #668 phase 2: authoritative re-classification under the
+            // global lock - closes the triage->mutate window (a cross-CPU
+            // terminate+flush can complete between phase 1 and this take).
+            const auto v = sched_verify::classify_task_ref(&task);
+            // Issue #672 INV-672-1 (locked phase-2 only): a kDead verdict with
+            // state == TERMINATED is a registered corpse sys_exit left behind
+            // (magic ok + find_task(id) == t already proved by kDead). REAPED
+            // is excluded by the state test — cleanup owns that block.
+            late_corpse =
+                (v.cls == sched_verify::TaskRefClass::kDead) &&
+                (task.state == TaskState::TERMINATED);
+            if (v.cls != sched_verify::TaskRefClass::kLive &&
+                !late_corpse) [[unlikely]] {
+                sched_verify::note_stale_task_ref(v, "terminate_err/locked");
+                return sched_verify::task_ref_class_error(v);  // zero mutation
             }
-        } else {
-        charge_exec(task); // issue #21: bill the final partial quantum (no loss)
-#if defined(CONFIG_DEBUG_IPC_SCHED)
-    if (task.id == 6) {
-        auto *cur = current_task();
-        kernel::Logger::raw_write("[H2-TERM6] cur=");
-        kernel::Logger::print_dec(cur ? cur->id : 0u);
-        kernel::Logger::raw_write(" st=");
-        kernel::Logger::print_dec(static_cast<uint64_t>(task.state));
-        kernel::Logger::raw_write(" inrq=");
-        kernel::Logger::print_dec(task.in_ready_queue_ ? 1u : 0u);
-        kernel::Logger::raw_write(" rq_prio=");
-        kernel::Logger::print_dec(task.rq_priority_);
-        kernel::Logger::raw_write(" tick=");
-        kernel::Logger::print_dec(arch::Timer::ticks());
-        kernel::Logger::raw_write("\n");
-    }
-#endif
-    dequeue_ready(task);
-    task.state = TaskState::TERMINATED;
-    task.exit_code = exit_code;
-    // F4 INV-ADM-5 (issue #557): death is terminal for the admin
-    // latch — clear every field so a recycled TCB slot never inherits
-    // a stale park.  The deadline node is dropped when it was parked
-    // (remove is membership-guarded, hence a safe no-op otherwise).
-    __atomic_store_n(&task.admin_parked, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&task.admin_wake_pending, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&task.admin_stop_requested, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&task.admin_wdog_expiry_tick, 0, __ATOMIC_RELEASE);
-    deadline_list_.remove(task);
-    // Issue #53: join-rendezvous handoff for terminating threads (covers
-    // kill/fault/watchdog paths funnelled here, mirroring sys_exit's
-    // inline handoff).  No-ops for non-threads (checked inside).
-    TaskControlBlock::thread_join_note_termination(task);
-    // If the parent is blocked in waitpid for this child, wake it now so it
-    // does not deadlock waiting for a child that exited without sys_exit.
-    wake_waiting_parent(task);
-    // Issue #324 Tick 13: teardown trace — termination mutation complete
-    // (dequeue + TERMINATED mark + parent wake); release_zombie steps next.
-    teardown_step(SchedTeardownSteps::Terminate);
+            if (late_corpse) [[unlikely]] {
+                // Issue #672 INV-672-2 (idempotent re-entry, no origin
+                // assumption): sys_exit already owns state/exit_code/admin
+                // latches and the first death-cause write, so this leg writes
+                // none of those. wake_waiting_parent + deliver_task_death run
+                // below (wake inline, delivery after scope close) — both are
+                // idempotent (no-waiter wake -> NO_WAITER; publish ACTIVE->
+                // PENDING exactly-once), closing the parent-waitpid-after-scan
+                // race the sys_exit inline wake can miss. INV-672-7: no
+                // note_stale_task_ref here — INFO latch only.
+                sched_verify::note_late_corpse_release(v.id, "terminate_err");
+                dequeue_ready(task);
+                // Issue #665 INV-665-1 (latch precedes removal): latch the death
+                // record BEFORE release_zombie makes the TCB unresolvable.  No-op
+                // here in practice (sys_exit already flipped the slot), but the
+                // ordering is unconditional — no origin assumption.
+                latch_task_death(task, cause, death_pokes);
+                // Release-before-wake (INV-593-2): the corpse leaves the live
+                // tables before any parent is readied, so a woken parent can
+                // never free a live stack via sys_waitpid's in-table branch.
+                release_zombie(task);
+                // Wake a waitpid-blocked parent (closes the #672 late-waiter
+                // race; harmless if sys_exit already woke — NO_WAITER).
+                wake_waiting_parent(task);
+                // Issue #155: prompt the PID 1 reaper after the list push
+                // (same placement as the live path — wake-then-miss is
+                // impossible).
+                if (task.id != 1) {
+                    if (auto *reaper = Scheduler::find_task(1))
+                        reaper->notify.notify(1);
+                }
+            } else {
+            charge_exec(task); // issue #21: bill the final partial quantum (no loss)
+    #if defined(CONFIG_DEBUG_IPC_SCHED)
+        if (task.id == 6) {
+            auto *cur = current_task();
+            kernel::Logger::raw_write("[H2-TERM6] cur=");
+            kernel::Logger::print_dec(cur ? cur->id : 0u);
+            kernel::Logger::raw_write(" st=");
+            kernel::Logger::print_dec(static_cast<uint64_t>(task.state));
+            kernel::Logger::raw_write(" inrq=");
+            kernel::Logger::print_dec(task.in_ready_queue_ ? 1u : 0u);
+            kernel::Logger::raw_write(" rq_prio=");
+            kernel::Logger::print_dec(task.rq_priority_);
+            kernel::Logger::raw_write(" tick=");
+            kernel::Logger::print_dec(arch::Timer::ticks());
+            kernel::Logger::raw_write("\n");
+        }
+    #endif
+        dequeue_ready(task);
+        task.state = TaskState::TERMINATED;
+        task.exit_code = exit_code;
+        // F4 INV-ADM-5 (issue #557): death is terminal for the admin
+        // latch — clear every field so a recycled TCB slot never inherits
+        // a stale park.  The deadline node is dropped when it was parked
+        // (remove is membership-guarded, hence a safe no-op otherwise).
+        __atomic_store_n(&task.admin_parked, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&task.admin_wake_pending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&task.admin_stop_requested, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&task.admin_wdog_expiry_tick, 0, __ATOMIC_RELEASE);
+        deadline_list_.remove(task);
+        // Issue #53: join-rendezvous handoff for terminating threads (covers
+        // kill/fault/watchdog paths funnelled here, mirroring sys_exit's
+        // inline handoff).  No-ops for non-threads (checked inside).
+        TaskControlBlock::thread_join_note_termination(task);
+        // If the parent is blocked in waitpid for this child, wake it now so it
+        // does not deadlock waiting for a child that exited without sys_exit.
+        wake_waiting_parent(task);
+        // Issue #324 Tick 13: teardown trace — termination mutation complete
+        // (dequeue + TERMINATED mark + parent wake); release_zombie steps next.
+        teardown_step(SchedTeardownSteps::Terminate);
 
-    // Issue #665 INV-665-1: latch the death record BEFORE release_zombie
-    // removes the TCB from the id table — a find_task(watched_id) between
-    // the two must never resolve null while the latch is still pending.
-    latch_task_death(task, cause, death_pokes);
-    // Release into the zombie list for deferred cleanup by the idle task.
-    // For non-self termination this is the final step.
-    // For self-termination we call it before the context switch: it removes
-    // the task from scheduler tables (all_tasks_, deadline_list_, id_table_)
-    // but does NOT free the kernel stack or TCB — those remain valid until
-    // idle's cleanup_step() calls cleanup() + MemPool::free().  The context
-    // switch only reads task.context for the save, so the table removal is
-    // safe before switch_to_task.
-    release_zombie(task);
+        // Issue #665 INV-665-1: latch the death record BEFORE release_zombie
+        // removes the TCB from the id table — a find_task(watched_id) between
+        // the two must never resolve null while the latch is still pending.
+        latch_task_death(task, cause, death_pokes);
+        // Release into the zombie list for deferred cleanup by the idle task.
+        // For non-self termination this is the final step.
+        // For self-termination we call it before the context switch: it removes
+        // the task from scheduler tables (all_tasks_, deadline_list_, id_table_)
+        // but does NOT free the kernel stack or TCB — those remain valid until
+        // idle's cleanup_step() calls cleanup() + MemPool::free().  The context
+        // switch only reads task.context for the save, so the table removal is
+        // safe before switch_to_task.
+        release_zombie(task);
 
-    // Issue #155: prompt the PID 1 reaper after every zombie birth
-    // (unconditional — spurious wakes are harmless under its
-    // level-triggered drain loop).  Placed after the list push above
-    // so wake-then-miss is impossible.  Same IrqGuard + scheduler_lock_
-    // region (global→leaf order: notify takes only its leaf lock).
-    // Deadlock-free by affinity clamping: set_affinity always clamps
-    // masks to up-CPUs, so the reaper's target is either here
-    // (lock-free enqueue_ready) or a booted AP (mailbox+IPI) — never
-    // the down-CPU direct-enqueue branch that would retake this lock.
-    if (task.id != 1) {
-        if (auto *reaper = Scheduler::find_task(1))
-            reaper->notify.notify(1);
-    }
-        } // end else (live path): late-corpse leg above runs instead.
-    } // M1 scope A ends: lock released before the death publish.
+        // Issue #155: prompt the PID 1 reaper after every zombie birth
+        // (unconditional — spurious wakes are harmless under its
+        // level-triggered drain loop).  Placed after the list push above
+        // so wake-then-miss is impossible.  Same IrqGuard + scheduler_lock_
+        // region (global→leaf order: notify takes only its leaf lock).
+        // Deadlock-free by affinity clamping: set_affinity always clamps
+        // masks to up-CPUs, so the reaper's target is either here
+        // (lock-free enqueue_ready) or a booted AP (mailbox+IPI) — never
+        // the down-CPU direct-enqueue branch that would retake this lock.
+        if (task.id != 1) {
+            if (auto *reaper = Scheduler::find_task(1))
+                reaper->notify.notify(1);
+        }
+            } // end else (live path): late-corpse leg above runs instead.
+            } // end else (!arm_race)
+        } // M1 scope A ends: lock released before the death publish.
+        if (!arm_race)
+            break;
+    } // for attempt
+    if (arm_race)
+        return refuse_remote_dispatch(task_label_id, task_label_name,
+                                      arm_race_cpu);
 
     // M1/F6/F7: deliver the death waiters with NO
     // scheduler lock held (deliver_task_death retakes the lock on the
@@ -386,61 +501,90 @@ errors::SchedulerError Scheduler::terminate_err_from_trap(
     TaskControlBlock &task, uint64_t exit_code,
     ipc::DeathCause cause) noexcept {
     ENSURE(validate_task_ptr(&task, "terminate_err_from_trap"));
+    uint64_t task_label_id = 0;
+    char task_label_name[CONFIG_TASK_NAME_LEN];
+    snapshot_task_label(task, task_label_id, task_label_name);
     arch::IrqGuard irq_guard{};
-    // Issue #197: same fail-closed remote-current refusal as terminate_err.
-    if (is_current_on_any_cpu(&task) && &task != current_task()) [[unlikely]] {
-        kernel::Logger::warn("sched: trap-terminate id=%u refused "
-                             "(remote-current)",
-                             static_cast<unsigned>(task.id));
-        return errors::SCHED_ERR_REMOTE_CURRENT;
-    }
     ENSURE(scheduler_lock_depth_own() == 0); // issue #369 T2b: no reentrant take
     // Issue #665: poke list for the post-scope delivery (must stay outside
     // the lock — same rule as terminate_err).
     ipc::DeathNotify::DeathPokes trap_pokes{};
-    // M1 scope A: termination mutations under the lock (unchanged order).
-    {
-        SchedulerLockGuard guard(scheduler_lock_);
-        charge_exec(task); // issue #21: bill the final partial quantum
-        dequeue_ready(task);
-    task.state = TaskState::TERMINATED;
-    task.exit_code = exit_code;
-    // F4 INV-ADM-5 (issue #557): death is terminal for the admin
-    // latch — clear every field (see terminate_err).  The trap funnel
-    // shares the same clearing so a fault-killed parked task cannot
-    // strand a stale park across slot reuse.
-    __atomic_store_n(&task.admin_parked, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&task.admin_wake_pending, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&task.admin_stop_requested, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&task.admin_wdog_expiry_tick, 0, __ATOMIC_RELEASE);
-    deadline_list_.remove(task);
-    // Issue #53: join-rendezvous handoff (mirrors terminate_err).
-    TaskControlBlock::thread_join_note_termination(task);
-    teardown_step(SchedTeardownSteps::Terminate);
-    // Zombie-list the corpse for the deferred drain (idle cleanup_step or
-    // the harness's drain_zombie_list) — the step the trap kill skipped.
-    // Issue #593 (INV-593-2): the release precedes the parent wake, so a
-    // woken parent can never observe the corpse in all_tasks_ and free a
-    // live stack via sys_waitpid's in-table branch.
-    // Issue #665 (INV-665-1): latch the death record BEFORE the release —
-    // a find_task(watched_id) between the two must never resolve null
-    // while the latch is still pending.
-    latch_task_death(task, cause, trap_pokes);
-    release_zombie(task);
-    // Issue #217: wake a waitpid-blocked parent before switching away.
-    // Plan-590 step 12 applies without a defer branch: this funnel already
-    // owns the residence, so PARENT_COLLECTING parents are spared by
-    // INV-WAIT-5 until their collect_zombie_child, and non-collecting
-    // outcomes fall through to the ordinary zombie drain.
-    const WakeResult wake = Scheduler::wake_waiting_parent(task);
-    (void)wake;
-    // Issue #155: prompt the PID 1 reaper (same placement as terminate_err:
-    // after the list push so wake-then-miss is impossible).
-    if (task.id != 1) {
-        if (auto *reaper = Scheduler::find_task(1))
-            reaper->notify.notify(1);
-    }
-    } // M1 scope A ends: lock released before the death delivery.
+    // Issue #737: same attempt/wait/retry contract as terminate_err (see
+    // there): bounded remote-arm resolution outside the lock, target-aware
+    // in-lock re-check, retry on gap contention, fail closed after 4 tries.
+    bool arm_race = false;
+    uint64_t arm_race_cpu = CONFIG_MAX_CPUS;
+    for (uint64_t attempt = 0; attempt < 4; ++attempt) {
+        arm_race = false;
+        arm_race_cpu = CONFIG_MAX_CPUS;
+        if (!wait_remote_dispatch_arm_clear(task)) {
+            uint64_t stuck_cpu = CONFIG_MAX_CPUS;
+            (void)remote_dispatch_arm_targets(task, stuck_cpu);
+            return refuse_remote_dispatch(task_label_id, task_label_name,
+                                          stuck_cpu);
+        }
+        // Issue #197: same fail-closed remote-current refusal as terminate_err.
+        if (is_current_on_any_cpu(&task) && &task != current_task()) [[unlikely]] {
+            kernel::Logger::warn("sched: trap-terminate id=%u refused "
+                                 "(remote-current)",
+                                 static_cast<unsigned>(task.id));
+            return errors::SCHED_ERR_REMOTE_CURRENT;
+        }
+        // M1 scope A: termination mutations under the lock (unchanged order).
+        {
+            SchedulerLockGuard guard(scheduler_lock_);
+            if (remote_dispatch_arm_targets(task, arm_race_cpu) ||
+                (is_current_on_any_cpu(&task) && &task != current_task()))
+                [[unlikely]] {
+                arm_race = true;
+            } else {
+            charge_exec(task); // issue #21: bill the final partial quantum
+            dequeue_ready(task);
+        task.state = TaskState::TERMINATED;
+        task.exit_code = exit_code;
+        // F4 INV-ADM-5 (issue #557): death is terminal for the admin
+        // latch — clear every field (see terminate_err).  The trap funnel
+        // shares the same clearing so a fault-killed parked task cannot
+        // strand a stale park across slot reuse.
+        __atomic_store_n(&task.admin_parked, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&task.admin_wake_pending, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&task.admin_stop_requested, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&task.admin_wdog_expiry_tick, 0, __ATOMIC_RELEASE);
+        deadline_list_.remove(task);
+        // Issue #53: join-rendezvous handoff (mirrors terminate_err).
+        TaskControlBlock::thread_join_note_termination(task);
+        teardown_step(SchedTeardownSteps::Terminate);
+        // Zombie-list the corpse for the deferred drain (idle cleanup_step or
+        // the harness's drain_zombie_list) — the step the trap kill skipped.
+        // Issue #593 (INV-593-2): the release precedes the parent wake, so a
+        // woken parent can never observe the corpse in all_tasks_ and free a
+        // live stack via sys_waitpid's in-table branch.
+        // Issue #665 (INV-665-1): latch the death record BEFORE the release —
+        // a find_task(watched_id) between the two must never resolve null
+        // while the latch is still pending.
+        latch_task_death(task, cause, trap_pokes);
+        release_zombie(task);
+        // Issue #217: wake a waitpid-blocked parent before switching away.
+        // Plan-590 step 12 applies without a defer branch: this funnel already
+        // owns the residence, so PARENT_COLLECTING parents are spared by
+        // INV-WAIT-5 until their collect_zombie_child, and non-collecting
+        // outcomes fall through to the ordinary zombie drain.
+        const WakeResult wake = Scheduler::wake_waiting_parent(task);
+        (void)wake;
+        // Issue #155: prompt the PID 1 reaper (same placement as terminate_err:
+        // after the list push so wake-then-miss is impossible).
+        if (task.id != 1) {
+            if (auto *reaper = Scheduler::find_task(1))
+                reaper->notify.notify(1);
+        }
+            } // end else (!arm_race)
+        } // M1 scope A ends: lock released before the death delivery.
+        if (!arm_race)
+            break;
+    } // for attempt
+    if (arm_race)
+        return refuse_remote_dispatch(task_label_id, task_label_name,
+                                      arm_race_cpu);
 
     // M1/F6/F7: deliver with NO scheduler lock held.  The caller
     // (switch_away_from_terminating) arms the deferred switch AFTER this
@@ -473,6 +617,19 @@ void Scheduler::terminate(TaskControlBlock &task, uint64_t exit_code,
         }
         kernel::Logger::warn("sched: terminate refused (err=%u)",
                              static_cast<unsigned>(err));
+        // Issue #737: a self-terminating task (entry trampoline) whose
+        // terminate_err was refused because another context already marked it
+        // TERMINATED and removed it from the live tables has no switch-away
+        // arm -- terminate_err's live self-current path never ran.  Leaving
+        // it as the published current would wedge the AP in the trampoline
+        // hlt loop and trip the next snapshot boundary.  Arm the switch-away
+        // here; switch_away_from_terminating is safe on a TERMINATED,
+        // already-unregistered current (it enqueues nothing and targets the
+        // own idle / next ready task).
+        if (&task == current_task() &&
+            task.state == TaskState::TERMINATED) {
+            switch_away_from_terminating(task);
+        }
     }
 }
 

@@ -487,7 +487,9 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
                          1};
         return 2;
 #else
-        // No PS/2 off-x86: RX stays UART-decoder (planner S2 stub PD).
+        // No PS/2 off-x86: KBD row is x86_64-only and must stay disabled
+        // off-x86 (CONFIG_DRIVER_PD_KBD compile guard); serial RX/input is
+        // the arch-equivalent path.
         (void)out;
         return 0;
 #endif
@@ -556,7 +558,7 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
     case PdRole::BLOCK:
     case PdRole::NET:
         // Rows dispatch on live PCI/virtio topology at compose time
-        // (planner S5/S6); the shape (MSI-X/INTID + DMA + SHM) is declared
+        // (planned S3 #476); the shape (MSI-X/INTID + DMA + SHM) is declared
         // in docs/specs/driver-pds.md. No static row yet.
         return 0;
     case PdRole::VFS_SRV: {
@@ -871,7 +873,8 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     (void)failsafe_bit; // M12: safe-output/quiesce payload columns attach here.
     if (count == 0) {
         // Zero-cap rows compose empty only on the explicit allowlist
-        // (planner S2); anything else is a fail-closed compose failure.
+        // (planned console PD migration); anything else is a fail-closed
+        // compose failure.
         return sdf_zero_caps_allowed(role);
     }
 #if NEXIOS_SDF_COMPOSE_ENABLED
