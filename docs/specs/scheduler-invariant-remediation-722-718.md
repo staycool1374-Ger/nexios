@@ -326,9 +326,11 @@ held.
 1. **Documentation baseline:** add `INV-SCHED-LOCK-BOUND`,
    `INV-H2-OWNERSHIP`, and `INV-H2-DISCARD-1` to the scheduler/IPC/IRQ
    specifications. Record the current 39-scope scan as the baseline.
-2. **QE stubs:** on `testbed`, add stub contracts for physical-owner billing,
-   discard-mode non-retention, IRQ-masked termination publication, and TSS
-   gate semantics. The developer lane must not edit `src/kernel/test/**`.
+2. **QE contract tests:** on `testbed`, implement contract tests for
+   physical-owner billing, discard-mode non-retention, IRQ-masked termination
+   publication, TSS gate semantics, the `set_current` clear/generation
+   regression, and the guard deferred-hook contract (landed). The developer
+   lane must not edit `src/kernel/test/**`.
 3. **Slice A:** move accounting after owner resolution; preserve self-switch
    accounting semantics; add the cross-arch contract hooks.
 4. **Slice B:** replace `s_discard_armed` with invocation-owned mode and add
@@ -339,8 +341,9 @@ held.
 6. **Slice D:** update the TSS documentation, add the kernel/user boundary
    contract test, and file the shared-vs-per-CPU TSS `rsp0` ownership
    follow-up. Do not change `rsp0` behavior in this cycle.
-7. **Static enforcement:** land the report-only scan, classify every baseline
-   violation, then turn new forbidden violations into build errors.
+7. **Static enforcement:** land the scan and classification baseline, then
+   wire the baseline-diff build gate (new forbidden/unannotated identities
+   fail the build; hardening and the holder ring are tracked in #734).
 8. **Cross-arch verification:** build and link all three architectures after
    every production slice; run the affected debug classes in order.
 9. **Station acceptance:** not part of #722. The #718 KVM station gate is
