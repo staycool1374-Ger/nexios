@@ -33,6 +33,7 @@
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/checked_ptr.hpp>
+#include <kernel/arch/cpu_context.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/gdt.hpp>
 #include <kernel/arch/msr.hpp>
@@ -903,7 +904,12 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
 #if defined(CONFIG_ARCH_X86_64)
     // x86 twin: the syscall entry takes its kernel stack from TSS.RSP0,
     // published at switch_to_task — rebind it here for the same reason.
-    arch::GDT::set_tss_rsp0(tcb->kernel_stack_top);
+    // Issue #723: the TSS is a single shared block (BSP-owned; APs load the
+    // same GDT but never LTR and run kernel tasks only), so only CPU0 may
+    // write rsp0. An AP-side exec must not corrupt the BSP's ring-3 entry
+    // stack.
+    if (arch::cpu_index() == 0)
+        arch::GDT::set_tss_rsp0(tcb->kernel_stack_top);
 #endif
     // Issue #74: exec reuses the live TCB — the old image's TLS base must not
     // survive into the new image. Reset the field and clear the live register
