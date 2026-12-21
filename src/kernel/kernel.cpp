@@ -61,6 +61,7 @@
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/ramdisk/ramdiskd.hpp>
 #include <kernel/log/dmesg.hpp>
+#include <kernel/log/console_tx.hpp> // issue #718 panic emergency latch
 #include <kernel/driver/iocd.hpp>
 #include <kernel/driver/ata_pio.hpp>
 #include <kernel/driver/ahci.hpp>
@@ -1958,6 +1959,11 @@ extern "C" void panic(const char *msg) {
     kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::BASE,
                                 kernel::log::kDmesgPanicCode,
                                 kernel::log::LogSeverity::FATAL, msg, 0);
+    // Issue #718: latch emergency direct output for THIS CPU only and reclaim
+    // its queued console bytes before the panic line.  Other CPUs are not
+    // halted and keep their normal deferral (their Logger stays non-blocking
+    // under locks); no lock, no allocation here.
+    kernel::log::begin_emergency();
     kernel::Logger::fatal("KERNEL PANIC: %s", msg);
     if (service::Terminal::instance()) {
         service::Terminal::set_fg(0xFF0000);

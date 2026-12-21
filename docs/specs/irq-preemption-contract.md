@@ -48,6 +48,15 @@ Consequence: every BLOCKED transition happens lock-free (dequeue first, then
 state, then reschedule — see §4), and every queue acquire that can sleep
 goes through `ParkLockGuard` (M2), which parks only when INV-L1 holds.
 
+**Scheduler critical-section work bound (#722).** `scheduler_lock_` is not a
+parking lock, but it is the lock the timer path needs: while any CPU owns a
+take, that region must stay bounded and non-blocking (`scheduler.md`
+`INV-SCHED-LOCK-BOUND`) - no other lock take or wait, no wire/port I/O, no IPI
+or synchronous cross-CPU call, no context switch or arm publication, no
+unbounded task/EDF walk. The per-CPU depth counter (`scheduler_lock_depth_own`)
+is the holder oracle; the static scan and the remediation slices are described
+in `docs/specs/scheduler-invariant-remediation-722-718.md`.
+
 ## 4. INV-L1/L2/L3: bounded spin, then timed park, then re-arm
 
 `ParkLockGuard` (sync/park_lock.{hpp,cpp}): try → bounded pause-spin
@@ -135,6 +144,35 @@ starves the tick that would dispatch the holder (observed:
 `lock_spin_exhausted` + `if=0` + frozen ticks → self-completing wedge).
 A dead timer degrades to an entry-IF-preserving bounded loud spin
 (`ArmFailed` bridge), never to an unbounded IF=0 spin.
+
+Issue #718 (INV-CLR-1) adds one more IF=0 window worth stating here: the
+deferred-switch clear helper `sched_switch::clear_pending_switch_atoms(cpu)`
+takes `arch::IrqGuard` internally. That is NOT a lock-rank take (no spinlock,
+same precedent as `republish_entry_kstack`) - it only masks the calling CPU
+for a handful of release stores (save-first, generation last). It is
+nested-safe inside an ISR (already IF=0/DAIF-masked) and bounded, so it is
+neither a WCET concern (§8) nor a park interaction: the park predicate's
+`no live IrqGuard` term sees a guard only for the duration of the clear, and
+the clear never calls into park or reschedule code.  Console wire I/O under
+locks/IRQ-off/ISR is covered separately by §8.1.
+
+### Deferred-switch epilogue depth-2 apply allowlist (#722)
+
+The deferred-switch epilogue applies an arm only at the arm's own depth
+(INV-DS-11). Depth <= 1 applies at any vector/cause; depth >= 3 always
+restores with the arm retained. At depth 2 only the listed vectors/causes
+may apply:
+
+| Arch | Depth-2 apply allowlist | Anchor |
+|---|---|---|
+| x86_64 | vector `32` (legacy PIT/IRQ0 parity), `0xE0` (APIC timer), `0xE1` (SCHED_APPLY self-trigger) | `src/kernel/arch/x86_64/isr_stubs.asm` |
+| riscv64 | cause `5` (S-timer), cause `1` (SSIP self-trigger) | `src/kernel/arch/riscv64/syscall_entry.S` |
+| aarch64 | none (nesting counter identically 0, INV-NEST-2/INV-DEPTH-6; unconditional apply at depth 0) | `src/kernel/arch/aarch64/vectors.S` |
+
+Observed dynamic traffic at depth 2 is only `0xE0`/`0xE1`; vector 32 is
+retained for legacy parity and vector 0 redirects to restore. Any allowlist
+change requires cross-arch review and single-source vector registration
+tracking in #735.
 
 ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
 
@@ -275,6 +313,37 @@ high-water of (delta − expected period) in cycles (`tick_max` family);
 the sampled `IrqGuard` dwell timestamps feed only evidence lines, never
 the bound. A sampled maximum is explicitly non-normative and must never
 be used as a WCET input.
+
+### 8.1 No wire/port I/O under a lock, IRQ-off window or ISR (issue #718)
+
+Normative: no console wire output (`arch::Serial`, `QemuDebugcon`, any port
+I/O) may execute while `scheduler_lock_` is held (own per-CPU depth or the
+lock word), while any `SpinLock` is held, inside an `IrqGuard`, with IRQs
+disabled, or in ISR context.
+
+Enforcement: `kernel::log::defer_required()` (`src/kernel/log/console_tx.hpp`)
+is the single predicate, checked by `Logger::putchar/puts` before the wire
+sink. While true, bytes go to the bounded lock-free `console_tx` ring
+(capacity 4096, counted drop-newest on overflow) instead of the wire; the
+Klog mirror stays lock-free and immediate. Draining happens only at safe
+points: `SchedulerLockGuard` release at per-CPU depth 0 after `unlock()`, the
+dmesg task loop, and a safe Logger call (drain ≤512 bytes, then enqueue new
+bytes behind any remaining backlog - never direct ahead of it). The module
+takes no lock and has no lock-rank ledger entry.
+
+`panic()` latches emergency direct output **per CPU**
+(`kernel::log::begin_emergency()`): only the panicking CPU bypasses the
+predicate and reclaims its queued bytes (per-byte CAS on the read position,
+never waiting for the ordinary drainer); APs are not halted by `panic()` and
+keep their normal deferral. At most one byte already claimed by a
+concurrently blocked ordinary drainer may be delayed/lost, and concurrent
+wire output may interleave (cosmetic, #386/#573).
+
+Rationale: the #718 station capture showed the harness holding
+`scheduler_lock_` inside `arch_outb` (a host-chardev write) for 3+ ticks;
+the INV-APPLY-2 gate then correctly failed closed
+(`panic("sched: scheduler_lock_ unreleased")`). Deferral removes the
+unbounded I/O from the critical section without weakening the gate.
 
 ## 9. Violation taxonomy and failure policy (issue #546-A)
 

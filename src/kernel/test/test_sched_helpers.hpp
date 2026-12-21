@@ -40,6 +40,76 @@
 
 namespace kernel::test {
 
+/// @brief Snapshot of the per-CPU deferred-switch arm atoms (#722 QE tests).
+///        Captures every SwSlots word a test may mutate so a ScopeGuard can
+///        restore them on every exit path.  The generation counter is
+///        deliberately left monotonic (never rewound inside a test); the
+///        harness snapshot restores it at the test boundary.
+struct SchedArmSlotsSnapshot {
+    uint64_t *save_rsp_to;
+    uint64_t load_rsp_from;
+    uint64_t load_cr3_from;
+    uint64_t load_tls_from;
+    uint64_t next_task_id;
+    uint64_t load_kstack_base;
+    uint64_t load_kstack_top;
+    uint64_t save_stack_base;
+    uint64_t save_stack_top;
+    uint64_t force_apply;
+
+    static SchedArmSlotsSnapshot capture() noexcept {
+        SchedArmSlotsSnapshot s{};
+        s.save_rsp_to = __atomic_load_n(&Scheduler::SwSlots::save_rsp_to(),
+                                        __ATOMIC_ACQUIRE);
+        s.load_rsp_from = __atomic_load_n(&Scheduler::SwSlots::load_rsp_from(),
+                                          __ATOMIC_ACQUIRE);
+        s.load_cr3_from = __atomic_load_n(&Scheduler::SwSlots::load_cr3_from(),
+                                          __ATOMIC_ACQUIRE);
+        s.load_tls_from = __atomic_load_n(&Scheduler::SwSlots::load_tls_from(),
+                                          __ATOMIC_ACQUIRE);
+        s.next_task_id = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                         __ATOMIC_ACQUIRE);
+        s.load_kstack_base =
+            __atomic_load_n(&Scheduler::SwSlots::load_kstack_base(),
+                            __ATOMIC_ACQUIRE);
+        s.load_kstack_top =
+            __atomic_load_n(&Scheduler::SwSlots::load_kstack_top(),
+                            __ATOMIC_ACQUIRE);
+        s.save_stack_base =
+            __atomic_load_n(&Scheduler::SwSlots::save_stack_base(),
+                            __ATOMIC_ACQUIRE);
+        s.save_stack_top =
+            __atomic_load_n(&Scheduler::SwSlots::save_stack_top(),
+                            __ATOMIC_ACQUIRE);
+        s.force_apply = __atomic_load_n(&Scheduler::SwSlots::force_apply(),
+                                        __ATOMIC_ACQUIRE);
+        return s;
+    }
+
+    void restore() const noexcept {
+        __atomic_store_n(&Scheduler::SwSlots::save_rsp_to(), save_rsp_to,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_rsp_from(), load_rsp_from,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_cr3_from(), load_cr3_from,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), load_tls_from,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::next_task_id(), next_task_id,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_kstack_base(),
+                         load_kstack_base, __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::load_kstack_top(),
+                         load_kstack_top, __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_base(),
+                         save_stack_base, __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::save_stack_top(),
+                         save_stack_top, __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::force_apply(), force_apply,
+                         __ATOMIC_RELEASE);
+    }
+};
+
 /// @brief Atomically set a task as current and call reschedule, with
 ///        interrupts disabled to prevent timer ISR interference between
 ///        the two operations.  This restores the IF=0 semantics that

@@ -66,6 +66,17 @@ struct Nic;
 // cross-TU ISR diagnostic hooks).
 inline constexpr uint64_t H2_EV_SKIP     = 3;
 inline constexpr uint64_t H2_EV_REENQ    = 8;
+
+// H2 skip reason tags (issue #718, INV-APPLY-4).  SINGLE HOME: all
+// H2_SKIP_* tags are defined here next to the H2 event codes; the ring's
+// `c` field carries them (H2Event layout unchanged - debug ring only,
+// never read by any gate/service/escalation/panic path).
+inline constexpr uint64_t H2_SKIP_SAVE_ZERO = 0x101; ///< save_rsp_to==null
+inline constexpr uint64_t H2_SKIP_GEN_ENTRY = 0x102; ///< gen != captured
+inline constexpr uint64_t H2_SKIP_FINAL     = 0x103; ///< final recheck
+inline constexpr uint64_t H2_SKIP_STATE     = 0x104; ///< target state bad
+inline constexpr uint64_t H2_SKIP_SAVE_OWNER = 0x105; ///< save target wrong
+
 #if defined(CONFIG_DEBUG_IPC_SCHED)
 #define H2_REC(ev, a, b, c) kernel::debug::h2_record((ev), (a), (b), (c))
 #else
@@ -329,6 +340,19 @@ bool apply_term_hold_announced_swap() noexcept;
 /// @brief Reset apply-gate windows, warned latches and all §B counters.
 ///        Production definition; QE wires the call in test_isolate.cpp.
 void apply_gate_reset_for_test() noexcept;
+/// @brief Bump this CPU's never-rewound apply-defer arm epoch (issue #718).
+///        Monotonic fetch_add only; called on every arm publish.
+void apply_gate_arm_epoch_bump_cpu(uint64_t cpu) noexcept;
+/// @brief Clear this CPU's apply-defer episode state (since/warned/episode)
+///        only; no epoch bump, no arm/force/queue mutation.  Used for the
+///        no-arm partial-clear/direct-call path and BSP drop_arm reset.
+void apply_gate_episode_clear_cpu(uint64_t cpu) noexcept;
+/// @brief End this CPU's apply-defer episode and start a new arm epoch
+///        (bump epoch, then clear episode state).  Used on every scheduler
+///        arm clear and on snapshot restore/reset.
+void apply_gate_episode_reset_cpu(uint64_t cpu) noexcept;
+/// @brief Reset every CPU's apply-defer episode and bump every arm epoch.
+void apply_gate_episode_reset_all() noexcept;
 /// @brief Latch a BLOCKED runner that was not parked (issue #582 §4.2).
 ///        Always overwrites; a same-{id,generation} re-arm preserves the
 ///        monotonic covered clock and the free-lock one-shot (rearm can
@@ -486,9 +510,35 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
 ///        or the harness boot stack) with IRQs disabled — so no task-context
 ///        removal can interleave — and aborts (clear atoms + bump generation) on
 ///        any mismatch.
-/// @return 1 = apply the switch, 0 = abort it (atoms already invalidated).
+/// @return 0/1/2/3 (INV-APPLY-4, issue #718): 0 = no arm or abort (atoms
+///         already invalidated), 1 = apply the switch, 2 = defer (arm and
+///         force bit retained; INV-APPLY-1 lock gate), 3 = non-destructive
+///         skip (save/gen mismatch - epilogue must restore the frame and
+///         leave the arm for the next RMS tick clear).
+/// @param captured_gen The generation value the epilogue captured BEFORE
+///        entering the apply path; the validator fails closed (return 3)
+///        when the arm has been cleared or republished since.
 /// @note Runs with IRQs disabled (interrupt gate); must not re-enable IRQs.
+extern "C" int scheduler_validate_pending_switch_gen(uint64_t captured_gen) noexcept;
+
+/// @brief LEGACY no-arg wrapper (deprecated, test-compat only): forwards
+///        `scheduler_validate_pending_switch_gen` with the CURRENT
+///        generation.  Sole caller `test_kernel_top.cpp:853`.  Production and
+///        assembly MUST use the `_gen` form - never inherit this weaker gate.
+///        Kept per #722 consolidation target 3; remove when QE ports that
+///        caller to the `_gen` form.
 extern "C" int scheduler_validate_pending_switch() noexcept;
+
+/// @brief Apply-side abort with full state symmetry (issue #718,
+///        INV-APPLY-4/INV-2/INV-4, called from isr_stubs.asm `.abort_arm`
+///        under IF=0 with no scheduler lock held): captures the armed target
+///        id and the preempted current, clears the arm via
+///        `sched_switch::clear_pending_switch_atoms`, then restores the
+///        preempted current (dequeue + READY->RUNNING) and re-enqueues the
+///        target once (both-flag guarded) via `restore_preempted_current`.
+///        No lock, no allocation, no logging.
+extern "C" void scheduler_abort_switch_clear_arm() noexcept;
+
 
 /// @brief ISR-epilogue callback for the `.abort_switch` path
 ///        (isr_stubs.asm): the deferred switch was refused because its load RSP

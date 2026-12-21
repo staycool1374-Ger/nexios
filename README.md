@@ -24,7 +24,6 @@
 - [Overview NexIOS](#overview-nexios)
 - [Diagram of actual implementation](#diagram-of-actual-implementation)
 - [Who Needs This?](#who-needs-this)
-- [Why not Zephyr (or FreeRTOS)?](#why-not-zephyr-or-freertos)
 - [Demo](#demo)
 - [Roadmap & History](#roadmap--history)
 - [Recent Release Highlights](#recent-release-highlights)

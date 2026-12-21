@@ -40,8 +40,9 @@ extern scheduler_switch_generation
 extern scheduler_kernel_cr3
 extern scheduler_next_task_id
 extern scheduler_on_context_switch
-extern scheduler_validate_pending_switch
+extern scheduler_validate_pending_switch_gen
 extern scheduler_record_skip
+extern scheduler_abort_switch_clear_arm
 extern scheduler_abort_switch_fixup
 extern scheduler_diag_pre_save
 extern scheduler_diag_depth_skip
@@ -337,7 +338,11 @@ isr_common:
     push r9
     push r10
     push r11
-    call scheduler_validate_pending_switch
+    ; Issue #718 INV-APPLY-4: pass the generation captured above (rcx) to
+    ; the revalidating validator; the pops below preserve rcx for the
+    ; post-validator rechecks.
+    mov rdi, rcx
+    call scheduler_validate_pending_switch_gen
     pop r11
     pop r10
     pop r9
@@ -352,36 +357,56 @@ isr_common:
     ; to .restore with the arm (and the force bit) left pending.
     ; .restore never clears scheduler_save_rsp_to.  rax holds the return;
     ; rbx still holds the abort RSP; r11 (per-CPU index) survives.
+    ; Issue #718 return ABI: 2 = defer, 3 = non-destructive skip, 0 = abort,
+    ; 1 = apply.  Only 1 continues; 2/3 return to .restore leaving the arm
+    ; untouched (never clear here).
     cmp eax, 2
+    je .restore
+    cmp eax, 3
     je .restore
     test rax, rax
     jz .abort_switch
-
-    lea rax, [rel scheduler_load_rsp_from]
-    mov rsp, [rax + r11*8]
-    mov qword [rax + r11*8], 0
+    ; Issue #718: post-validator rechecks - the generation must still be
+    ; the captured one and the arm must still be published before any RSP
+    ; load.  Failures are non-destructive (the RMS tick clear owns the arm).
+    lea rax, [rel scheduler_switch_generation]
+    cmp rcx, [rax + r11*8]
+    jne .restore
     lea rax, [rel scheduler_save_rsp_to]
-    mov qword [rax + r11*8], 0
+    mov rax, [rax + r11*8]
+    test rax, rax
+    jz .restore
 
-    ; Apply-side RSP-owner check (H2): the deferred switch must resume the
-    ; dispatched task ON ITS OWN kernel stack.  If the loaded RSP is outside
-    ; [scheduler_load_kstack_base, scheduler_load_kstack_top) — a stale/foreign
-    ; value from a split-phase or nested-ISR switch — refuse to iretq onto it.
-    ; Restore the original RSP and fall through to .restore (iretq back to the
-    ; current task); the dropped switch is harmless and retried next tick.
+    ; Issue #718: validate the candidate RSP BEFORE loading it.  A zero
+    ; candidate is a fail-defer (the RMS tick clear owns the arm within
+    ; one tick); an out-of-range candidate takes the safe abort below.
     lea rax, [rel scheduler_load_kstack_base]
     mov rcx, [rax + r11*8]
     lea rax, [rel scheduler_load_kstack_top]
     mov rdx, [rax + r11*8]
-    cmp rsp, rcx
+    lea rax, [rel scheduler_load_rsp_from]
+    mov rsi, [rax + r11*8]
+    test rsi, rsi
+    jz .restore
+    cmp rsi, rcx
     jb .h2_rsp_abort
-    cmp rsp, rdx
+    cmp rsi, rdx
     jae .h2_rsp_abort
+    mov qword [rax + r11*8], 0
+    mov rsp, rsi
+    lea rax, [rel scheduler_save_rsp_to]
+    mov qword [rax + r11*8], 0
+
+    ; Apply-side RSP-owner check (H2): the deferred switch must resume the
+    ; dispatched task ON ITS OWN kernel stack (harness boot stack included via
+    ; the shared harness-aware bounds publisher).
     jmp .rsp_owner_ok
 .h2_rsp_abort:
     ; H2 asm RSP-owner abort audit (cold): dump the rejected RSP and the kstack
     ; range so we can confirm whether the freeze is this silent abort.  RBX
-    ; still holds the original RSP.  Preserve every GPR .restore pops.
+    ; still holds the original RSP.  Issue #718: restore RSP FIRST - never push
+    ; diagnostics onto a rejected stack.  Preserve every GPR .restore pops.
+    mov rsp, rbx
     push rax
     push rcx
     push rdx
@@ -401,7 +426,7 @@ isr_common:
     pop rdx
     pop rcx
     pop rax
-    jmp .abort_switch
+    jmp .abort_arm
 .rsp_owner_ok:
 
     ; Context switch complete — update current_index_ to the next task
@@ -474,19 +499,42 @@ isr_common:
     mov qword [rax + r11*8], 0
     jmp .restore
 
+.abort_arm:
+    ; Issue #718 INV-APPLY-4: full state-symmetry drop of the arm.  The C
+    ; helper captures the armed target id + preempted current, clears via the
+    ; single helper (save-first, generation last) and restores the preempted
+    ; current (dequeue + READY->RUNNING) plus a both-flag-guarded target
+    ; re-enqueue.  Runs with IF=0 and no scheduler lock held.  Preserve every
+    ; GPR .restore pops below.
+    mov rsp, rbx
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbx
+    call scheduler_abort_switch_clear_arm
+    pop rbx
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+
 .abort_switch:
-    ; The deferred switch's load RSP is outside the dispatched task's kernel
-    ; stack (stale/foreign pair — H2).  Abort: restore the original RSP, clear
-    ; the pending-switch atoms so the next tick publishes fresh, and iretq back
-    ; to the current task.  RBX still holds the original RSP.
-    lea rax, [rel scheduler_save_rsp_to]
-    mov qword [rax + r11*8], 0
-    lea rax, [rel scheduler_load_cr3_from]
-    mov qword [rax + r11*8], 0
-    lea rax, [rel scheduler_load_tls_from]
-    mov qword [rax + r11*8], 0
-    lea rax, [rel scheduler_next_task_id]
-    mov qword [rax + r11*8], -1
+    ; The deferred switch was refused (stale/foreign pair or bad target
+    ; state - H2).  Restore the original RSP and iretq back to the current
+    ; task.  RBX still holds the original RSP.  Issue #718: the atoms are
+    ; NOT cleared here - the validator's drop_arm (BSP) or the next AP RMS
+    ; tick owns the arm (AP drop early-returns by contract).
     mov rsp, rbx
 
     ; Rebind TSS.RSP0 to the continuing task's kernel stack: the arm side may

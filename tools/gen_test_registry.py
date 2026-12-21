@@ -195,7 +195,62 @@ def _eval_arch_condition(cond: str, target_arch: str) -> tuple[bool, bool]:
     return (False, False)
 
 
-def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
+_DEBUG_DEFINED_RE = re.compile(
+    r'defined\s*\(\s*CONFIG_DEBUG\s*\)|defined\s+CONFIG_DEBUG')
+
+
+def _eval_debug_condition(cond: str, target_arch: str,
+                          release: bool) -> tuple[bool, bool]:
+    """Evaluate a condition that references defined(CONFIG_DEBUG).
+
+    Returns (is_evaluable, result).  Only simple &&/|| chains of arch terms
+    and defined(CONFIG_DEBUG) are evaluated; anything else falls back to the
+    legacy conservative keep.
+    """
+    if not _DEBUG_DEFINED_RE.search(cond):
+        return (False, False)
+    debug_defined = not release
+    own = "CONFIG_ARCH_" + target_arch.upper()
+    # Normalise defined(CONFIG_DEBUG) to a literal 0/1 term.
+    norm = _DEBUG_DEFINED_RE.sub("1" if debug_defined else "0", cond)
+    # Strip defined(...) wrappers for arch terms so the term parser below
+    # sees plain macro names; reject any other parentheses conservatively.
+    norm = re.sub(r'defined\s*\(\s*([A-Za-z0-9_]+)\s*\)', r'\1', norm)
+    if "(" in norm or ")" in norm:
+        return (False, False)
+    parts = re.split(r'\s*(&&|\|\|)\s*', norm)
+    ops = [p for p in parts if p in ("&&", "||")]
+    terms = [p.strip() for p in parts if p not in ("&&", "||") and p.strip()]
+    if not terms:
+        return (False, False)
+    vals: list[bool] = []
+    for t in terms:
+        neg = False
+        if t.startswith("!"):
+            neg = True
+            t = t[1:].strip()
+        if t in ("0", "1"):
+            v = t == "1"
+        else:
+            m = _ARCH_TERM_RE.match(t)
+            if m is not None:
+                name = m.group(2) or m.group(3)
+                v = (name == own)
+                if m.group(1):
+                    v = not v
+            else:
+                return (False, False)
+        if neg:
+            v = not v
+        vals.append(v)
+    result = vals[0]
+    for i, op in enumerate(ops):
+        result = (result and vals[i + 1]) if op == "&&" else (result or vals[i + 1])
+    return (True, result)
+
+
+def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
+                          release: bool = False) -> str:
     """Remove disabled preprocessor blocks (#if 0, #if CONFIG_0, foreign-arch
     #if defined(CONFIG_ARCH_*) blocks, etc.) from C++ source.
 
@@ -219,6 +274,14 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
             if any(mode == "drop" for mode, _ in stack):
                 stack.append(("drop", False))
                 continue
+            # Build-type-aware CONFIG_DEBUG handling: release builds do not
+            # define CONFIG_DEBUG, so `#if defined(CONFIG_DEBUG)` blocks must
+            # not emit tests whose definitions are compiled out.
+            is_dbg, dbg_val = _eval_debug_condition(raw_cond, target_arch,
+                                                    release)
+            if is_dbg:
+                stack.append(("arch", dbg_val))
+                continue
             # Legacy disabled check first (matches original tool).
             if _is_config_disabled(raw_cond):
                 stack.append(("drop", False))
@@ -237,6 +300,15 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
             # defined(CONFIG_ARCH_X); #ifndef to !defined(...).  Treat them
             # as arch conditions when the macro is a CONFIG_ARCH_* macro.
             macro = stripped.split(None, 1)[1].strip()
+            if macro == "CONFIG_DEBUG":
+                is_defined = stripped.startswith("#ifdef")
+                # Release has no CONFIG_DEBUG: #ifdef is dropped, #ifndef
+                # is active.  Debug keeps the legacy SCAN behavior.
+                if release:
+                    stack.append(("arch", not is_defined))
+                    continue
+                stack.append(("scan", True))
+                continue
             if macro.startswith("CONFIG_ARCH_"):
                 is_defined = stripped.startswith("#ifdef")
                 cond = ("defined(" + macro + ")" if is_defined
@@ -291,7 +363,7 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64") -> str:
 
 
 def scan_tests(root_dir: str, file_list: list[str] | None = None,
-               target_arch: str = "x86_64"):
+               target_arch: str = "x86_64", release: bool = False):
     tests = []
     sources: list[str] = []
     if file_list:
@@ -316,7 +388,7 @@ def scan_tests(root_dir: str, file_list: list[str] | None = None,
             print(f"error: cannot read {path}: {e}", file=sys.stderr)
             continue
         content = strip_comments(content)
-        content = strip_disabled_blocks(content, target_arch)
+        content = strip_disabled_blocks(content, target_arch, release)
         for m in RE_TEST.finditer(content):
             name = m.group(1)
             meta_raw = m.group(2)
@@ -418,6 +490,13 @@ def main():
              "foreign-arch #if defined(CONFIG_ARCH_*) blocks are not emitted "
              "into the registry, since they are not compiled on this arch.",
     )
+    ap.add_argument(
+        "--release",
+        action="store_true",
+        help="Release build: CONFIG_DEBUG is not defined, so tests inside "
+             "#if defined(CONFIG_DEBUG) / #ifdef CONFIG_DEBUG blocks are "
+             "not emitted into the registry.",
+    )
     args = ap.parse_args()
 
     if not os.path.isdir(args.input_dir):
@@ -434,7 +513,7 @@ def main():
                   file=sys.stderr)
             sys.exit(1)
 
-    tests = scan_tests(args.input_dir, file_list, args.arch)
+    tests = scan_tests(args.input_dir, file_list, args.arch, args.release)
     tests.sort(key=lambda t: t[0])
     generate(tests, args.output_file)
 

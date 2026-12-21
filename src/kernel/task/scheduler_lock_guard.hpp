@@ -23,9 +23,17 @@
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
+#include <lib/assert.hpp>
 #include <kernel/arch/cpu_context.hpp>
+#include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+
+// Issue #718: safe-point drain for deferred console bytes (console_tx.hpp).
+// Forward-declared to avoid an include cycle (console_tx includes scheduler).
+namespace kernel::log {
+void console_flush_safe_point() noexcept;
+}
 
 namespace kernel {
 
@@ -97,7 +105,41 @@ class SchedulerLockGuard {
             // hook re-validates everything; a retained latch is harmless.
             if (scheduler_lock_depth[arch::cpu_index()] == 0)
                 scheduler_park_service_latch();
+            // Issue #718: safe-point drain for deferred console bytes -
+            // only with the lock released and this CPU's depth at 0.  The
+            // flush re-checks its own predicate (rejects ISR/IF=0/other
+            // lock contexts) and takes no lock, so no new rank.
+            if (scheduler_lock_depth[arch::cpu_index()] == 0)
+                kernel::log::console_flush_safe_point();
         }
+        // Issue #722 Slice C: hooks deferred from unlock_defer_hooks() run
+        // here, exactly once, after the caller's IRQ guard has been
+        // destroyed (reverse declaration order) - never while masked and
+        // only when this CPU's scheduler_lock_ depth is still 0 (the
+        // approved remediation plan's depth-0 recheck).
+        if (hooks_deferred_) {
+            hooks_deferred_ = false;
+            if (scheduler_lock_depth[arch::cpu_index()] == 0) {
+                scheduler_park_service_latch();
+                kernel::log::console_flush_safe_point();
+            }
+        }
+    }
+    /// @brief Release now, deferring the depth-0 release hooks (park
+    ///        service, console safe point) to the destructor (issue #722
+    ///        Slice C).  The caller must keep interrupts masked until the
+    ///        destructor runs the hooks - declare an arch::IrqGuard AFTER
+    ///        this guard so it is destroyed first.  No-op when not owner;
+    ///        never unlocks twice.
+    void unlock_defer_hooks() noexcept {
+        if (!owns_) return;
+        // The deferred hooks must run with interrupts masked (the caller's
+        // arch::IrqGuard, declared after this guard, is still active here).
+        ENSURE(arch::irq_guard_depth_own() != 0);
+        owns_ = false;
+        --scheduler_lock_depth[arch::cpu_index()];
+        lock_.unlock();
+        hooks_deferred_ = (scheduler_lock_depth[arch::cpu_index()] == 0);
     }
     /// @brief True while this guard holds the lock and will release it.
     bool owns_lock() const noexcept { return owns_; }
@@ -110,6 +152,9 @@ class SchedulerLockGuard {
             // Issue #582 §4.4 S1: same release hook as the destructor.
             if (scheduler_lock_depth[arch::cpu_index()] == 0)
                 scheduler_park_service_latch();
+            // Issue #718: same safe-point drain as the destructor.
+            if (scheduler_lock_depth[arch::cpu_index()] == 0)
+                kernel::log::console_flush_safe_point();
         }
     }
     SchedulerLockGuard(const SchedulerLockGuard &) = delete;
@@ -120,6 +165,7 @@ class SchedulerLockGuard {
   private:
     sync::SpinLock &lock_;
     bool owns_ = false;
+    bool hooks_deferred_ = false;
 };
 
 } // namespace kernel

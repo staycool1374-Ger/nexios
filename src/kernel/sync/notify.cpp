@@ -23,6 +23,7 @@
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
 #include <kernel/arch/hal/irq_guard.hpp> // IF=0-atomic BLOCKED flip+release
 #include <kernel/arch/io.hpp>
@@ -32,7 +33,7 @@ namespace sync {
 
 /// @brief Destructor — wakes any waiter before the object is freed.
 Notify::~Notify() {
-    SpinLockGuard<SpinLock> guard(lock_);
+    IrqSpinLockGuard guard(lock_);
     if (waiter_) {
         // Wake only a live waiter with a matching generation: a cleaned-up
         // task is REAPED, not TERMINATED, and a recycled TCB now occupying
@@ -69,7 +70,7 @@ errors::SyncError Notify::init_err() {
 
 /// @brief Signal a waiter with a value, waking it.
 void Notify::notify(uint64_t value) {
-    SpinLockGuard<SpinLock> guard(lock_);
+    IrqSpinLockGuard guard(lock_);
     notify_value_ = value;
     if (waiter_) {
         if (waiter_awakeable(waiter_, waiter_gen_)) {
@@ -81,6 +82,10 @@ void Notify::notify(uint64_t value) {
 }
 
 bool Notify::try_notify(uint64_t value) noexcept {
+    // Issue #718: try-and-skip stays non-blocking; the IRQ-off scope makes
+    // the winner's hold non-preemptible (a suspended holder under
+    // scheduler_lock_ is the deadlock this closes).
+    arch::IrqGuard irq_guard{};
     if (!lock_.try_lock()) {
         return false;
     }
@@ -98,7 +103,7 @@ bool Notify::try_notify(uint64_t value) noexcept {
 
 /// @brief Signal a waiter with a value (error-returning overload).
 errors::SyncError Notify::notify_err(uint64_t value) {
-    SpinLockGuard<SpinLock> guard(lock_);
+    IrqSpinLockGuard guard(lock_);
     notify_value_ = value;
     if (waiter_) {
         if (waiter_awakeable(waiter_, waiter_gen_)) {
@@ -118,7 +123,10 @@ errors::SyncError Notify::notify_err(uint64_t value) {
 /// issue #565 F12): without it the stale self-registration deadlocks
 /// the next wait().  Mirrors EventGroup::remove_waiter.
 bool Notify::remove_waiter(TaskControlBlock &task) {
-    ParkLockGuard guard(lock_, "notify:remove_waiter");
+    // Issue #718: bounded IRQ-off spin instead of a park - this runs under
+    // scheduler_lock_ (terminate path), where parking is forbidden; every
+    // holder is now IRQ-safe and holds the leaf only briefly.
+    IrqSpinLockGuard guard(lock_);
     if (same_waiter(waiter_, waiter_gen_, task)) {
         waiter_ = nullptr;
         waiter_gen_ = 0;
@@ -186,13 +194,13 @@ uint64_t Notify::wait() {
         while (task->state == TaskState::BLOCKED) {
             arch::pause();
         }
-        SpinLockGuard<SpinLock> guard(lock_);
+        IrqSpinLockGuard guard(lock_);
         uint64_t value = notify_value_;
         notify_value_ = 0;
         return value;
     }
     {
-        SpinLockGuard<SpinLock> guard(lock_);
+        IrqSpinLockGuard guard(lock_);
         if (same_waiter(waiter_, waiter_gen_, *task)) {
             waiter_ = nullptr;
             waiter_gen_ = 0;
@@ -246,14 +254,14 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
         while (task->state == TaskState::BLOCKED) {
             arch::pause();
         }
-        SpinLockGuard<SpinLock> guard(lock_);
+        IrqSpinLockGuard guard(lock_);
         if (out_value)
             *out_value = notify_value_;
         notify_value_ = 0;
         return errors::SYNC_ERR_OK;
     }
     {
-        SpinLockGuard<SpinLock> guard(lock_);
+        IrqSpinLockGuard guard(lock_);
         if (same_waiter(waiter_, waiter_gen_, *task)) {
             waiter_ = nullptr;
             waiter_gen_ = 0;
@@ -266,7 +274,7 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
 
 /// @brief Check if notified without blocking.
 bool Notify::try_wait(uint64_t *value) {
-    SpinLockGuard<SpinLock> guard(lock_);
+    IrqSpinLockGuard guard(lock_);
     if (waiter_ == nullptr && value && notify_value_ != 0) {
         *value = notify_value_;
         notify_value_ = 0;
@@ -277,7 +285,7 @@ bool Notify::try_wait(uint64_t *value) {
 
 /// @brief Check if notified without blocking (error-returning overload).
 errors::SyncError Notify::try_wait_err(uint64_t *value) {
-    SpinLockGuard<SpinLock> guard(lock_);
+    IrqSpinLockGuard guard(lock_);
     if (waiter_ == nullptr && value && notify_value_ != 0) {
         *value = notify_value_;
         notify_value_ = 0;

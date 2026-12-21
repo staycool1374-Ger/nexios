@@ -89,15 +89,22 @@ def main():
               % builddir)
         return 2
     meson_header = headers[0]
+    release = False
+    buildoptions = builddir / "meson-info" / "intro-buildoptions.json"
+    if buildoptions.exists():
+        import json
+        for opt in json.loads(buildoptions.read_text(encoding="utf-8")):
+            if opt.get("name") == "buildtype":
+                release = opt.get("value") == "release"
     with tempfile.TemporaryDirectory() as tmp:
         ref_list = Path(tmp) / "file-list.txt"
         ref_list.write_text("\n".join(make_list) + "\n", encoding="utf-8")
         ref_header = Path(tmp) / "test_registry.gen.hpp"
-        subprocess.run(
-            [sys.executable, str(GEN), str(TEST_SRC_DIR), str(ref_header),
-             "--file-list", str(ref_list), "--arch", arch],
-            check=True,
-        )
+        cmd = [sys.executable, str(GEN), str(TEST_SRC_DIR), str(ref_header),
+               "--file-list", str(ref_list), "--arch", arch]
+        if release:
+            cmd.append("--release")
+        subprocess.run(cmd, check=True)
         built = meson_header.read_bytes()
         expected = ref_header.read_bytes()
     if built != expected:

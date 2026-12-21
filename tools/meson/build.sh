@@ -37,6 +37,16 @@ if ! python3 "$ROOT/tools/validate_style.py" --quiet; then
     echo "STYLE GATE FAILED (Errors > 0)" >&2
     exit 1
 fi
+# Scheduler lock-discipline gate (issue #722, INV-SCHED-LOCK-BOUND): a new
+# forbidden/unannotated call under SchedulerLockGuard fails the build.
+# Baseline: audits/sched-lock-baseline-722.txt (tools/sched_lock_scan.py).
+if ! python3 "$ROOT/tools/sched_lock_scan.py" --root "$ROOT" --gate \
+        --baseline "$ROOT/audits/sched-lock-baseline-722.txt" >/dev/null; then
+    echo "SCHED-LOCK GATE FAILED (new violation under SchedulerLockGuard)" >&2
+    python3 "$ROOT/tools/sched_lock_scan.py" --root "$ROOT" --gate \
+        --baseline "$ROOT/audits/sched-lock-baseline-722.txt" >&2 || true
+    exit 1
+fi
 MESON_BIN="$(command -v meson || true)"
 if [ -z "$MESON_BIN" ]; then
     echo "ERROR: meson not found (pip install 'meson==1.12.0')" >&2

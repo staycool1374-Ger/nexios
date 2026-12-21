@@ -326,7 +326,7 @@ Consequences (authoritative discriminator change):
 - `switch_to_task` publishes `scheduler_load_cr3_from = next.page_table_` for
   every task, so every context switch reloads CR3 in the same ISR-epilogue
   path; the CR3-clear paths (`clear_switch_globals`, deferred-switch CLR,
-  `scheduler_validate_pending_switch`) zero it unconditionally.
+  `scheduler_validate_pending_switch_gen`) zero it unconditionally.
 - Teardown: `cleanup()` frees the PML4 page unconditionally (MP-7.3); the
   kslot-window tables are boot-shared and NOT freed individually; kernel-task
   user halves are empty so only the PML4 page is reclaimed.

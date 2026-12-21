@@ -648,6 +648,8 @@ void register_hal_tests() {
     JARVIS_REGISTER_TEST(hal_delegates_to_x86_64);
     JARVIS_REGISTER_TEST(hal_cpuid_features);
     JARVIS_REGISTER_TEST(hal_interrupt_snapshot_restore_cycle);
+#endif
+#if defined(CONFIG_ARCH_X86_64) && defined(CONFIG_DEBUG)
     JARVIS_REGISTER_TEST(iopb_lock_isr_owner_violation_detected);
     JARVIS_REGISTER_TEST(iopb_isr_serial_lock_free);
 #endif

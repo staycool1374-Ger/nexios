@@ -40,5 +40,5 @@ ssh -o BatchMode=yes nexios-qe "docker exec ${CONTAINER} bash -lc '
     sleep ${POLL_INTERVAL}
   done
 
-  grep -a -n -o \"\[P${ISSUE}\][A-Z] a=[0-9]* b=[0-9]* c=[0-9]* d=[0-9]* t=[0-9]*\" \"${LOG_FILE}\" | tail -50
+  grep -a -n -o \"\[P${ISSUE}\][A-Z]\+ a=[0-9]* b=[0-9]* c=[0-9]* d=[0-9]* t=[0-9]*\" \"${LOG_FILE}\" | tail -50 || true
 '" 2>&1 | tail -50

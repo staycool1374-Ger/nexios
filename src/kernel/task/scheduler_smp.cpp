@@ -66,27 +66,13 @@ void Scheduler::cancel_pending_switch_cpu(uint64_t cpu) noexcept {
             __atomic_store_n(&sched_ap_arm_lost_[cpu], 1, __ATOMIC_RELEASE);
         }
     }
-    __atomic_store_n(&scheduler_load_rsp_from[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_load_cr3_from[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_load_tls_from[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_next_task_id[cpu], UINT64_MAX,
-                     __ATOMIC_RELEASE);
-    __atomic_store_n(&scheduler_save_rsp_to[cpu], (uint64_t *)nullptr,
-                     __ATOMIC_RELEASE);
-    // Issue #221 (audit): the one-shot force flag belongs to the arm.
-    // Clearing the arm without clearing the flag lets a later trap epilogue
-    // bypass the depth/source gate for an unrelated fresh arm.
-    __atomic_store_n(&scheduler_force_apply[cpu], (uint64_t)0,
-                     __ATOMIC_RELEASE);
-    // Bump the generation LAST (release): an ISR epilogue that captured
-    // the pre-cancel generation fails its re-check and skips the apply.
-    uint64_t gen = __atomic_load_n(&scheduler_switch_generation[cpu],
-                                   __ATOMIC_RELAXED);
-    __atomic_store_n(&scheduler_switch_generation[cpu], gen + 1,
-                     __ATOMIC_RELEASE);
+    // Issue #718 INV-CLR-1: single runtime clear path.  Save-first
+    // fail-closed order, generation bump last, own-CPU IRQ masking inside
+    // the helper (cross-CPU targets keep the quiesce/parked contract: a
+    // target epilogue that captured the pre-cancel generation skips, and
+    // an already-applying one may still apply onto a live target because
+    // nothing is freed before scheduler_lock_ is held).
+    sched_switch::clear_pending_switch_atoms(cpu);
 }
 
 void Scheduler::quiesce_enter() noexcept {
@@ -141,14 +127,21 @@ void Scheduler::mailbox_publish(uint64_t cpu, TaskControlBlock &task) noexcept {
     // from both task and ISR context.  Leaf-last order everywhere.
     arch::IrqGuard irq_guard{};
     SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[cpu]);
-    uint64_t n = wake_mailbox_count_[cpu];
+    uint64_t n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED);
     if (n >= MAILBOX_SLOTS)
         panic("sched: wake mailbox overflow (fail-closed bound)");
     wake_mailbox_[cpu][n].task = &task;
     wake_mailbox_[cpu][n].id = task.id;
     wake_mailbox_[cpu][n].generation = task.generation;
-    wake_mailbox_count_[cpu] = n + 1;
+    __atomic_store_n(&wake_mailbox_count_[cpu], n + 1, __ATOMIC_RELEASE);
 }
+
+#if defined(CONFIG_DEBUG)
+void Scheduler::mailbox_publish_for_test(uint64_t cpu,
+                                         TaskControlBlock &task) noexcept {
+    mailbox_publish(cpu, task);
+}
+#endif
 
 void Scheduler::mailbox_drain() noexcept {
     uint64_t cpu = sched_cpu() % CONFIG_MAX_CPUS;
@@ -163,7 +156,7 @@ void Scheduler::mailbox_drain() noexcept {
     ENSURE(scheduler_lock_.holder() != nullptr); // issue #369 T2a: adopted global held before the leaf take below
     SpinLockGuard<sync::SpinLock> guard(wake_mailbox_lock_[cpu]);
     for (;;) {
-        uint64_t n = wake_mailbox_count_[cpu];
+        uint64_t n = __atomic_load_n(&wake_mailbox_count_[cpu], __ATOMIC_RELAXED);
         if (n == 0)
             return;
         --n;
@@ -171,7 +164,7 @@ void Scheduler::mailbox_drain() noexcept {
         uint64_t id = wake_mailbox_[cpu][n].id;
         uint64_t generation = wake_mailbox_[cpu][n].generation;
         wake_mailbox_[cpu][n].task = nullptr;
-        wake_mailbox_count_[cpu] = n;
+        __atomic_store_n(&wake_mailbox_count_[cpu], n, __ATOMIC_RELEASE);
         // Generation guard (irq_delivery waiter_gen pattern): a task
         // destroyed + block-reused between publish and drain must never
         // dispatch (UAF). Stale entries are dropped, never retried.
@@ -217,6 +210,11 @@ void Scheduler::ap_tick() noexcept {
         0) {
         reconcile_own_current_from_rsp();
     }
+    // #718: a contended IPI drain leaves entries queued (mailbox_drain
+    // try_locks the scheduler lock); retry on this tick so a published wake
+    // cannot be stranded until the next IPI.
+    if (__atomic_load_n(&wake_mailbox_count_[own], __ATOMIC_ACQUIRE) != 0)
+        mailbox_drain();
     rate_monotonic_schedule();
 }
 
