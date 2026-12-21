@@ -691,25 +691,71 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
 ### 8.5 VFS backends and block storage server (#517)
 
-1. **State.** Kernel VFS is authoritative; vfs-srv shadows it with seven
-   backends (`vfs-srv.md`); block-srv has a live path with IRQ delegation
-   (`block-srv.md`). #47 is closed; remaining scope is #517. Syscalls: moves
-   9–19, 25, 26, 41–43.
-2. **Invariants.** Per-open channels are capabilities; kernel `cap/fd_table`
-   owns per-task fd→channel caps/refcounts/flags/offset and local
-   lseek/fstat/fcntl/dup/fork while `vfsd` owns namespace/backends/open/policy
-   (#476 S0 reconciliation). Authorization is done once at the boundary.
-   Block DMA only into frames mapped in the block PD's IOMMU domain
-   (INV-MK-9).
-3. **Protocol.** 48 B `VfsRpc` / `BlockRpc` control; data through SPSC rings
-   per open channel; every RPC bounded (INV-MK-3).
-4. **Failure.** vfs-srv death: clients receive typed errors on open channels
-   and reopen after restart. block-srv death: device quiesced and IOMMU
+1. **State.** Under `CONFIG_VFS_SRV=1` (#517 Option C) the vfs-srv PD
+   is the namespace/data authority: the kernel routes FS syscalls through
+   a claim-serialized 48 B `VfsRpc` control plane (RESOLVE/OPEN/STAT/
+   READDIR/CREATE/UNLINK/MKDIR/RMDIR/CHANNEL_BIND/CHANNEL_SERVICE) and
+   per-open channels (`vfs-srv.md` §#517 Option C). REMOTE TMPFS opens
+   own a 4-page shared SPSC ring frame (FrameCap installed in the PD
+   CSpace, one of 4 channel slots; `PMM::alloc_user_contiguous(4)` +
+   `is_user_page` check); LOCAL backends (INITRD/FAT32/RAMDISK/PROCFS)
+   stage into a kernel-private 4 KiB buffer, with writes/mutators
+   `-EROFS`. `/dev` (DEVFS), ioctl, chdir, anonymous `sys_pipe`, PIPE
+   proxy and timerfd/stdio stay kernel-local. OFF (`CONFIG_VFS_SRV=0`,
+   default) keeps the in-kernel VFS authoritative and emits zero new
+   symbols/fields. ON config guard: `13 <= CONFIG_CAP_MAX_FRAME_MAPS
+   <= 16` and `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
+   CONFIG_USER_SHM_REGION_SIZE <= CONFIG_USER_THREAD_STACK_BASE`; the
+   ON gate recipe is `meson setup build/meson-<arch>-vfssrv --cross-file
+   cross/<arch>-elf.txt -Darch=<arch>
+   "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=16"`
+   (16 × 2 MiB ends at `0x64000000 ==` thread-stack base ≤
+   `mem::STACK_VADDR 0x70000000`; 4 channels + 1 staging + 8 ramdiskd
+   reserve = 13 minimum, 3 spares). `task.cpp` derives the block's
+   disjointness bound instead of hardcoding `0x63000000`. Block-srv has
+   a live path with IRQ delegation (`block-srv.md`). #47 is closed;
+   remaining scope is #517. Syscalls: moves 9–19, 25, 26, 41–43.
+2. **Invariants.** Per-open channels are capabilities; `FrameCap::create
+   (phys,4,true)` + PD `CNode::install(Frame,READ|WRITE)` with no outer
+   `IrqGuard` around CNode/IPC/Notify/TimerWheel (short lock-free guard
+   only pins the PD CSpace); binding/reclaim races resolve through a
+   unique owner (state machine `FREE → MINTING → MINTED → BINDING →
+   BINDING_RPC → OPEN → CLOSING|REVOKED → RECLAIMING → FREE`, op pins
+   defer reclaim). Kernel `OpenDescription` pool is static `.bss`
+   `[CONFIG_MAX_FDS*4]` (128 max, `-ENFILE`), `FileDescription::open_id`
+   at offset 28 in the existing padding (1-based; 0 none), shared across
+   dup/dup2/fork/thread-clone via `fd_share`/`fd_release`, with an
+   exclusive `io_busy` token (`-EAGAIN` on concurrent ops) and shared
+   atomic offset/size/mode (local lseek/fstat/fcntl). PD-mediated
+   namespace ownership (`RESOLVE` inos) + unchanged kernel broker/vfsd
+   authorization anchored on ino + reply ino/precondition equality close
+   TOCTOU; authorization is done once at the boundary. Block DMA only
+   into frames mapped in the block PD's IOMMU domain (INV-MK-9).
+3. **Protocol.** 48 B `VfsRpc` / `BlockRpc` control; data through SPSC
+   rings per open channel (req/cpl `SharedRingHeader`s at frame 0x000/
+   0x100, `VfsChannelHeader`@0x200, data@0x1000, 32 B ring elements at
+   0x2000/0x3000; wake tag `0xA5C3|slot|seq|gen_lo12`, bounded wait
+   `kVfsChanWaitTicks=1000`, seq-first stale-cpl discard, malformed/
+   future cpl revokes). Release-coded kernel→PD `CHANNEL_SERVICE` wake
+   is sent with NONBLOCK outside locks after publishing the ring head;
+   empty wake is a no-op; wake pulses are authenticated by PD id/gen +
+   waiter tuple. Every RPC is bounded (INV-MK-3). Pending-close ring 32
+   (teardown enqueue-only, no IPC; drain ≤2 per controlled wrapper).
+4. **Failure.** vfs-srv death/restart bumps epoch (CAS skip-0), revokes
+   bound channels and wakes waiters with typed `-EIO`; clients receive
+   typed errors on open channels and reopen/rebind after restart. Task
+   death clears only that task's op/waiter state outside locks (sibling
+   shared-fd refs keep OPEN). block-srv death: device quiesced and IOMMU
    domain detached before frames are reclaimed (§10 D2).
-5. **Verification.** `vfsd_live` (replacing `vfs_srv_live` in S4),
-   `block_srv_live` parity (byte-identical to the kernel path);
-   `vfs_server_restart`; `block_dma_isolated`;
-   `vfs_authorize_toctou`. Shadow-mode flip criterion: §12.
+5. **Verification.** ON gate per arch: `vfs_srv_live` (14),
+   `vfs_chan_live` (7), `vfs_route_live` (5), `vfs_chan_fault` (8),
+   `vfs_chan_epoch` (2); `block_srv_live` parity (byte-identical to the
+   kernel path); `vfs_server_restart`; `block_dma_isolated`;
+   `vfs_authorize_toctou`. OFF gate: full 2×3 `run_all_classes.sh`.
+   Overhead counters assert zero kernel-task LOCAL vfs/channel/wake/
+   notify/auth, zero REMOTE VFS RPC with `service==ops`, `notify==ops`,
+   and `auth_calls==ops` separately on the user path. Shadow-mode flip
+   criterion: §12.
 
 ### 8.6 Drivers and console / framebuffer PDs (#476; #48, #51 closed)
 

@@ -35,6 +35,11 @@
 #include <logger.hpp>
 #include <string.hpp>
 #include <kernel/vfs/vfs.hpp>
+#if CONFIG_VFS_SRV
+#include <kernel/vfs/vfs_srv.hpp>
+#include <kernel/vfs/vfs_chan.hpp>
+#include <kernel/vfs/vfs_route.hpp>
+#endif
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/arch/page_table.hpp>
@@ -475,6 +480,9 @@ void init_task_common(TaskControlBlock &tcb) {
         tcb.fd_table.fds[i].vnode = nullptr;
         tcb.fd_table.fds[i].offset = 0;
         tcb.fd_table.fds[i].flags = 0;
+#if CONFIG_VFS_SRV
+        tcb.fd_table.fds[i].open_id = 0;
+#endif
     }
     tcb.cwd[0] = '/';
     tcb.cwd[1] = '\0';
@@ -1940,11 +1948,29 @@ sync::SpinLock g_thread_group_lock{};
 uint64_t g_thread_stack_bump = 0;
 uint64_t g_thread_stack_free[CONFIG_THREAD_MAX_STACKS]{};
 uint64_t g_thread_stack_free_count = 0;
-// Window disjointness (audit S1(c)): above SHM (0x63000000), below the
-// private STACK_VADDR, no wrap.  Bounds use the same constants as
-// cap/frame_map.cpp and cap/mmio.cpp pin their windows with.
-static_assert(CONFIG_USER_THREAD_STACK_BASE >= 0x63000000ULL,
+// Window disjointness (audit S1(c)): above SHM (derived SHM window end),
+// below the private STACK_VADDR, no wrap.  Issue #517: the old hardcoded
+// 0x63000000 assumed 8 frame-map slots; the ON VFS build raises the map
+// budget to 16 (default 8), so the SHM window end is derived from the
+// configured constants (SHM base + maps * region) — 0x64000000 with 16,
+// matching CONFIG_USER_THREAD_STACK_BASE exactly.
+static_assert(CONFIG_USER_SHM_VA_BASE +
+                      static_cast<uint64_t>(CONFIG_CAP_MAX_FRAME_MAPS) *
+                          CONFIG_USER_SHM_REGION_SIZE <=
+                  CONFIG_USER_THREAD_STACK_BASE,
               "thread window must clear the SHM window end");
+static_assert(CONFIG_USER_THREAD_STACK_BASE >=
+                  CONFIG_USER_SHM_VA_BASE +
+                      static_cast<uint64_t>(CONFIG_CAP_MAX_FRAME_MAPS) *
+                          CONFIG_USER_SHM_REGION_SIZE,
+              "thread window base must sit at/above the SHM window end");
+static_assert(CONFIG_USER_THREAD_STACK_BASE >= 0x63000000ULL,
+              "thread window must clear the default SHM window end");
+static_assert(CONFIG_USER_SHM_VA_BASE +
+                      static_cast<uint64_t>(CONFIG_CAP_MAX_FRAME_MAPS) *
+                          CONFIG_USER_SHM_REGION_SIZE <=
+                  mem::STACK_VADDR,
+              "SHM window must end below STACK_VADDR");
 static_assert(CONFIG_USER_THREAD_STACK_BASE +
                       CONFIG_THREAD_MAX_STACKS * kThreadStackSlotStride <=
                   mem::STACK_VADDR,
@@ -2222,9 +2248,13 @@ TaskControlBlock *TaskControlBlock::clone(uint64_t *regs) {
     // release of a shared object (e.g. a pipe's PipeBuffer) once it is
     // reference-counted.
     for (size_t i = 0; i < vfs::MAX_FDS; ++i) {
+#if CONFIG_VFS_SRV
+        vfs::fd_share(parent->fd_table.fds[i], tcb->fd_table.fds[i]);
+#else
         tcb->fd_table.fds[i] = parent->fd_table.fds[i];
         if (tcb->fd_table.fds[i].used && tcb->fd_table.fds[i].vnode)
             vfs::vnode_ref_inc(tcb->fd_table.fds[i].vnode);
+#endif
     }
 
     // Copy cwd
@@ -2624,11 +2654,16 @@ TaskControlBlock *TaskControlBlock::spawn_thread(TaskControlBlock &owner,
     // Copy fd_table with vnode ref bumps (mirrors clone): the thread owns
     // independent references torn down at its own cleanup.
     for (size_t fd_idx = 0; fd_idx < vfs::MAX_FDS; ++fd_idx) {
+#if CONFIG_VFS_SRV
+        vfs::fd_share(owner.fd_table.fds[fd_idx],
+                      tcb->fd_table.fds[fd_idx]);
+#else
         tcb->fd_table.fds[fd_idx] = owner.fd_table.fds[fd_idx];
         if (tcb->fd_table.fds[fd_idx].used &&
             tcb->fd_table.fds[fd_idx].vnode) {
             vfs::vnode_ref_inc(tcb->fd_table.fds[fd_idx].vnode);
         }
+#endif
     }
 
     size_t cwd_len = 0;
@@ -3280,6 +3315,11 @@ void TaskControlBlock::complete_teardown() noexcept {
     kernel::task_step(kernel::TaskCleanupSteps::Notify); // issue #347 Slice C
 
     for (size_t i = 0; i < vfs::MAX_FDS; ++i) {
+#if CONFIG_VFS_SRV
+        if (fd_table.fds[i].used) {
+            vfs::fd_release(fd_table, static_cast<int>(i), false);
+        }
+#else
         if (fd_table.fds[i].used) {
             auto *vn = fd_table.fds[i].vnode;
             if (vn && vfs::vnode_ref_dec(vn)) {
@@ -3293,8 +3333,15 @@ void TaskControlBlock::complete_teardown() noexcept {
             fd_table.fds[i].used = false;
             fd_table.fds[i].vnode = nullptr;
         }
+#endif
     }
     kernel::task_step(kernel::TaskCleanupSteps::VfsDrain); // issue #347 Slice C
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_note_dead_owner(static_cast<uint32_t>(id), generation);
+    vfs_srv::vfs_srv_on_pd_death(id, generation);
+    vfs_chan::vfs_chan_task_died(*this, id, generation);
+    vfs_route::vfs_route_task_died(*this, id, generation);
+#endif
 
     // v0.4.0 MP-1: keyed on the authoritative is_user_ flag — a kernel task
     // owns a private kernel-half PML4 but never a user stack.

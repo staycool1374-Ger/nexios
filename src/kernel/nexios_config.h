@@ -2251,6 +2251,30 @@ extern "C" void panic(const char *msg);
 #define CONFIG_VFS_SRV 0
 #endif
 
+// Issue #517 (Option C VFS microkernel completion): when the vfs-srv PD is
+// authoritative the kernel pins four per-open channels (kVfsMaxChannels=4 /
+// the PD's VFS_MAX_CHANNELS=4 — no channel-count knob, the wire ABI literal
+// is 4 on both sides).  Each REMOTE channel occupies one FrameUserMap slot
+// (a 4-page shared ring), one SDF staging window is reserved, and the
+// ramdiskd segment reserve holds eight more: 4 + 1 + 8 = 13 slots minimum.
+// The 16-slot recipe (16 * 2 MiB = 32 MiB, window ends at
+// CONFIG_USER_THREAD_STACK_BASE exactly) is the ON gate configuration:
+//   meson setup build/meson-<arch>-vfssrv --cross-file cross/<arch>-elf.txt
+//       -Darch=<arch>
+//       "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=16"
+// The SHM window (CONFIG_USER_SHM_VA_BASE + maps * CONFIG_USER_SHM_REGION_SIZE)
+// must never overlap the thread-stack window base.
+#if CONFIG_VFS_SRV
+#if CONFIG_CAP_MAX_FRAME_MAPS < 13 || CONFIG_CAP_MAX_FRAME_MAPS > 16
+#error "CONFIG_VFS_SRV requires 13 <= CONFIG_CAP_MAX_FRAME_MAPS <= 16 (use =16; 4 channels + 1 staging + 8 ramdiskd reserve)"
+#endif
+#if CONFIG_USER_SHM_VA_BASE + \
+        CONFIG_CAP_MAX_FRAME_MAPS * CONFIG_USER_SHM_REGION_SIZE > \
+    CONFIG_USER_THREAD_STACK_BASE
+#error "CONFIG_VFS_SRV requires the user SHM window to end at/below CONFIG_USER_THREAD_STACK_BASE"
+#endif
+#endif
+
 /// block-srv externalization master switch (issue #47, strangler step a).
 /// 0 = in-kernel block probing (shipped default, bit-identical behavior).
 /// 1 = block-srv PD serves block I/O via SDF MMIO/DMA; the kernel skips

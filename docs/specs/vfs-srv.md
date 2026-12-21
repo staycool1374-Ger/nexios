@@ -90,6 +90,196 @@ in-kernel paths: `storage` 167/167 ×3 arches. `test_vfs_srv.cpp` and
 its registry wiring land via the testbed lane (D8a); only the kernel
 proxy + PD + docs ship on main.
 
+## #517 Option C contract (r9 — supersedes the #47 shadow-only notes)
+
+**Compile-time configuration / ON guard.** The wire channel count is a
+pinned literal on both sides (`kVfsMaxChannels=4` kernel,
+`VFS_MAX_CHANNELS=4` PD; no channel-count knob). `CONFIG_VFS_SRV=1`
+guards `13 <= CONFIG_CAP_MAX_FRAME_MAPS <= 16` (4 per-open channels +
+1 staging window + 8 ramdiskd segment reserve) and requires the SHM VA
+window end `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
+CONFIG_USER_SHM_REGION_SIZE` to be `<= CONFIG_USER_THREAD_STACK_BASE`
+(defaults: `0x62000000 + 16*0x200000 = 0x64000000 ==
+CONFIG_USER_THREAD_STACK_BASE <= mem::STACK_VADDR 0x70000000`).
+`task.cpp`'s SHM/thread-stack disjointness `static_assert` derives the
+end from the constants instead of hardcoding `0x63000000`. ON gate
+recipe (comma form in `config_defs`):
+
+```
+meson setup build/meson-<arch>-vfssrv --cross-file cross/<arch>-elf.txt \
+  -Darch=<arch> \
+  "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=16"
+```
+
+OFF emits zero new symbols/tables/fields (`FileDescription` keeps its
+32 B layout; `open_id` exists only under `CONFIG_VFS_SRV`).
+
+**Wire ABI (both sides static-asserted).** `VfsRpc` stays 48 B
+(op@0, flags@1, rsvd@2, epoch@4, owner_id@8, owner_gen@12, ino@16,
+offset@24, size@32, status_op@40, status@42, rsvd2@44). Ops 0..19 are
+the #47 ABI; #517 appends `MKDIR=20`, `RMDIR=21`, `CHANNEL_BIND=22`,
+`CHANNEL_SERVICE=23`, `RESOLVE=24`. Flags are op-scoped:
+`kVfsRpcFlagDegraded=0x01`, `kVfsFlagOpenCreate=0x40` (OPEN only),
+`kVfsFlagNoReply=0x80` (CLOSE/CHANNEL_SERVICE only). CAP_GET
+`flags=CapKind` 0..6 and never suppresses a reply; PD suppression is
+exactly `(op==CLOSE || op==CHANNEL_SERVICE) && (flags&0x80)`.
+`rep.status_op` echoes `req.status_op` only for CAP_GET (row index) and
+`req.op` for every other reply (OPEN request `status_op=0` ⇒ reply 10;
+CHANNEL_BIND request 0 ⇒ reply 22); CHANNEL_SERVICE never replies.
+Wire errno table (negated int16): ENOENT=2, EIO=5, EAGAIN=11,
+EACCES=13, EBUSY=16, EEXIST=17, ENOTDIR=20, EISDIR=21, EINVAL=22,
+ENFILE=23, ENOSPC=28, EROFS=30, ENAMETOOLONG=36, ENOSYS=38,
+ENOTEMPTY=39; the PD mirrors `VFS_EBUSY/VFS_ENFILE/VFS_EROFS`.
+
+- `OPEN` request: `offset=backend, size=O_flags, flags|=OpenCreate,
+  ino=expected_parent_ino(u32;0 none), rsvd2=expected_object_ino(u32;0
+  create/absent), status_op=0`; mode fixed 0644. Reply: `ino=handle,
+  rsvd2=object_ino(u32), offset=size, size=perms, flags=backend`,
+  `status_op=req.op=10`.
+- `STAT`: reply `offset=size, size=perms, rsvd2=ino, flags=backend`,
+  `status_op=req.op=14`; request `ino` carries the expected ino (0 none).
+- `CREATE/MKDIR/UNLINK/RMDIR`: `offset=backend, size=mode(create/mkdir),
+  ino=expected_object_ino(u32;0 legacy), rsvd2=expected_parent_ino(u32;0
+  legacy)`; reply `ino=new/removed, rsvd2=observed parent`; mismatch is
+  `-EAGAIN`; `status_op=req.op`.
+- `READDIR`: `offset=backend, ino=next`, reply name in the data region,
+  `ino=next`, `size=0` entry / `1` end, `status_op=req.op=15`.
+- `RESOLVE`: path in the name slot; reply `ino=object_ino(u32),
+  rsvd2=parent_ino(u32), offset=size, size=mode|type, flags=backend`.
+- `CHANNEL_BIND(22)`: `flags=slot(<4), status_op=0, rsvd=0, ino=phys,
+  offset=0x4000, size=encoded FrameCap handle, epoch, rsvd2=chan_gen`;
+  reply echoes `flags, ino, offset, size, rsvd, rsvd2(chan_gen)` with
+  `status_op==req.op==22` and status 0; kernel validates every echo.
+- `CHANNEL_SERVICE(23)`: `flags=0x80, ino=slot, offset=chan_gen,
+  size=seq, owner_id=wake-target task id, owner_gen=wake-target task
+  generation`; no reply; **never touches the staging window**; the PD
+  drains posted channel requests in order and calls
+  `ipc_notify(owner_id, wake_tag)`; an empty wake is a no-op and never
+  revokes. Kernel `sys_notify` routes the magic wake tag through
+  `vfs_chan_notify_pulse(caller, target_id, value)`.
+- Legacy proxy ops (BIND/CAP_GET/A..READ/WRITE/BACKEND_STATUS/INJECT)
+  keep the #47 shapes; `vfs_srv_rpc` validates epoch/owner/op and the
+  per-op `status_op` table.
+
+**Per-open channels.** Four slots: `FREE → MINTING → MINTED → BINDING
+→ BINDING_RPC → OPEN → CLOSING|REVOKED → RECLAIMING → FREE`.
+`VfsChannelHeader` (64 B @0x200): magic `0x56464348414E4E31`@0,
+version 1@8, epoch@12, `pd_handle`@16 (OPEN reply PD object handle,
+written by the kernel before publication/CHANNEL_BIND), `file_size`@24,
+mode@32, backend@36 (TMPFS only), state@37 (kernel-only: 0 FREE, 1 OPEN,
+2 REVOKED, 3 CLOSING), rsvd0@38, `chan_gen`@40, `seq_next`@44,
+`pd_ack`@48 (PD diagnostic, ignored), rsvd1@52, pad 64. `VfsChanReq`
+32 B (seq@0, op@1=READ/2=WRITE, flags@5=0, rsvd@6, offset@8, len@16,
+rsvd2@20, rsvd3@24) and `VfsChanCpl` 32 B (seq@0, status@4 i16,
+flags@6=0, len@8, rsvd@12, file_size@16, rsvd2@24; no op field).
+The 4-page frame layout: `SharedRingHeader` req@0x000 (256 B),
+`SharedRingHeader` cpl@0x100 (256 B), `VfsChannelHeader`@0x200 (64 B),
+data@0x1000 (4096), req ring elements (128×32)@0x2000, cpl elements
+(128×32)@0x3000. Both rings are `shm_ring_init(hdr,2,32)` with a
+nonzero `shm_ring_set_epoch`. Wake tag 64-bit: bits 63..48 magic
+`0xA5C3`, 47..44 slot, 43..12 seq, 11..0 chan_gen low 12 bits.
+`kVfsChanWaitTicks=1000`.
+
+REMOTE (TMPFS existing+O_CREAT) only: `PMM::alloc_user_contiguous(4)`
+(0 ⇒ `-ENOSPC`), all 4 pages `PMM::is_user_page` (else free all 4 ⇒
+`-EIO`), zero 0x4000, init headers/rings, `FrameCap::create(phys,4,true)`
+(null ⇒ free all 4), then CSpace pin + `CNode::install(Frame,
+READ|WRITE)` via the PD `CHANNEL_BIND`; bind failure/revoke/epoch/PD
+mismatch removes the cap (`remove_if` gen-checked) and revokes/releases
+the FrameCap exactly once (op pins defer reclaim). LOCAL
+(INITRD/FAT32/RAMDISK/PROCFS) uses the kernel-private 4 KiB stage
+(`g_local_stage[slot]`) with no cap/bind; writes/mutators on LOCAL are
+`-EROFS`. DEVFS `/dev`, ioctl, chdir, anonymous `sys_pipe`, PIPE
+proxy arena and timerfd/stdio stay kernel-local.
+
+Locking: leaf `IrqSpinLockGuard` only around copy/validate/transition
+of `g_open_desc_lock`, `g_chan_lock`, `g_close_lock` (never nested,
+never across CNode install/remove_if, IPC send, Notify, PMM/VMM,
+FrameCap create/release/revoke, TimerWheel or ResourceTracker). A short
+lock-free `arch::IrqGuard` pins the PD CSpace (`find_task` + magic/
+generation + `get_cspace` + `CNode::acquire`); it is released before
+any CNode call. REMOTE publish writes data+request, assigns seq/
+unacked under the channel lock, release-stores the ring head, and only
+then sends `IPC::send(NONBLOCK)` outside all locks/IrqGuard; send
+failure counts `wake_send_failures` and arms `pending_wake_needed`
+(flush retries). Completion is seq-first: stale older cpl consumed and
+`stale_cpl_discards++`, malformed/future cpl revokes the channel
+(`-EIO`). Wait-exit paths cancel the bounded receive timer outside
+locks, clear the waiter tuple, dequeue-if-queued, restore `RUNNING` and
+`remaining_ticks = period_ticks`. Rejected wake pulses only increment
+`forged_pulses_dropped`.
+
+**Route / authorization.** Paths are canonicalized (cwd normalization,
+≤ 63 B else `-ENAMETOOLONG`); prefix map `/dev` → kernel-local,
+`/proc` → PROCFS, `/tmp` → TMPFS (REMOTE), `/mnt/ramdisk` → RAMDISK,
+`/mnt` → FAT32, `/` (default) → INITRD (LOCAL). Control RPCs are
+claim-serialized (`vfs_srv_claim_or_busy` fail-fast `-EAGAIN`, one
+staging window + one bounded RPC, released on every exit). Each route
+op does PD `RESOLVE` → unchanged kernel broker/vfsd authorization
+anchored on the PD-reported ino → exact ino/precondition equality +
+reply verification (TOCTOU). `open+O_CREAT` resolves/authorizes the
+parent (`VFS_OPEN_CREATE`), sends `OPEN` with OpenCreate preconditions
+and rolls back the PD handle via a task-context CLOSE on failure.
+`mkdir/unlink/rmdir` are TMPFS-only; virtual mount roots reject
+`-EEXIST` on mkdir and `-EBUSY` on rmdir/unlink. Each PD
+`OpenDescription` has an exclusive `io_busy` token (concurrent ops
+fail-fast `-EAGAIN`); reads/writes move ≤ 4096 B chunks (≤ 1 MiB /
+256-chunk cap, short/EOF rules). `close` reclaims the channel slot
+(single owner) and sends async `CLOSE` with `NO_REPLY` (task context)
+or enqueues into the 32-entry pending-close ring (teardown, no IPC);
+`vfs_srv_drain_pending_close()` runs under the claim at the entry of
+every controlled wrapper (resolve/open_meta/stat_meta/mkdir/rmdir/
+unlink_meta/readdir_meta/create/channel_bind/close_async_task and the
+legacy proxy wrappers), popping ≤ 2 entries with explicit
+re-enqueue/drop accounting (`close_drops`, `close_drain_sends`).
+
+**Pool / task death / snapshot.** ON-only `OpenDescription` pool
+`g_open_descs[CONFIG_MAX_FDS*4]` (128 max, static `.bss`, no
+heap/MemPool; `-ENFILE` when full). `FileDescription::open_id` sits at
+offset 28 (in the existing padding; 1-based `pool_index+1`; 0 =
+none/reserved; PD-kind id 0 fails closed). fork/thread clone and
+dup/dup2 share via `fd_share` (refcount bump); close/exit/teardown use
+`fd_release` (last reference closes; teardown passes `allow_ipc=false`).
+Task death clears only that task's op/waiter state
+(`vfs_chan_task_died` + `vfs_route_task_died`, outside locks; sibling
+refs keep an OPEN slot). PD death/restart (`vfs_srv_on_pd_death`,
+`vfs_srv_on_restart`) revokes channels and wakes waiters with `-EIO`.
+Snapshot isolation: `vfs_srv_snapshot_reset()` zeroes the pool
+(`vfs_route_snapshot_reset`), reclaims slots via live identity-matched
+pinned CNode `remove_if` (dead/mismatch skips CNode and only revokes/
+releases the FrameCap), re-inits each Notify, clears the close
+ring/cache/counters/seams; identity `(pid, gen, epoch)` is captured/
+restored beside vfsd/iocd/watchdogd PIDs and bound epoch is cleared.
+Epoch bumps use a CAS loop skipping 0. `vfs_srv_alive()` and
+`vfs_srv_rpc()` validate the recorded PD generation.
+
+**PD window gate.** Before any handler dereference, ops
+`10..17, 20, 21, 22, 24` with `g_win_va == 0` reply `-ENOSYS`;
+`CHANNEL_SERVICE(23)` is excluded and never touches the staging
+window.
+
+**Counters.** `VfsRouteStats`/`VfsChanStats` (per-namespace, reset
+helpers, `vfs_chan_live_count()`, `open_desc_live_count()`,
+`vfs_srv_route_stats()`) expose `opens/stats/readdirs/mkdirs/rmdirs/
+unlinks/reads/writes/lseeks/fstats/closes/dup_shares/auth_calls/
+vfs_rpcs/channel_waits/notifies/block_calls/claim_busy/close_drops/
+close_drain_sends` and `minted/binds/revoked/reclaimed/task_died/
+wait_timeouts/wake_sends/wake_send_failures/service_calls/
+notify_pulses/stale_cpl_discards/forged_pulses_dropped/malformed_cpl/
+future_cpl/snapshot_resets/pd_deaths`. The overhead gate resets after
+open and asserts zero vfs/channel/wake/notify/auth on kernel-task LOCAL
+read, zero VFS RPC on REMOTE TMPFS read/write, `service==ops`,
+`notify==ops`, and `auth_calls==ops` separately on the user path.
+
+**QE contract (#517, testbed lane):** add `vfs_chan_live` 7/7/7,
+`vfs_route_live` 5/5/5, `vfs_chan_fault` 8/8/8, `vfs_chan_epoch`
+2/2/2; keep `vfs_srv_live` 14/14/14; test-isolate save/restore of
+identity + pre-MemPool `vfs_srv_snapshot_reset()`. ON gate per arch
+runs those five classes with the 16-map recipe; OFF runs the full 2×3
+matrix. The legacy #47 contract above remains the base wire/backends
+description; this section supersedes its shadow-only/no-routing
+limitations.
+
 ## #476 S0 VFSD closure contract (planned; no default change)
 
 Approved `audits/plan-476.md` (r8): after #517 lands/green, S4 repurposes the

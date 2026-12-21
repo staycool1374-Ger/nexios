@@ -479,9 +479,13 @@ static void open_std_fds(TaskControlBlock &tcb) {
     for (int std_fd = 0; std_fd < 3; ++std_fd) {
         int fd = tcb.fd_table.alloc();
         if (fd == std_fd) {
+#if CONFIG_VFS_SRV
+            vfs::fd_install_kernel(tcb.fd_table.fds[fd], tty, 0);
+#else
             tcb.fd_table.fds[fd].vnode = tty;
             tcb.fd_table.fds[fd].offset = 0;
             tcb.fd_table.fds[fd].flags = 0;
+#endif
             // Issue #268: each fd holds its own reference (FdTable::free
             // drops one per slot); the resolve() reference is released
             // after the loop below.
@@ -950,9 +954,13 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
                 for (int std_fd = 0; std_fd < 3; ++std_fd) {
                     int fd = tcb->fd_table.alloc();
                     if (fd == std_fd) {
+#if CONFIG_VFS_SRV
+                        vfs::fd_install_kernel(tcb->fd_table.fds[fd], tty2, 0);
+#else
                         tcb->fd_table.fds[fd].vnode = tty2;
                         tcb->fd_table.fds[fd].offset = 0;
                         tcb->fd_table.fds[fd].flags = 0;
+#endif
                         // Issue #268: one reference per fd (see
                         // open_std_fds); drop the resolve() reference after.
                         vfs::vnode_ref_inc(tty2);

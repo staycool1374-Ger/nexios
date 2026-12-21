@@ -1125,12 +1125,16 @@ void ElfLoader::destroy_completed_tcb(TaskControlBlock *tcb) {
     // ops->close, but NOT vnode_ref_dec (would over-decrement /dev/tty).
     for (size_t i = 0; i < vfs::MAX_FDS; ++i) {
         if (tcb->fd_table.fds[i].used) {
+#if CONFIG_VFS_SRV
+            vfs::fd_release_noref(tcb->fd_table, static_cast<int>(i));
+#else
             auto *vn = tcb->fd_table.fds[i].vnode;
             if (vn && vn->ops && vn->ops->close)
                 vn->ops->close(*vn);
             kernel::test::ResourceTracker::instance().track_fd_remove();
             tcb->fd_table.fds[i].used = false;
             tcb->fd_table.fds[i].vnode = nullptr;
+#endif
         }
     }
     if (tcb->cwd_vnode)

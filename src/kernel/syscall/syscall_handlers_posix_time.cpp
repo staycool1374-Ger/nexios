@@ -405,10 +405,11 @@ uint64_t Syscall::sys_timer_create(uint64_t arg0, uint64_t arg1, uint64_t arg2,
         }
         const int timerfd_fd = static_cast<int>(arg1);
         auto *desc = cur->fd_table.get(timerfd_fd);
-        if (desc == nullptr || !is_timerfd_vnode(desc->vnode)) {
+        if (desc == nullptr ||
+            !is_timerfd_vnode(vfs::fd_vnode(*desc))) {
             return kNeg(time::kPosixErrBadFd);
         }
-        const uint64_t tag = timerfd_tag(desc->vnode);
+        const uint64_t tag = timerfd_tag(vfs::fd_vnode(*desc));
         const uint32_t resolved_index = timerfd_tag_index(tag);
         const uint32_t resolved_gen = timerfd_tag_gen(tag);
         const int64_t armed = time::PosixTime::timerfd_settime(
