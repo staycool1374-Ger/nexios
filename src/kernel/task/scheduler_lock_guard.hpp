@@ -114,11 +114,15 @@ class SchedulerLockGuard {
         }
         // Issue #722 Slice C: hooks deferred from unlock_defer_hooks() run
         // here, exactly once, after the caller's IRQ guard has been
-        // destroyed (reverse declaration order) - never while masked.
+        // destroyed (reverse declaration order) - never while masked and
+        // only when this CPU's scheduler_lock_ depth is still 0 (the
+        // approved remediation plan's depth-0 recheck).
         if (hooks_deferred_) {
             hooks_deferred_ = false;
-            scheduler_park_service_latch();
-            kernel::log::console_flush_safe_point();
+            if (scheduler_lock_depth[arch::cpu_index()] == 0) {
+                scheduler_park_service_latch();
+                kernel::log::console_flush_safe_point();
+            }
         }
     }
     /// @brief Release now, deferring the depth-0 release hooks (park

@@ -1067,18 +1067,23 @@ class Scheduler {
     ///        epilogue's `mov [save], rsp` landing there is harmless), and the
     ///        load target is the next runnable task's `context.rsp`.  The next
     ///        ISR epilogue applies the switch.  Caller must hold no scheduler
-    ///        lock; this takes scheduler_lock_ internally.
+    ///        lock; this takes scheduler_lock_ internally and masks IRQs
+    ///        across lock release + arm publication (issue #722
+    ///        INV-TERM-REL-1: caller IRQ state is restored, deferred hooks
+    ///        run after publish).
     static void switch_away_from_terminating(TaskControlBlock &exiting) noexcept;
     /// @brief Discard-frame variant of switch_away_from_terminating
     ///        (issue #513 2.9). Identical arm, except the epilogue's save
     ///        lands in a per-hart discard word instead of the exiting
     ///        task's context — for foreign-frame kills where the live RSP
     ///        belongs to a victim stack (INV-CTX-RSP). Caller: trap-entry
-    ///        attribution repair only.
+    ///        attribution repair only. Same IRQ-masked release/publish
+    ///        contract as the plain variant (INV-TERM-REL-1).
     static void switch_away_from_terminating_discard(TaskControlBlock &exiting) noexcept;
     /// @brief Shared body of the plain and discard variants (#722
-    ///        INV-H2-DISCARD-1): invocation-owned save-target selection,
-    ///        no hart-global pending flag.
+    ///        INV-H2-DISCARD-1 / INV-TERM-REL-1): invocation-owned
+    ///        save-target selection, no hart-global pending flag, and
+    ///        IRQ-masked lock-release + arm publish.
     /// @param exiting      Terminating task.
     /// @param discard_save True: save into the per-hart discard word.
     static void switch_away_from_terminating_impl(TaskControlBlock &exiting,

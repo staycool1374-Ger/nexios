@@ -1160,7 +1160,9 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
 /// @brief Discard-frame variant of switch_away_from_terminating (issue #513
 ///        2.9). Same arm, except the epilogue's save lands in the per-hart
 ///        discard word. Caller must hold no scheduler lock (same contract
-///        as the plain variant); trap-IRQ-masked is sufficient.
+///        as the plain variant); issue #722 INV-TERM-REL-1 masks IRQs
+///        internally across lock release + arm publish and preserves the
+///        caller's IRQ state, with deferred hooks after publish.
 void Scheduler::switch_away_from_terminating_discard(
     TaskControlBlock &exiting) noexcept {
     switch_away_from_terminating_impl(exiting, true);
@@ -1173,7 +1175,10 @@ void Scheduler::switch_away_from_terminating(TaskControlBlock &exiting) noexcept
 /// @brief Shared body of the plain and discard variants (issue #722
 ///        INV-H2-DISCARD-1). The save-target selection is owned by this
 ///        invocation - there is no hart-global pending flag that an early
-///        return could leave armed for a later termination.
+///        return could leave armed for a later termination. Lock release
+///        and arm publication run inside one IRQ-off region (INV-TERM-REL-1);
+///        deferred park/console hooks run only after publish and caller-IF
+///        restore.
 /// @param exiting      Terminating task.
 /// @param discard_save True: the epilogue's save lands in the per-hart
 ///                     discard word instead of @p exiting 's context.
