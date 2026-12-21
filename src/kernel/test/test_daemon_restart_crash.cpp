@@ -437,7 +437,6 @@ uint64_t g_dr1_proxy = 0;
 uint64_t g_dr2_proxy = 0;
 uint64_t g_dr3_proxy = 0;
 uint64_t g_dr4_proxy = 0;
-uint64_t g_dr5_proxy = 0;
 void dr1_set_pid(uint64_t pid) { g_dr1_proxy = pid; }
 uint64_t dr1_get_pid() { return g_dr1_proxy; }
 void dr2_set_pid(uint64_t pid) { g_dr2_proxy = pid; }
@@ -446,8 +445,11 @@ void dr3_set_pid(uint64_t pid) { g_dr3_proxy = pid; }
 uint64_t dr3_get_pid() { return g_dr3_proxy; }
 void dr4_set_pid(uint64_t pid) { g_dr4_proxy = pid; }
 uint64_t dr4_get_pid() { return g_dr4_proxy; }
+#if defined(CONFIG_DEBUG)
+uint64_t g_dr5_proxy = 0;
 void dr5_set_pid(uint64_t pid) { g_dr5_proxy = pid; }
 uint64_t dr5_get_pid() { return g_dr5_proxy; }
+#endif
 // Far above any live task id: find_task() can never resolve it.
 constexpr uint64_t kAbsentPid = 60000;
 } // namespace
