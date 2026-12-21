@@ -47,6 +47,14 @@ namespace {
 uint64_t acpi_map(uint64_t phys) {
     uint64_t page = phys & ~static_cast<uint64_t>(arch::PAGE_SIZE - 1);
     uint64_t va = arch::HHDM_OFFSET + page;
+    // Issue #731: the HHDM already maps RAM as huge leaves, so the page is
+    // almost always readable before any 4K split is needed. Probing first
+    // avoids calling map_page for every byte (which split the boot huge
+    // page and flooded the test log with kernel-space-touch warnings).
+    if (kernel::VMM::virt_to_phys_in_pml4(
+            va, kernel::VMM::get_kernel_pml4()) == page) {
+        return arch::HHDM_OFFSET + phys;
+    }
     // Issue #366 Q1a: checked map replaces the void-map + verify-load
     // pair (identical fail-closed contract: 0 on any failure).
     if (kernel::VMM::map_page_err(va, page, false) !=
