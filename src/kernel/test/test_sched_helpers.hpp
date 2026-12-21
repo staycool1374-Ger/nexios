@@ -335,6 +335,51 @@ inline void wait_for_termination_safe(TaskControlBlock *task) {
     }
 }
 
+/// @brief Tick-bounded variant of wait_for_termination_safe (issue #733).
+///        A worker that never reaches TERMINATED used to hang the whole
+///        class silently until the host timeout, with no assertion and no
+///        panic line.  On budget expiry this prints one diagnostic line
+///        (tag, task state, per-CPU current ids) and returns false, so the
+///        caller can turn the hang into a named TEST:FAIL.
+/// @param task        Worker to join (nullptr returns true immediately).
+/// @param tick_budget Timer ticks to wait before giving up.
+/// @param tag         Short label identifying the wait site.
+/// @return true once the task is terminated or its block was reaped.
+inline bool wait_for_termination_bounded(TaskControlBlock *task,
+                                        uint64_t tick_budget,
+                                        const char *tag) noexcept {
+    if (!task)
+        return true;
+    const uint64_t ticks0 = arch::Timer::ticks();
+    while (TaskControlBlock::is_valid(task) &&
+           task->state != TaskState::TERMINATED) {
+        if (arch::Timer::ticks() - ticks0 >= tick_budget) {
+            Logger::raw_write("[WAIT-BOUND] ");
+            Logger::raw_write(tag ? tag : "?");
+            Logger::raw_write(" expired: id=");
+            Logger::print_dec(task->id);
+            Logger::raw_write(" state=");
+            Logger::print_dec(static_cast<uint64_t>(task->state));
+            for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+                auto *cur = Scheduler::current_on_cpu(c);
+                Logger::raw_write(" cpu");
+                Logger::print_dec(c);
+                Logger::raw_write("=");
+                Logger::print_dec(cur ? cur->id : 0);
+                Logger::raw_write("/");
+                Logger::print_dec(
+                    cur ? static_cast<uint64_t>(cur->state) : 0);
+            }
+            Logger::raw_write("\n");
+            return false;
+        }
+        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+                         __ATOMIC_RELEASE);
+        arch::hlt();
+    }
+    return true;
+}
+
 /// @brief Publication-aware wait-point predicate for ON-world waitpid.
 ///        Under CONFIG_PROC_MGR=1 the caller parks BLOCKED for the verdict
 ///        RPC before publishing waiting_child_pid, so BLOCKED alone is not

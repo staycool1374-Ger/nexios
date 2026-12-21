@@ -331,6 +331,8 @@ __attribute__((unused)) bool applied_log_contains_va(uint64_t virt_addr) {
 // Expect: worker TERMINATED with nonzero exit; witness ran_on==1;
 //        sends/applied advance; applied log holds TEST_VA; 1 CPU: skip.
 // Depends: VMM::tlb_shootdown hook, per-arch apply path, AP dispatch
+// Note (#733): the worker join is tick-bounded and dumps state + per-CPU
+//        currents on expiry instead of hanging the class silently.
 JARVIS_TEST(shootdown_apply_lands, "PRE: none | POST: none") {
     if (kernel::smp::ap_count() < 1) {
         JARVIS_TEST_PASS();
@@ -441,7 +443,13 @@ JARVIS_TEST(shootdown_apply_lands, "PRE: none | POST: none") {
                       "applied-VA log misses the shot-down VA");
 #endif
     flag_words[0] = SWEEP_STAGE_GO;
-    kernel::test::wait_for_termination_safe(worker);
+    // Issue #733: bounded join - a worker that never terminates used to hang
+    // the class silently (no assert, no panic, host timeout only).  The
+    // bounded variant dumps the task state and per-CPU currents on expiry so
+    // the hang is a named TEST:FAIL with evidence.
+    JARVIS_ASSERT_FMT(kernel::test::wait_for_termination_bounded(
+                          worker, SWEEP_POLL_BOUND_TICKS, "apply_lands"),
+                      "worker never terminated (bounded join expired)");
     JARVIS_ASSERT_FMT(worker->state == TaskState::TERMINATED,
                       "worker survived an invalidated mapping");
     JARVIS_ASSERT_FMT(worker->exit_code != SWEEP_EXIT_OK,
@@ -520,7 +528,10 @@ JARVIS_TEST(shootdown_apply_nohook_stale, "PRE: none | POST: none") {
                                              test_phys),
                       "raw PTE clear missed the mapped leaf");
     flag_words[0] = SWEEP_STAGE_GO;
-    kernel::test::wait_for_termination_safe(worker);
+    // Issue #733: bounded join, same diagnostic contract as apply_lands.
+    JARVIS_ASSERT_FMT(kernel::test::wait_for_termination_bounded(
+                          worker, SWEEP_POLL_BOUND_TICKS, "apply_nohook"),
+                      "control worker never terminated (bounded join expired)");
     JARVIS_ASSERT_FMT(worker->state == TaskState::TERMINATED,
                       "control worker never terminated");
     // The PTE is gone (setup proof) while the AP path stayed silent.
