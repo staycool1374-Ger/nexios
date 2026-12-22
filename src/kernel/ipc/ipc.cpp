@@ -1906,10 +1906,13 @@ void IPC::recv_timeout_fire(void *context) noexcept {
     if (!TaskControlBlock::is_valid(task)) {
         return;
     }
+    // Issue #738: acquire-load armed before reading plain recv_timeout_gen.
+    const bool armed =
+        __atomic_load_n(&task->recv_timeout_armed, __ATOMIC_ACQUIRE);
     if (task->generation != task->recv_timeout_gen) {
         return;
     }
-    if (!__atomic_load_n(&task->recv_timeout_armed, __ATOMIC_ACQUIRE)) {
+    if (!armed) {
         return;
     }
     __atomic_store_n(&task->recv_timed_out, true, __ATOMIC_RELEASE);
@@ -1917,16 +1920,20 @@ void IPC::recv_timeout_fire(void *context) noexcept {
 
 bool IPC::recv_wait_arm(TaskControlBlock &task,
                         uint64_t timeout_ticks) noexcept {
-    // Consume any stale expiry from a previous wait first: the resume
-    // path below only sets this flag, so a stale true would fake a
-    // timeout on entry (e.g. a later forever-wait after a timed one).
-    __atomic_store_n(&task.recv_timed_out, false, __ATOMIC_RELEASE);
     if (timeout_ticks == 0) {
+        __atomic_store_n(&task.recv_timed_out, false, __ATOMIC_RELEASE);
         return true;
     }
     if (CONFIG_TICK_HZ == 0) {
+        __atomic_store_n(&task.recv_timed_out, false, __ATOMIC_RELEASE);
         return false;
     }
+    // Issue #738: defensive cancel-first before clearing the expiry flag so
+    // a late fire from the cancelled slot cannot re-set it.
+    if (__atomic_load_n(&task.recv_timeout_armed, __ATOMIC_ACQUIRE)) {
+        recv_wait_cancel(task);
+    }
+    __atomic_store_n(&task.recv_timed_out, false, __ATOMIC_RELEASE);
     // Ticks to ns without 64-bit overflow (decompose around 1e9).
     const uint64_t whole = timeout_ticks / CONFIG_TICK_HZ;
     const uint64_t part = timeout_ticks % CONFIG_TICK_HZ;
@@ -1948,17 +1955,14 @@ bool IPC::recv_wait_arm(TaskControlBlock &task,
         expiry_ns = 0xFFFFFFFFFFFFFFFFULL;
     }
     task.recv_timeout_gen = task.generation;
-    // Defensive cancel-first: never overwrite a live arm (unreachable
-    // under today's single-arm discipline, closed by construction).
-    if (__atomic_load_n(&task.recv_timeout_armed, __ATOMIC_ACQUIRE)) {
-        recv_wait_cancel(task);
-    }
+    // Issue #738: publish armed=true BEFORE TimerWheel::arm (IF-restore
+    // boundary; single-owner invariant).
+    __atomic_store_n(&task.recv_timeout_armed, true, __ATOMIC_RELEASE);
     if (!time::TimerWheel::arm(0, expiry_ns, recv_timeout_fire, &task,
                                &task.recv_timeout_handle)) {
         __atomic_store_n(&task.recv_timeout_armed, false, __ATOMIC_RELEASE);
         return false;
     }
-    __atomic_store_n(&task.recv_timeout_armed, true, __ATOMIC_RELEASE);
     return true;
 }
 

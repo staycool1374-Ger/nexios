@@ -32,6 +32,11 @@ set empty_ok [lindex $argv 3]
 set qemu_args [lrange $argv 4 end]
 fconfigure stdout -buffering none
 spawn {*}$qemu_args
+# Issue #738: Expect's default UTF-8 pty decode errors on a serial chunk
+# split mid-multibyte character (em-dash in the Liu-Leyland warning), tearing
+# down EOF while QEMU is alive.  All patterns/verdict strings are ASCII;
+# qemu_test decodes the class log with utf-8 errors=replace.
+fconfigure $spawn_id -translation binary -encoding binary
 # Verdict state (issue #181): pre-initialized so no path can reference
 # `verdict` unset; panic sightings only set flags and continue — the
 # TEST SUMMARY arm below stays reachable for the rest of the run.

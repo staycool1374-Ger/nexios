@@ -671,31 +671,23 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
     if (budget_ns == 0) {
         return true;
     }
-    __atomic_store_n(&task.sleep_expired, false, __ATOMIC_RELEASE);
-    task.sleep_gen = task.generation;
-    // Defensive cancel-first: never overwrite a live arm (unreachable
-    // under single-arm discipline, closed by construction — recv pattern).
+    // Issue #738: defensive cancel-first (older arm) before clearing the
+    // expiry flag so a late fire from the cancelled slot cannot re-set it.
     if (__atomic_load_n(&task.sleep_armed, __ATOMIC_ACQUIRE)) {
         sleep_cancel(task);
     }
+    __atomic_store_n(&task.sleep_expired, false, __ATOMIC_RELEASE);
+    task.sleep_gen = task.generation;
     const uint64_t now_ns = arch::Timer::ns_monotonic();
     uint64_t expiry_ns = sat_add(now_ns, budget_ns);
     if (expiry_ns < now_ns) {
         expiry_ns = kUint64Max;
     }
     task.sleep_expiry_ns = expiry_ns;
-    if (!TimerWheel::arm(0, expiry_ns, sleep_fire, &task,
-                         &task.sleep_handle)) {
-        __atomic_store_n(&task.sleep_armed, false, __ATOMIC_RELEASE);
-        return false;
-    }
-    __atomic_store_n(&task.sleep_armed, true, __ATOMIC_RELEASE);
 #if CONFIG_PARK_DIAG
     {
-        // #647: record the arm (reuse the now_ns sample above — no new
-        // clock read). Clear first so a reused slot never shows a stale
-        // fire stamp; task context here, no lock needed (single writer
-        // per task: the task's own arm path; readers generation-check).
+        // #647: initialize the record BEFORE publishing armed/arming so a
+        // valid fire cannot be erased by a post-arm reset; reuse now_ns.
         SleepDiagRecord &rec =
             g_sleep_diag[task.id % kSleepDiagSlots];
         rec.task_id = task.id;
@@ -706,19 +698,34 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
         rec.fire_ns = 0;
         rec.budget_ns = budget_ns;
         rec.fired = 0;
+    }
+#endif
+    // Issue #738: publish armed=true BEFORE TimerWheel::arm — the wheel
+    // guard restores IF on return and a pending tick can fire the slot
+    // immediately; a callback must never observe a live slot unarmed.
+    // Single-owner: no cancel targets a task concurrent with its own arm.
+    __atomic_store_n(&task.sleep_armed, true, __ATOMIC_RELEASE);
+    if (!TimerWheel::arm(0, expiry_ns, sleep_fire, &task,
+                         &task.sleep_handle)) {
+        __atomic_store_n(&task.sleep_armed, false, __ATOMIC_RELEASE);
+#if CONFIG_PARK_DIAG
+        SleepDiagRecord &rec = g_sleep_diag[task.id % kSleepDiagSlots];
+        rec.task_id = 0;
+        rec.generation = 0;
+#endif
+        return false;
+    }
+#if CONFIG_PARK_DIAG
+    {
+        // Success-only accounting after the slot is live.
         __atomic_fetch_add(&g_sleep_arm_total, 1, __ATOMIC_RELAXED);
-        // #647 Phase-2: arm witness. Ticks from the same integer
-        // formula as the PARK-DIAG budget_ticks (ceil-free).
-        {
-            const uint64_t arm_ticks =
-                CONFIG_TICK_HZ != 0
-                    ? (budget_ns *
-                       static_cast<uint64_t>(CONFIG_TICK_HZ)) /
-                          1000000000ULL
-                    : 0;
-            park_trace_record(ParkTraceKind::SleepArm, task, arm_ticks,
-                              0);
-        }
+        const uint64_t arm_ticks =
+            CONFIG_TICK_HZ != 0
+                ? (budget_ns *
+                   static_cast<uint64_t>(CONFIG_TICK_HZ)) /
+                      1000000000ULL
+                : 0;
+        park_trace_record(ParkTraceKind::SleepArm, task, arm_ticks, 0);
     }
 #endif
     return true;
@@ -832,6 +839,8 @@ void PosixTime::sleep_fire(void *context) noexcept {
 #endif
         return;
     }
+    // Issue #738: acquire-load armed before reading plain sleep_gen.
+    const bool armed = __atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE);
     if (task->generation != task->sleep_gen) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_generation, 1, __ATOMIC_RELAXED);
@@ -840,7 +849,7 @@ void PosixTime::sleep_fire(void *context) noexcept {
 #endif
         return;
     }
-    if (!__atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE)) {
+    if (!armed) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_unarmed, 1, __ATOMIC_RELAXED);
         // #647 Phase-2: fire witness, gate index 3 (unarmed).
