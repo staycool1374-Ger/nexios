@@ -14,6 +14,13 @@
 ; You should have received a copy of the GNU General Public License
 ; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+; Issue #735: depth-2 apply vector allowlist from the single source
+; src/kernel/arch/apply_gate_vectors.def (generated include).
+%include "apply_gate_vectors_x86.inc"
+%ifndef APPLY_GATE_X86_APIC_TIMER
+%error "apply_gate_vectors_x86.inc missing or empty (#735)"
+%endif
+
 extern handle_interrupt_c
 ; Issue #25 C1: switch atoms are per-CPU arrays.  This file indexes them
 ; by the owning CPU (r11 = [gs:0x10], set once at epilogue entry) because
@@ -192,7 +199,7 @@ isr_common:
     cmp qword [gs:0x20], 3
     jae .restore_tss_fix
     mov rax, [rsp + 15*8]
-    cmp rax, 32
+    cmp rax, APPLY_GATE_X86_LEGACY_PIT
     je .apply_allowed
     ; Issue #26: APIC timer vector moved 64 -> 0xE0 (INV-TPR5).  A nested
     ; tick MUST apply here: a task blocked in a syscall hlt-loop publishes
@@ -201,13 +208,13 @@ isr_common:
     ; (RMS sees the pending arm and returns early every tick: total stall).
     ; §1 freeze (issue #67): 0xE0 is THE scheduler tick (64 ordinary
     ; since #26); nested-timer apply rule unchanged.
-    cmp rax, 0xE0
+    cmp rax, APPLY_GATE_X86_APIC_TIMER
     je .apply_allowed
     ; M3 (F3/Q3): self-triggered apply (SCHED_APPLY_VECTOR 0xE1) takes
     ; the same depth-2 nested-apply path.  Unregistered C++ handler by
     ; design (the vector exists only to take the trap); the apply gate
     ; below validates the pending arm, so a stray 0xE1 is a no-op.
-    cmp rax, 0xE1
+    cmp rax, APPLY_GATE_X86_SCHED_APPLY
     jne .restore_tss_fix
 .apply_allowed:
     lea rax, [rel scheduler_save_rsp_to]

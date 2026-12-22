@@ -7,6 +7,12 @@
 # Must be 4-byte aligned for stvec Direct mode (low 2 bits = 0)
 .balign 4
 .equ SAVE_SIZE, 296
+# Issue #735: depth-2 apply cause allowlist from the single source
+# src/kernel/arch/apply_gate_vectors.def (generated include).
+#include "apply_gate_vectors_rv64.inc"
+.ifndef APPLY_GATE_RV64_S_TIMER
+.err
+.endif
 
 # Register save area offsets (from sp) — up here because the entry swap
 # path (issue #206 E1) references OFF_* before the classic save block:
@@ -267,9 +273,9 @@ nested_timer:
     ld t0, OFF_SCAUSE(sp)
     bge t0, zero, 8f
     andi t0, t0, 0x7ff
-    li t1, 5
+    li t1, APPLY_GATE_RV64_S_TIMER
     beq t0, t1, apply
-    li t1, 1
+    li t1, APPLY_GATE_RV64_SSIP
     bne t0, t1, 8f
 apply:
     # H2 generation-lock (mirrors x86_64 isr_stubs .depth_ok): capture the

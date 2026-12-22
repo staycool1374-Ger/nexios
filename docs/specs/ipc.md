@@ -276,8 +276,10 @@ hardware ISR, at a nested ISR inside a syscall trap, and under stale
 nesting/trap-slot state with IF==0 - those keep the tick path
 (fail-closed). `entry_if == 1` is the INV-MK-4 proof of not-a-hardware-ISR.
 Apply stays epilogue-only (INV-MK-5): depth 1 at the syscall tail, or
-depth 2 for the nested tick/self-trigger epilogue (x86 allowlist vectors
-32, 0xE0, 0xE1; rv64 causes 5/1; aarch64 via `irq_context_switch_common`).
+depth 2 for the nested tick/self-trigger epilogue (allowlist single source:
+`src/kernel/arch/apply_gate_vectors.def`; arch-specific vectors/causes and
+anchors in `docs/specs/irq-preemption-contract.md` §4; aarch64 via
+`irq_context_switch_common`).
 The `refused_isr` oracle counts these shared-predicate denials.
 
 ## 5. Sync Audit Findings (status ledger)
