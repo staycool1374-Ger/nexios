@@ -336,3 +336,35 @@ retired); S5 removes `CONFIG_TERM_SRV` and lands final release defaults
 `CONFIG_DRIVER_PD_BLOCK` removed/error; `CONFIG_DRIVER_PD_MAX_CAPS=16`, frame
 maps 64, SHM rings 64, VFS channels 16, initrd max 6 MiB). Each flip lands with
 its test migration and 2×3 + style/sched-lock gates.
+
+
+### 1.14a #476 S4 VFSD/block/mapping-budget code (landed; defaults pending QE gate)
+
+S4 adds the VFSD budget knobs with target values active in code:
+`CONFIG_VFS_INITRD_MAX_BYTES=0x600000` (must equal
+`CONFIG_VFS_INITRD_MAX_CHUNKS * CONFIG_USER_SHM_REGION_SIZE`),
+`CONFIG_VFS_INITRD_MAX_CHUNKS=3`, `CONFIG_VFS_MAX_CHANNELS=16`
+(`#error`-guarded to 1..16 for the 4-bit wake-tag slot field).
+`CONFIG_VFS_SRV=1` now requires
+`13 + 2*CONFIG_VFS_MAX_CHANNELS (45) <= CONFIG_CAP_MAX_FRAME_MAPS <= 64`
+and the SHM VA window end ≤ `CONFIG_USER_THREAD_STACK_BASE`.
+Mapping/SHM code and static asserts support 64 FrameUserMap slots /
+64 SHM rings / 128 foreign slots / SHM VA `0x62000000..0x6A000000` /
+thread base `0x6C000000`.
+
+**Pending default flips (exact hunks for the S4 QE gate; not applied in
+this slice):**
+- `src/kernel/nexios_config.h`: `CONFIG_CAP_MAX_FRAME_MAPS` `8 → 64`.
+- `src/kernel/nexios_config.h`: `CONFIG_SHM_MGR_MAX_RINGS` follows
+  `CONFIG_CAP_MAX_FRAME_MAPS` automatically (64 when SHM_MGR is enabled);
+  set `CONFIG_SHM_MGR_MAX_RINGS 64` explicitly if a non-derived default is
+  wanted.
+- `src/kernel/nexios_config.h`: `CONFIG_USER_THREAD_STACK_BASE`
+  `0x64000000ULL → 0x6C000000ULL`.
+- `src/kernel/nexios_config.h`: `CONFIG_VFS_SRV 0 → 1` and
+  `CONFIG_BLOCK_SRV 0 → 1` after their gate classes pass.
+- QE test migrations that land with those flips: `test_shm_mgr_live`
+  `pair[8]` → `CONFIG_SHM_MGR_MAX_RINGS+1` derivation, capacity tests,
+  `test_isolate`/`test_iocd`/`test_daemon_restart_crash`/`test_infra`/
+  `test_idle_monitor`/`test_vfsd`/`test_vfsd_auth`, `vfs_srv_live` →
+  `vfsd_live`, `block_srv_live` arch rows.

@@ -64,6 +64,13 @@ uint64_t read_seconds() noexcept;
 /// @brief Populate a broken-down UTC tm from read_seconds().
 void read_time(arch::tm &out) noexcept;
 
+/// @brief Bind the RTC PD for the current proxy epoch (idempotent,
+///        task-context; fail-closed when the PD owns the device but is
+///        dead).  S4 callers use this instead of the driver_pds internal.
+bool ensure_bound() noexcept;
+/// @brief Command the RTC PD to re-push its anchor feed (issue #194).
+bool push_anchor_epoch() noexcept;
+
 } // namespace rtc_client
 } // namespace time
 } // namespace kernel

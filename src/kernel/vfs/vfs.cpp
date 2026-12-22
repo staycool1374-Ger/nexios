@@ -21,6 +21,11 @@
 /// ops.
 
 #include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/vfs/pipe.hpp>
+#include <kernel/cap/cwd.hpp>
 #include <kernel/vfs/tmpfs.hpp>
 #include <kernel/vfs/ramdisk_fs.hpp>
 #include <kernel/vfs/devfs.hpp>
@@ -39,6 +44,7 @@
 #if CONFIG_VFS_SRV
 #include <kernel/vfs/vfs_route.hpp>
 #include <kernel/vfs/vfs_chan.hpp>
+#include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
 #endif
 
@@ -59,121 +65,6 @@ Vnode *get_root_vnode() {
 /// @brief Set the global root vnode.
 void set_root_vnode(Vnode &vnode) {
     root_vnode_global = &vnode;
-}
-
-/// @brief Allocate a file descriptor entry.
-/// @return The fd index, or VFS_INVALID if full.
-int FdTable::alloc() {
-    for (size_t i = 0; i < MAX_FDS; ++i) {
-        if (!fds[i].used) {
-            fds[i].used = true;
-            fds[i].vnode = nullptr;
-            fds[i].offset = 0;
-            fds[i].flags = 0;
-#if CONFIG_VFS_SRV
-            fds[i].open_id = 0;
-#endif
-            kernel::test::ResourceTracker::instance().track_fd_add();
-            return static_cast<int>(i);
-        }
-    }
-    return VFS_INVALID;
-}
-
-/// @brief Allocate a file descriptor entry with error code.
-/// @return VfsError code.
-VfsError FdTable::alloc_err(int &out_fd) {
-    for (size_t i = 0; i < MAX_FDS; ++i) {
-        if (!fds[i].used) {
-            fds[i].used = true;
-            fds[i].vnode = nullptr;
-            fds[i].offset = 0;
-            fds[i].flags = 0;
-#if CONFIG_VFS_SRV
-            fds[i].open_id = 0;
-#endif
-            kernel::test::ResourceTracker::instance().track_fd_add();
-            out_fd = static_cast<int>(i);
-            return VFS_ERR_OK;
-        }
-    }
-    return VFS_ERR_FD_TABLE_FULL;
-}
-
-/// @brief Release a file descriptor entry.
-void FdTable::free(int file_descriptor) {
-#if CONFIG_VFS_SRV
-    if (file_descriptor < 0 || static_cast<size_t>(file_descriptor) >= MAX_FDS)
-        return;
-    fd_release(*this, file_descriptor, true);
-#else
-    if (file_descriptor < 0 || static_cast<size_t>(file_descriptor) >= MAX_FDS)
-        return;
-    if (fds[file_descriptor].used && fds[file_descriptor].vnode) {
-        if (vnode_ref_dec(fds[file_descriptor].vnode)) {
-            if (fds[file_descriptor].vnode->ops->close)
-                fds[file_descriptor].vnode->ops->close(
-                    *fds[file_descriptor].vnode);
-        }
-    }
-    if (fds[file_descriptor].used) {
-        kernel::test::ResourceTracker::instance().track_fd_remove();
-    }
-    fds[file_descriptor].used = false;
-    fds[file_descriptor].vnode = nullptr;
-    fds[file_descriptor].offset = 0;
-    fds[file_descriptor].flags = 0;
-#endif
-}
-
-/// @brief Release a file descriptor entry with error code.
-/// @return VfsError code.
-VfsError FdTable::free_err(int file_descriptor) {
-#if CONFIG_VFS_SRV
-    if (file_descriptor < 0 || static_cast<size_t>(file_descriptor) >= MAX_FDS)
-        return VFS_ERR_INVALID_FD;
-    fd_release(*this, file_descriptor, true);
-    return VFS_ERR_OK;
-#else
-    if (file_descriptor < 0 || static_cast<size_t>(file_descriptor) >= MAX_FDS)
-        return VFS_ERR_INVALID_FD;
-    if (fds[file_descriptor].used && fds[file_descriptor].vnode) {
-        if (vnode_ref_dec(fds[file_descriptor].vnode)) {
-            if (fds[file_descriptor].vnode->ops->close)
-                fds[file_descriptor].vnode->ops->close(
-                    *fds[file_descriptor].vnode);
-        }
-    }
-    if (fds[file_descriptor].used) {
-        kernel::test::ResourceTracker::instance().track_fd_remove();
-    }
-    fds[file_descriptor].used = false;
-    fds[file_descriptor].vnode = nullptr;
-    fds[file_descriptor].offset = 0;
-    fds[file_descriptor].flags = 0;
-    return VFS_ERR_OK;
-#endif
-}
-
-/// @brief Look up a file descriptor by index.
-/// @return Pointer to the entry, or nullptr if invalid.
-FileDescription *FdTable::get(int file_descriptor) {
-    if (file_descriptor < 0 || static_cast<size_t>(file_descriptor) >= MAX_FDS)
-        return nullptr;
-    if (!fds[file_descriptor].used)
-        return nullptr;
-    return &fds[file_descriptor];
-}
-
-/// @brief Look up a file descriptor by index with error code.
-/// @return VfsError code.
-VfsError FdTable::get_err(int file_descriptor, FileDescription *&out_fd) {
-    if (file_descriptor < 0 || static_cast<size_t>(file_descriptor) >= MAX_FDS)
-        return VFS_ERR_INVALID_FD;
-    if (!fds[file_descriptor].used)
-        return VFS_ERR_INVALID_FD;
-    out_fd = &fds[file_descriptor];
-    return VFS_ERR_OK;
 }
 
 /// @brief Resolve an absolute or relative path to a vnode.
@@ -229,7 +120,7 @@ Vnode *resolve(const char *path) {
             ++search;
     } else {
         current =
-            (task && task->cwd_vnode) ? task->cwd_vnode : root_vnode_global;
+            (task && cap::cwd_legacy_vnode(task->cwd)) ? static_cast<Vnode *>(cap::cwd_legacy_vnode(task->cwd)) : root_vnode_global;
     }
 
     if (!current)
@@ -615,7 +506,7 @@ Vnode *resolve_parent(const char *path, const char *&out_name) {
         return nullptr;
     auto *task = Scheduler::current_task();
     Vnode *cwd =
-        (task && task->cwd_vnode) ? task->cwd_vnode : root_vnode_global;
+        (task && cap::cwd_legacy_vnode(task->cwd)) ? static_cast<Vnode *>(cap::cwd_legacy_vnode(task->cwd)) : root_vnode_global;
     // Uniform OWNED return (issue #268): take the caller's reference on
     // the borrowed cwd/global root; slash-case resolve() is already owned.
     if (cwd)
@@ -822,302 +713,953 @@ VfsError unlink_err(const char *path) {
     return result == 0 ? VFS_ERR_OK : VFS_ERR_IO_ERROR;
 }
 
-// ---------------------------------------------------------------------------
-// #517 Option C — PD open-description pool + fd lifecycle helpers
-// ---------------------------------------------------------------------------
-
-#if CONFIG_VFS_SRV
-
-namespace {
-
-sync::SpinLock g_open_desc_lock{};
-OpenDescription g_open_descs[OPEN_DESC_MAX] = {};
-size_t g_open_desc_live = 0;
-
-void desc_capture(const OpenDescription &d, OpenDescRelease &out) {
-    out.last = true;
-    out.kind = d.kind;
-    out.backend = d.backend;
-    out.chan_slot = d.chan_slot;
-    out.chan_gen = d.chan_gen;
-    out.pd_handle = d.pd_handle;
-    out.offset = d.offset;
-    out.file_size = d.file_size;
-    out.object_ino = d.object_ino;
-    out.mode = d.mode;
-    for (size_t i = 0; i < sizeof(out.path); ++i) {
-        out.path[i] = d.path[i];
-    }
-}
-
-void desc_zero(OpenDescription &d) {
-    __builtin_memset(&d, 0, sizeof(d));
-}
-
-void open_desc_add_ref(uint32_t open_id) {
-    if (open_id == 0 || open_id > OPEN_DESC_MAX) {
-        return;
-    }
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    OpenDescription &d = g_open_descs[open_id - 1];
-    if (d.live) {
-        d.refcount++;
-    }
-}
-
-} // namespace
-
-OpenDescription *open_desc_get(uint32_t open_id) {
-    if (open_id == 0 || open_id > OPEN_DESC_MAX) {
-        return nullptr;
-    }
-    OpenDescription *d = &g_open_descs[open_id - 1];
-    if (!d->live) {
-        return nullptr;
-    }
-    return d;
-}
-
-uint32_t open_desc_alloc(uint8_t kind, uint8_t backend, uint32_t object_ino,
-                         uint64_t file_size, uint32_t mode, uint64_t flags,
-                         uint64_t pd_handle, uint32_t chan_slot,
-                         uint32_t chan_gen, const char *path) {
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    for (size_t i = 0; i < OPEN_DESC_MAX; ++i) {
-        OpenDescription &d = g_open_descs[i];
-        if (d.live) {
-            continue;
-        }
-        desc_zero(d);
-        d.refcount = 1;
-        d.op_pin = 0;
-        d.io_busy = 0;
-        d.owner_id = 0;
-        d.owner_gen = 0;
-        d.object_ino = object_ino;
-        d.mode = mode;
-        d.chan_slot = chan_slot;
-        d.chan_gen = chan_gen;
-        d.pd_ino = 0;
-        d.file_size = file_size;
-        d.pd_handle = pd_handle;
-        d.offset = 0;
-        d.flags = flags;
-        d.backend = backend;
-        d.kind = kind;
-        d.live = 1;
-        if (path != nullptr) {
-            size_t n = 0;
-            while (n + 1 < sizeof(d.path) && path[n] != '\0') {
-                d.path[n] = path[n];
-                ++n;
-            }
-            d.path[n] = '\0';
-        }
-        g_open_desc_live++;
-        return static_cast<uint32_t>(i + 1);
-    }
-    return 0;
-}
-
-bool open_desc_op_enter(uint32_t open_id, uint64_t id, uint32_t gen) {
-    if (open_id == 0 || open_id > OPEN_DESC_MAX) {
-        return false;
-    }
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    OpenDescription &d = g_open_descs[open_id - 1];
-    if (!d.live || d.io_busy != 0) {
-        return false;
-    }
-    d.io_busy = 1;
-    d.owner_id = static_cast<uint32_t>(id);
-    d.owner_gen = gen;
-    d.op_pin++;
-    d.refcount++;
-    return true;
-}
-
-OpenDescRelease open_desc_op_exit(uint32_t open_id, uint64_t id,
-                                  uint32_t gen) {
-    OpenDescRelease out{};
-    if (open_id == 0 || open_id > OPEN_DESC_MAX) {
-        return out;
-    }
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    OpenDescription &d = g_open_descs[open_id - 1];
-    if (!d.live) {
-        return out;
-    }
-    if (d.io_busy != 0 && d.owner_id == static_cast<uint32_t>(id) &&
-        d.owner_gen == gen) {
-        d.io_busy = 0;
-        d.owner_id = 0;
-        d.owner_gen = 0;
-        if (d.op_pin > 0) {
-            d.op_pin--;
-        }
-        if (d.refcount > 0) {
-            d.refcount--;
-        }
-    }
-    if (d.refcount == 0) {
-        desc_capture(d, out);
-        desc_zero(d);
-        if (g_open_desc_live > 0) {
-            g_open_desc_live--;
-        }
-    }
-    return out;
-}
-
-bool open_desc_task_died(uint64_t id, uint32_t gen, OpenDescRelease &out) {
-    out = OpenDescRelease{};
-    out.last = false;
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    for (size_t i = 0; i < OPEN_DESC_MAX; ++i) {
-        OpenDescription &d = g_open_descs[i];
-        if (!d.live || d.io_busy == 0 ||
-            d.owner_id != static_cast<uint32_t>(id) ||
-            d.owner_gen != gen) {
-            continue;
-        }
-        d.io_busy = 0;
-        d.owner_id = 0;
-        d.owner_gen = 0;
-        if (d.op_pin > 0) {
-            d.op_pin--;
-        }
-        if (d.refcount > 0) {
-            d.refcount--;
-        }
-        if (d.refcount == 0) {
-            desc_capture(d, out);
-            desc_zero(d);
-            if (g_open_desc_live > 0) {
-                g_open_desc_live--;
-            }
-            out.last = true;
-        }
-        return true;
-    }
-    return false;
-}
-
-OpenDescRelease open_desc_fd_unref(uint32_t open_id) {
-    OpenDescRelease out{};
-    if (open_id == 0 || open_id > OPEN_DESC_MAX) {
-        return out;
-    }
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    OpenDescription &d = g_open_descs[open_id - 1];
-    if (!d.live) {
-        return out;
-    }
-    if (d.refcount > 0) {
-        d.refcount--;
-    }
-    if (d.refcount == 0) {
-        desc_capture(d, out);
-        desc_zero(d);
-        if (g_open_desc_live > 0) {
-            g_open_desc_live--;
-        }
-    }
-    return out;
-}
-
-bool open_desc_has_ref(uint32_t open_id) {
-    if (open_id == 0 || open_id > OPEN_DESC_MAX) {
-        return false;
-    }
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    const OpenDescription &d = g_open_descs[open_id - 1];
-    return d.live && d.refcount > 0;
-}
-
-size_t open_desc_live_count() {
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    return g_open_desc_live;
-}
-
-void open_desc_snapshot_reset() {
-    sync::IrqSpinLockGuard guard(g_open_desc_lock);
-    __builtin_memset(g_open_descs, 0, sizeof(g_open_descs));
-    g_open_desc_live = 0;
-}
-
-void fd_install_kernel(FileDescription &desc, Vnode *vnode, uint64_t flags) {
-    desc.vnode = vnode;
-    desc.offset = 0;
-    desc.flags = flags;
-    desc.used = true;
-    desc.open_id = 0;
-}
-
-void fd_share(const FileDescription &src, FileDescription &dst) {
-    dst = src;
-    if (dst.vnode) {
-        vnode_ref_inc(dst.vnode);
-    }
-    if (dst.open_id != 0) {
-        open_desc_add_ref(dst.open_id);
-    }
-}
-
-void fd_release(FdTable &table, int fd, bool allow_ipc) {
-    if (fd < 0 || static_cast<size_t>(fd) >= MAX_FDS) {
-        return;
-    }
-    FileDescription &d = table.fds[fd];
-    if (!d.used) {
-        return;
-    }
-    const uint32_t open_id = d.open_id;
-    Vnode *vn = d.vnode;
-    d.used = false;
-    d.vnode = nullptr;
-    d.offset = 0;
-    d.flags = 0;
-    d.open_id = 0;
-    kernel::test::ResourceTracker::instance().track_fd_remove();
-    if (open_id != 0) {
-        OpenDescRelease rel = open_desc_fd_unref(open_id);
-        if (rel.last) {
-            vfs_route::vfs_route_finish_close(rel, allow_ipc);
-        }
-        return;
-    }
-    if (vn) {
-        const bool dec = vnode_ref_dec(vn);
-        if (dec || (!allow_ipc && vn->refcount == 0)) {
-            if (vn->ops && vn->ops->close) {
-                vn->ops->close(*vn);
-            }
-        }
-    }
-}
-
-void fd_release_noref(FdTable &table, int fd) {
-    if (fd < 0 || static_cast<size_t>(fd) >= MAX_FDS) {
-        return;
-    }
-    FileDescription &d = table.fds[fd];
-    if (!d.used) {
-        return;
-    }
-    Vnode *vn = d.vnode;
-    if (vn && vn->ops && vn->ops->close) {
-        vn->ops->close(*vn);
-    }
-    kernel::test::ResourceTracker::instance().track_fd_remove();
-    d.used = false;
-    d.vnode = nullptr;
-    d.offset = 0;
-    d.flags = 0;
-    d.open_id = 0;
-}
-
-#endif // CONFIG_VFS_SRV
 
 } // namespace vfs
+} // namespace kernel
+
+namespace kernel {
+// ---------------------------------------------------------------------------
+// VFSD / per-open channel client homes (issue #476 S4).  The #517 Option C
+// implementation lives in the retained kernel/vfs TUs until S5; these
+// clients expose the S4 contract from ipc/ without callers including
+// kernel/vfs headers.
+// ---------------------------------------------------------------------------
+namespace vfs_client {
+
+void set_pid(uint64_t pid) noexcept {
+#if CONFIG_VFS_SRV
+    vfs_srv::set_vfs_srv_pid(pid);
+#else
+    pd_registry::set_role_pid(sdf::PdRole::VFS_SRV, pid);
+#endif
+}
+
+uint64_t get_pid() noexcept {
+#if CONFIG_VFS_SRV
+    return vfs_srv::get_vfs_srv_pid();
+#else
+    return pd_registry::role_pid(sdf::PdRole::VFS_SRV);
+#endif
+}
+
+bool alive() noexcept {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_alive();
+#else
+    return pd_registry::role_alive(sdf::PdRole::VFS_SRV);
+#endif
+}
+
+uint32_t epoch() noexcept {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_epoch();
+#else
+    return pd_registry::epoch();
+#endif
+}
+
+void bump_epoch() noexcept {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_bump_epoch();
+#else
+    pd_registry::bump_epoch();
+#endif
+}
+
+void on_restart(uint64_t pid) {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_on_restart(pid);
+#else
+    pd_registry::set_role_pid(sdf::PdRole::VFS_SRV, pid);
+    pd_registry::bump_epoch();
+#endif
+}
+
+void on_pd_death(uint64_t pid, uint32_t gen) {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_on_pd_death(pid, gen);
+#else
+    (void)pid;
+    (void)gen;
+#endif
+}
+
+void note_dead_owner(uint32_t owner_id, uint32_t owner_gen) {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_note_dead_owner(owner_id, owner_gen);
+#else
+    pd_registry::note_dead_owner(owner_id, owner_gen);
+#endif
+}
+
+bool bind() {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_bind();
+#else
+    return false;
+#endif
+}
+
+uint8_t backend_mask() {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_backend_mask();
+#else
+    return 0;
+#endif
+}
+
+bool backend_available(vfs_srv::VfsBackend backend) {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_backend_available(backend);
+#else
+    (void)backend;
+    return false;
+#endif
+}
+
+bool rpc(const vfs_srv::VfsRpc &req, vfs_srv::VfsRpc &reply) {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_rpc(req, reply);
+#else
+    (void)req;
+    (void)reply;
+    return false;
+#endif
+}
+
+int64_t fault_corrupt() {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_fault_corrupt();
+#else
+    return -38; // -ENOSYS
+#endif
+}
+
+vfs_srv::VfsSrvIdentity capture_identity() noexcept {
+    vfs_srv::VfsSrvIdentity id{};
+#if CONFIG_VFS_SRV
+    id = vfs_srv::vfs_srv_capture_identity();
+#else
+    id.pid = pd_registry::role_pid(sdf::PdRole::VFS_SRV);
+    id.gen = 0;
+    id.epoch = pd_registry::epoch();
+#endif
+    return id;
+}
+
+void restore_identity(const vfs_srv::VfsSrvIdentity &identity) {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_restore_identity(identity);
+#else
+    pd_registry::set_role_pid(sdf::PdRole::VFS_SRV, identity.pid);
+#endif
+}
+
+void snapshot_reset() {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_snapshot_reset();
+#else
+    pd_registry::reset_for_test();
+#endif
+}
+
+vfs_srv::VfsRouteStats route_stats() {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_route_stats();
+#else
+    return vfs_srv::VfsRouteStats{};
+#endif
+}
+
+void route_stats_reset() {
+#if CONFIG_VFS_SRV
+    vfs_srv::vfs_srv_route_stats_reset();
+#endif
+}
+
+bool test_drop_pd_window() {
+#if CONFIG_VFS_SRV
+    return vfs_srv::vfs_srv_test_drop_pd_window();
+#else
+    return false;
+#endif
+}
+
+} // namespace vfs_client
+
+namespace vfs_channel_client {
+
+#if CONFIG_VFS_SRV
+namespace {
+inline int64_t route_rc(int64_t rc) noexcept { return rc; }
+} // namespace
+#endif
+
+int64_t open(TaskControlBlock &task, const char *path, uint64_t flags) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_open(task, path, flags);
+#else
+    (void)task;
+    (void)path;
+    (void)flags;
+    return kRouteKernelLocal;
+#endif
+}
+
+int64_t stat_path(TaskControlBlock &task, const char *path,
+                  vfs::VfsStat &out) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_stat(task, path, out);
+#else
+    (void)task;
+    (void)path;
+    (void)out;
+    return kRouteKernelLocal;
+#endif
+}
+
+int64_t readdir(TaskControlBlock &task, int fd, uint64_t &pos,
+                vfs::Dirent &dent) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_readdir(task, fd, pos, dent);
+#else
+    (void)task;
+    (void)fd;
+    (void)pos;
+    (void)dent;
+    return kRouteKernelLocal;
+#endif
+}
+
+int64_t mkdir(TaskControlBlock &task, const char *path, uint16_t mode) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_mkdir(task, path, mode);
+#else
+    (void)task;
+    (void)path;
+    (void)mode;
+    return kRouteKernelLocal;
+#endif
+}
+
+int64_t unlink(TaskControlBlock &task, const char *path, bool rmdir) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_unlink(task, path, rmdir);
+#else
+    (void)task;
+    (void)path;
+    (void)rmdir;
+    return kRouteKernelLocal;
+#endif
+}
+
+int64_t read(cap::FileDescription &f, TaskControlBlock &task, uint8_t *out,
+             uint64_t count) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_read(f, task, out, count);
+#else
+    (void)f;
+    (void)task;
+    (void)out;
+    (void)count;
+    return -38;
+#endif
+}
+
+int64_t write(cap::FileDescription &f, TaskControlBlock &task,
+              const uint8_t *in, uint64_t count) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_write(f, task, in, count);
+#else
+    (void)f;
+    (void)task;
+    (void)in;
+    (void)count;
+    return -38;
+#endif
+}
+
+int64_t lseek(cap::FileDescription &f, int64_t offset, int whence,
+              uint64_t &out_pos) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_lseek(f, offset, whence, out_pos);
+#else
+    (void)f;
+    (void)offset;
+    (void)whence;
+    (void)out_pos;
+    return -38;
+#endif
+}
+
+bool fstat(const cap::FileDescription &f, vfs::VfsStat &out) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_fstat(f, out);
+#else
+    (void)f;
+    (void)out;
+    return false;
+#endif
+}
+
+bool is_pd_fd(const cap::FileDescription &f) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_is_pd_fd(f);
+#else
+    (void)f;
+    return false;
+#endif
+}
+
+void finish_close(const vfs_srv::OpenDescRelease &rel, bool allow_ipc) {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_finish_close(rel, allow_ipc);
+#else
+    (void)rel;
+    (void)allow_ipc;
+#endif
+}
+
+void task_died(TaskControlBlock &task, uint64_t task_id,
+               uint32_t generation) {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_task_died(task, task_id, generation);
+#else
+    (void)task;
+    (void)task_id;
+    (void)generation;
+#endif
+}
+
+void snapshot_reset() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_snapshot_reset();
+    vfs_chan::vfs_chan_snapshot_reset();
+#else
+    (void)0;
+#endif
+}
+
+bool route_authorize(uint64_t op, uint64_t pid, const char *path,
+                     uint64_t ino) {
+    return authorize(op, pid, path, ino);
+}
+
+void note_auth() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_auth();
+#endif
+}
+
+void note_dup() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_dup();
+#endif
+}
+
+void note_rpc() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_rpc();
+#endif
+}
+
+void note_channel_wait() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_channel_wait();
+#endif
+}
+
+void note_notify() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_notify();
+#endif
+}
+
+void note_block_call() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_block_call();
+#endif
+}
+
+void note_rollback() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_note_rollback();
+#endif
+}
+
+vfs_srv::VfsRouteStats route_stats() {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_route_stats();
+#else
+    return vfs_srv::VfsRouteStats{};
+#endif
+}
+
+void route_stats_reset() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_route_stats_reset();
+#endif
+}
+
+void chan_init() {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_init();
+#endif
+}
+
+vfs_srv::VfsChanStats chan_stats() {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_stats();
+#else
+    return vfs_srv::VfsChanStats{};
+#endif
+}
+
+void chan_stats_reset() {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_stats_reset();
+#endif
+}
+
+size_t chan_live_count() {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_live_count();
+#else
+    return 0;
+#endif
+}
+
+void notify_pulse(TaskControlBlock &caller, uint64_t target_id,
+                  uint64_t value) {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_notify_pulse(caller, target_id, value);
+#else
+    (void)caller;
+    (void)target_id;
+    (void)value;
+#endif
+}
+
+void chan_task_died(TaskControlBlock &task, uint64_t task_id,
+                    uint32_t generation) {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_task_died(task, task_id, generation);
+#else
+    (void)task;
+    (void)task_id;
+    (void)generation;
+#endif
+}
+
+void chan_on_pd_death(uint64_t pid, uint32_t gen) {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_on_pd_death(pid, gen);
+#else
+    (void)pid;
+    (void)gen;
+#endif
+}
+
+void chan_snapshot_reset() {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_snapshot_reset();
+#endif
+}
+
+void chan_note_rpc_claim_busy() noexcept {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_note_rpc_claim_busy();
+#endif
+}
+
+int64_t open_local(uint8_t backend, uint32_t &out_slot,
+                   uint32_t &out_gen, uint8_t *&out_stage) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_open_local(backend, out_slot, out_gen,
+                                         out_stage);
+#else
+    (void)backend;
+    out_slot = 0;
+    out_gen = 0;
+    out_stage = nullptr;
+    return -38;
+#endif
+}
+
+int64_t mint_remote(uint64_t pd_handle, uint64_t file_size, uint32_t mode,
+                    uint32_t &out_slot, uint32_t &out_gen,
+                    uint64_t &out_phys) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_mint_remote(pd_handle, file_size, mode,
+                                          out_slot, out_gen, out_phys);
+#else
+    (void)pd_handle;
+    (void)file_size;
+    (void)mode;
+    out_slot = 0;
+    out_gen = 0;
+    out_phys = 0;
+    return -38;
+#endif
+}
+
+int64_t bind_remote(uint32_t slot, uint32_t gen) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_bind_remote(slot, gen);
+#else
+    (void)slot;
+    (void)gen;
+    return -38;
+#endif
+}
+
+uint8_t *local_buffer(uint32_t slot, uint32_t gen) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_local_buffer(slot, gen);
+#else
+    (void)slot;
+    (void)gen;
+    return nullptr;
+#endif
+}
+
+uint8_t *scratch_buffer(uint32_t slot) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_scratch_buffer(slot);
+#else
+    (void)slot;
+    return nullptr;
+#endif
+}
+
+int64_t remote_io(uint32_t slot, uint32_t gen, bool is_write,
+                  uint64_t offset, uint8_t *buf, uint32_t len,
+                  uint32_t &out_len, uint64_t &out_file_size) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_remote_io(slot, gen, is_write, offset, buf,
+                                        len, out_len, out_file_size);
+#else
+    (void)slot;
+    (void)gen;
+    (void)is_write;
+    (void)offset;
+    (void)buf;
+    (void)len;
+    out_len = 0;
+    out_file_size = 0;
+    return -38;
+#endif
+}
+
+int64_t release(uint32_t slot, uint32_t gen) {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_release(slot, gen);
+#else
+    (void)slot;
+    (void)gen;
+    return -38;
+#endif
+}
+
+bool bound_or_rebind() {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_srv_bound_or_rebind();
+#else
+    return false;
+#endif
+}
+
+void record_bound(uint64_t phys, uint64_t pages, uint8_t mask,
+                  uint32_t epoch) {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_srv_record_bound(phys, pages, mask, epoch);
+#else
+    (void)phys;
+    (void)pages;
+    (void)mask;
+    (void)epoch;
+#endif
+}
+
+uint8_t bound_mask(uint32_t epoch) {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_srv_bound_mask(epoch);
+#else
+    (void)epoch;
+    return 0;
+#endif
+}
+
+uint64_t bound_phys() {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_srv_bound_phys();
+#else
+    return 0;
+#endif
+}
+
+uint8_t *window_base() {
+#if CONFIG_VFS_SRV
+    return vfs_route::vfs_srv_window_base();
+#else
+    return nullptr;
+#endif
+}
+
+void bound_clear() {
+#if CONFIG_VFS_SRV
+    vfs_route::vfs_srv_bound_clear();
+#endif
+}
+
+void test_stall_service(bool on) noexcept {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_test_stall_service(on);
+#else
+    (void)on;
+#endif
+}
+
+void test_inject_send_failure(uint32_t count) noexcept {
+#if CONFIG_VFS_SRV
+    vfs_chan::vfs_chan_test_inject_send_failure(count);
+#else
+    (void)count;
+#endif
+}
+
+bool test_inject_stale_cpl(uint32_t slot, uint32_t gen) noexcept {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_test_inject_stale_cpl(slot, gen);
+#else
+    (void)slot;
+    (void)gen;
+    return false;
+#endif
+}
+
+bool test_waiter_present(uint32_t slot, uint32_t gen) noexcept {
+#if CONFIG_VFS_SRV
+    return vfs_chan::vfs_chan_test_waiter_present(slot, gen);
+#else
+    (void)slot;
+    (void)gen;
+    return false;
+#endif
+}
+
+} // namespace vfs_channel_client
+
+
+} // namespace kernel
+
+namespace kernel {
+namespace vfs_client {
+
+namespace {
+inline vfs::Vnode *vn_of(LocalNode *node) {
+    return reinterpret_cast<vfs::Vnode *>(node);
+}
+inline const vfs::Vnode *vn_of(const LocalNode *node) {
+    return reinterpret_cast<const vfs::Vnode *>(node);
+}
+} // namespace
+
+void local_init() { vfs::init(); }
+
+bool local_mount_initrd_root() {
+    return vfs::mount(vfs::initrd_fs, "/") == 0;
+}
+
+bool local_mount_devfs() {
+    vfs::devfs_init();
+    return vfs::mount(vfs::dev_fs, "/dev") == 0;
+}
+
+bool local_mount_procfs() {
+    return vfs::mount(vfs::proc_fs, "/proc") == 0;
+}
+
+bool local_mount_tmpfs() {
+    return vfs::mount(vfs::tmpfs_fs, "/tmp") == 0;
+}
+
+bool local_mount_fat32(const char *mount_point) {
+    return vfs::mount_fat32(mount_point) == 0;
+}
+
+void local_mount_ramdisk() { (void)vfs::ramdisk_fs_try_mount(); }
+
+bool local_mount_named(const char *fs_name, const char *mount_point) {
+    auto *fs = vfs::find_fs(fs_name);
+    return fs != nullptr && vfs::mount(*fs, mount_point) == 0;
+}
+
+LocalNode *local_resolve(const char *path) {
+    return reinterpret_cast<LocalNode *>(vfs::resolve(path));
+}
+
+LocalNode *local_resolve_parent(const char *path, const char *&out_name) {
+    const char *name = nullptr;
+    vfs::Vnode *parent = vfs::resolve_parent(path, name);
+    out_name = name;
+    return reinterpret_cast<LocalNode *>(parent);
+}
+
+void local_release(LocalNode *node) {
+    vfs::release(vn_of(node));
+}
+
+bool local_identity_match(const LocalNode *before, const LocalNode *after,
+                          uint64_t ino_before) {
+    return vfs::vnode_identity_match(vn_of(before), vn_of(after), ino_before);
+}
+
+uint64_t local_ino(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr ? vn->ino : 0;
+}
+
+uint64_t local_size(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr ? vn->size : 0;
+}
+
+uint16_t local_mode(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr ? vn->mode : 0;
+}
+
+bool local_is_dir(const LocalNode *node) {
+    return (local_mode(node) & vfs::S_IFDIR) != 0;
+}
+
+bool local_is_reg(const LocalNode *node) {
+    return (local_mode(node) & vfs::S_IFREG) != 0;
+}
+
+bool local_has_read(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr && vn->ops != nullptr && vn->ops->read != nullptr;
+}
+
+bool local_has_write(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr && vn->ops != nullptr && vn->ops->write != nullptr;
+}
+
+bool local_has_lseek(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr && vn->ops != nullptr && vn->ops->lseek != nullptr;
+}
+
+bool local_has_fstat(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr && vn->ops != nullptr && vn->ops->fstat != nullptr;
+}
+
+bool local_has_ioctl(const LocalNode *node) {
+    const auto *vn = vn_of(node);
+    return vn != nullptr && vn->ops != nullptr && vn->ops->ioctl != nullptr;
+}
+
+int64_t local_read(LocalNode *node, uint8_t *buffer, uint64_t count,
+                   uint64_t offset) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->read == nullptr) {
+        return vfs::VFS_INVALID;
+    }
+    return vn->ops->read(*vn, buffer, count, offset);
+}
+
+int64_t local_write(LocalNode *node, const uint8_t *buffer, uint64_t count,
+                    uint64_t offset) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->write == nullptr) {
+        return vfs::VFS_INVALID;
+    }
+    return vn->ops->write(*vn, buffer, count, offset);
+}
+
+int64_t local_lseek(LocalNode *node, int64_t offset, int whence,
+                    uint64_t *out_pos) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->lseek == nullptr) {
+        return vfs::VFS_INVALID;
+    }
+    return vn->ops->lseek(*vn, offset, whence, out_pos);
+}
+
+int local_fstat(LocalNode *node, vfs::VfsStat &st) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->fstat == nullptr) {
+        return -1;
+    }
+    return vn->ops->fstat(*vn, st);
+}
+
+int local_ioctl(LocalNode *node, uint64_t request,
+                kernel::CheckedPtr<uint8_t> arg) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->ioctl == nullptr) {
+        return -1;
+    }
+    return vn->ops->ioctl(*vn, request, arg);
+}
+
+bool local_readdir_merged(LocalNode *node, uint64_t &pos,
+                          vfs::Dirent &dent) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr) {
+        return false;
+    }
+    return vfs::readdir_merged(*vn, pos, dent) == 0;
+}
+
+LocalNode *local_lookup_child(LocalNode *node, const char *name) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->lookup == nullptr) {
+        return nullptr;
+    }
+    return reinterpret_cast<LocalNode *>(vn->ops->lookup(*vn, name));
+}
+
+int local_create_child(LocalNode *parent, const char *name, uint16_t mode) {
+    auto *vn = vn_of(parent);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->create == nullptr) {
+        return -1;
+    }
+    return vn->ops->create(*vn, name, mode);
+}
+
+int local_mkdir_child(LocalNode *parent, const char *name, uint16_t mode) {
+    auto *vn = vn_of(parent);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->mkdir == nullptr) {
+        return -1;
+    }
+    return vn->ops->mkdir(*vn, name, mode);
+}
+
+int local_unlink_child(LocalNode *parent, const char *name) {
+    auto *vn = vn_of(parent);
+    if (vn == nullptr || vn->ops == nullptr || vn->ops->unlink == nullptr) {
+        return -1;
+    }
+    return vn->ops->unlink(*vn, name);
+}
+
+errors::VfsError local_mkdir_err(const char *path, uint16_t mode) {
+    return vfs::mkdir_err(path, mode);
+}
+
+errors::VfsError local_unlink_err(const char *path) {
+    return vfs::unlink_err(path);
+}
+
+errors::VfsError local_create_err(const char *path, uint16_t mode) {
+    return vfs::create_err(path, mode);
+}
+
+int local_create_pipe(int fds[2]) { return vfs::create_pipe(fds); }
+
+LocalNode *local_root_vnode() {
+    return reinterpret_cast<LocalNode *>(vfs::get_root_vnode());
+}
+
+void local_node_open(LocalNode *node, uint64_t flags) {
+    auto *vn = vn_of(node);
+    if (vn != nullptr && vn->ops != nullptr && vn->ops->open != nullptr) {
+        (void)vn->ops->open(*vn, flags);
+    }
+}
+
+void local_node_hold(LocalNode *node) {
+    vfs::vnode_ref_inc(vn_of(node));
+}
+
+bool local_node_drop(LocalNode *node) {
+    return vfs::vnode_ref_dec(vn_of(node));
+}
+
+void local_node_drop_maybe_close(LocalNode *node) {
+    auto *vn = vn_of(node);
+    if (vn != nullptr && vfs::vnode_ref_dec(vn) && vn->ops != nullptr &&
+        vn->ops->close != nullptr) {
+        vn->ops->close(*vn);
+    }
+}
+
+void local_node_release_ref(LocalNode *node) { vfs::release(vn_of(node)); }
+
+void local_fd_release_node(LocalNode *node, bool allow_ipc) {
+    auto *vn = vn_of(node);
+    if (vn == nullptr) {
+        return;
+    }
+    const bool dec = vfs::vnode_ref_dec(vn);
+    if (dec || (!allow_ipc && vn->refcount == 0)) {
+        if (vn->ops != nullptr && vn->ops->close != nullptr) {
+            vn->ops->close(*vn);
+        }
+    }
+}
+
+void local_fd_release_noref(LocalNode *node) {
+    auto *vn = vn_of(node);
+    if (vn != nullptr && vn->ops != nullptr && vn->ops->close != nullptr) {
+        vn->ops->close(*vn);
+    }
+}
+
+void local_open_std_fds(TaskControlBlock &tcb) {
+    vfs::Vnode *tty = vfs::resolve("/dev/tty");
+    if (!tty) {
+        return;
+    }
+    for (int std_fd = 0; std_fd < 3; ++std_fd) {
+        int fd = tcb.fd_table.alloc();
+        if (fd == std_fd) {
+            vfs::fd_install_kernel(tcb.fd_table.fds[fd], tty, 0);
+            vfs::vnode_ref_inc(tty);
+            if (tty->ops && tty->ops->open) {
+                tty->ops->open(*tty, 0);
+            }
+        }
+    }
+    vfs::release(tty);
+}
+
+void local_prepare_exec_std_fds(TaskControlBlock &tcb) {
+    vfs::Vnode *tty = vfs::resolve("/dev/tty");
+    auto *fd0 = tcb.fd_table.get(0);
+    const bool keep = tty != nullptr && fd0 != nullptr &&
+                      static_cast<vfs::Vnode *>(cap::fd_local_node(*fd0)) ==
+                          tty;
+    vfs::release(tty);
+    if (keep) {
+        return;
+    }
+    for (int std_fd = 0; std_fd < 3; ++std_fd) {
+        if (tcb.fd_table.get(std_fd) != nullptr) {
+            tcb.fd_table.free(std_fd);
+        }
+    }
+    vfs::Vnode *tty2 = vfs::resolve("/dev/tty");
+    if (!tty2) {
+        return;
+    }
+    for (int std_fd = 0; std_fd < 3; ++std_fd) {
+        int fd = tcb.fd_table.alloc();
+        if (fd == std_fd) {
+            vfs::fd_install_kernel(tcb.fd_table.fds[fd], tty2, 0);
+            vfs::vnode_ref_inc(tty2);
+            if (tty2->ops && tty2->ops->open) {
+                tty2->ops->open(*tty2, 0);
+            }
+        }
+    }
+    vfs::release(tty2);
+}
+
+} // namespace vfs_client
 } // namespace kernel

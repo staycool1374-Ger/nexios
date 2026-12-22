@@ -453,11 +453,14 @@ bool vfs_srv_bind() {
             if (specs[i].kind == sdf::CapKind::DMA_REGION) {
                 if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, i, cap_phys,
                                          cap_size) ||
-                    cap_phys == 0) {
+                    cap_phys == 0 || cap_size == 0) {
                     return false;
                 }
                 cap_size *= arch::PAGE_SIZE;
-                if (cap_size < kVfsRegionPages * arch::PAGE_SIZE) {
+                // S4: index 0 is the 4-page control window; index 1.. are
+                // initrd chunk caps (each <= 2 MiB, at least one page).
+                if (specs[i].tag == sdf::CapTag::VFS_CONTROL &&
+                    cap_size < kVfsRegionPages * arch::PAGE_SIZE) {
                     return false;
                 }
             }
@@ -505,14 +508,13 @@ bool vfs_srv_bind() {
     uint64_t data_phys = 0;
     uint64_t data_pages = 0;
     for (uint64_t i = 0; i < count; ++i) {
-        if (specs[i].kind == sdf::CapKind::DMA_REGION) {
-            if (data_phys != 0) {
-                return false;
-            }
+        if (specs[i].kind == sdf::CapKind::DMA_REGION &&
+            specs[i].tag == sdf::CapTag::VFS_CONTROL) {
             if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, i, data_phys,
                                      data_pages)) {
                 return false;
             }
+            break;
         }
     }
     if (data_phys == 0) {
@@ -1347,7 +1349,9 @@ int64_t vfs_srv_channel_bind(uint32_t slot, uint64_t phys,
         }
         VfsRpc req{};
         req.op = static_cast<uint8_t>(VfsSrvOp::CHANNEL_BIND);
-        req.flags = static_cast<uint8_t>(slot & 0x3U);
+        // #476 S4: 16-channel budget (CONFIG_VFS_MAX_CHANNELS <= 16) uses
+        // the full 4-bit wake-tag slot field; a 2-bit mask aliased 4..15.
+        req.flags = static_cast<uint8_t>(slot & 0xFU);
         req.status_op = 0;
         req.rsvd = 0;
         req.ino = phys;

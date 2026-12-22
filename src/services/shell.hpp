@@ -172,7 +172,7 @@ private:
     static void cmd_driverfault(int argc, const char** argv);
 #endif
 #if CONFIG_VFS_SRV_FAULT_INJECT && CONFIG_VFS_SRV
-    /// @brief Diagnostic: terminate vfs-srv PD (issue #47 fault drill).
+    /// @brief Diagnostic: terminate vfsd PD (issue #47 fault drill).
     static void cmd_vfsfault(int argc, const char** argv);
 #endif
 #if CONFIG_BLOCK_SRV_FAULT_INJECT && CONFIG_BLOCK_SRV

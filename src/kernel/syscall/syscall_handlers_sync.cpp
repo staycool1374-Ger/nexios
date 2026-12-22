@@ -26,9 +26,7 @@
 #include <kernel/sync/sync_srv.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/memory/checked_ptr.hpp>
-#if CONFIG_VFS_SRV
-#include <kernel/vfs/vfs_chan.hpp>
-#endif
+#include <kernel/ipc/vfs_channel_client.hpp>
 
 namespace kernel {
 
@@ -43,7 +41,7 @@ uint64_t Syscall::sys_notify(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
     // diagnostic-only (forged_pulses_dropped++), never a generic wake.
     if (auto *caller = syscall_task();
         caller != nullptr && vfs_srv::vfs_wake_is_chan(value)) {
-        vfs_chan::vfs_chan_notify_pulse(*caller, target_id, value);
+        vfs_channel_client::notify_pulse(*caller, target_id, value);
         return static_cast<uint64_t>(errors::SYS_ERR_OK);
     }
 #endif

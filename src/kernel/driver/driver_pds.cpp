@@ -21,7 +21,7 @@
 ///        in pd_registry; BIND_CAP conveys tagged multi-cap descriptors;
 ///        RPC helpers/legacy exports preserved for existing callers.
 
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/serial_client.hpp>
@@ -35,7 +35,7 @@
 #include <logger.hpp>
 
 namespace kernel {
-namespace driver_pds {
+namespace driver_client {
 namespace {
 
 bool send_rpc_desc(sdf::PdRole role, uint64_t pid, const DriverCapDesc &desc,
@@ -364,5 +364,5 @@ bool console_test_pump() {
 }
 #endif // CONFIG_DRIVER_PD_FB
 
-} // namespace driver_pds
+} // namespace driver_client
 } // namespace kernel

@@ -32,7 +32,7 @@
 #include <kernel/arch/qemu_debugcon.hpp>
 #include <kernel/arch/serial.hpp>
 #include <kernel/arch/hal/display_topology.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/sync/spinlock.hpp>
@@ -427,7 +427,7 @@ void serial_tx_notify_pd() noexcept {
     }
     auto *srv = Scheduler::find_task(pid);
     if (srv != nullptr) {
-        srv->notify.notify(driver_pds::kSerialTxNotify);
+        srv->notify.notify(driver_client::kSerialTxNotify);
     }
 }
 
@@ -496,7 +496,7 @@ bool ensure_bound() noexcept {
     if (serial_isr_or_invalid_context()) {
         return false;
     }
-    if (!driver_pds::pd_bind_caps(sdf::PdRole::SERIAL)) {
+    if (!driver_client::pd_bind_caps(sdf::PdRole::SERIAL)) {
         return false;
     }
     s_serial_bound = true;
@@ -617,13 +617,13 @@ bool tx_flush_ack(uint64_t timeout_ticks) noexcept {
     if (cur == nullptr) {
         return false;
     }
-    driver_pds::DriverRpc req{};
-    req.op = static_cast<uint8_t>(driver_pds::DrvOp::FLUSH);
+    driver_client::DriverRpc req{};
+    req.op = static_cast<uint8_t>(driver_client::DrvOp::FLUSH);
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
     req.epoch = pd_registry::epoch();
-    driver_pds::DriverRpc reply{};
-    return driver_pds::pd_rpc(sdf::PdRole::SERIAL, req, reply) &&
+    driver_client::DriverRpc reply{};
+    return driver_client::pd_rpc(sdf::PdRole::SERIAL, req, reply) &&
            reply.status == 0;
 }
 
@@ -819,7 +819,7 @@ bool bind_now() noexcept {
     if (any_bad || scanout_count == 0 || scanout_count > 4) {
         return false;
     }
-    if (!driver_pds::pd_bind_caps(sdf::PdRole::FB)) {
+    if (!driver_client::pd_bind_caps(sdf::PdRole::FB)) {
         return false;
     }
     // CONSOLE_MODE finalizes the bind after all BIND_CAP descriptors:
@@ -830,8 +830,8 @@ bool bind_now() noexcept {
     if (cur == nullptr) {
         return false;
     }
-    driver_pds::DriverRpc mode{};
-    mode.op = static_cast<uint8_t>(driver_pds::DrvOp::CONSOLE_MODE);
+    driver_client::DriverRpc mode{};
+    mode.op = static_cast<uint8_t>(driver_client::DrvOp::CONSOLE_MODE);
     mode.flags = (topo.width != 0 && topo.height != 0)
                      ? static_cast<uint8_t>(topo.bpp)
                      : 0;
@@ -841,8 +841,8 @@ bool bind_now() noexcept {
     mode.arg0 = (topo.width != 0 && topo.height != 0) ? topo.pitch : 0;
     mode.arg1 = (topo.width != 0 && topo.height != 0) ? topo.width : 0;
     mode.arg2 = (topo.width != 0 && topo.height != 0) ? topo.height : 0;
-    driver_pds::DriverRpc reply{};
-    if (!driver_pds::pd_rpc(sdf::PdRole::FB, mode, reply) ||
+    driver_client::DriverRpc reply{};
+    if (!driver_client::pd_rpc(sdf::PdRole::FB, mode, reply) ||
         reply.status != 0 || reply.arg0 != 1) {
         return false;
     }
@@ -1336,7 +1336,7 @@ bool status(Status &out) noexcept {
     if (!resolve_console() || s_status_phys == 0) {
         return false;
     }
-    auto *st = reinterpret_cast<volatile driver_pds::ConsoleStatus *>(
+    auto *st = reinterpret_cast<volatile driver_client::ConsoleStatus *>(
         arch::HHDM_OFFSET + s_status_phys);
     out.live = true;
     out.rendered_cells =
@@ -1514,13 +1514,13 @@ bool test_pump() noexcept {
     if (cur == nullptr) {
         return false;
     }
-    driver_pds::DriverRpc req{};
-    req.op = static_cast<uint8_t>(driver_pds::DrvOp::PRESENT);
+    driver_client::DriverRpc req{};
+    req.op = static_cast<uint8_t>(driver_client::DrvOp::PRESENT);
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
     req.epoch = pd_registry::epoch();
-    driver_pds::DriverRpc reply{};
-    return driver_pds::pd_rpc(sdf::PdRole::FB, req, reply) &&
+    driver_client::DriverRpc reply{};
+    return driver_client::pd_rpc(sdf::PdRole::FB, req, reply) &&
            reply.status == 0 && reply.arg0 == 1;
 #else
     return false;

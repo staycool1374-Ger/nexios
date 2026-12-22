@@ -25,8 +25,7 @@
 #include <kernel/ipc/death_notify.hpp> // issue #665 reboot-loop latch
 #include <kernel/task/sporadic_server.hpp>
 #include <kernel/elf/elf.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/ramdisk/ramdiskd.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/daemon/supervisor.hpp> // issue #191: supervisor::main row
@@ -37,16 +36,15 @@
 #if CONFIG_SCHED_POLICY_SRV
 #include <kernel/task/sched_policy_srv.hpp>
 #endif
-#include <kernel/vfs/vfs_srv.hpp>
-#include <kernel/driver/block_srv.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/block_client.hpp>
 #include <kernel/log/log_srv.hpp>
 #include <kernel/cap/cap_broker.hpp>
-#include <kernel/vfs/procfs_srv.hpp>
+#include <kernel/ipc/procfs_client.hpp>
 #include <kernel/watchdog/wdog_mon.hpp>
 #if CONFIG_PROC_MGR
 #include <kernel/proc/proc_mgr_proxy.hpp>
 #endif
-#include <kernel/driver/driver_pds.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/task/dmesg_task.hpp>
 #include <initrd/initrd.hpp>
@@ -103,7 +101,8 @@ void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
     if (!kernel::sdf::sdf_rebind(*t, role)) {
         return;
     }
-    kernel::driver_pds::pd_on_restart(role, pid);
+    kernel::pd_registry::set_role_pid(role, pid);
+    kernel::pd_registry::bump_epoch();
 }
 #endif
 } // namespace
@@ -113,10 +112,10 @@ void pd_restart_serial(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::SERIAL, pid);
 }
 uint64_t pd_pid_serial() {
-    return kernel::driver_pds::get_pd_pid(kernel::sdf::PdRole::SERIAL);
+    return kernel::pd_registry::role_pid(kernel::sdf::PdRole::SERIAL);
 }
 void pd_set_serial(uint64_t pid) {
-    kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::SERIAL, pid);
+    kernel::pd_registry::set_role_pid(kernel::sdf::PdRole::SERIAL, pid);
 }
 #endif
 #if CONFIG_DRIVER_PD_KBD
@@ -124,10 +123,10 @@ void pd_restart_kbd(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::KBD, pid);
 }
 uint64_t pd_pid_kbd() {
-    return kernel::driver_pds::get_pd_pid(kernel::sdf::PdRole::KBD);
+    return kernel::pd_registry::role_pid(kernel::sdf::PdRole::KBD);
 }
 void pd_set_kbd(uint64_t pid) {
-    kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::KBD, pid);
+    kernel::pd_registry::set_role_pid(kernel::sdf::PdRole::KBD, pid);
 }
 #endif
 #if CONFIG_DRIVER_PD_RTC
@@ -143,10 +142,10 @@ void pd_restart_rtc(uint64_t pid) {
 #endif
 }
 uint64_t pd_pid_rtc() {
-    return kernel::driver_pds::get_pd_pid(kernel::sdf::PdRole::RTC);
+    return kernel::pd_registry::role_pid(kernel::sdf::PdRole::RTC);
 }
 void pd_set_rtc(uint64_t pid) {
-    kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::RTC, pid);
+    kernel::pd_registry::set_role_pid(kernel::sdf::PdRole::RTC, pid);
 }
 #endif
 #if CONFIG_TIMER_SRV
@@ -203,10 +202,10 @@ void pd_restart_fb(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::FB, pid);
 }
 uint64_t pd_pid_fb() {
-    return kernel::driver_pds::get_pd_pid(kernel::sdf::PdRole::FB);
+    return kernel::pd_registry::role_pid(kernel::sdf::PdRole::FB);
 }
 void pd_set_fb(uint64_t pid) {
-    kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::FB, pid);
+    kernel::pd_registry::set_role_pid(kernel::sdf::PdRole::FB, pid);
 }
 #endif
 #if CONFIG_DRIVER_PD_NET
@@ -229,7 +228,7 @@ void pd_restart_vfs_srv(uint64_t pid) {
     if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::VFS_SRV)) {
         return;
     }
-    kernel::vfs_srv::vfs_srv_on_restart(pid);
+    kernel::vfs_client::on_restart(pid);
     // Issue #517 QE follow-up: pre-create the PD's FrameUserMap leaf page
     // tables for the fixed SHM VA window at bring-up (before the first test
     // snapshot).  The shared staging window and per-open channel frames map
@@ -243,13 +242,15 @@ void pd_restart_vfs_srv(uint64_t pid) {
             CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
     }
 }
+#endif // CONFIG_VFS_SRV
+// S4 VFS_SRV PID cell hooks (pd_registry-backed; available in OFF builds
+// too, where the single "vfsd" row is non-SDF).
 uint64_t pd_pid_vfs_srv() {
-    return kernel::vfs_srv::get_vfs_srv_pid();
+    return kernel::vfs_client::get_pid();
 }
 void pd_set_vfs_srv(uint64_t pid) {
-    kernel::vfs_srv::set_vfs_srv_pid(pid);
+    kernel::vfs_client::set_pid(pid);
 }
-#endif
 #if CONFIG_BLOCK_SRV
 void pd_restart_block_srv(uint64_t pid) {
     auto *t = kernel::Scheduler::find_task(pid);
@@ -374,9 +375,18 @@ constexpr TaskDef g_task_defs[] = {
     // which is why it accrues CPU time while showing READY.
     {"init/reaper", TaskType::KERNEL, true, init_task_main, nullptr, 0, 100,
      1, 0, 0, 0, nullptr, nullptr, nullptr, 1, 0, false},
-    // vfsd: sporadic server, fast IPC response, 2% worst-case CPU
-    {"vfsd", TaskType::SPORADIC_SERVER, true, nullptr, "bin/vfsd.c.elf", 20, 10, 0,
-     2, 10, 0, "vfsd", vfsd::set_vfsd_pid, vfsd::get_vfsd_pid, 1, 0, false},
+    // vfsd: sporadic server, fast IPC response, 2% worst-case CPU.
+    // Issue #476 S4: single "vfsd" entry (VFS_SRV SDF row when enabled;
+    // ELF userspace/vfsd.c authoritative).  The legacy "vfs-srv" alias is
+    // removed (S5 deletes userspace/vfs-srv.c).
+#if CONFIG_VFS_SRV
+    {"vfsd", TaskType::SPORADIC_SERVER, true, nullptr, "bin/vfsd.c.elf", 20,
+     10, 0, 2, 10, 0, "vfsd", pd_set_vfs_srv, pd_pid_vfs_srv, 1, 0, false,
+     ServerMode::SPORADIC, pd_restart_vfs_srv, 6},
+#else
+    {"vfsd", TaskType::SPORADIC_SERVER, true, nullptr, "bin/vfsd.c.elf", 20,
+     10, 0, 2, 10, 0, "vfsd", pd_set_vfs_srv, pd_pid_vfs_srv, 1, 0, false},
+#endif
     // iocd: sporadic server for I/O, same prio as vfsd
     {"iocd", TaskType::SPORADIC_SERVER, true, nullptr, "bin/iocd.c.elf", 20, 10, 0,
      3, 10, 0, "iocd", iocd::set_iocd_pid, iocd::get_iocd_pid, 1, 0, false},
@@ -444,14 +454,6 @@ constexpr TaskDef g_task_defs[] = {
      time::timer_srv::get_timer_srv_pid, 1, 0, false,
      ServerMode::SPORADIC, pd_restart_timer_srv,
      static_cast<uint64_t>(sdf::PdRole::TIMER_SRV)},
-#endif
-#if CONFIG_VFS_SRV
-    // vfs-srv: VFS backend server PD (issue #47, strangler step a).
-    // Sporadic server SS(1,10,0); authorize stays kernel-side.
-    {"vfs-srv", TaskType::SPORADIC_SERVER, true, nullptr,
-     "bin/vfs-srv.c.elf", 20, 10, 0, 1, 10, 0, "vfs-srv",
-     pd_set_vfs_srv, pd_pid_vfs_srv, 1, 0, false,
-     ServerMode::SPORADIC, pd_restart_vfs_srv, 6},
 #endif
 #if CONFIG_BLOCK_SRV
     // block-srv: block-storage server PD (issue #47, strangler step a).

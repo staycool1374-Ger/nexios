@@ -229,8 +229,9 @@ publishes the MAC/status header in the 27-page shared window; missing/wrong
 caps or failed init/feature handshake fail the bind closed. The kernel
 temporary consumer (`kernel/ipc/ipc.cpp` `net_client` + `net/net.cpp`
 `net_client_attach`) binds in task context, validates epochs/headers, bounds
-in-flight frames to 8 and never touches registers; `kernel.cpp` keeps the
-direct virtio-net probe gated OFF under `CONFIG_DRIVER_PD_NET=1`.
+in-flight frames to 8 and never touches registers; `kernel.cpp` calls
+`driver_client::boot_probe_virtio_net()` (legacy probe retained in
+`driver/virtio_net.cpp` and gated OFF under `CONFIG_DRIVER_PD_NET=1`).
 
 Zero caps is the explicit degraded row (no NIC discovered or no DMA gate;
 `sdf_zero_caps_allowed(NET)`). The x86_64 VT-d gate (and pending aarch64
@@ -248,7 +249,8 @@ x86_64-only and all-arch serial RX/input as the arch-equivalent off-x86 path
 `src/kernel/task/boot_sdf.hpp` (`CapTag`) and mirrored in `userspace/driver_pd.h`
 (`DRV_CAP_TAG_*`); BIND_CAP descriptors carry tags in S1-S4. `userspace/iocd.c`
 keeps policy/registration plus synthetic compatibility; kernel iocd protocol/PID
-moves to `ipc/iocd_client.hpp` + `pd_registry`; `DriverRegistry` retires in S5.
+moves to `ipc/iocd_client.hpp` + `pd_registry`; `DriverRegistry` is
+accessed via `ipc/driver_client.hpp` facade and retires in S5.
 DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
 RISC-V IOMMU (#577). S0 changes no runtime knob/default.
 Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;

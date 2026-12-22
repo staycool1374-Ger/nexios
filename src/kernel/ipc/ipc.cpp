@@ -23,9 +23,11 @@
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/ipc/net_client.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_ring.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/sync/spinlock_order.hpp>
 #include <kernel/task/boot_sdf.hpp>
@@ -41,6 +43,7 @@
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/park_lock.hpp>
 #include <assert.hpp>
+#include <kernel/task/task.hpp>
 
 namespace kernel {
 
@@ -2421,7 +2424,7 @@ bool ensure_bound() noexcept {
         win.addr == 0 || win.pages < kWindowPages) {
         return fail_latch(epoch, pid);
     }
-    if (!driver_pds::pd_bind_caps(sdf::PdRole::NET)) {
+    if (!driver_client::pd_bind_caps(sdf::PdRole::NET)) {
         return fail_latch(epoch, pid);
     }
     auto *rx_hdr = reinterpret_cast<shm::SharedRingHeader *>(
@@ -2602,5 +2605,6 @@ uint64_t shm_epoch_rejects() noexcept {
 }
 
 } // namespace net_client
+
 
 } // namespace kernel

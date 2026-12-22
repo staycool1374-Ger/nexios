@@ -170,7 +170,7 @@ are reclaimed via `FrameUserMap::drain_task` (already in the dying task's
 - SMP multi-producer/multi-consumer rings — the protocol is SPSC; the cache-line
   alignment of head/tail prepares for a future SMP migration.
 
-## #476 S0 mapping-budget plan (planned for S4; current defaults unchanged)
+## #476 S4 mapping-budget code (landed; default flips pending QE gate)
 
 Approved `audits/plan-476.md` (r8): S0 keeps `CONFIG_CAP_MAX_FRAME_MAPS=8`,
 `CONFIG_SHM_MGR_MAX_RINGS` derived from 8, and thread-stack base `0x64000000`.
@@ -180,3 +180,22 @@ S4 flips, together with `test_shm_mgr_live.cpp` and capacity-test migration, to
 `CONFIG_VFS_MAX_CHANNELS=16` (2 maps per per-open channel: 13 static maps + 32
 channel maps = 45 <= 64, 19 spare). Static assertions pin VA/thread disjointness;
 no DMA_REGION exceeds 2 MiB (VFSD initrd copy chunks `≤3×2 MiB`).
+
+### S4 landed code / pending default flip
+
+The S4 code is implemented and builds with the target override:
+`CONFIG_CAP_MAX_FRAME_MAPS` up to 64 (`frame_map.cpp` static asserts
+`<=64`, SHM base pinned `0x62000000`, region page-divisible, window end
+≤ thread base; `frame_foreign_map.cpp` derives 2× = 128 slots and
+asserts `<=64` maps), `CONFIG_SHM_MGR_MAX_RINGS` up to 64 (`shm_mgr.cpp`
+asserts `1..64`), `task.cpp` static asserts pin VA/window/thread-stack
+disjointness/divisibility, `CONFIG_VFS_MAX_CHANNELS=16` and
+`CONFIG_VFS_INITRD_MAX_BYTES=0x600000`/`MAX_CHUNKS=3`.  Verified with
+`-DCONFIG_CAP_MAX_FRAME_MAPS=64,-DCONFIG_SHM_MGR_MAX_RINGS=64,
+-DCONFIG_USER_THREAD_STACK_BASE=0x6C000000` (and VFS_SRV/BLOCK_SRV=1)
+on x86_64/aarch64/riscv64.  Pending pending the S4 QE gate: flip the
+three defaults in `nexios_config.h` (`CONFIG_CAP_MAX_FRAME_MAPS 8→64`,
+derived `CONFIG_SHM_MGR_MAX_RINGS 8→64` via `CONFIG_SHM_MGR=1` or
+explicit 64, `CONFIG_USER_THREAD_STACK_BASE 0x64000000→0x6C000000`)
+together with `test_shm_mgr_live.cpp` (`pair[8]` →
+`CONFIG_SHM_MGR_MAX_RINGS+1`) and capacity tests.

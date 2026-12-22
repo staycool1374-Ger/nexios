@@ -308,8 +308,15 @@ Snapshot capture_snapshot() noexcept {
             snap.caps[r][i] = g_caps[r][i];
         }
     }
+    // Issue #476 S4: always capture the VFS_SRV PID cell (ON forwards to
+    // the #517 proxy cell; OFF reads the registry cell directly — never via
+    // role_pid(), which would re-enter the non-recursive g_pd_state_lock).
 #if CONFIG_VFS_SRV
     snap.vfs_srv_pid = vfs_srv::get_vfs_srv_pid();
+#else
+    snap.vfs_srv_pid =
+        __atomic_load_n(&g_role_pids[role_index(sdf::PdRole::VFS_SRV)],
+                        __ATOMIC_RELAXED);
 #endif
     return snap;
 }
@@ -342,9 +349,9 @@ void restore_snapshot(const Snapshot &snap) noexcept {
             }
         }
     }
-#if CONFIG_VFS_SRV
-    vfs_srv::set_vfs_srv_pid(snap.vfs_srv_pid);
-#endif
+    // Issue #476 S4: restore the VFS_SRV PID cell (ON via the #517
+    // proxy setter; OFF via the registry role cell).
+    set_role_pid(sdf::PdRole::VFS_SRV, snap.vfs_srv_pid);
 }
 
 void reset_for_test() noexcept {

@@ -39,6 +39,8 @@ struct RingRec {
 };
 
 constexpr uint64_t kMaxRings = CONFIG_SHM_MGR_MAX_RINGS;
+static_assert(kMaxRings >= 1, "SHM ring table must hold at least one ring");
+static_assert(kMaxRings <= 64, "SHM ring budget ceiling is 64 (#476 S4)");
 RingRec g_rings[kMaxRings] = {};
 uint64_t g_ring_count = 0;
 

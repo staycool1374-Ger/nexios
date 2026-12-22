@@ -54,7 +54,8 @@
 #include <kernel/arch/hal/context_id.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/cap/cwd.hpp>
 #include <kernel/nexios_config.h>
 #include <lib/scope_guard.hpp>
 #include <constants.hpp>
@@ -595,24 +596,8 @@ TaskControlBlock *carve_fork(uint64_t *regs) noexcept {
     // event_group re-created + buffer pool empty + TLS/brk inherited by
     // value in create_carved.  Nothing here is deep-copied: no page
     // tables, no vnodes, no CNode.
-    for (size_t fd_idx = 0; fd_idx < vfs::MAX_FDS; ++fd_idx) {
-#if CONFIG_VFS_SRV
-        vfs::fd_share(parent->fd_table.fds[fd_idx],
-                      child->fd_table.fds[fd_idx]);
-#else
-        child->fd_table.fds[fd_idx] = parent->fd_table.fds[fd_idx];
-        if (child->fd_table.fds[fd_idx].used &&
-            child->fd_table.fds[fd_idx].vnode)
-            vfs::vnode_ref_inc(child->fd_table.fds[fd_idx].vnode);
-#endif
-    }
-    size_t cwd_len = 0;
-    while (parent->cwd[cwd_len] && cwd_len < 255)
-        ++cwd_len;
-    for (size_t cwd_idx = 0; cwd_idx <= cwd_len; ++cwd_idx)
-        child->cwd[cwd_idx] = parent->cwd[cwd_idx];
-    child->cwd_vnode = parent->cwd_vnode;
-    vfs::vnode_ref_inc(child->cwd_vnode);
+    cap::fd_fork_copy(parent->fd_table, child->fd_table);
+    cap::cwd_copy(parent->cwd, child->cwd);
 
 #if defined(CONFIG_ARCH_X86_64)
     // Save parent's FPU state if it's currently in this CPU's registers

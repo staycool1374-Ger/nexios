@@ -1,4 +1,5 @@
 #include <kernel/vfs/vfs_route.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 
 #if CONFIG_VFS_SRV
 
@@ -110,7 +111,7 @@ int canonicalize(TaskControlBlock &task, const char *path, char *out) {
     char raw[320];
     size_t raw_len = 0;
     if (path[0] != '/') {
-        const char *cwd = task.cwd;
+        const char *cwd = task.cwd.path;
         if (cwd[0] != '/') {
             raw[raw_len++] = '/';
         }
@@ -196,7 +197,7 @@ void parent_of(const char *canon, char *out) {
 }
 
 int64_t authorize(uint64_t op, uint64_t pid, const char *path, uint64_t ino) {
-    if (!vfs_route_authorize(op, pid, path, ino)) {
+    if (!vfs_channel_client::authorize(op, pid, path, ino)) {
         return -static_cast<int64_t>(vfs_srv::kVfsErrnoEACCES);
     }
     return 0;

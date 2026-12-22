@@ -20,12 +20,14 @@
 /// @brief POSIX time/timer registries over the HRT clock + wheel (issue #76).
 
 #include <kernel/time/posix_time.hpp>
+#include <kernel/time/timerfd.hpp>
+#include <kernel/time/timer_srv.hpp>
 #include <kernel/time/rtc_client.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/arch/hal/rtc.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
 #include <kernel/sync/spinlock_order.hpp>
@@ -137,7 +139,7 @@ uint64_t read_seconds() noexcept {
             return g_cached_secs; // PD-dead: cached boot epoch (degraded)
         }
         if (!g_rtc_bound || g_rtc_bound_epoch != epoch) {
-            if (driver_pds::pd_bind_rtc()) {
+            if (driver_client::pd_bind_rtc()) {
                 g_rtc_bound = true;
                 g_rtc_bound_epoch = epoch;
             }
@@ -149,13 +151,13 @@ uint64_t read_seconds() noexcept {
         if (cur == nullptr) {
             return g_cached_secs;
         }
-        driver_pds::DriverRpc req{};
-        req.op = static_cast<uint8_t>(driver_pds::DrvOp::RTC_READ);
+        driver_client::DriverRpc req{};
+        req.op = static_cast<uint8_t>(driver_client::DrvOp::RTC_READ);
         req.owner_id = static_cast<uint32_t>(cur->id);
         req.owner_gen = cur->generation;
         req.epoch = epoch;
-        driver_pds::DriverRpc reply{};
-        if (driver_pds::pd_rpc(sdf::PdRole::RTC, req, reply) &&
+        driver_client::DriverRpc reply{};
+        if (driver_client::pd_rpc(sdf::PdRole::RTC, req, reply) &&
             reply.status == 0 && reply.arg0 != 0) {
             g_cached_secs = reply.arg0;
             return g_cached_secs;
@@ -209,6 +211,14 @@ void read_time(arch::tm &out) noexcept {
     out.tm_wday = 0;
     out.tm_yday = 0;
     out.tm_isdst = 0;
+}
+
+bool ensure_bound() noexcept {
+    return driver_client::pd_bind_rtc();
+}
+
+bool push_anchor_epoch() noexcept {
+    return driver_client::pd_rtc_push_epoch();
 }
 
 } // namespace rtc_client
@@ -1019,6 +1029,176 @@ void PosixTime::posix_time_diag_snapshot(SleepDiagSnapshot &out) noexcept {
     }
 }
 #endif
+
+
+namespace timerfd {
+
+namespace {
+
+struct TimerfdShareRef {
+    uint64_t current;
+    uint32_t refs;
+};
+
+constexpr size_t kMaxShareRefs = 64;
+sync::SpinLock g_share_refs_lock{sync::LockRank::Leaf};
+TimerfdShareRef g_share_refs[kMaxShareRefs] = {};
+
+// Match by timerfd slot index (low 32 bits of the packed tag): TIMER_SRV
+// bumps the slot generation on every disarm, so every generation ever
+// carried by a descriptor of the same slot must resolve to the latest
+// published tag (chained disarm/dup transitions stay transitive).
+bool share_ref_entry_matches(const TimerfdShareRef &e,
+                             uint64_t tag) noexcept {
+    return e.refs != 0 &&
+           (e.current & 0xFFFFFFFFULL) == (tag & 0xFFFFFFFFULL);
+}
+
+void share_ref_retain(uint64_t tag) noexcept {
+    if (tag == 0) {
+        return;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    size_t free_idx = kMaxShareRefs;
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], tag)) {
+            if (g_share_refs[i].refs < 0xFFFFFFFFU) {
+                g_share_refs[i].refs++;
+            }
+            return;
+        }
+        if (g_share_refs[i].refs == 0 && free_idx == kMaxShareRefs) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < kMaxShareRefs) {
+        g_share_refs[free_idx].current = tag;
+        g_share_refs[free_idx].refs = 2;
+    }
+}
+
+uint64_t share_ref_resolve(uint64_t tag) noexcept {
+    if (tag == 0) {
+        return 0;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], tag)) {
+            return g_share_refs[i].current;
+        }
+    }
+    return tag;
+}
+
+void share_ref_retag(uint64_t old_tag, uint64_t new_tag) noexcept {
+    if (old_tag == 0 || new_tag == 0) {
+        return;
+    }
+    if ((old_tag & 0xFFFFFFFFULL) != (new_tag & 0xFFFFFFFFULL)) {
+        return;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], old_tag)) {
+            g_share_refs[i].current = new_tag;
+            return;
+        }
+    }
+}
+
+bool share_ref_release(uint64_t tag, uint64_t &out_resolved) noexcept {
+    out_resolved = tag;
+    if (tag == 0) {
+        return true;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], tag)) {
+            out_resolved = g_share_refs[i].current;
+            if (g_share_refs[i].refs > 1) {
+                g_share_refs[i].refs--;
+                return false;
+            }
+            g_share_refs[i].current = 0;
+            g_share_refs[i].refs = 0;
+            return true;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+int64_t create(uint64_t clock_id, uint64_t owner_id, uint32_t owner_gen,
+               uint32_t &out_slot, uint32_t &out_gen) noexcept {
+    out_slot = 0;
+    out_gen = 0;
+    const int64_t idx = PosixTime::timerfd_slot_alloc(clock_id, owner_id,
+                                                      owner_gen);
+    if (idx < 0) {
+        return idx;
+    }
+    const uint32_t gen =
+        PosixTime::timerfd_slot_gen_for_owner(static_cast<uint32_t>(idx),
+                                              owner_id, owner_gen);
+    if (gen == 0) {
+        PosixTime::timerfd_slot_free(static_cast<uint32_t>(idx), 0, owner_id,
+                                     owner_gen);
+        return -kPosixErrBadFd;
+    }
+    out_slot = static_cast<uint32_t>(idx);
+    out_gen = gen;
+    return 0;
+}
+
+int64_t settime(uint32_t slot, uint32_t slot_gen, const ItimerspecU &spec,
+                uint64_t owner_id, uint32_t owner_gen) noexcept {
+    return PosixTime::timerfd_settime(slot, slot_gen, spec, owner_id,
+                                      owner_gen);
+}
+
+int64_t read(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+             uint32_t owner_gen, uint64_t &out_count) noexcept {
+    return PosixTime::timerfd_consume(slot, slot_gen, owner_id, owner_gen,
+                                      out_count);
+}
+
+void close(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+           uint32_t owner_gen) noexcept {
+    PosixTime::timerfd_slot_free(slot, slot_gen, owner_id, owner_gen);
+}
+
+uint64_t resolve_tag(uint64_t tag) noexcept {
+    return share_ref_resolve(tag);
+}
+
+void set_tag(uint64_t old_tag, uint64_t new_tag) noexcept {
+    share_ref_retag(old_tag, new_tag);
+}
+
+void retain_tag(uint64_t tag) noexcept { share_ref_retain(tag); }
+
+void close_tag(uint64_t tag, uint64_t owner_id, uint32_t owner_gen) noexcept {
+    uint64_t resolved = 0;
+    if (!share_ref_release(tag, resolved)) {
+        return;
+    }
+    if (resolved == 0) {
+        return;
+    }
+    const uint32_t slot = static_cast<uint32_t>(resolved & 0xFFFFFFFFULL);
+    const uint32_t gen =
+        static_cast<uint32_t>((resolved >> 32) & 0xFFFFFFFFULL);
+#if CONFIG_TIMER_SRV
+    timer_srv::timerfd_disarm(slot, gen);
+    (void)owner_id;
+    (void)owner_gen;
+#else
+    PosixTime::timerfd_slot_free(slot, gen, owner_id, owner_gen);
+#endif
+}
+
+} // namespace timerfd
 
 } // namespace time
 } // namespace kernel

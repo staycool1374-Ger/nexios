@@ -34,7 +34,7 @@
 #include <kernel/ipc/iocd_client.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/shm_ring.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -263,7 +263,7 @@ bool ensure_kbd_bound() noexcept {
         kernel::isr_nesting_own() != 0) {
         return false;
     }
-    if (!driver_pds::pd_bind_caps(sdf::PdRole::KBD)) {
+    if (!driver_client::pd_bind_caps(sdf::PdRole::KBD)) {
         return false;
     }
     g_kbd_bound = true;

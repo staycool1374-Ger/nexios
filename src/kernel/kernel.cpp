@@ -50,15 +50,15 @@
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/ipc/pager_registry.hpp>
 #include <kernel/syscall/syscall.hpp>
-#include <kernel/driver/driver.hpp>
 #include <version.hpp>
 #include <kernel/bootparams.hpp>
 #include <kernel/sync/sync.hpp>
 #include <kernel/multiboot2.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/elf/elf_loader.hpp>
-#include <kernel/vfs/vfs.hpp>
-#include <kernel/vfs/vfsd.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/ramdisk/ramdiskd.hpp>
 #include <kernel/log/dmesg.hpp>
@@ -68,16 +68,10 @@
 #include <kernel/ipc/serial_client.hpp>
 #include <kernel/ipc/net_client.hpp>
 #include <kernel/time/rtc_client.hpp>
-#include <kernel/driver/iocd.hpp>
-#include <kernel/driver/ata_pio.hpp>
-#include <kernel/driver/ahci.hpp>
-#include <kernel/driver/virtio_blk.hpp>
-#include <kernel/driver/virtio_net.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/net/net.hpp>
-#include <kernel/vfs/fat32_fs.hpp>
 #include <kernel/ipc/ipc_boot.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
-#include <kernel/vfs/initrd_fs.hpp>
 #include <kernel/random.hpp>
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/hal/percpu.hpp>
@@ -88,10 +82,6 @@
 #include <kernel/arch/x86_64/hal/smp.hpp>
 #include <kernel/arch/x86_64/hal/shootdown_ipi.hpp>
 #endif
-#include <kernel/vfs/devfs.hpp>
-#include <kernel/vfs/procfs.hpp>
-#include <kernel/vfs/tmpfs.hpp>
-#include <kernel/vfs/ramdisk_fs.hpp>
 #if defined(CONFIG_ARCH_AARCH64)
 #include <kernel/arch/aarch64/hal/asid.hpp>
 #include <kernel/arch/aarch64/hal/fpu.hpp>
@@ -110,7 +100,6 @@
 #include <logger.hpp>
 #include <test.hpp>
 #include <kernel/task/taskdefs.hpp>
-#include <kernel/driver/driver_pds.hpp>
 #include <kernel/test/test_config.hpp>
 #include <string.hpp>
 #include <constants.hpp>
@@ -229,8 +218,7 @@ void init_task_main() {
                 if (p < end)
                     ++p;
                 if (fs_name[0] && mp[0]) {
-                    auto *fs = kernel::vfs::find_fs(fs_name);
-                    if (fs && kernel::vfs::mount(*fs, mp) == 0) {
+                    if (kernel::vfs_client::local_mount_named(fs_name, mp)) {
                         kernel::Logger::info("init: mounted %s at %s", fs_name,
                                              mp);
                     } else {
@@ -472,7 +460,7 @@ void init_task_main() {
         uint64_t expected_pid;
         bool ready;
     } watch[] = {
-        {"vfsd", kernel::vfsd::get_vfsd_pid(), false},
+        {"vfsd", kernel::pd_registry::role_pid(kernel::sdf::PdRole::VFS_SRV), false},
         {"iocd", kernel::iocd::get_iocd_pid(), false},
         {"watchdogd", kernel::watchdogd::get_watchdogd_pid(), false},
     };
@@ -558,7 +546,7 @@ void init_task_main() {
         // never disable it).
         {
             const uint64_t supervised[] = {
-                kernel::vfsd::get_vfsd_pid(),
+                kernel::pd_registry::role_pid(kernel::sdf::PdRole::VFS_SRV),
                 kernel::iocd::get_iocd_pid(),
             };
             constexpr uint64_t kSupervisedPeriod = 500;
@@ -622,7 +610,7 @@ void init_task_main() {
                 // Issue #314: mount the flat file store once the grant is
                 // delivered (best-effort; a failed mount degrades to raw
                 // block access, boot never blocks on it).
-                kernel::vfs::ramdisk_fs_try_mount();
+                kernel::vfs_client::local_mount_ramdisk();
             }
         }
     }
@@ -730,7 +718,7 @@ void init_task_main() {
         // Issue #194: rendezvous rtc-pd with timer-srv (epoch feed, PD to
         // PD). Best-effort like the console bind above: a dead or absent
         // rtc-pd leaves the server (and the anchor cell) DEGRADED.
-        (void)kernel::driver_pds::pd_bind_rtc();
+        (void)kernel::time::rtc_client::ensure_bound();
 #endif
         kernel::test::run_registered(0);
 #else
@@ -1550,8 +1538,8 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     debug_write("[BOOT] Kernel init...\n");
     kernel::MemPool::init();
     initrd::init(_binary_initrd_cpio_start, _binary_initrd_cpio_end);
-    kernel::vfs::init();
-    kernel::vfs::mount(kernel::vfs::initrd_fs, "/");
+    kernel::vfs_client::local_init();
+    kernel::vfs_client::local_mount_initrd_root();
     kernel::IPC::init();
     kernel::Syscall::init();
     // PfA-A: scheduler boot configuration flows down from kernel_init instead
@@ -1615,7 +1603,7 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
 #ifndef __clang__
 #pragma GCC diagnostic pop
 #endif
-    kernel::DriverRegistry::init();
+    kernel::driver_client::boot_init_driver_registry();
     debug_write("[BOOT] Kernel init done\n");
     // M4 (#563): the PMM freeze moved to the end of composition
     // (taskdefs reboot_from_table) — freezing here would assert under
@@ -1637,10 +1625,9 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
 #endif
 #endif
 
-    kernel::vfs::devfs_init();
-    kernel::vfs::mount(kernel::vfs::dev_fs, "/dev");
-    kernel::vfs::mount(kernel::vfs::proc_fs, "/proc");
-    kernel::vfs::mount(kernel::vfs::tmpfs_fs, "/tmp");
+    (void)kernel::vfs_client::local_mount_devfs();
+    (void)kernel::vfs_client::local_mount_procfs();
+    (void)kernel::vfs_client::local_mount_tmpfs();
 
     // Issue #275: carve the 16 MiB ramdisk backing store here — after
     // PMM/VMM init and the boot reservations above, before driver probes
@@ -1648,120 +1635,14 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     // degraded (boot continues; the grant below is skipped).
     kernel::ramdiskd::boot_allocate();
 
-    // Probe AHCI controller first, fall back to legacy ATA PIO.
-    // Issue #48: with the block PD live, the PD owns AHCI/ATA probing.
-    // Issue #47: same for the block-srv PD (mutually exclusive).
-#if defined(CONFIG_ARCH_X86_64)
-#if !CONFIG_DRIVER_PD_BLOCK && !CONFIG_BLOCK_SRV
-    {
-        auto *ahci = kernel::block::AhciDriver::probe();
-        if (ahci) {
-            debug_write("[BOOT] AHCI drive found\n");
-            auto *part_mem = kernel::MemPool::alloc(sizeof(kernel::fat32::Fat32Partition));
-            if (!part_mem) {
-                debug_write("[BOOT] FAT32 OOM\n");
-            } else {
-                auto *part = new (part_mem) kernel::fat32::Fat32Partition(*ahci);
-                if (part->mount()) {
-                    debug_write("[BOOT] FAT32 partition mounted via AHCI\n");
-                    kernel::gs::try_set_fat32_partition(part);
-                    if (kernel::vfs::mount_fat32("/mnt") == 0) {
-                        debug_write("[BOOT] FAT32 filesystem mounted at /mnt\n");
-                    } else {
-                        debug_write("[BOOT] mount_fat32 failed\n");
-                    }
-                } else {
-                    debug_write("[BOOT] FAT32 partition mount failed\n");
-                    part->~Fat32Partition();
-                    kernel::MemPool::free(part);
-                }
-            }
-        } else {
-            debug_write("[BOOT] No AHCI drive found, trying legacy ATA PIO\n");
-            auto *ata = kernel::block::AtaPioDriver::probe_first_drive();
-            if (ata) {
-                debug_write("[BOOT] ATA drive found\n");
-                auto *part_mem = kernel::MemPool::alloc(sizeof(kernel::fat32::Fat32Partition));
-                if (!part_mem) {
-                    debug_write("[BOOT] FAT32 OOM\n");
-                } else {
-                    auto *part = new (part_mem) kernel::fat32::Fat32Partition(*ata);
-                    if (part->mount()) {
-                        debug_write("[BOOT] FAT32 partition mounted via PIO\n");
-                        kernel::gs::try_set_fat32_partition(part);
-                        if (kernel::vfs::mount_fat32("/mnt") == 0) {
-                            debug_write("[BOOT] FAT32 filesystem mounted at /mnt\n");
-                        } else {
-                            debug_write("[BOOT] mount_fat32 failed\n");
-                        }
-                    } else {
-                        debug_write("[BOOT] FAT32 partition mount failed\n");
-                        part->~Fat32Partition();
-                        kernel::MemPool::free(part);
-                    }
-                }
-            } else {
-                debug_write("[BOOT] No ATA drive found\n");
-            }
-        }
-    }
-#endif // !CONFIG_DRIVER_PD_BLOCK && !CONFIG_BLOCK_SRV (AHCI/ATA owned by the block PD)
-#endif // CONFIG_ARCH_X86_64
+    // Probe AHCI/ATA/virtio-blk + mount FAT32 via the S4 block boot client
+    // (legacy driver backend retained inside the legacy TUs until S5).
+    (void)kernel::driver_client::boot_probe_block_and_mount_fat32("/mnt");
 
-    // Probe virtio-blk device (arch-independent, uses unified PCI HAL).
-    // Issue #48: with the block PD live, the PD owns block probing.
-    // Issue #47: same for the block-srv PD (mutually exclusive).
-#if !CONFIG_DRIVER_PD_BLOCK && !CONFIG_BLOCK_SRV
-    {
-        auto *vblk = kernel::block::VirtioBlkDriver::probe();
-        if (vblk) {
-            debug_write("[BOOT] Virtio-blk drive found\n");
-            auto *part_mem = kernel::MemPool::alloc(sizeof(kernel::fat32::Fat32Partition));
-            if (!part_mem) {
-                debug_write("[BOOT] FAT32 OOM\n");
-            } else {
-                auto *part = new (part_mem) kernel::fat32::Fat32Partition(*vblk);
-                if (part->mount()) {
-                    debug_write("[BOOT] FAT32 partition mounted via virtio-blk\n");
-                    if (!kernel::gs::get_fat32_partition()) {
-                        kernel::gs::try_set_fat32_partition(part);
-                        if (kernel::vfs::mount_fat32("/mnt") == 0) {
-                            debug_write(
-                                "[BOOT] FAT32 filesystem mounted at /mnt\n");
-                        } else {
-                            debug_write("[BOOT] mount_fat32 failed\n");
-                        }
-                    }
-                } else {
-                    debug_write("[BOOT] FAT32 partition mount failed\n");
-                    part->~Fat32Partition();
-                    kernel::MemPool::free(part);
-                }
-            }
-        } else {
-            debug_write("[BOOT] No virtio-blk device found\n");
-        }
-    }
-#endif // !CONFIG_DRIVER_PD_BLOCK && !CONFIG_BLOCK_SRV (virtio-blk owned by the block PD)
+    // Probe virtio-net via the S4 driver boot client (legacy backend until
+    // S5; under CONFIG_DRIVER_PD_NET the net PD owns the NIC).
+    (void)kernel::driver_client::boot_probe_virtio_net();
 
-    // Probe virtio-net NIC and initialize network stack.
-    // Issue #350: ungated — the MMIO finder serves aarch64/riscv64
-    // (QEMU virtio-net-device); the PCI finder serves x86_64.
-    // Issue #48: with the net PD live, the PD owns the NIC.
-#if !CONFIG_DRIVER_PD_NET
-    {
-        static net::Nic g_boot_nic{};
-        if (kernel::net::virtio_net_probe(g_boot_nic)) {
-            net::net_init(g_boot_nic, g_boot_nic.mac,
-                          net::Ipv4Addr{{10, 0, 2, 15}},
-                          net::Ipv4Addr{{255, 255, 255, 0}},
-                          net::Ipv4Addr{{10, 0, 2, 2}});
-            debug_write("[BOOT] Virtio-net NIC probed, IP=10.0.2.15\n");
-        } else {
-            debug_write("[BOOT] No virtio-net NIC found\n");
-        }
-    }
-#endif // !CONFIG_DRIVER_PD_NET (NIC owned by the net PD)
     boot_mark(kernel::BootStage::DRIVER_PROBE);
 
     // Initialize sampling profiler (must be before Timer::init() so record_sample is safe)
@@ -1827,15 +1708,6 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     kernel::random_init();
     debug_write("[BOOT] Hardware init done\n");
     boot_mark(kernel::BootStage::TIMER_CALIBRATE);
-
-    kernel::DriverRegistry::register_driver("keyboard", "PS/2 Tastaturtreiber",
-                                            nullptr, nullptr, 1);
-    kernel::DriverRegistry::register_driver("timer", "PIT Timer (1000 Hz)",
-                                            nullptr, nullptr, 0);
-    kernel::DriverRegistry::register_driver(
-        "framebuffer", "Framebuffer Grafiktreiber", nullptr, nullptr, 0);
-    kernel::DriverRegistry::register_driver("pcspkr", "PC Speaker Soundtreiber",
-                                            nullptr, nullptr, 0);
 
     service::ProgramRegistry::init();
 

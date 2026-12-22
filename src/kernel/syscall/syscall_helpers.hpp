@@ -24,7 +24,7 @@
 
 #include <types.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
 
 namespace kernel {
 
@@ -38,17 +38,18 @@ TaskControlBlock *syscall_task();
 bool syscall_is_user_task();
 /// @brief Open a vnode as a file descriptor in the current task's fd table.
 /// @return The fd index, or VFS_INVALID on failure.
-int syscall_task_open(vfs::Vnode *vn, uint64_t flags);
+int syscall_task_open(void *vn, uint64_t flags);
 /// @brief Resolve a path and open it as a file descriptor.
 /// @return The fd index, or VFS_INVALID on failure.
 int syscall_path_open(const char *path, uint64_t flags);
-/// @brief True when a vnode is a POSIX timerfd (issue #76; defined in
-/// syscall_handlers_posix_time.cpp; ops-pointer identity).
-bool is_timerfd_vnode(const vfs::Vnode *node);
+/// @brief True when a descriptor is a POSIX timerfd (FdKind::TIMERFD;
+/// defined in syscall_handlers_posix_time.cpp).
+bool is_timerfd_fd(const cap::FileDescription &fd);
 /// @brief Blocking timerfd read helper (issue #76; defined in
 /// syscall_handlers_posix_time.cpp). Returns 8 on success or -errno.
+/// @param tag Packed (slot_gen << 32) | slot index from fd.offset.
 /// @param nonblock True when O_NONBLOCK is set on the fd.
-uint64_t timerfd_read_entry(vfs::Vnode &node, uint8_t *buffer, uint64_t count,
+uint64_t timerfd_read_entry(uint64_t tag, uint8_t *buffer, uint64_t count,
                             bool nonblock);
 /// @brief Read the 5th syscall argument from the trap frame (issue #317,
 /// option b). The 4-arg ABI leaves one dedicated register free for all

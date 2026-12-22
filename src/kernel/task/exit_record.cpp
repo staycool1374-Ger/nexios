@@ -23,8 +23,8 @@
 
 #include <kernel/task/exit_record.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/arch/hal/timer.hpp>
 
@@ -41,7 +41,8 @@ void idle_record_task_exit(const TaskControlBlock &t,
                            uint64_t end_tick) noexcept {
     if (!t.is_user_)
         return;
-    if (t.id == vfsd::get_vfsd_pid() || t.id == iocd::get_iocd_pid() ||
+    if (t.id == pd_registry::role_pid(sdf::PdRole::VFS_SRV) ||
+        t.id == iocd_client::get_iocd_pid() ||
         t.id == watchdogd::get_watchdogd_pid())
         return;
     const size_t slot = __atomic_fetch_add(&g_exit_idx, 1ULL,
@@ -82,8 +83,8 @@ const TaskExitRecord *idle_find_exit_record_for_user() noexcept {
         const TaskExitRecord &r = g_exit_ring[i];
         if (!r.valid)
             continue;
-        if (r.id == vfsd::get_vfsd_pid() ||
-            r.id == iocd::get_iocd_pid() ||
+        if (r.id == pd_registry::role_pid(sdf::PdRole::VFS_SRV) ||
+            r.id == iocd_client::get_iocd_pid() ||
             r.id == watchdogd::get_watchdogd_pid())
             continue;
         if (best == nullptr || r.end_tick >= best->end_tick)

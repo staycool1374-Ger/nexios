@@ -395,8 +395,8 @@ uint64_t Syscall::sys_getrlimit(uint64_t arg0, uint64_t arg1, uint64_t,
         rl.rlim_max = mem::STACK_SIZE;
         break;
     case RLIMIT_NOFILE:
-        rl.rlim_cur = vfs::MAX_FDS;
-        rl.rlim_max = vfs::MAX_FDS;
+        rl.rlim_cur = cap::kMaxFds;
+        rl.rlim_max = cap::kMaxFds;
         break;
     default:
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);

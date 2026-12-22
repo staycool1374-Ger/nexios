@@ -773,11 +773,12 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    death clears only that task's op/waiter state outside locks (sibling
    shared-fd refs keep OPEN). block-srv death: device quiesced and IOMMU
    domain detached before frames are reclaimed (§10 D2).
-5. **Verification.** ON gate per arch: `vfs_srv_live` (14),
-   `vfs_chan_live` (7), `vfs_route_live` (5), `vfs_chan_fault` (8),
-   `vfs_chan_epoch` (2); `block_srv_live` parity (byte-identical to the
-   kernel path); `vfs_server_restart`; `block_dma_isolated`;
-   `vfs_authorize_toctou`. OFF gate: full 2×3 `run_all_classes.sh`.
+5. **Verification.** ON gate per arch: `vfsd_live` (replaces retired
+   `vfs_srv_live`; #476 S4), `vfs_chan_live` (7), `vfs_route_live` (5),
+   `vfs_chan_fault` (8), `vfs_chan_epoch` (2); `block_srv_live` parity
+   (byte-identical to the kernel path); `vfs_server_restart`;
+   `block_dma_isolated`; `vfs_authorize_toctou`. OFF gate: full 2×3
+   `run_all_classes.sh`.
    Overhead counters assert zero kernel-task LOCAL vfs/channel/wake/
    notify/auth, zero REMOTE VFS RPC with `service==ops`, `notify==ops`,
    and `auth_calls==ops` separately on the user path. Shadow-mode flip
@@ -1469,3 +1470,65 @@ row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
 riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps and run degraded
 fail-closed. Legacy `driver/virtio_*` net programming is compiled out under
 the flip (old files remain for S5 deletion).
+
+
+## #476 S4 — VFSD/block externalization, mapping-budget code, compatibility (landed code; defaults pending QE gate)
+
+S4 landed the VFSD/block ABI and budget code on all three arches while
+keeping the shipped defaults until the S4 QE gate:
+
+- **VFSD ABI/homes.** `ipc/vfs_types.hpp` publishes `VfsStat`, `Dirent`,
+  `OpenChannelDesc`, `VfsRpc`, the 48 B wire layout, per-open channel
+  layout/wake tag and VFS error table; `ipc/vfs_client.hpp` owns
+  bind/PID/epoch/restart/fault hooks; `ipc/vfs_channel_client.hpp`
+  owns the route/channel/close/revoke/fault operations (both impls
+  retained in `vfs/vfs.cpp` until S5 so callers never include legacy
+  `kernel/vfs` headers);
+  `cap/fd_table.hpp` (`cap/cap.cpp`) owns `FdKind` (`CHANNEL`,
+  `PIPE_CHANNEL`, `DEV_NULL/TTY/CONSOLE/KBD/RANDOM`, `TIMERFD`),
+  channel cap/gen/epoch/owner/offset/refcount and local lseek/fstat/
+  fcntl/dup/fork; `cap/cwd.hpp` owns packed cwd handle/epoch + cached
+  path (legacy vnode side table until S5); `elf/boot_image.hpp`
+  (`elf_loader.cpp`) reads uniform `_binary_initrd_cpio_start/_end` and
+  fails closed above `CONFIG_VFS_INITRD_MAX_BYTES`; `time/timerfd.hpp`
+  (`posix_time.cpp`) owns timerfd fd-kind semantics (no vnode);
+  `ipc/block_client.hpp` is the block client header home.
+- **Userspace.** `userspace/vfsd.c` is authoritative (16 channels,
+  control cap index 0 + initrd chunks index 1..3, bounded VfsRpc,
+  close/revoke/epoch restart, legacy VfsdMsg 100..113 compatibility
+  policy); `userspace/block-srv.c` remains sole block owner; legacy
+  `vfs-srv.c`/`vfs-srv-parity.c`/`block-pd.c` files stay for S5 but
+  packaging no longer stages their ELFs. `tools/vfsd-parity.sh` targets
+  `vfsd_live`; `tools/vfs-srv-parity.sh` is a compatibility stub.
+- **SDF/TaskDef.** `sdf_row(VFS_SRV)` = `TAG_VFS_CONTROL` (4 pages) +
+  up to 3 `TAG_VFS_INITRD_CHUNK` caps ≤2 MiB each; compose copies the
+  initrd via HHDM and refuses oversize. `sdf_row(BLOCK_SRV)` emits
+  tagged `[BLOCK_SHARED, BLOCK_MMIO?, BLOCK_IRQ?]` real caps (x86 ATA/
+  AHCI; off-x86 virtio-blk only with probed IOMMU; else degraded zero).
+  `taskdefs.cpp` has exactly one `"vfsd"` row (`bin/vfsd.c.elf`,
+  VFS_SRV role/hooks when enabled) and one `block-srv` row; `vfs-srv`
+  alias and `drv-block` are gone. `vfsd.hpp/.cpp` is a thin PID
+  accessor forwarding to `pd_registry::role_pid(VFS_SRV)`; `pd_registry`
+  snapshot/reset covers VFS_SRV and iocd PID cells; `src/lib/test.cpp`
+  logs via `pd_registry`/`iocd_client`.
+- **Budget.** 64 FrameUserMap slots / 64 SHM rings / 128 foreign slots
+  / SHM VA `0x62000000..0x6A000000` / thread base `0x6C000000` /
+  16 channels / initrd 6 MiB in 3×2 MiB chunks: implemented and pinned
+  by static asserts; verified by the target-budget override build
+  (`-DCONFIG_VFS_SRV=1,-DCONFIG_BLOCK_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=64,
+  -DCONFIG_SHM_MGR_MAX_RINGS=64,-DCONFIG_USER_THREAD_STACK_BASE=0x6C000000`)
+  on x86_64/aarch64/riscv64. Defaults stay 8/8/`0x64000000`/VFS_SRV=0/
+  BLOCK_SRV=0 until the S4 QE gate flips them with the test migrations
+  (exact pending hunks in `configuration.md` §1.14a).
+- **S4 caller migration.** Production callers (`kernel.cpp`,
+  `syscall_handlers_fs.cpp`, `syscall.cpp`, `proc_svc.cpp`,
+  `elf.cpp`/`elf_shared.cpp`/`elf_loader.cpp`, `shell.cpp`, `cap.cpp`,
+  `ipc.cpp`) no longer include legacy `kernel/vfs` or `kernel/driver`
+  headers; they call the S4 clients/facades (`vfs_client`,
+  `vfs_channel_client`, `driver_client`, `procfs_client`,
+  `arch/hal/fw_cfg.hpp`) whose implementations remain in retained legacy
+  TUs (`vfs.cpp`, `driver/driver.cpp`, `driver_pds.cpp`,
+  `driver/virtio_net.cpp`) until S5. Remaining legacy includes live only
+  in those retained dirs, tests and userspace. S5 migrates the 62-entry
+  test scan and removes `src/kernel/vfs/**` + `src/kernel/driver/**`
+  (keeping only the new client/header homes and `ipc/pd_registry.cpp`).

@@ -2267,6 +2267,31 @@ extern "C" void panic(const char *msg);
 #define CONFIG_VFS_SRV 0
 #endif
 
+/// VFSD initrd handoff budget (issue #476 S4): up to 3 DMA_REGION chunks
+/// of 2 MiB each (6 MiB total).  The kernel copies the linked initrd image
+/// into the chunks at compose; an oversized image fails closed.
+#ifndef CONFIG_VFS_INITRD_MAX_BYTES
+#define CONFIG_VFS_INITRD_MAX_BYTES 0x600000ULL
+#endif
+#ifndef CONFIG_VFS_INITRD_MAX_CHUNKS
+#define CONFIG_VFS_INITRD_MAX_CHUNKS 3
+#endif
+/// Per-open VFS channel budget (issue #476 S4): 16 channels, 2 FrameUserMap
+/// slots reserved per channel in the mapping budget (32 slots).
+#ifndef CONFIG_VFS_MAX_CHANNELS
+#define CONFIG_VFS_MAX_CHANNELS 16
+#endif
+#if CONFIG_VFS_INITRD_MAX_CHUNKS < 1 || CONFIG_VFS_INITRD_MAX_CHUNKS > 3
+#error "CONFIG_VFS_INITRD_MAX_CHUNKS must be in [1, 3] (issue #476 S4)"
+#endif
+#if CONFIG_VFS_INITRD_MAX_BYTES != \
+    (CONFIG_VFS_INITRD_MAX_CHUNKS * CONFIG_USER_SHM_REGION_SIZE)
+#error "CONFIG_VFS_INITRD_MAX_BYTES must equal chunks * 2 MiB (CONFIG_USER_SHM_REGION_SIZE)"
+#endif
+#if CONFIG_VFS_MAX_CHANNELS < 1 || CONFIG_VFS_MAX_CHANNELS > 16
+#error "CONFIG_VFS_MAX_CHANNELS must be in [1, 16] (4-bit wake-tag slot field)"
+#endif
+
 // Issue #517 (Option C VFS microkernel completion): when the vfs-srv PD is
 // authoritative the kernel pins four per-open channels (kVfsMaxChannels=4 /
 // the PD's VFS_MAX_CHANNELS=4 — no channel-count knob, the wire ABI literal
@@ -2281,8 +2306,17 @@ extern "C" void panic(const char *msg);
 // The SHM window (CONFIG_USER_SHM_VA_BASE + maps * CONFIG_USER_SHM_REGION_SIZE)
 // must never overlap the thread-stack window base.
 #if CONFIG_VFS_SRV
-#if CONFIG_CAP_MAX_FRAME_MAPS < 13 || CONFIG_CAP_MAX_FRAME_MAPS > 16
-#error "CONFIG_VFS_SRV requires 13 <= CONFIG_CAP_MAX_FRAME_MAPS <= 16 (use =16; 4 channels + 1 staging + 8 ramdiskd reserve)"
+// #476 S4 mapping budget: 13 static maps (serial TX/RX=2, kbd input=1,
+// console text/status/4 scanout=6, VFSD control+up-to-3 initrd chunks=4)
+// + 2 maps per per-open channel (CONFIG_VFS_MAX_CHANNELS=16 => 32) = 45
+// <= CONFIG_CAP_MAX_FRAME_MAPS <= 64 (19 spare).  S4 target override uses
+// CONFIG_CAP_MAX_FRAME_MAPS=64; the default build keeps CONFIG_VFS_SRV=0.
+#if CONFIG_CAP_MAX_FRAME_MAPS < \
+    (13 + 2 * CONFIG_VFS_MAX_CHANNELS)
+#error "CONFIG_VFS_SRV requires CONFIG_CAP_MAX_FRAME_MAPS >= 13 + 2*CONFIG_VFS_MAX_CHANNELS (45 for 16 channels)"
+#endif
+#if CONFIG_CAP_MAX_FRAME_MAPS > 64
+#error "CONFIG_VFS_SRV requires CONFIG_CAP_MAX_FRAME_MAPS <= 64 (S4 mapping budget)"
 #endif
 #if CONFIG_USER_SHM_VA_BASE + \
         CONFIG_CAP_MAX_FRAME_MAPS * CONFIG_USER_SHM_REGION_SIZE > \

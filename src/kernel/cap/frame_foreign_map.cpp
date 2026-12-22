@@ -39,6 +39,10 @@ namespace kernel::cap {
 
 static_assert(CONFIG_CAP_MAX_FRAME_MAPS > 0,
               "CONFIG_CAP_MAX_FRAME_MAPS must be positive");
+// #476 S4 mapping budget: foreign slots are 2x the caller map slots
+// (128 at the target 64-map configuration).
+static_assert(CONFIG_CAP_MAX_FRAME_MAPS <= 64,
+              "foreign map budget ceiling is 128 (2x 64 maps)");
 
 ForeignFrameMap::Slot ForeignFrameMap::s_slots_[kMaxMaps];
 sync::SpinLock ForeignFrameMap::s_lock_{};

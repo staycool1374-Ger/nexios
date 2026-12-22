@@ -32,7 +32,8 @@
 #include <kernel/arch/riscv64/hal/fpu.hpp>
 #endif
 #include <kernel/task/task_errors.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/cap/cwd.hpp>
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/time/timer_wheel.hpp>
@@ -403,7 +404,7 @@ struct TaskControlBlock {
            program_break_start(0), kstack_low_water_(0), text_size_(0),
            data_size_(0), bss_size_(0), ro_crc32_(0),
            ro_verify_state_(RoVerifyState::UNVERIFIED), ro_verify_off_(0),
-           ro_verify_acc_(0), ro_seg_count_(0), fd_table({}), cwd_vnode(nullptr),
+           ro_verify_acc_(0), ro_seg_count_(0), fd_table(), cwd(),
           needed_lib_count(0),
           runq_next_(nullptr), runq_prev_(nullptr), dl_next_(nullptr),
           dl_prev_(nullptr), pri_next_(nullptr), pri_prev_(nullptr),
@@ -889,9 +890,8 @@ struct TaskControlBlock {
     ///        floor 0). Reuses the 32-bit budget group's padding.
     uint16_t object_count_{0};
 
-    vfs::FdTable fd_table;
-    char cwd[CONFIG_VFS_MAX_PATH];
-    vfs::Vnode *cwd_vnode;
+    cap::FdTable fd_table;
+    cap::CwdState cwd;
     /// @brief Shared libs acquired for this task's mappings (issue #95):
     ///        sonames owned in SharedLibCache.  Released — with shared RO
     ///        pages unmapped first — in TCB::cleanup before page-table
@@ -902,7 +902,7 @@ struct TaskControlBlock {
     static constexpr size_t kMaxLibSoname = 128;
     uint64_t needed_lib_count;
     char needed_libs[kMaxTaskLibs][kMaxLibSoname];
-    /// @brief Guards the cwd_vnode read-modify-write in sys_chdir (VULN-C5/C6).
+    /// @brief Guards the cwd state read-modify-write in sys_chdir (VULN-C5/C6).
     sync::SpinLock cwd_lock_;
 
     /// @brief Intrusive linked-list pointers for O(1) ready queue.

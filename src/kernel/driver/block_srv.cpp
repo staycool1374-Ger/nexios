@@ -1,4 +1,4 @@
-#include <kernel/driver/block_srv.hpp>
+#include <kernel/ipc/block_client.hpp>
 
 #if CONFIG_BLOCK_SRV
 

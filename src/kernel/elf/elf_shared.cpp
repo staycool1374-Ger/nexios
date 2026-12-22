@@ -31,7 +31,7 @@
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/vmm_errors.hpp> // issue #366 Q2b: checked unmaps
 #include <kernel/memory/checked_ptr.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_client.hpp>
 #include <constants.hpp>
 #include <logger.hpp>
 #include <string.hpp>
@@ -405,7 +405,7 @@ static bool apply_view(const DynView *view, const uint8_t *image,
 
 // Read a whole vnode into a contiguous PMM run (size pre-bounded by the
 // caller).  Returns base phys, 0 on failure (OOM/read/cancel).
-static uint64_t read_image_pages(vfs::Vnode *vn, uint64_t size,
+static uint64_t read_image_pages(vfs_client::LocalNode *vn, uint64_t size,
                                  uint64_t *out_npages,
                                  DepResolveContext *ctx) {
     uint64_t npages = (size + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
@@ -424,7 +424,8 @@ static uint64_t read_image_pages(vfs::Vnode *vn, uint64_t size,
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         auto *dst = reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + base +
                                                 i * arch::PAGE_SIZE);
-        int64_t r = vn->ops->read(*vn, dst, want, i * arch::PAGE_SIZE);
+        int64_t r = vfs_client::local_read(vn, dst, want,
+                                           i * arch::PAGE_SIZE);
         if (r != static_cast<int64_t>(want)) {
             free_image_pages(base, npages);
             return 0;
@@ -506,15 +507,17 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
         __builtin_memcpy(path + d, name, n + 1);
     }
     path[sizeof(path) - 1] = '\0';
-    vfs::Vnode *vn = vfs::resolve(path);
-    if (!vn || !vn->ops || !vn->ops->read || vn->size != slot->file_size) {
-        vfs::release(vn); // issue #268 (null-safe)
+    vfs_client::LocalNode *vn = vfs_client::local_resolve(path);
+    const uint64_t vn_size = vn ? vfs_client::local_size(vn) : 0;
+    if (!vn || !vfs_client::local_has_read(vn) ||
+        vn_size != slot->file_size) {
+        vfs_client::local_release(vn); // issue #268 (null-safe)
         return ElfError::NOT_FOUND; // Missing or changed under us.
     }
     uint64_t npages = 0;
-    uint64_t buf = read_image_pages(vn, vn->size, &npages, ctx);
+    uint64_t buf = read_image_pages(vn, vn_size, &npages, ctx);
     if (buf == 0) {
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return ElfError::NOMEM;
     }
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -526,7 +529,7 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
     uint64_t npg = slot->num_phys_pages;
     if (npg > MAX_LIB_PHYS_PAGES) {
         free_image_pages(buf, npages);
-        vfs::release(vn); // issue #268: owned on every exit
+        vfs_client::local_release(vn); // issue #268: owned on every exit
         return ElfError::INVALID_ELF; // Corrupt slot: fail closed.
     }
     for (uint64_t i = 0; i < npg; ++i) {
@@ -544,7 +547,7 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
             uint64_t foff = 0;
             uint64_t flen = 0;
             uint64_t doff = 0;
-            if (!page_file_bytes(hdr, image, vn->size, va, &foff, &flen,
+            if (!page_file_bytes(hdr, image, vn_size, va, &foff, &flen,
                                  &doff)) {
                 PMM::free_page(phys);
                 err = ElfError::INVALID_ELF;
@@ -560,7 +563,7 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
         }
         // Final flags from the image's own PT_LOAD covering va.
         bool exec = false;
-        if (!page_executable(hdr, image, vn->size, va, &exec)) {
+        if (!page_executable(hdr, image, vn_size, va, &exec)) {
             if ((slot->writable_mask & (1ULL << i)) != 0) {
                 PMM::free_page(phys);
             }
@@ -584,7 +587,7 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
     }
     if (err != ElfError::OK) {
         free_image_pages(buf, npages);
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return err;
     }
     // Relocate the fresh RW copies for this task (same values: fixed
@@ -593,25 +596,25 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
     // in the closure.
     DynView view{};
     __builtin_memset(&view, 0, sizeof(view));
-    read_dynamic_section(hdr, image, vn->size, &view);
+    read_dynamic_section(hdr, image, vn_size, &view);
     if (ctx->acquired_count >= MAX_LOADED_LIBS ||
         ctx->image_count >= MAX_DEP_DEPTH + 1) {
         free_image_pages(buf, npages);
         SharedLibCache::instance().release(name);
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return ElfError::NOMEM;
     }
     SharedLibCache::instance().acquire(name);
     ctx->acquired[ctx->acquired_count++] = slot->soname;
     ctx->images[ctx->image_count] = image;
-    ctx->image_sizes[ctx->image_count] = vn->size;
+    ctx->image_sizes[ctx->image_count] = vn_size;
     ctx->image_bases[ctx->image_count] = slot->load_base;
     ctx->image_views[ctx->image_count] = view;
     ctx->image_phys[ctx->image_count] = buf; // Retained for closure.
     ctx->image_npages[ctx->image_count] = npages;
     ++ctx->image_count;
     if (view.dyn &&
-        !apply_view(&view, image, vn->size, slot->load_base, ctx, name,
+        !apply_view(&view, image, vn_size, slot->load_base, ctx, name,
                     hdr)) {
         // Undo this call's registration (entries are last): the caller
         // treats a bare error as "nothing recorded", and the loader
@@ -621,12 +624,12 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
         --ctx->acquired_count;
         free_image_pages(buf, npages);
         SharedLibCache::instance().release(name);
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return ElfError::INVALID_ELF;
     }
     ctx->mapped_bytes += slot->load_size;
     *out_base = slot->load_base;
-    vfs::release(vn); // issue #268: image retained in ctx, vnode done
+    vfs_client::local_release(vn); // issue #268: image retained in ctx, vnode done
     return ElfError::OK;
 }
 
@@ -865,19 +868,19 @@ static ElfError load_fresh(const char *name, LoadedLibrary *slot,
         __builtin_memcpy(path + d, name, n + 1);
     }
     path[sizeof(path) - 1] = '\0';
-    vfs::Vnode *vn = vfs::resolve(path);
-    if (!vn || !vn->ops || !vn->ops->read) {
-        vfs::release(vn); // issue #268 (null-safe)
+    vfs_client::LocalNode *vn = vfs_client::local_resolve(path);
+    if (!vn || !vfs_client::local_has_read(vn)) {
+        vfs_client::local_release(vn); // issue #268 (null-safe)
         return ElfError::NOT_FOUND;
     }
-    uint64_t size = vn->size;
+    uint64_t size = vfs_client::local_size(vn);
     if (size == 0 || size > MAX_SO_FILE_SIZE) {
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return ElfError::NOMEM;
     }
     uint64_t npages = 0;
     uint64_t buf = read_image_pages(vn, size, &npages, ctx);
-    vfs::release(vn); // issue #268: image buffered, vnode unneeded below
+    vfs_client::local_release(vn); // issue #268: image buffered, vnode unneeded below
     if (buf == 0) {
         return ElfError::NOMEM;
     }

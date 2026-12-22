@@ -23,7 +23,7 @@
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/cpu_context.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
 
