@@ -23,6 +23,7 @@
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/sync/park_lock.hpp> // issue #546-B remove_waiter parks
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <assert.hpp>
 
@@ -280,6 +281,10 @@ void Mutex::lock() {
         if (priority_ceiling_ > 0 && task->system_ceiling_ > 0 &&
             task->priority <= task->system_ceiling_) {
             // Never ENSURE on waiter-table-full (reachable exhaustion).
+            if (sched_context_forbids_blocking_wait(task)) {
+                lock_.unlock();
+                return;
+            }
             if (!add_waiter(*task)) {
                 lock_.unlock();
                 Scheduler::reschedule();
@@ -320,6 +325,10 @@ void Mutex::lock() {
             return;
         }
 
+        if (sched_context_forbids_blocking_wait(task)) {
+            lock_.unlock();
+            return;
+        }
         inherit_priority(*task);
 
         // A void blocking API must NOT ENSURE on waiter-table-full —
@@ -385,6 +394,10 @@ errors::SyncError Mutex::lock_err() {
 #if CONFIG_PRIORITY_CEILING_PROTOCOL
         if (priority_ceiling_ > 0 && task->system_ceiling_ > 0 &&
             task->priority <= task->system_ceiling_) {
+            if (sched_context_forbids_blocking_wait(task)) {
+                lock_.unlock();
+                return errors::SYNC_ERR_INTERRUPTED;
+            }
             if (wait_count_ >= MAX_WAITERS) {
                 lock_.unlock();
                 return errors::SYNC_ERR_MAX_WAITERS;
@@ -425,6 +438,10 @@ errors::SyncError Mutex::lock_err() {
             return errors::SYNC_ERR_OK;
         }
 
+        if (sched_context_forbids_blocking_wait(task)) {
+            lock_.unlock();
+            return errors::SYNC_ERR_INTERRUPTED;
+        }
         if (wait_count_ >= MAX_WAITERS) {
             lock_.unlock();
             return errors::SYNC_ERR_MAX_WAITERS;

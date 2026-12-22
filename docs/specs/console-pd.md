@@ -1,6 +1,7 @@
 # Console PD — emulation policy (issue #51 items 2/4)
 
-`userspace/fb-pd.c` (+ `font8x16.h`, `driver_pd.h` console section) is
+`userspace/console.c` (+ `font8x16.h`, `driver_pd.h` console section; the
+legacy `userspace/fb-pd.c` is retired and pending S5 deletion) is
 the framebuffer **emulation** PD: #48 owns the device cap, #51 owns
 what the pixels mean. Zero IRQ by design (1-tick recv poll when the
 ring is mapped, block-forever before MAP).
@@ -70,3 +71,19 @@ and a capture seam for UI tests. `CONFIG_DRIVER_PD_MAX_CAPS` rises 8→16 in S2 
 `test_sdf_bounds` migration; no-SMMU aarch64/riscv degrade to serial-only console
 text. `CONFIG_DRIVER_PD_FB` stays 0 in S0; legacy fb-pd/term-srv/parity artifacts are
 retired after console gates (S2/S5).
+
+## #476 S2 landed — console PD contract
+
+Owner is `userspace/console.c` on `PdRole::FB` (`bin/console.c.elf`).
+FB SDF row tagged caps: `CONSOLE_RING`, `CONSOLE_STATUS`, `SCANOUT`
+chunks 1..4 (slots 2..5). x86_64: scanout LFB MMIO only. aarch64/riscv64:
+virtio-gpu `VIRTIO_MMIO` (4 KiB) + `VIRTIO_IRQ` + `DMA_REGION` (2 pages)
+or ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
+`DMA_REGION`, only behind the DMA/IOMMU gate; no fw_cfg I/O-port caps and
+no x86 fw_cfg/ramfb. SDF mint allocates contiguous PMM scanout backing;
+kernel `console_client` provides ring text/control (`len==0`, byte1
+command, bytes2..7 payload), geometry/status and test capture seam.
+No-SMMU aarch64/riscv64 degrades to serial-only console text. Legacy
+`Framebuffer`/`Terminal` path stays only when `CONFIG_DRIVER_PD_FB=0`;
+pending config flip raises `CONFIG_DRIVER_PD_MAX_CAPS=16` and sets
+`CONFIG_DRIVER_PD_FB=1` after QE migration.

@@ -82,7 +82,7 @@ ring 0, fundamentally. Unchanged. (Userspace path uses `int $0x80` via
 | Component | Ring | HW Access | R3? | Status 2026-11 |
 |---|---|---|---|---|
 | Shell | 0 + R3 | kbd/serial/Terminal | **YES** | `userspace/sh.c` (442 lines) runs in R3; kernel `src/services/shell.cpp` retained |
-| Terminal/framebuffer | 0 + PD | fb MMIO, serial | partial | `userspace/fb-pd.c` scaffold (48 lines); `src/services/terminal/` still kernel (#51 full acceptance open) |
+| Terminal/framebuffer | 0 + PD | tagged FB caps (MMIO/DMA), serial | userspace owner | `userspace/console.c` sole console/FB PD on `PdRole::FB` (#476 S2); kernel legacy `src/services/terminal/` only when `CONFIG_DRIVER_PD_FB=0` |
 | Program registry | 0 | none | YES (userspace ELFs) | unchanged |
 
 ## 10. Drivers (driver/)
@@ -90,8 +90,8 @@ ring 0, fundamentally. Unchanged. (Userspace path uses `int $0x80` via
 | Component | Ring | HW Access | R3? | Status 2026-11 |
 |---|---|---|---|---|
 | Driver registry | 0 | none | YES (tracking service) | unchanged |
-| Block (AtaPio/Ahci/VirtioBlk) | 0 + PD | IRQ/DMA/MMIO | **YES → block PD** | #47 step-a: `block_srv` + `userspace/block-srv.c` + parity (no flip); `userspace/block-pd.c` scaffold; IRQ/DMA still kernel |
-| Net | 0 + PD | NIC MMIO/IRQ | **YES → net PD** | `userspace/net-pd.c` present; driver still kernel |
+| Block (AtaPio/Ahci/VirtioBlk) | 0 + PD | IRQ/DMA/MMIO | **YES → block PD** | #47 step-a: `block_srv` + `userspace/block-srv.c` + parity (no flip); `block-pd.c`/`CONFIG_DRIVER_PD_BLOCK`/`drv-block` retired (#476 S3; legacy files pending S5 deletion); IRQ/DMA still kernel when knob 0 |
+| Net | 0 + PD | tagged NIC MMIO/IRQ + DMA + packet rings | **YES → net PD** | #476 S3: `userspace/net-pd.c` owns virtio-net on `PdRole::NET` when `CONFIG_DRIVER_PD_NET=1`; kernel keeps HAL topology discovery + `net_client` ring consumer only; off-x86 no device caps until SMMU #168/IOMMU #577 |
 
 ## 11. Libraries (lib/)
 

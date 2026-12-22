@@ -653,3 +653,31 @@ All five phases landed 2026-08-15. Final gates: debug `all` 905/905 executed
 - The dest CNode for grant/copy/mint is addressed by a CapCNode handle in
   the caller's own CSpace (requires holding a CNode cap), not an ambient
   cspace id.
+
+## #190 M13 SchedContext pins and endpoint binding
+
+- SchedContext is a fixed 1-page carved object
+  (`sizeof(task::SchedContext) <= cap::kObjectBytesSchedContext`).
+  Three distinct pins are owned per sidecar entry and released exactly
+  once: owner pin (`sc_owner_pin_phys`, acquired bind, released
+  unbind/death/teardown/revoke/dispose), loan pin (`sc_loan_pin_phys`,
+  explicit SC_DONATE, released explicit return/overrun/revoke/death/
+  teardown) and fault-endpoint pin (`fault_ep_pin`, acquired TCB_CONFIGURE
+  bit3 attach, released replace/clear/death/teardown/revoke). Deferred
+  pin releases batch through `PinRelease deferred_pins[4]` +
+  `pin_release_pending`, drained post-unlock in task context; ISR never
+  frees pins; teardown copies pins to a local batch before clearing the
+  sidecar; ResourceTracker delta stays 0.
+- `CAP_REVOKE(53)` destroys derivations only (sets `sc_revoked` latch and
+  unwinds via service); `CAP_DELETE` removes the slot only; dispose is
+  fail-safe while any pin or live holder exists.
+- `Endpoint::bind_receiver(TaskControlBlock*)` is a kernel API (not a
+  syscall): under `ep->lock_` (ranked LockRank::Queue in
+  `Endpoint::create`) it sets/clears `bound_receiver`; revoked/disposed
+  endpoints reject; dispose clears it. Fault handlers receive the 48 B
+  fault Message on their own TCB queue through `sys_receive`; no
+  endpoint recv syscall exists in M13.
+- Wake flags: `wake_flags` bit0 `reply_wake_deferred` suppresses the
+  normal reply wake and is cleared exactly once on SC return; client
+  `reply_wait` is cleared at deferred-wake set while dest id/gen remain
+  for dest-gone checks.

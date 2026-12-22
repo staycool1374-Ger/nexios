@@ -20,6 +20,8 @@
 /// @brief Virtio-net NIC driver implementation.
 
 #include <kernel/driver/virtio_net.hpp>
+#include <kernel/ipc/driver_client.hpp>
+#include <kernel/nexios_config.h>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/timer.hpp>
@@ -33,6 +35,11 @@
 using namespace kernel;
 using namespace arch;
 using sync::IrqSpinLockGuard;
+
+// #476 S3: with CONFIG_DRIVER_PD_NET=1 the net PD owns the NIC and all
+// virtio queue programming.  The kernel legacy driver is compiled out
+// (fail-closed stubs only) and the old file is scheduled for S5 deletion.
+#if !CONFIG_DRIVER_PD_NET
 
 namespace kernel::net {
 
@@ -475,3 +482,48 @@ void virtio_net_destroy() {
 }
 
 } // namespace kernel::net
+
+#else // CONFIG_DRIVER_PD_NET
+
+namespace kernel::net {
+
+bool virtio_net_probe(Nic &nic) {
+    (void)nic;
+    return false; // net PD owns the NIC under #476 S3
+}
+
+bool virtio_net_poll(uint8_t *buf, size_t &len) {
+    (void)buf;
+    (void)len;
+    return false;
+}
+
+void virtio_net_destroy() {}
+
+} // namespace kernel::net
+
+#endif // CONFIG_DRIVER_PD_NET
+
+extern "C" void debug_write(const char *msg);
+
+namespace kernel {
+namespace driver_client {
+
+bool boot_probe_virtio_net() {
+#if !CONFIG_DRIVER_PD_NET
+    static net::Nic g_boot_nic{};
+    if (kernel::net::virtio_net_probe(g_boot_nic)) {
+        ::net::net_init(g_boot_nic, g_boot_nic.mac,
+                      ::net::Ipv4Addr{{10, 0, 2, 15}},
+                      ::net::Ipv4Addr{{255, 255, 255, 0}},
+                      ::net::Ipv4Addr{{10, 0, 2, 2}});
+        debug_write("[BOOT] Virtio-net NIC probed, IP=10.0.2.15\n");
+        return true;
+    }
+    debug_write("[BOOT] No virtio-net NIC found\n");
+#endif
+    return false;
+}
+
+} // namespace driver_client
+} // namespace kernel

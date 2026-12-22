@@ -32,7 +32,6 @@
 #include <kernel/log/dmesg.hpp>
 #include <kernel/elf/elf.hpp>
 #include <crc32.hpp>
-#include <services/terminal/terminal.hpp>
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/posix_time.hpp>
@@ -61,8 +60,6 @@ extern "C" void debug_write_dec(uint64_t value);
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/test/test_watchdog.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
 #include <kernel/arch/apic.hpp>
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/hal/percpu.hpp>

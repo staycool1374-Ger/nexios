@@ -32,8 +32,8 @@
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/test/test_cleanup.hpp>
 #include <kernel/test/test_watchdog.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/qemu_debugcon.hpp>
 #include <kernel/arch/timer.hpp>
@@ -616,7 +616,9 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
         kernel::test::watchdog_arm(30000, wd_name);
 
         Logger::info("[RUN_PRE] vfsd_pid=%u iocd_pid=%u",
-                     kernel::vfsd::get_vfsd_pid(), kernel::iocd::get_iocd_pid());
+                     kernel::pd_registry::role_pid(
+                         kernel::sdf::PdRole::VFS_SRV),
+                     kernel::iocd_client::get_iocd_pid());
         run_one(tc, test_class, run_count, expected);
 
         kernel::test::watchdog_disarm();

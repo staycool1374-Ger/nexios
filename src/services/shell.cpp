@@ -17,8 +17,6 @@
  */
 
 #include <services/shell.hpp>
-#include <services/terminal/terminal.hpp>
-#include <services/terminal/framebuffer.hpp>
 #include <kernel/build_info.hpp>
 #include <lib/fmt/term_fmt.hpp>
 #include <services/program.hpp>
@@ -31,7 +29,6 @@
 #include <kernel/ipc/serial_client.hpp>
 #include <kernel/log/console_client.hpp>
 #include <kernel/time/rtc_client.hpp>
-#include <kernel/console/urc.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/arch/timer.hpp>
@@ -47,21 +44,20 @@
 #include <kernel/debug/debug_bind.hpp>
 #include <kernel/debug/debug_stop.hpp>
 #include <kernel/ipc/ipc.hpp>
-#include <kernel/vfs/vfs.hpp>
-#include <kernel/vfs/vfsd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/iocd_client.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/task/exit_record.hpp>
 #include <initrd/initrd.hpp>
 #include <version.hpp>
-#include <kernel/driver/driver.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/ipc/death_notify.hpp>  // issue #516 wrapper death cause
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/log/ring_buffer.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/net/net.hpp>
-#include <kernel/driver/virtio_net.hpp>
 #include <kernel/arch/pci.hpp>
 #include <test.hpp>
 #include <string.hpp>
@@ -72,9 +68,8 @@
 #include <kernel/entropy/entropy_srv.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/timer_srv.hpp>
-#include <kernel/vfs/vfs_srv.hpp>
-#include <kernel/driver/block_srv.hpp>
-#include <kernel/term/term_srv.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/block_client.hpp>
 #include <kernel/log/log_srv.hpp>
 #include <kernel/task/sched_policy_srv.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
@@ -99,19 +94,21 @@ static constexpr uint64_t PROC_PROBE_PAYLOAD = 0x50524F43ULL; // 'PROC'
 
 namespace service {
 
+namespace console_client = kernel::console_client;
+
 static void shell_error(const char* cmd, const char* msg) {
-    Terminal::set_fg(COLOR_ERROR);
-    Terminal::write(cmd); Terminal::write(": "); Terminal::write(msg);
-    Terminal::putchar('\n');
-    Terminal::set_fg(COLOR_DEFAULT);
+    console_client::set_fg(COLOR_ERROR);
+    console_client::write(cmd); console_client::write(": "); console_client::write(msg);
+    console_client::putchar('\n');
+    console_client::set_fg(COLOR_DEFAULT);
 }
 
 static void shell_error_path(const char* cmd, const char* path, const char* msg) {
-    Terminal::set_fg(COLOR_ERROR);
-    Terminal::write(cmd); Terminal::write(": "); Terminal::write(msg);
-    Terminal::write(": "); Terminal::write(path);
-    Terminal::putchar('\n');
-    Terminal::set_fg(COLOR_DEFAULT);
+    console_client::set_fg(COLOR_ERROR);
+    console_client::write(cmd); console_client::write(": "); console_client::write(msg);
+    console_client::write(": "); console_client::write(path);
+    console_client::putchar('\n');
+    console_client::set_fg(COLOR_DEFAULT);
 }
 
 static void shell_vfs_error(const char* cmd, kernel::errors::VfsError err) {
@@ -396,14 +393,14 @@ void Shell::init() {
     register_command("procfault", "Terminate proc-mgr PD (fault drill)",
                      cmd_procfault);
 #endif
-#if CONFIG_TERM_SRV
-    register_command("termprobe", "Probe term-srv PD (BIND, expect ok)", cmd_termprobe);
+#if CONFIG_DRIVER_PD_FB
+    register_command("termprobe", "Probe console PD (status/geometry)", cmd_termprobe);
 #endif
 #if CONFIG_LOG_SRV
     register_command("logprobe", "Probe log-srv PD (BIND, expect ok)", cmd_logprobe);
 #endif
-#if CONFIG_TERM_SRV_FAULT_INJECT && CONFIG_TERM_SRV
-    register_command("termfault", "Terminate term-srv PD (fault drill)", cmd_termfault);
+#if CONFIG_DRIVER_PD_FAULT_INJECT && CONFIG_DRIVER_PD_FB
+    register_command("termfault", "Terminate console PD (fault drill)", cmd_termfault);
 #endif
 #if CONFIG_LOG_SRV_FAULT_INJECT && CONFIG_LOG_SRV
     register_command("logfault", "Terminate log-srv PD (fault drill)", cmd_logfault);
@@ -529,11 +526,11 @@ int Shell::parse_and_exec(const char* line) {
 
             if (redirect_stdout && redirect_file) {
                 char capture_buf[4096];
-                Terminal::capture_begin(capture_buf, sizeof(capture_buf));
+                console_client::capture_begin(capture_buf, sizeof(capture_buf));
 
                 commands_[i].func(effective_argc, argv);
 
-                Terminal::capture_end();
+                console_client::capture_end();
 
                 // Write captured output to the file
                 if (capture_buf[0]) {
@@ -546,8 +543,12 @@ int Shell::parse_and_exec(const char* line) {
                             size_t slen = 0;
                             while (capture_buf[slen]) ++slen;
                             auto* f = task->fd_table.get(fd);
-                            if (f && f->vnode && f->vnode->ops->write) {
-                                f->vnode->ops->write(*f->vnode,
+                            auto *node = reinterpret_cast<
+                                kernel::vfs_client::LocalNode *>(
+                                f ? kernel::cap::fd_local_node(*f) : nullptr);
+                            if (node && kernel::vfs_client::local_has_write(node)) {
+                                (void)kernel::vfs_client::local_write(
+                                    node,
                                     reinterpret_cast<const uint8_t*>(capture_buf),
                                     slen, 0);
                             }
@@ -564,12 +565,12 @@ int Shell::parse_and_exec(const char* line) {
         }
     }
 
-    Terminal::set_fg(COLOR_ERROR);
-    Terminal::write("Unknown command: ");
-    Terminal::write(argv[0]);
-    Terminal::write("\n");
-    Terminal::set_fg(COLOR_DEFAULT);
-    Terminal::write("Available: help\n");
+    console_client::set_fg(COLOR_ERROR);
+    console_client::write("Unknown command: ");
+    console_client::write(argv[0]);
+    console_client::write("\n");
+    console_client::set_fg(COLOR_DEFAULT);
+    console_client::write("Available: help\n");
 
     delete[] buf;
     return 1;
@@ -590,23 +591,23 @@ static void update_status_bar();
 ///        background task wrote async output to the console.
 static void draw_prompt(int exit_code) {
     auto* task = kernel::Scheduler::current_task();
-    const char* cwd = task ? task->cwd : "/";
+    const char* cwd = task ? task->cwd.path : "/";
 
     // Exit status indicator: green checkmark for 0, red X for non-zero
     if (exit_code == 0) {
-        Terminal::set_fg(COLOR_SUCCESS);
-        Terminal::write("✓ ");
+        console_client::set_fg(COLOR_SUCCESS);
+        console_client::write("✓ ");
     } else {
-        Terminal::set_fg(COLOR_WARN);
-        Terminal::write("✗ ");
+        console_client::set_fg(COLOR_WARN);
+        console_client::write("✗ ");
     }
 
     // Current directory in blue
-    Terminal::set_fg(COLOR_DIR);
-    Terminal::write(cwd);
-    Terminal::write(" ");
-    Terminal::set_fg(COLOR_DEFAULT);
-    Terminal::write("$ ");
+    console_client::set_fg(COLOR_DIR);
+    console_client::write(cwd);
+    console_client::write(" ");
+    console_client::set_fg(COLOR_DEFAULT);
+    console_client::write("$ ");
 }
 
 /// @brief Drain queued async (URC) lines to the console (issue #407 item 2).
@@ -616,17 +617,17 @@ static void draw_prompt(int exit_code) {
 ///        pop() copies each line out under the queue guard.
 /// @return True iff anything was printed (caller must redraw the prompt).
 static bool flush_urcs() {
-    using kernel::console::urc::kDrainMaxPerPass;
-    using kernel::console::urc::kLineMax;
+    using console_client::kDrainMaxPerPass;
+    using console_client::kLineMax;
     // Nothing queued and nothing dropped: the prompt sitting mid-line is
     // normal state, not async output — return without printing so the
     // idle branch does not redraw every pass (prompt loop).
-    const size_t dropped = kernel::console::urc::take_dropped();
-    if (!kernel::console::urc::pending() && dropped == 0)
+    const size_t dropped = console_client::async_take_dropped();
+    if (!console_client::async_pending() && dropped == 0)
         return false;
     bool printed = false;
-    if (!Terminal::at_line_start()) {
-        Terminal::putchar('\n');
+    if (!console_client::at_line_start()) {
+        console_client::putchar('\n');
         printed = true;
     }
     if (dropped > 0) {
@@ -650,16 +651,16 @@ static bool flush_urcs() {
         while (*notice_tail != '\0' && note_pos < sizeof(note) - 1)
             note[note_pos++] = *notice_tail++;
         note[note_pos] = '\0';
-        Terminal::write(note);
-        Terminal::putchar('\n');
+        console_client::write(note);
+        console_client::putchar('\n');
         printed = true;
     }
     for (size_t idx = 0; idx < kDrainMaxPerPass; ++idx) {
         char line[kLineMax] = {};
-        if (!kernel::console::urc::pop(line, sizeof(line)))
+        if (!console_client::async_pop(line, sizeof(line)))
             break;
-        Terminal::write(line);
-        Terminal::putchar('\n');
+        console_client::write(line);
+        console_client::putchar('\n');
         printed = true;
     }
     return printed;
@@ -668,11 +669,11 @@ static bool flush_urcs() {
 /// @brief Reprint the prompt plus the already-typed buffer after async
 ///        output was flushed (exact extraction of the former inline block).
 static void redraw_after_async(int exit_code, const char *buf, size_t len) {
-    if (!Terminal::at_line_start())
-        Terminal::putchar('\n');
+    if (!console_client::at_line_start())
+        console_client::putchar('\n');
     draw_prompt(exit_code);
     for (size_t i = 0; i < len; ++i)
-        Terminal::putchar(buf[i]);
+        console_client::putchar(buf[i]);
 }
 
 static bool readline(char* buf, size_t max_len, int exit_code) {
@@ -689,7 +690,7 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
 
     auto redraw_cursor = [&](bool on) {
         cursor_on = on;
-        Terminal::set_cursor_visible(on);
+        console_client::set_cursor_visible(on);
     };
 
     // Snapshot the serial write count right after the prompt was drawn.  If a
@@ -728,7 +729,7 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
                 const size_t copy = run < room ? run : room;
                 __builtin_memcpy(buf + pos, slice, copy);
                 for (size_t idx = 0; idx < copy; ++idx) {
-                    Terminal::putchar(slice[idx]);
+                    console_client::putchar(slice[idx]);
                     // Issue #248: this echo is ours, not async
                     // background output — re-sync per character.
                     prompt_serial = kernel::console_client::tx_sequence();
@@ -805,14 +806,14 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
 
         if (c == '\n') {
             redraw_cursor(false);
-            Terminal::putchar('\n');
+            console_client::putchar('\n');
             buf[pos] = '\0';
             return true;
         }
         if (c == '\b' || c == 0x7F) {
             if (pos > 0) {
                 --pos;
-                Terminal::putchar('\b');
+                console_client::putchar('\b');
                 // Issue #248: this echo is ours, not async background
                 // output — re-sync so the guard above does not redraw.
                 prompt_serial = kernel::console_client::tx_sequence();
@@ -821,7 +822,7 @@ static bool readline(char* buf, size_t max_len, int exit_code) {
         }
         if (pos < max_len - 1) {
             buf[pos++] = c;
-            Terminal::putchar(c);
+            console_client::putchar(c);
             prompt_serial = kernel::console_client::tx_sequence(); // #248
         }
     }
@@ -846,8 +847,7 @@ static void append_size(char*& p, uint64_t bytes) {
 }
 
 static void update_status_bar() {
-    if (!Terminal::instance()) return;
-    if (!Framebuffer::available()) return;
+    if (!console_client::display_available()) return;
 
     char left[64];
     char* lp = left;
@@ -907,7 +907,7 @@ static void update_status_bar() {
     *rp++ = static_cast<char>('0' + tc % 10);
     *rp = '\0';
 
-    Terminal::draw_status_bar(left, right);
+    console_client::draw_status_bar(left, right);
 }
 
 void Shell::shell_task_main() {
@@ -916,30 +916,30 @@ void Shell::shell_task_main() {
     // Issue #407 item 2: freeze the URC prefix table once the shell is
     // interactive — late producer registration past this point is a
     // counted reject (boot-order mistake stays visible, never silent).
-    kernel::console::urc::seal();
+    console_client::async_seal();
 
     // Enable dmesg recording now that the shell is interactive
     // (release mode suppresses boot/test entries for a clean console).
     kernel::log::DmesgService::instance().set_suppressed(false);
 
-    Terminal::clear();
-    Terminal::write("\n");
-    Terminal::set_fg(COLOR_GREEN);
-    Terminal::write("NexIOS RTOS ");
-    Terminal::write(kernel::Version::string());
+    console_client::clear();
+    console_client::write("\n");
+    console_client::set_fg(COLOR_GREEN);
+    console_client::write("NexIOS RTOS ");
+    console_client::write(kernel::Version::string());
 #if defined(CONFIG_ARCH_X86_64)
-    Terminal::write(" (x86_64)");
+    console_client::write(" (x86_64)");
 #elif defined(CONFIG_ARCH_AARCH64)
-    Terminal::write(" (aarch64)");
+    console_client::write(" (aarch64)");
 #elif defined(CONFIG_ARCH_RISCV64)
-    Terminal::write(" (riscv64)");
+    console_client::write(" (riscv64)");
 #endif
-    Terminal::write("\n");
-    Terminal::write("picolibc ");
-    Terminal::write(kernel::Version::picolibc_string());
-    Terminal::write("\n");
-    Terminal::set_fg(COLOR_DEFAULT);
-    Terminal::write("Type 'help' for available commands\n\n");
+    console_client::write("\n");
+    console_client::write("picolibc ");
+    console_client::write(kernel::Version::picolibc_string());
+    console_client::write("\n");
+    console_client::set_fg(COLOR_DEFAULT);
+    console_client::write("Type 'help' for available commands\n\n");
 
     // Boot-only RX drain (#545 follow-up input-loss hunt): the prompt path
     // never resets RX (type-ahead typed during a command survives to the
@@ -975,33 +975,33 @@ void Shell::shell_task_main() {
 }
 
 void Shell::cmd_help(int, const char**) {
-    Terminal::write("\nAvailable commands:\n");
+    console_client::write("\nAvailable commands:\n");
     for (size_t i = 0; i < num_commands_; ++i) {
-        Terminal::write("  ");
-        Terminal::set_fg(COLOR_DIR);
-        Terminal::write(commands_[i].name);
-        Terminal::set_fg(COLOR_DEFAULT);
+        console_client::write("  ");
+        console_client::set_fg(COLOR_DIR);
+        console_client::write(commands_[i].name);
+        console_client::set_fg(COLOR_DEFAULT);
 
         size_t name_len = 0;
         const char* n = commands_[i].name;
         while (*n++) ++name_len;
-        for (size_t p = name_len; p < 14; ++p) Terminal::putchar(' ');
-        Terminal::write(commands_[i].help);
-        Terminal::putchar('\n');
+        for (size_t p = name_len; p < 14; ++p) console_client::putchar(' ');
+        console_client::write(commands_[i].help);
+        console_client::putchar('\n');
     }
-    Terminal::putchar('\n');
+    console_client::putchar('\n');
 }
 
 void Shell::cmd_clear(int, const char**) {
-    Terminal::clear();
+    console_client::clear();
 }
 
 void Shell::cmd_echo(int argc, const char** argv) {
     for (int i = 1; i < argc; ++i) {
-        if (i > 1) Terminal::putchar(' ');
-        Terminal::write(argv[i]);
+        if (i > 1) console_client::putchar(' ');
+        console_client::write(argv[i]);
     }
-    Terminal::putchar('\n');
+    console_client::putchar('\n');
 }
 
 void Shell::cmd_uptime(int, const char**) {
@@ -1013,28 +1013,28 @@ void Shell::cmd_uptime(int, const char**) {
     secs %= 60;
 
     auto print2 = [](uint64_t n) {
-        Terminal::putchar(static_cast<char>('0' + n / 10));
-        Terminal::putchar(static_cast<char>('0' + n % 10));
+        console_client::putchar(static_cast<char>('0' + n / 10));
+        console_client::putchar(static_cast<char>('0' + n % 10));
     };
 
-    Terminal::write("Uptime: ");
+    console_client::write("Uptime: ");
     print2(hours);
-    Terminal::putchar(':');
+    console_client::putchar(':');
     print2(mins);
-    Terminal::putchar(':');
+    console_client::putchar(':');
     print2(secs);
-    Terminal::putchar('\n');
+    console_client::putchar('\n');
 }
 
 static void print_uint(uint64_t n) {
-    if (n == 0) { Terminal::putchar('0'); return; }
+    if (n == 0) { console_client::putchar('0'); return; }
     char buf[21];
     int pos = 0;
     while (n > 0 && pos < 20) {
         buf[pos++] = static_cast<char>('0' + (n % 10));
         n /= 10;
     }
-    while (pos > 0) Terminal::putchar(buf[--pos]);
+    while (pos > 0) console_client::putchar(buf[--pos]);
 }
 
 /// @brief Compute a right-alignment padding count that never underflows.
@@ -1071,18 +1071,18 @@ void Shell::cmd_tasks(int, const char**) {
         int len = 0;
         while (s[len] && len < width) ++len;
         if (right) {
-            for (int i = len; i < width; ++i) Terminal::putchar(' ');
+            for (int i = len; i < width; ++i) console_client::putchar(' ');
         }
-        for (int i = 0; i < len; ++i) Terminal::putchar(s[i]);
+        for (int i = 0; i < len; ++i) console_client::putchar(s[i]);
         if (!right) {
-            for (int i = len; i < width; ++i) Terminal::putchar(' ');
+            for (int i = len; i < width; ++i) console_client::putchar(' ');
         }
-        Terminal::putchar(' ');
+        console_client::putchar(' ');
     };
 
     // Sub-header: group labels aligned over their columns.
     {
-        for (int i = 0; i < 46; ++i) Terminal::putchar(' '); // ID..MEM_PG
+        for (int i = 0; i < 46; ++i) console_client::putchar(' '); // ID..MEM_PG
         // Each header/data column is `width+1` chars (width + trailing space).
         // The stack group = 3 cols x 6 = 18; a label that fills N columns of
         // width W+1 must itself be written at width N*(W+1)-1 so that
@@ -1092,7 +1092,7 @@ void Shell::cmd_tasks(int, const char**) {
         field("/DATA",  5, false);
         field("/BSS",   5, false);
         field("/HEAP",  5, false);
-        Terminal::write("\n");
+        console_client::write("\n");
     }
 
     // Header row.
@@ -1111,17 +1111,17 @@ void Shell::cmd_tasks(int, const char**) {
     field("SIZE",   5, true);
     field("CPU_TIME", 8, false);
     field("CURRENT", 7, false);
-    Terminal::write("\n");
+    console_client::write("\n");
 
     // Separator row (same widths, '-' fill).
     auto dashes = [](int width) {
-        for (int i = 0; i < width; ++i) Terminal::putchar('-');
-        Terminal::putchar(' ');
+        for (int i = 0; i < width; ++i) console_client::putchar('-');
+        console_client::putchar(' ');
     };
     dashes(3); dashes(11); dashes(8); dashes(5); dashes(7); dashes(6);
     dashes(5); dashes(5); dashes(5); dashes(5); dashes(5); dashes(5); dashes(5);
     dashes(8); dashes(7);
-    Terminal::write("\n");
+    console_client::write("\n");
 
     auto *cur = kernel::Scheduler::current_task();
     auto count = kernel::Scheduler::task_count();
@@ -1228,14 +1228,14 @@ void Shell::cmd_tasks(int, const char**) {
 
         // Current marker
         field(t == cur ? "<-" : "", 7, false);
-        Terminal::write("\n");
+        console_client::write("\n");
     }
 
     // Zombie list summary
     uint64_t zcount = kernel::Scheduler::zombie_count();
-    Terminal::write("\nZombies: ");
+    console_client::write("\nZombies: ");
     print_uint(zcount);
-    Terminal::write("\n");
+    console_client::write("\n");
 }
 
 // ──────────────────────────────────────────────
@@ -1246,15 +1246,15 @@ namespace {
 // Unified core (issue #286): identical output via fmt::emit_field.
 void top_field(const char *s, int width, bool right) {
     size_t w = (width < 0) ? 0 : static_cast<size_t>(width);
-    fmt::emit_field(Terminal::putchar, s, w, right);
-    Terminal::putchar(' ');
+    fmt::emit_field(console_client::putchar, s, w, right);
+    console_client::putchar(' ');
 }
 
 // 80-col discipline (issue #286): NAME is the flexible column of the
 // task table (fixed columns sum to 65; full row is 77). Identity (11)
 // on unknown (0) or wide (>= 77) terminals, shrink-only below that.
 size_t top_name_width() {
-    const uint32_t cols = Terminal::cols();
+    const uint32_t cols = console_client::cols();
     if (cols == 0 || cols >= 77)
         return 11;
     if (cols > 66)
@@ -1491,19 +1491,19 @@ void Shell::cmd_cpuinfo(int, const char**) {
     if (ncpus > CONFIG_MAX_CPUS)
         ncpus = CONFIG_MAX_CPUS;
 
-    Terminal::write("CPU information (");
+    console_client::write("CPU information (");
 #if defined(CONFIG_ARCH_X86_64)
-    Terminal::write("x86_64");
+    console_client::write("x86_64");
 #elif defined(CONFIG_ARCH_AARCH64)
-    Terminal::write("aarch64");
+    console_client::write("aarch64");
 #elif defined(CONFIG_ARCH_RISCV64)
-    Terminal::write("riscv64");
+    console_client::write("riscv64");
 #else
-    Terminal::write("unknown");
+    console_client::write("unknown");
 #endif
-    Terminal::write(", ");
+    console_client::write(", ");
     print_uint(ncpus);
-    Terminal::write(ncpus == 1 ? " CPU online)\n" : " CPUs online)\n");
+    console_client::write(ncpus == 1 ? " CPU online)\n" : " CPUs online)\n");
 
 #if defined(CONFIG_ARCH_X86_64)
     char vendor[13];
@@ -1514,19 +1514,19 @@ void Shell::cmd_cpuinfo(int, const char**) {
     arch::cpuid_vendor(vendor);
     arch::cpuid_brand(brand);
     arch::cpuid_family_model_stepping(&family, &model, &step);
-    Terminal::write("Vendor  : ");
-    Terminal::write(vendor);
-    Terminal::write("        Family ");
+    console_client::write("Vendor  : ");
+    console_client::write(vendor);
+    console_client::write("        Family ");
     print_uint(family);
-    Terminal::write("  Model ");
+    console_client::write("  Model ");
     print_uint(model);
-    Terminal::write("  Stepping ");
+    console_client::write("  Stepping ");
     print_uint(step);
-    Terminal::putchar('\n');
-    Terminal::write("Brand   : ");
-    Terminal::write(brand);
-    Terminal::putchar('\n');
-    Terminal::write("Features:");
+    console_client::putchar('\n');
+    console_client::write("Brand   : ");
+    console_client::write(brand);
+    console_client::putchar('\n');
+    console_client::write("Features:");
     uint32_t edx1 = arch::cpuid(1).edx;
     uint32_t ecx1 = arch::cpuid(1).ecx;
     struct CpuFeat {
@@ -1557,23 +1557,23 @@ void Shell::cmd_cpuinfo(int, const char**) {
         if (feats[i].leaf7)
             reg = arch::cpuid(7, 0).ebx;
         if (reg & feats[i].mask) {
-            Terminal::putchar(' ');
-            Terminal::write(feats[i].name);
+            console_client::putchar(' ');
+            console_client::write(feats[i].name);
         }
     }
-    Terminal::putchar('\n');
+    console_client::putchar('\n');
 #else
-    Terminal::write("Vendor  : (unknown, non-x86_64)\n");
+    console_client::write("Vendor  : (unknown, non-x86_64)\n");
 #endif
 
-    Terminal::write("\n");
+    console_client::write("\n");
     top_field("CPU", 4, true);
     top_field("APIC", 5, true);
     top_field("STATUS", 7, false);
     top_field("CURRENT TASK", 13, false);
     top_field("IDLE%", 6, true);
     top_field("TICKS", 9, true);
-    Terminal::write("\n");
+    console_client::write("\n");
     // Idle baseline: first call stores it and prints "--" (no delta yet).
     static uint64_t idle_base_ns[CONFIG_MAX_CPUS] = {};
     static uint64_t idle_base_wall = 0;
@@ -1613,15 +1613,15 @@ void Shell::cmd_cpuinfo(int, const char**) {
         }
         top_field(have_pct ? top_num(idle_pct) : "--", 6, true);
         top_field(top_num(ticks_now), 9, true);
-        Terminal::write("\n");
+        console_client::write("\n");
     }
     idle_base_wall = wall_now;
     idle_baselined = true;
 
     uint64_t secs = ticks_now / 1000;
-    Terminal::write("\nUptime: ");
+    console_client::write("\nUptime: ");
     print_uint(secs);
-    Terminal::write(" s   Tick: 1000 Hz   Scheduler: DM + global EDF\n");
+    console_client::write(" s   Tick: 1000 Hz   Scheduler: DM + global EDF\n");
 }
 
 // One collected top row (snapshot values; cpu_pct filled post-sort key).
@@ -1705,28 +1705,28 @@ void top_render_frame(uint64_t delay_secs) {
     uint64_t up_secs = ticks_now / 1000;
 
     // Header.
-    Terminal::write("top - ");
+    console_client::write("top - ");
     print_uint(up_secs);
-    Terminal::write(" s up, ");
+    console_client::write(" s up, ");
     print_uint(ncpus);
-    Terminal::write(ncpus == 1 ? " CPU, " : " CPUs, ");
+    console_client::write(ncpus == 1 ? " CPU, " : " CPUs, ");
     print_uint(nrows);
-    Terminal::write(" tasks (");
+    console_client::write(" tasks (");
     print_uint(nrun);
-    Terminal::write(" run, ");
+    console_client::write(" run, ");
     print_uint(nblocked);
-    Terminal::write(" blocked, ");
+    console_client::write(" blocked, ");
     print_uint(zcount);
-    Terminal::write(" zombies)  refresh ");
+    console_client::write(" zombies)  refresh ");
     print_uint(delay_secs);
-    Terminal::write("s  [q=quit]\n");
-    Terminal::write("load average (non-idle CPU fraction): ");
-    Terminal::write(top_loadavg(kernel::Scheduler::loadavg_1min()));
-    Terminal::putchar(' ');
-    Terminal::write(top_loadavg(kernel::Scheduler::loadavg_5min()));
-    Terminal::putchar(' ');
-    Terminal::write(top_loadavg(kernel::Scheduler::loadavg_15min()));
-    Terminal::write("   [1 / 5 / 15 min]\n");
+    console_client::write("s  [q=quit]\n");
+    console_client::write("load average (non-idle CPU fraction): ");
+    console_client::write(top_loadavg(kernel::Scheduler::loadavg_1min()));
+    console_client::putchar(' ');
+    console_client::write(top_loadavg(kernel::Scheduler::loadavg_5min()));
+    console_client::putchar(' ');
+    console_client::write(top_loadavg(kernel::Scheduler::loadavg_15min()));
+    console_client::write("   [1 / 5 / 15 min]\n");
 
     // Per-CPU bars + sys/user split + TOT mean/max.  Non-idle exec per CPU
     // comes from task deltas attributed by running_on_cpu (deltas accrue
@@ -1786,42 +1786,42 @@ void top_render_frame(uint64_t delay_secs) {
             max_cpu = c;
         }
         auto *cur = kernel::Scheduler::current_on_cpu(c);
-        Terminal::write("CPU");
+        console_client::write("CPU");
         print_uint(c);
-        Terminal::write(" [");
+        console_client::write(" [");
         constexpr int kBarCells = 26;
         uint64_t filled = (pct * kBarCells) / 100;
         for (int b = 0; b < kBarCells; ++b)
-            Terminal::putchar(b < static_cast<int>(filled) ? '#' : '-');
-        Terminal::write("] ");
+            console_client::putchar(b < static_cast<int>(filled) ? '#' : '-');
+        console_client::write("] ");
         top_field(top_num(pct), 3, true);
-        Terminal::write("%  (");
-        Terminal::write(cur ? cur->name : "-");
-        Terminal::write(")   sys ");
+        console_client::write("%  (");
+        console_client::write(cur ? cur->name : "-");
+        console_client::write(")   sys ");
         print_uint(sys);
-        Terminal::write("% / user ");
+        console_client::write("% / user ");
         print_uint(user);
-        Terminal::write("%\n");
+        console_client::write("%\n");
     }
     tot_pct = (ncpus == 0) ? 0 : tot_pct / ncpus;
-    Terminal::write("TOT  [");
+    console_client::write("TOT  [");
     constexpr int kTotCells = 26;
     uint64_t tot_filled = (tot_pct * kTotCells) / 100;
     for (int b = 0; b < kTotCells; ++b)
-        Terminal::putchar(b < static_cast<int>(tot_filled) ? '#' : '-');
-    Terminal::write("] ");
+        console_client::putchar(b < static_cast<int>(tot_filled) ? '#' : '-');
+    console_client::write("] ");
     top_field(top_num(tot_pct), 3, true);
-    Terminal::write("%  avg ");
+    console_client::write("%  avg ");
     print_uint(tot_pct);
-    Terminal::write("% / max ");
+    console_client::write("% / max ");
     print_uint(max_pct);
-    Terminal::write("% (CPU");
+    console_client::write("% (CPU");
     print_uint(max_cpu);
-    Terminal::write(")   sys ");
+    console_client::write(")   sys ");
     print_uint(ncpus == 0 ? 0 : tot_sys / ncpus);
-    Terminal::write("% / user ");
+    console_client::write("% / user ");
     print_uint(ncpus == 0 ? 0 : tot_user / ncpus);
-    Terminal::write("%\n\n");
+    console_client::write("%\n\n");
 
     // Task table (issue #286: NAME is the flexible 80-col column).
     const int name_w = static_cast<int>(top_name_width());
@@ -1836,11 +1836,11 @@ void top_render_frame(uint64_t delay_secs) {
     top_field("EXEC_MS", 6, true);
     top_field("CPU%", 5, true);
     top_field("PD_USE%", 7, true);
-    Terminal::write("\n");
+    console_client::write("\n");
     // Screen buffer discipline (issue #286): bound rendered task rows
     // by the terminal height when known (no-op at 0 or ample rows).
     uint64_t max_rows = nrows;
-    const uint32_t term_rows = Terminal::rows();
+    const uint32_t term_rows = console_client::rows();
     if (term_rows != 0 && max_rows > term_rows)
         max_rows = term_rows;
     for (uint64_t i = 0; i < max_rows; ++i) {
@@ -1889,18 +1889,18 @@ void top_render_frame(uint64_t delay_secs) {
             pdbuf[p] = '\0';
             top_field(pdbuf, 7, true);
         }
-        Terminal::write("\n");
+        console_client::write("\n");
     }
 
     // Zombie section (omitted when empty).
     if (zcount > 0) {
-        Terminal::write("\nZombies (");
+        console_client::write("\nZombies (");
         print_uint(zcount);
-        Terminal::write(", awaiting reap):\n");
+        console_client::write(", awaiting reap):\n");
         top_field("PID", 5, true);
         top_field("NAME", 11, false);
         top_field("EXIT", 6, true);
-        Terminal::write("\n");
+        console_client::write("\n");
         kernel::TaskControlBlock *zs[CONFIG_MAX_TASKS] = {};
         uint64_t nz =
             kernel::Scheduler::snapshot_zombies(zs, CONFIG_MAX_TASKS);
@@ -1914,7 +1914,7 @@ void top_render_frame(uint64_t delay_secs) {
             top_field(top_num(z->id), 5, true);
             top_field(z->name, 11, false);
             top_field(top_num(z->exit_code), 6, true);
-            Terminal::write("\n");
+            console_client::write("\n");
         }
     }
 }
@@ -1932,14 +1932,14 @@ void Shell::cmd_top(int argc, const char** argv) {
                argv[1][2] == '\0') {
         const char *p = argv[2];
         if (*p == '\0') {
-            Terminal::write("Usage: top [-d SECS]\n");
+            console_client::write("Usage: top [-d SECS]\n");
             return;
         }
         delay_secs = 0;
         uint64_t digits = 0;
         while (*p) {
             if (*p < '0' || *p > '9' || digits >= 6) {
-                Terminal::write("Usage: top [-d SECS]\n");
+                console_client::write("Usage: top [-d SECS]\n");
                 return;
             }
             delay_secs = delay_secs * 10 +
@@ -1948,12 +1948,12 @@ void Shell::cmd_top(int argc, const char** argv) {
             ++digits;
         }
     } else {
-        Terminal::write("Usage: top [-d SECS]\n");
+        console_client::write("Usage: top [-d SECS]\n");
         return;
     }
 
     for (;;) {
-        Terminal::clear();
+        console_client::clear();
         top_render_frame(delay_secs);
         if (delay_secs == 0)
             break;
@@ -1986,32 +1986,32 @@ void Shell::cmd_meminfo(int, const char**) {
 
         char buf[16];
         int pos = 0;
-        if (mb == 0) { Terminal::putchar('0'); }
+        if (mb == 0) { console_client::putchar('0'); }
         else {
             uint64_t m = mb;
             while (m > 0) { buf[pos++] = static_cast<char>('0' + (m % 10)); m /= 10; }
-            while (pos > 0) Terminal::putchar(buf[--pos]);
+            while (pos > 0) console_client::putchar(buf[--pos]);
         }
-        Terminal::write(" MiB");
+        console_client::write(" MiB");
         if (kb > 0) {
-            Terminal::write(" ");
+            console_client::write(" ");
             pos = 0;
             while (kb > 0) { buf[pos++] = static_cast<char>('0' + (kb % 10)); kb /= 10; }
-            while (pos > 0) Terminal::putchar(buf[--pos]);
-            Terminal::write(" KiB");
+            while (pos > 0) console_client::putchar(buf[--pos]);
+            console_client::write(" KiB");
         }
     };
 
-    Terminal::write("Total: "); print_size(total); Terminal::putchar('\n');
-    Terminal::write("Used: "); print_size(used); Terminal::putchar('\n');
-    Terminal::write("Free:   "); print_size(free); Terminal::putchar('\n');
+    console_client::write("Total: "); print_size(total); console_client::putchar('\n');
+    console_client::write("Used: "); print_size(used); console_client::putchar('\n');
+    console_client::write("Free:   "); print_size(free); console_client::putchar('\n');
     // M4 (#563, Q-M4-4 option A): handed-over frames are owned by the
     // mem-mgr Untyped set, not the PMM — report them separately instead
     // of redefining Free.
     uint64_t handed = kernel::PMM::handover_bytes();
     if (handed > 0) {
-        Terminal::write("Handover: "); print_size(handed);
-        Terminal::write(" (mem-mgr Untyped)\n");
+        console_client::write("Handover: "); print_size(handed);
+        console_client::write(" (mem-mgr Untyped)\n");
     }
 
     // Page-table pool
@@ -2021,53 +2021,53 @@ void Shell::cmd_meminfo(int, const char**) {
         uint64_t pt_total = kernel::PMM::pool_total_pages();
         uint64_t pt_used  = kernel::PMM::pool_used_pages();
         uint64_t pt_free  = pt_total - pt_used;
-        Terminal::write("PT-Pool:\n");
-        Terminal::write("  Pages:  total="); print_uint(pt_total);
-        Terminal::write(" used="); print_uint(pt_used);
-        Terminal::write(" free="); print_uint(pt_free);
-        Terminal::write("\n  Size:   "); print_size(pt_end - pt_start);
-        Terminal::write("\n  Gen:    "); print_uint(kernel::PMM::pool_generation());
-        Terminal::write("\n  Ref:    "); print_uint(kernel::PMM::pool_refcount());
-        Terminal::write("\n  Flags:  ");
-        Terminal::write(kernel::PMM::pool_is_mapped() ? "mapped" : "unmapped");
-        Terminal::write(kernel::PMM::pool_is_tainted() ? " tainted" : " clean");
-        Terminal::write(kernel::PMM::pool_is_poisoned() ? " poisoned" : "");
-        Terminal::putchar('\n');
+        console_client::write("PT-Pool:\n");
+        console_client::write("  Pages:  total="); print_uint(pt_total);
+        console_client::write(" used="); print_uint(pt_used);
+        console_client::write(" free="); print_uint(pt_free);
+        console_client::write("\n  Size:   "); print_size(pt_end - pt_start);
+        console_client::write("\n  Gen:    "); print_uint(kernel::PMM::pool_generation());
+        console_client::write("\n  Ref:    "); print_uint(kernel::PMM::pool_refcount());
+        console_client::write("\n  Flags:  ");
+        console_client::write(kernel::PMM::pool_is_mapped() ? "mapped" : "unmapped");
+        console_client::write(kernel::PMM::pool_is_tainted() ? " tainted" : " clean");
+        console_client::write(kernel::PMM::pool_is_poisoned() ? " poisoned" : "");
+        console_client::putchar('\n');
     }
 
     // Kernel config info
-    Terminal::write("Config:  Stack="); print_uint(CONFIG_STACK_SIZE / 1024);
-    Terminal::write(" KiB  MaxTasks="); print_uint(CONFIG_MAX_TASKS);
-    Terminal::putchar('\n');
+    console_client::write("Config:  Stack="); print_uint(CONFIG_STACK_SIZE / 1024);
+    console_client::write(" KiB  MaxTasks="); print_uint(CONFIG_MAX_TASKS);
+    console_client::putchar('\n');
 }
 
 void Shell::cmd_version(int, const char**) {
-    Terminal::set_fg(COLOR_GREEN);
-    Terminal::write(kernel::Version::full_string());
-    Terminal::write("\n");
-    Terminal::set_fg(COLOR_DEFAULT);
-    Terminal::write("Kernel: ");
-    Terminal::write(kernel::Version::string());
-    Terminal::write("\nBuild:  ");
-    Terminal::write(kernel::Version::build_date());
-    Terminal::write(" ");
-    Terminal::write(kernel::Version::build_time());
-    Terminal::write("\nArch:   ");
-    Terminal::write(kernel::build_info::arch_name);
-    Terminal::write(" (");
+    console_client::set_fg(COLOR_GREEN);
+    console_client::write(kernel::Version::full_string());
+    console_client::write("\n");
+    console_client::set_fg(COLOR_DEFAULT);
+    console_client::write("Kernel: ");
+    console_client::write(kernel::Version::string());
+    console_client::write("\nBuild:  ");
+    console_client::write(kernel::Version::build_date());
+    console_client::write(" ");
+    console_client::write(kernel::Version::build_time());
+    console_client::write("\nArch:   ");
+    console_client::write(kernel::build_info::arch_name);
+    console_client::write(" (");
     print_uint(kernel::build_info::bits);
-    Terminal::write("-bit, fb=");
-    Terminal::write(service::Framebuffer::backend_name());
-    Terminal::write(")\nType:   ");
-    Terminal::write(kernel::build_info::build_type);
-    Terminal::write("\n");
+    console_client::write("-bit, fb=");
+    console_client::write(console_client::backend_name());
+    console_client::write(")\nType:   ");
+    console_client::write(kernel::build_info::build_type);
+    console_client::write("\n");
 }
 
 void Shell::cmd_bootstat(int argc, const char**) {
     // Issue #281: read-only boot-stage statistics. Only calls
     // kernel::boot_stage_delta() — no new syscalls, no scheduler writes.
     if (argc != 1) {
-        Terminal::write("Usage: bootstat\n");
+        console_client::write("Usage: bootstat\n");
         return;
     }
     static const char* const k_names[5] = {
@@ -2077,37 +2077,37 @@ void Shell::cmd_bootstat(int argc, const char**) {
     for (size_t i = 0; i < 5; ++i) {
         const kernel::BootDelta d = kernel::boot_stage_delta(
             static_cast<kernel::BootStage>(i));
-        Terminal::write(k_names[i]);
-        Terminal::write(": ");
+        console_client::write(k_names[i]);
+        console_client::write(": ");
         if (d.valid) {
             print_uint(d.ns / 1000000ULL);
-            Terminal::write(" ms\n");
+            console_client::write(" ms\n");
             total_ns += d.ns;
         } else {
             // Fail-closed display: never print a number without a source.
-            Terminal::write("n/a (invalid)\n");
+            console_client::write("n/a (invalid)\n");
         }
     }
-    Terminal::write("total: ");
+    console_client::write("total: ");
     const uint64_t total_ms = total_ns / 1000000ULL;
     print_uint(total_ms);
 #if CONFIG_BOOT_BUDGET_MS == 0
-    Terminal::write(" ms (no budget configured)\n");
+    console_client::write(" ms (no budget configured)\n");
 #else
-    Terminal::write(" ms / budget ");
+    console_client::write(" ms / budget ");
     print_uint(static_cast<uint64_t>(CONFIG_BOOT_BUDGET_MS));
-    Terminal::write(" ms (");
+    console_client::write(" ms (");
     print_uint((total_ms * 100ULL) /
                static_cast<uint64_t>(CONFIG_BOOT_BUDGET_MS));
-    Terminal::write("%)\n");
+    console_client::write("%)\n");
 #endif
 }
 
 static void print_hex64(uint64_t v) {
-    Terminal::write("0x");
+    console_client::write("0x");
     for (int i = 15; i >= 0; --i) {
         const uint64_t n = (v >> (static_cast<uint64_t>(i) * 4)) & 0xFULL;
-        Terminal::putchar(static_cast<char>(
+        console_client::putchar(static_cast<char>(
             n < 10 ? '0' + n : 'a' + (n - 10)));
     }
 }
@@ -2135,176 +2135,176 @@ static bool parse_monstat_id(const char *s, uint64_t &out) {
 ///        field, sectioned. Read-only (find_task + field reads + pure
 ///        canary verify); nested structs stay counts/addresses.
 static void monstat_show_detail(const kernel::TaskControlBlock *t) {
-    Terminal::write("Task ");
+    console_client::write("Task ");
     print_uint(t->id);
-    Terminal::write(" (");
-    Terminal::write(t->name);
-    Terminal::write(")\n");
-    Terminal::write("  identity: parent=");
+    console_client::write(" (");
+    console_client::write(t->name);
+    console_client::write(")\n");
+    console_client::write("  identity: parent=");
     print_uint(t->parent_id);
-    Terminal::write(" state=");
-    Terminal::write(state_name(t->state));
-    Terminal::write(" gen=");
+    console_client::write(" state=");
+    console_client::write(state_name(t->state));
+    console_client::write(" gen=");
     print_uint(t->generation);
-    Terminal::write(t->is_user_ ? " user" : " kernel");
-    Terminal::write(" exit=");
+    console_client::write(t->is_user_ ? " user" : " kernel");
+    console_client::write(" exit=");
     print_uint(t->exit_code);
-    Terminal::write("\n  sched: prio=");
+    console_client::write("\n  sched: prio=");
     print_uint(t->priority);
-    Terminal::write(" (base ");
+    console_client::write(" (base ");
     print_uint(t->base_priority);
-    Terminal::write(") policy=");
+    console_client::write(") policy=");
     switch (t->sched_policy) {
-        case kernel::SchedPolicy::FIXED: Terminal::write("FIXED"); break;
-        case kernel::SchedPolicy::EDF: Terminal::write("EDF"); break;
-        default: Terminal::write("AUTO"); break;
+        case kernel::SchedPolicy::FIXED: console_client::write("FIXED"); break;
+        case kernel::SchedPolicy::EDF: console_client::write("EDF"); break;
+        default: console_client::write("AUTO"); break;
     }
-    Terminal::write(t->edf_exempt ? " edf-exempt" : "");
-    Terminal::write(" cpu=");
+    console_client::write(t->edf_exempt ? " edf-exempt" : "");
+    console_client::write(" cpu=");
     if (t->running_on_cpu == kernel::TaskControlBlock::CPU_PLACEMENT_NONE)
-        Terminal::write("never");
+        console_client::write("never");
     else
         print_uint(t->running_on_cpu);
-    Terminal::write(" affinity=");
+    console_client::write(" affinity=");
     print_hex64(t->cpu_affinity);
-    Terminal::write("\n  timing: period=");
+    console_client::write("\n  timing: period=");
     print_uint(t->period_ticks);
-    Terminal::write(" deadline=");
+    console_client::write(" deadline=");
     print_uint(t->deadline_ticks);
-    Terminal::write(t->deadline_missed ? " MISSED" : "");
-    Terminal::write(" miss=");
+    console_client::write(t->deadline_missed ? " MISSED" : "");
+    console_client::write(" miss=");
     print_uint(t->deadline_miss_count);
-    Terminal::write(" meet=");
+    console_client::write(" meet=");
     print_uint(t->deadline_meets);
-    Terminal::write(" exec_ticks=");
+    console_client::write(" exec_ticks=");
     print_uint(t->executed_ticks);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(t->remaining_ticks);
-    Terminal::write(" exec_ns=");
+    console_client::write(" exec_ns=");
     print_uint(t->exec_ns_total);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(t->exec_period_ns);
-    Terminal::write("\n  wcet: design=");
+    console_client::write("\n  wcet: design=");
     print_uint(t->wcet_ticks);
-    Terminal::write(" observed_ns=");
+    console_client::write(" observed_ns=");
     print_uint(t->wcet_observed_ns);
-    Terminal::write(t->wcet_overrun_fired ? " overrun-fired" : "");
-    Terminal::write(" ss_state=");
+    console_client::write(t->wcet_overrun_fired ? " overrun-fired" : "");
+    console_client::write(" ss_state=");
     print_uint(t->ss_state_on_deadline_miss);
-    Terminal::write(" ss_budget=");
+    console_client::write(" ss_budget=");
     print_uint(t->ss_budget_on_deadline_miss);
-    Terminal::write("\n  monitor: util=");
+    console_client::write("\n  monitor: util=");
     uint64_t util = t->util_per_mille;
     if (util > 1000)
         util = 1000;
     print_uint(util);
-    Terminal::write("/1000 block=");
+    console_client::write("/1000 block=");
     print_uint(t->block_per_mille);
-    Terminal::write(" preempt=");
+    console_client::write(" preempt=");
     print_uint(t->preempt_per_mille);
-    Terminal::write(" progress=");
+    console_client::write(" progress=");
     print_uint(t->last_progress_tick);
-    Terminal::write(t->stuck_suspected ? " STUCK" : "");
-    Terminal::write(t->stall_reported ? " reported" : "");
-    Terminal::write("\n  stack: top=");
+    console_client::write(t->stuck_suspected ? " STUCK" : "");
+    console_client::write(t->stall_reported ? " reported" : "");
+    console_client::write("\n  stack: top=");
     print_hex64(t->kernel_stack_top);
-    Terminal::write(" low_water=");
+    console_client::write(" low_water=");
     print_uint(t->stack_low_water_bytes);
-    Terminal::write("B slot=");
+    console_client::write("B slot=");
     print_hex64(t->kstack_slot_va_);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(t->kstack_slot_size_);
-    Terminal::write(" user_stack=");
+    console_client::write(" user_stack=");
     print_hex64(t->user_stack_);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(t->user_stack_size_);
-    Terminal::write(" canary=");
-    Terminal::write(kernel::canary_verify_kernel_stack(t) ? "ok" : "BROKEN");
-    Terminal::write(" fpu=");
-    Terminal::write(t->fpu_used ? "used" : "-");
-    Terminal::write("\n  memory: budget=");
+    console_client::write(" canary=");
+    console_client::write(kernel::canary_verify_kernel_stack(t) ? "ok" : "BROKEN");
+    console_client::write(" fpu=");
+    console_client::write(t->fpu_used ? "used" : "-");
+    console_client::write("\n  memory: budget=");
     print_uint(t->memory_budget_pages_);
-    Terminal::write(" used=");
+    console_client::write(" used=");
     print_uint(t->memory_used_pages_);
-    Terminal::write(" pages alloc_ops=");
+    console_client::write(" pages alloc_ops=");
     print_uint(t->mem_alloc_ops_);
-    Terminal::write(" free_ops=");
+    console_client::write(" free_ops=");
     print_uint(t->mem_free_ops_);
-    Terminal::write(" leak_streak=");
+    console_client::write(" leak_streak=");
     print_uint(t->mem_leak_streak_);
-    Terminal::write(" brk=");
+    console_client::write(" brk=");
     print_hex64(t->program_break);
-    Terminal::write("/");
+    console_client::write("/");
     print_hex64(t->program_break_start);
-    Terminal::write(" text/data/bss=");
+    console_client::write(" text/data/bss=");
     print_uint(t->text_size_);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(t->data_size_);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(t->bss_size_);
-    Terminal::write(" pt=");
+    console_client::write(" pt=");
     print_hex64(t->get_page_table());
-    Terminal::write(" pcid=");
+    console_client::write(" pcid=");
     print_uint(t->pcid_);
-    Terminal::write(" tls=");
+    console_client::write(" tls=");
     print_hex64(t->tls_base_);
-    Terminal::write("\n  watchdog: ");
-    Terminal::write(t->wdog_armed ? "armed" : "disarmed");
-    Terminal::write(" period=");
+    console_client::write("\n  watchdog: ");
+    console_client::write(t->wdog_armed ? "armed" : "disarmed");
+    console_client::write(" period=");
     print_uint(t->wdog_period_ticks);
-    Terminal::write(" last_kick=");
+    console_client::write(" last_kick=");
     print_uint(t->wdog_last_kick_tick);
-    Terminal::write(" expiry=");
+    console_client::write(" expiry=");
     print_uint(t->wdog_expiry_tick);
-    Terminal::write(" gen=");
+    console_client::write(" gen=");
     print_uint(t->wdog_gen);
-    Terminal::write("\n  signals: pending=");
+    console_client::write("\n  signals: pending=");
     print_hex64(t->pending_signals);
-    Terminal::write(" alarm=");
-    Terminal::write(t->alarm_armed ? "armed@" : "-@");
+    console_client::write(" alarm=");
+    console_client::write(t->alarm_armed ? "armed@" : "-@");
     print_uint(t->alarm_ticks);
-    Terminal::write(" children=");
+    console_client::write(" children=");
     print_uint(t->num_children);
-    Terminal::write(" waiting_child=");
+    console_client::write(" waiting_child=");
     print_uint(t->waiting_child_pid);
-    Terminal::write(" recv_timeout=");
-    Terminal::write(t->recv_timeout_armed ? "armed" : "-");
-    Terminal::write(t->recv_timed_out ? "/fired" : "");
-    Terminal::write(" sleep=");
-    Terminal::write(t->sleep_armed ? "armed" : "-");
-    Terminal::write(t->sleep_expired ? "/expired" : "");
-    Terminal::write("@");
+    console_client::write(" recv_timeout=");
+    console_client::write(t->recv_timeout_armed ? "armed" : "-");
+    console_client::write(t->recv_timed_out ? "/fired" : "");
+    console_client::write(" sleep=");
+    console_client::write(t->sleep_armed ? "armed" : "-");
+    console_client::write(t->sleep_expired ? "/expired" : "");
+    console_client::write("@");
     print_uint(t->sleep_expiry_ns);
-    Terminal::write("\n  debug: debugger=");
+    console_client::write("\n  debug: debugger=");
     print_uint(t->debugger_id);
-    Terminal::write(t->debug_stop_requested ? " stop-requested" : "");
-    Terminal::write(t->debug_parked ? " parked" : "");
-    Terminal::write(t->has_utrap_frame ? " utrap" : "");
-    Terminal::write(" kind=");
+    console_client::write(t->debug_stop_requested ? " stop-requested" : "");
+    console_client::write(t->debug_parked ? " parked" : "");
+    console_client::write(t->has_utrap_frame ? " utrap" : "");
+    console_client::write(" kind=");
     print_uint(t->debug_stop_kind);
-    Terminal::write(" va=");
+    console_client::write(" va=");
     print_hex64(t->debug_stop_va);
-    Terminal::write(" rearm=");
+    console_client::write(" rearm=");
     print_hex64(t->debug_rearm_va);
-    Terminal::write("\n  queue: in_ready=");
-    Terminal::write(t->in_ready_queue_ ? "yes" : "no");
-    Terminal::write(" deferred=");
-    Terminal::write(t->ready_deferred_ ? "yes" : "no");
-    Terminal::write(" rq_prio=");
+    console_client::write("\n  queue: in_ready=");
+    console_client::write(t->in_ready_queue_ ? "yes" : "no");
+    console_client::write(" deferred=");
+    console_client::write(t->ready_deferred_ ? "yes" : "no");
+    console_client::write(" rq_prio=");
     print_uint(t->rq_priority_);
-    Terminal::write(" edf=");
-    Terminal::write(t->in_edf_queue_ ? "yes" : "no");
-    Terminal::write(" blocked_recv=");
-    Terminal::write(t->blocked_in_recv ? "yes" : "no");
-    Terminal::write(" reply_wait=");
-    Terminal::write(t->reply_wait ? "yes" : "no");
-    Terminal::write(" wait(mtx/sem/grp/q/pager)=");
-    Terminal::write(t->waiting_on_mutex != nullptr ? "y" : "-");
-    Terminal::write(t->waiting_on_semaphore != nullptr ? "y" : "-");
-    Terminal::write(t->waiting_on_eventgroup != nullptr ? "y" : "-");
-    Terminal::write(t->waiting_on_queue != nullptr ? "y" : "-");
-    Terminal::write(t->blocked_on_pager_fault != nullptr ? "y" : "-");
-    Terminal::write("\n");
+    console_client::write(" edf=");
+    console_client::write(t->in_edf_queue_ ? "yes" : "no");
+    console_client::write(" blocked_recv=");
+    console_client::write(t->blocked_in_recv ? "yes" : "no");
+    console_client::write(" reply_wait=");
+    console_client::write(t->reply_wait ? "yes" : "no");
+    console_client::write(" wait(mtx/sem/grp/q/pager)=");
+    console_client::write(t->waiting_on_mutex != nullptr ? "y" : "-");
+    console_client::write(t->waiting_on_semaphore != nullptr ? "y" : "-");
+    console_client::write(t->waiting_on_eventgroup != nullptr ? "y" : "-");
+    console_client::write(t->waiting_on_queue != nullptr ? "y" : "-");
+    console_client::write(t->blocked_on_pager_fault != nullptr ? "y" : "-");
+    console_client::write("\n");
 }
 
 /// @brief Find the primary user task (issue #293): first live ring-3
@@ -2314,7 +2314,8 @@ static void monstat_show_detail(const kernel::TaskControlBlock *t) {
 ///        (post-mortem: the detail screen shows exit_code) when nothing
 ///        is live. Returns nullptr when no candidate exists at all.
 static const kernel::TaskControlBlock *monstat_find_user_task() {
-    const uint64_t vfsd = kernel::vfsd::get_vfsd_pid();
+    const uint64_t vfsd = kernel::pd_registry::role_pid(
+        kernel::sdf::PdRole::VFS_SRV);
     const uint64_t iocd = kernel::iocd::get_iocd_pid();
     const uint64_t watchdogd = kernel::watchdogd::get_watchdogd_pid();
     const auto is_candidate = [&](const kernel::TaskControlBlock *t) {
@@ -2345,35 +2346,35 @@ static const kernel::TaskControlBlock *monstat_find_user_task() {
 ///        queue flags, watchdog, signals and debug are live-only or
 ///        freed. Values match what the same TCB rendered pre-death.
 static void monstat_show_exit_record(const kernel::TaskExitRecord *r) {
-    Terminal::write("Task ");
+    console_client::write("Task ");
     print_uint(r->id);
-    Terminal::write(" (");
-    Terminal::write(r->name);
-    Terminal::write(") POST-MORTEM ended@");
+    console_client::write(" (");
+    console_client::write(r->name);
+    console_client::write(") POST-MORTEM ended@");
     print_uint(r->end_tick);
-    Terminal::write("\n  exit=");
+    console_client::write("\n  exit=");
     print_uint(r->exit_code);
-    Terminal::write("\n  timing: exec_ticks=");
+    console_client::write("\n  timing: exec_ticks=");
     print_uint(r->executed_ticks);
-    Terminal::write(" exec_ns=");
+    console_client::write(" exec_ns=");
     print_uint(r->exec_ns_total);
-    Terminal::write("/");
+    console_client::write("/");
     print_uint(r->exec_period_ns);
-    Terminal::write("\n  wcet: observed_ns=");
+    console_client::write("\n  wcet: observed_ns=");
     print_uint(r->wcet_observed_ns);
-    Terminal::write("\n  monitor: util=");
+    console_client::write("\n  monitor: util=");
     print_uint(r->util_per_mille);
-    Terminal::write("/1000 meets=");
+    console_client::write("/1000 meets=");
     print_uint(r->deadline_meets);
-    Terminal::write(" miss=");
+    console_client::write(" miss=");
     print_uint(r->deadline_miss_count);
-    Terminal::write("\n  memory: used=");
+    console_client::write("\n  memory: used=");
     print_uint(r->memory_used_pages_);
-    Terminal::write(" pages alloc_ops=");
+    console_client::write(" pages alloc_ops=");
     print_uint(r->mem_alloc_ops_);
-    Terminal::write(" free_ops=");
+    console_client::write(" free_ops=");
     print_uint(r->mem_free_ops_);
-    Terminal::write("\n");
+    console_client::write("\n");
 }
 
 void Shell::cmd_monstat(int argc, const char** argv) {
@@ -2383,7 +2384,7 @@ void Shell::cmd_monstat(int argc, const char** argv) {
     // full detail screen immediately; bare monstat prints the table then
     // prompts for an id (empty aborts).
     if (argc > 2) {
-        Terminal::write("Usage: monstat [id|user]\n");
+        console_client::write("Usage: monstat [id|user]\n");
         return;
     }
     if (argc == 2) {
@@ -2400,12 +2401,12 @@ void Shell::cmd_monstat(int argc, const char** argv) {
                 monstat_show_exit_record(rec);
                 return;
             }
-            Terminal::write("monstat: no user task\n");
+            console_client::write("monstat: no user task\n");
             return;
         }
         uint64_t id = 0;
         if (!parse_monstat_id(argv[1], id)) {
-            Terminal::write("monstat: invalid id\n");
+            console_client::write("monstat: invalid id\n");
             return;
         }
         auto *t = kernel::Scheduler::find_task(id);
@@ -2416,7 +2417,7 @@ void Shell::cmd_monstat(int argc, const char** argv) {
                 monstat_show_exit_record(rec);
                 return;
             }
-            Terminal::write("monstat: no such task\n");
+            console_client::write("monstat: no such task\n");
             return;
         }
         monstat_show_detail(t);
@@ -2426,17 +2427,17 @@ void Shell::cmd_monstat(int argc, const char** argv) {
         int len = 0;
         while (s[len] && len < width) ++len;
         if (right) {
-            for (int i = len; i < width; ++i) Terminal::putchar(' ');
+            for (int i = len; i < width; ++i) console_client::putchar(' ');
         }
-        for (int i = 0; i < len; ++i) Terminal::putchar(s[i]);
+        for (int i = 0; i < len; ++i) console_client::putchar(s[i]);
         if (!right) {
-            for (int i = len; i < width; ++i) Terminal::putchar(' ');
+            for (int i = len; i < width; ++i) console_client::putchar(' ');
         }
-        Terminal::putchar(' ');
+        console_client::putchar(' ');
     };
     auto dashes = [](int width) {
-        for (int i = 0; i < width; ++i) Terminal::putchar('-');
-        Terminal::putchar(' ');
+        for (int i = 0; i < width; ++i) console_client::putchar('-');
+        console_client::putchar(' ');
     };
     char numbuf[24];
     auto num = [&numbuf](uint64_t v) {
@@ -2462,10 +2463,10 @@ void Shell::cmd_monstat(int argc, const char** argv) {
     field("STK_LO", 6, true);
     field("STUCK", 5, false);
     field("DL_OK", 5, true);
-    Terminal::write("\n");
+    console_client::write("\n");
     dashes(1); dashes(3); dashes(11); dashes(8); dashes(5); dashes(6);
     dashes(5); dashes(5);
-    Terminal::write("\n");
+    console_client::write("\n");
 
     const auto count = kernel::Scheduler::task_count();
     for (uint64_t i = 0; i < count; ++i) {
@@ -2490,11 +2491,11 @@ void Shell::cmd_monstat(int argc, const char** argv) {
         field(num(t->stack_low_water_bytes), 6, true);
         field(t->stuck_suspected ? "yes" : "no", 5, false);
         field(num(t->deadline_meets), 5, true);
-        Terminal::write("\n");
+        console_client::write("\n");
     }
     // Issue #292: prompt for a drill-down id (cmd_read input idiom:
     // serial poll -> keyboard fallback -> idle nap; empty aborts).
-    Terminal::write("Task id (empty aborts): ");
+    console_client::write("Task id (empty aborts): ");
     char line[16];
     size_t pos = 0;
     for (;;) {
@@ -2512,15 +2513,15 @@ void Shell::cmd_monstat(int argc, const char** argv) {
         }
         if ((c == '\b' || c == 0x7F) && pos > 0) {
             --pos;
-            Terminal::putchar('\b');
+            console_client::putchar('\b');
             continue;
         }
         if (pos < sizeof(line) - 1) {
             line[pos++] = c;
-            Terminal::putchar(c);
+            console_client::putchar(c);
         }
     }
-    Terminal::putchar('\n');
+    console_client::putchar('\n');
     if (pos == 0)
         return;
     if (str_cmp(line, "user") == 0) {
@@ -2534,12 +2535,12 @@ void Shell::cmd_monstat(int argc, const char** argv) {
             monstat_show_exit_record(urec);
             return;
         }
-        Terminal::write("monstat: no user task\n");
+        console_client::write("monstat: no user task\n");
         return;
     }
     uint64_t id = 0;
     if (!parse_monstat_id(line, id)) {
-        Terminal::write("monstat: invalid id\n");
+        console_client::write("monstat: invalid id\n");
         return;
     }
     auto *picked = kernel::Scheduler::find_task(id);
@@ -2549,14 +2550,14 @@ void Shell::cmd_monstat(int argc, const char** argv) {
             monstat_show_exit_record(rec);
             return;
         }
-        Terminal::write("monstat: no such task\n");
+        console_client::write("monstat: no such task\n");
         return;
     }
     monstat_show_detail(picked);
 }
 
 void Shell::cmd_jobs(int, const char**) {
-    Terminal::write("Background tasks:\n");
+    console_client::write("Background tasks:\n");
     uint64_t count = kernel::Scheduler::task_count();
     uint64_t shown = 0;
     for (uint64_t i = 0; i < count; ++i) {
@@ -2567,58 +2568,59 @@ void Shell::cmd_jobs(int, const char**) {
             int pos = 0;
             uint64_t id = task->id;
             while (id > 0) { buf[pos++] = static_cast<char>('0' + (id % 10)); id /= 10; }
-            while (pos > 0) Terminal::putchar(buf[--pos]);
-            Terminal::write(": priority=");
+            while (pos > 0) console_client::putchar(buf[--pos]);
+            console_client::write(": priority=");
             pos = 0; uint64_t p = task->priority;
             while (p > 0) { buf[pos++] = static_cast<char>('0' + (p % 10)); p /= 10; }
-            while (pos > 0) Terminal::putchar(buf[--pos]);
-            Terminal::putchar('\n');
+            while (pos > 0) console_client::putchar(buf[--pos]);
+            console_client::putchar('\n');
             ++shown;
         }
     }
-    if (shown == 0) Terminal::write("  (none)\n");
+    if (shown == 0) console_client::write("  (none)\n");
 }
 
 void Shell::cmd_modprobe(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: modprobe <driver>\n");
+        console_client::write("Usage: modprobe <driver>\n");
         return;
     }
-    if (kernel::DriverRegistry::load(argv[1])) {
-        auto* drv = kernel::DriverRegistry::find(argv[1]);
-        Terminal::write("Driver loaded: ");
-        Terminal::set_fg(COLOR_GREEN);
-        Terminal::write(drv ? drv->name : argv[1]);
-        Terminal::set_fg(COLOR_DEFAULT);
-        Terminal::putchar('\n');
+    if (kernel::driver_client::driver_load(argv[1])) {
+        console_client::write("Driver loaded: ");
+        console_client::set_fg(COLOR_GREEN);
+        console_client::write(
+            kernel::driver_client::driver_loaded_name(argv[1]));
+        console_client::set_fg(COLOR_DEFAULT);
+        console_client::putchar('\n');
     } else {
         shell_error_path("Error", argv[1], "Driver not found or init failed");
     }
 }
 
 void Shell::cmd_modlist(int, const char**) {
-    size_t count = kernel::DriverRegistry::count();
-    Terminal::write("Available drivers:\n");
-    if (count == 0) { Terminal::write("  (none)\n"); return; }
+    size_t count = kernel::driver_client::driver_count();
+    console_client::write("Available drivers:\n");
+    if (count == 0) { console_client::write("  (none)\n"); return; }
     for (size_t i = 0; i < count; ++i) {
-        auto* drv = kernel::DriverRegistry::get(i);
-        if (!drv) continue;
-        Terminal::write("  ");
-        Terminal::set_fg(COLOR_DIR);
-        Terminal::write(drv->name);
-        Terminal::set_fg(COLOR_DEFAULT);
+        const char *name = kernel::driver_client::driver_name(i);
+        const char *desc = kernel::driver_client::driver_description(i);
+        if (!name) continue;
+        console_client::write("  ");
+        console_client::set_fg(COLOR_DIR);
+        console_client::write(name);
+        console_client::set_fg(COLOR_DEFAULT);
         size_t nlen = 0;
-        while (drv->name[nlen]) ++nlen;
-        for (size_t p = nlen; p < 16; ++p) Terminal::putchar(' ');
-        Terminal::write(drv->description);
-        Terminal::write(" [");
-        switch (drv->state) {
-        case kernel::DriverState::LOADED:   Terminal::set_fg(COLOR_GREEN); Terminal::write("loaded"); break;
-        case kernel::DriverState::UNLOADED: Terminal::set_fg(COLOR_YELLOW); Terminal::write("available"); break;
-        case kernel::DriverState::ERROR:    Terminal::set_fg(COLOR_RED); Terminal::write("error"); break;
+        while (name[nlen]) ++nlen;
+        for (size_t p = nlen; p < 16; ++p) console_client::putchar(' ');
+        console_client::write(desc ? desc : "");
+        console_client::write(" [");
+        switch (kernel::driver_client::driver_state(i)) {
+        case 1: console_client::set_fg(COLOR_GREEN); console_client::write("loaded"); break;
+        case 0: console_client::set_fg(COLOR_YELLOW); console_client::write("available"); break;
+        case 2: console_client::set_fg(COLOR_RED); console_client::write("error"); break;
         }
-        Terminal::set_fg(COLOR_DEFAULT);
-        Terminal::write("]\n");
+        console_client::set_fg(COLOR_DEFAULT);
+        console_client::write("]\n");
     }
 }
 
@@ -2630,11 +2632,11 @@ void Shell::cmd_modlist(int, const char**) {
 void Shell::cmd_timerfault(int, const char**) {
     const uint64_t pid = kernel::time::timer_srv::get_timer_srv_pid();
     if (pid == 0) {
-        Terminal::write("timerfault: timer-srv not running\n");
+        console_client::write("timerfault: timer-srv not running\n");
         return;
     }
     kernel::daemon::terminate("timer-srv");
-    Terminal::write("S TMR fault kill issued\n");
+    console_client::write("S TMR fault kill issued\n");
 }
 #endif
 
@@ -2646,11 +2648,11 @@ void Shell::cmd_timerfault(int, const char**) {
 void Shell::cmd_syncfault(int, const char**) {
     const uint64_t pid = kernel::sync::sync_srv::get_sync_srv_pid();
     if (pid == 0) {
-        Terminal::write("syncfault: sync-srv not running\n");
+        console_client::write("syncfault: sync-srv not running\n");
         return;
     }
     kernel::daemon::terminate("sync-srv");
-    Terminal::write("S SYNC fault kill issued\n");
+    console_client::write("S SYNC fault kill issued\n");
 }
 #endif
 
@@ -2662,11 +2664,11 @@ void Shell::cmd_syncfault(int, const char**) {
 void Shell::cmd_entropyfault(int, const char**) {
     const uint64_t pid = kernel::entropy::entropy_srv::get_pid();
     if (pid == 0) {
-        Terminal::write("entropyfault: entropy-srv not running\n");
+        console_client::write("entropyfault: entropy-srv not running\n");
         return;
     }
     kernel::daemon::terminate("entropy-srv");
-    Terminal::write("S ENTROPY fault kill issued\n");
+    console_client::write("S ENTROPY fault kill issued\n");
 }
 #endif
 
@@ -2678,11 +2680,11 @@ void Shell::cmd_entropyfault(int, const char**) {
 void Shell::cmd_schedfault(int, const char**) {
     const uint64_t pid = kernel::sched::sched_policy_srv::get_pid();
     if (pid == 0) {
-        Terminal::write("schedfault: sched-policy not running\n");
+        console_client::write("schedfault: sched-policy not running\n");
         return;
     }
     kernel::daemon::terminate("sched-policy");
-    Terminal::write("S SCHED-POLICY fault kill issued\n");
+    console_client::write("S SCHED-POLICY fault kill issued\n");
 }
 #endif
 
@@ -2696,7 +2698,7 @@ void Shell::cmd_schedfault(int, const char**) {
 /// compiled out by default (never shipped).
 void Shell::cmd_driverfault(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: driverfault <serial|kbd|rtc|fb|block|net>\n");
+        console_client::write("Usage: driverfault <serial|kbd|rtc|fb|block|net>\n");
         return;
     }
     const char *role = argv[1];
@@ -2705,14 +2707,14 @@ void Shell::cmd_driverfault(int argc, const char** argv) {
     for (size_t j = 0; role[j] && i < 15; ++j) {
         char c = role[j];
         if (c < 'a' || c > 'z') {
-            Terminal::write("Usage: driverfault <serial|kbd|rtc|fb|block|net>\n");
+            console_client::write("Usage: driverfault <serial|kbd|rtc|fb|block|net>\n");
             return;
         }
         name[i++] = c;
     }
     name[i] = '\0';
     kernel::daemon::terminate(name);
-    Terminal::write("S DRV fault kill issued\n");
+    console_client::write("S DRV fault kill issued\n");
 }
 #endif
 
@@ -2722,13 +2724,13 @@ void Shell::cmd_driverfault(int argc, const char** argv) {
 /// restart → cap re-derive → rebind) can be demonstrated. Diagnostic
 /// only; compiled out by default (never shipped).
 void Shell::cmd_vfsfault(int, const char**) {
-    const uint64_t pid = kernel::vfs_srv::get_vfs_srv_pid();
+    const uint64_t pid = kernel::vfs_client::get_pid();
     if (pid == 0) {
-        Terminal::write("vfsfault: vfs-srv not running\n");
+        console_client::write("vfsfault: vfsd not running\n");
         return;
     }
-    kernel::daemon::terminate("vfs-srv");
-    Terminal::write("S VFS fault kill issued\n");
+    kernel::daemon::terminate("vfsd");
+    console_client::write("S VFS fault kill issued\n");
 }
 #endif
 
@@ -2740,23 +2742,25 @@ void Shell::cmd_vfsfault(int, const char**) {
 void Shell::cmd_blockfault(int, const char**) {
     const uint64_t pid = kernel::block_srv::get_block_srv_pid();
     if (pid == 0) {
-        Terminal::write("blockfault: block-srv not running\n");
+        console_client::write("blockfault: block-srv not running\n");
         return;
     }
     kernel::daemon::terminate("block-srv");
-    Terminal::write("S BLK fault kill issued\n");
+    console_client::write("S BLK fault kill issued\n");
 }
 #endif
 
-#if CONFIG_TERM_SRV
-/// @brief Probe the term-srv PD (issue #51, parity harness).
-/// BINDs and reports ok/-ENOSYS (no numeric formatting needed).
+#if CONFIG_DRIVER_PD_FB
+/// @brief Probe the console PD (issue #476 S2 migration of termprobe):
+///        reports bind/status liveness and render mapping.
 void Shell::cmd_termprobe(int, const char**) {
-    const int64_t rc = kernel::term_srv::term_srv_probe_bind();
-    if (rc == 0) {
-        Terminal::write("S TM op=bind rc=0\n");
+    console_client::Status st{};
+    const bool ok = console_client::status(st) && st.live &&
+                    st.scanout_mapped;
+    if (ok) {
+        console_client::write("S TM op=bind rc=0\n");
     } else {
-        Terminal::write("S TM op=bind rc=-ENOSYS\n");
+        console_client::write("S TM op=bind rc=-ENOSYS\n");
     }
 }
 #endif
@@ -2769,7 +2773,7 @@ void Shell::cmd_logprobe(int, const char**) {
     char line[64] = {0};
     const int64_t bind_rc = kernel::log_srv::log_srv_probe_bind();
     fmt::mini_snprintf(line, sizeof(line), "S LOG op=bind rc=%lld\n", bind_rc);
-    Terminal::write(line);
+    console_client::write(line);
     if (bind_rc != 0) {
         return;
     }
@@ -2777,7 +2781,7 @@ void Shell::cmd_logprobe(int, const char**) {
     const int64_t loop_rc = kernel::log_srv::probe_loopback(0x51U, echo);
     fmt::mini_snprintf(line, sizeof(line), "S LOG op=loopback rc=%lld\n",
                        loop_rc);
-    Terminal::write(line);
+    console_client::write(line);
     if (loop_rc != 0) {
         return;
     }
@@ -2788,7 +2792,7 @@ void Shell::cmd_logprobe(int, const char**) {
     fmt::mini_snprintf(line, sizeof(line),
                        "S LOG op=meter rec=%u drop=%u rc=%lld\n", records,
                        dropped, meter_rc);
-    Terminal::write(line);
+    console_client::write(line);
 }
 #endif
 
@@ -2801,7 +2805,7 @@ void Shell::cmd_procprobe(int, const char**) {
     const int64_t bind_rc =
         kernel::proc::proc_mgr_proxy::proc_mgr_probe_bind();
     fmt::mini_snprintf(line, sizeof(line), "S PM op=bind rc=%lld\n", bind_rc);
-    Terminal::write(line);
+    console_client::write(line);
     if (bind_rc != 0) {
         return;
     }
@@ -2812,10 +2816,10 @@ void Shell::cmd_procprobe(int, const char**) {
     if (loop_rc != 0 || echo != PROC_PROBE_PAYLOAD) {
         fmt::mini_snprintf(line, sizeof(line), "S PM op=loopback rc=%lld\n",
                            loop_rc);
-        Terminal::write(line);
+        console_client::write(line);
         return;
     }
-    Terminal::write("S PM op=loopback rc=0\n");
+    console_client::write("S PM op=loopback rc=0\n");
 }
 #endif
 
@@ -2825,24 +2829,25 @@ void Shell::cmd_procfault(int, const char**) {
     const uint64_t pid =
         kernel::proc::proc_mgr_proxy::get_proc_mgr_pid();
     if (pid == 0) {
-        Terminal::write("procfault: proc-mgr not running\n");
+        console_client::write("procfault: proc-mgr not running\n");
         return;
     }
     kernel::daemon::terminate("proc-mgr");
-    Terminal::write("S PM fault kill issued\n");
+    console_client::write("S PM fault kill issued\n");
 }
 #endif
 
-#if CONFIG_TERM_SRV_FAULT_INJECT && CONFIG_TERM_SRV
-/// @brief Diagnostic fault drill (issue #51, strangler step c).
+#if CONFIG_DRIVER_PD_FAULT_INJECT && CONFIG_DRIVER_PD_FB
+/// @brief Diagnostic fault drill (issue #476 S2 migration): terminates
+///        the single console PD so supervisor restart/rebind is exercised.
 void Shell::cmd_termfault(int, const char**) {
-    const uint64_t pid = kernel::term_srv::get_term_srv_pid();
+    const uint64_t pid = kernel::pd_registry::role_pid(kernel::sdf::PdRole::FB);
     if (pid == 0) {
-        Terminal::write("termfault: term-srv not running\n");
+        console_client::write("termfault: console PD not running\n");
         return;
     }
-    kernel::daemon::terminate("term-srv");
-    Terminal::write("S TM fault kill issued\n");
+    kernel::daemon::terminate("drv-fb");
+    console_client::write("S TM fault kill issued\n");
 }
 #endif
 
@@ -2851,16 +2856,16 @@ void Shell::cmd_termfault(int, const char**) {
 void Shell::cmd_logfault(int, const char**) {
     const uint64_t pid = kernel::log_srv::get_log_srv_pid();
     if (pid == 0) {
-        Terminal::write("logfault: log-srv not running\n");
+        console_client::write("logfault: log-srv not running\n");
         return;
     }
     kernel::daemon::terminate("log-srv");
-    Terminal::write("S LOG fault kill issued\n");
+    console_client::write("S LOG fault kill issued\n");
 }
 #endif
 
 void Shell::cmd_reboot(int, const char**) {
-    Terminal::write("Reboot...\n");
+    console_client::write("Reboot...\n");
     // #476 S1 final system-reset emergency exception: quiesce IRQs and
     // stop preemptive scheduling before the 0x64/0xFE controller reset.
     kernel::Scheduler::set_preemptible(false);
@@ -2875,16 +2880,16 @@ void Shell::cmd_reboot(int, const char**) {
 
 void Shell::cmd_run(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: run <program> [&]\n");
-        Terminal::write("Available programs:\n");
+        console_client::write("Usage: run <program> [&]\n");
+        console_client::write("Available programs:\n");
         for (size_t i = 0; i < ProgramRegistry::count(); ++i) {
             auto* prog = ProgramRegistry::get(i);
             if (prog) {
-                Terminal::write("  ");
-                Terminal::write(prog->name);
-                Terminal::write(" - ");
-                Terminal::write(prog->description);
-                Terminal::putchar('\n');
+                console_client::write("  ");
+                console_client::write(prog->name);
+                console_client::write(" - ");
+                console_client::write(prog->description);
+                console_client::putchar('\n');
             }
         }
         return;
@@ -2898,9 +2903,9 @@ void Shell::cmd_run(int argc, const char** argv) {
 
     auto* prog = ProgramRegistry::find(argv[1]);
     if (!prog) {
-        Terminal::write("Program not found: ");
-        Terminal::write(argv[1]);
-        Terminal::putchar('\n');
+        console_client::write("Program not found: ");
+        console_client::write(argv[1]);
+        console_client::putchar('\n');
         return;
     }
 
@@ -2936,42 +2941,42 @@ void Shell::cmd_run(int argc, const char** argv) {
                 shell_error("run", "admission denied (retry after reap)");
                 return;
             }
-            Terminal::write("Task #");
+            console_client::write("Task #");
             char buf[16];
             int pos = 0;
             uint64_t id = task->id;
             while (id > 0) { buf[pos++] = static_cast<char>('0' + (id % 10)); id /= 10; }
-            while (pos > 0) Terminal::putchar(buf[--pos]);
-            Terminal::write(": ");
-            Terminal::write(prog->name);
-            Terminal::write(" (background)\n");
+            while (pos > 0) console_client::putchar(buf[--pos]);
+            console_client::write(": ");
+            console_client::write(prog->name);
+            console_client::write(" (background)\n");
         }
         return;
     }
 
-    Terminal::write("Starte: ");
-    Terminal::write(prog->name);
-    Terminal::putchar('\n');
+    console_client::write("Starte: ");
+    console_client::write(prog->name);
+    console_client::putchar('\n');
 
     prog->entry();
 }
 
 void Shell::cmd_listprog(int, const char**) {
-    Terminal::write("Registered programs:\n");
+    console_client::write("Registered programs:\n");
     for (size_t i = 0; i < ProgramRegistry::count(); ++i) {
         auto* prog = ProgramRegistry::get(i);
         if (prog) {
-            Terminal::write("  ");
-            Terminal::set_fg(COLOR_DIR);
-            Terminal::write(prog->name);
-            Terminal::set_fg(COLOR_DEFAULT);
-            Terminal::write(" - ");
-            Terminal::write(prog->description);
-            Terminal::putchar('\n');
+            console_client::write("  ");
+            console_client::set_fg(COLOR_DIR);
+            console_client::write(prog->name);
+            console_client::set_fg(COLOR_DEFAULT);
+            console_client::write(" - ");
+            console_client::write(prog->description);
+            console_client::putchar('\n');
         }
     }
     if (ProgramRegistry::count() == 0) {
-        Terminal::write("  (none)\n");
+        console_client::write("  (none)\n");
     }
 }
 
@@ -3025,45 +3030,40 @@ static void build_canonical_path(const char* cwd, const char* target,
 
 void Shell::cmd_cd(int argc, const char** argv) {
     const char* target = (argc < 2) ? "/" : argv[1];
-    auto* vn = kernel::vfs::resolve(target);
+    auto* vn = kernel::vfs_client::local_resolve(target);
     if (!vn) {
         shell_error_path("cd", target, "no such directory");
         return;
     }
-    if (!(vn->mode & kernel::vfs::S_IFDIR)) {
+    if (!kernel::vfs_client::local_is_dir(vn)) {
         shell_error_path("cd", target, "not a directory");
-        kernel::vfs::release(vn); // issue #268: owned resolve result
+        kernel::vfs_client::local_release(vn);
         return;
     }
     auto* task = kernel::Scheduler::current_task();
     if (!task) {
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
         return;
     }
     task->cwd_lock_.lock();
-    // Issue #268: the resolve() result is caller-owned.  Transfer it to
-    // the task (no inc) when switching directories; when already there,
-    // drop just the fresh reference.  Unconditional inc + dec (the old
-    // shape) either leaks one ref per cd or frees under an aliased self.
-    auto *old = task->cwd_vnode;
+    auto *old = reinterpret_cast<kernel::vfs_client::LocalNode *>(
+        kernel::cap::cwd_legacy_vnode(task->cwd));
     if (vn == old) {
         task->cwd_lock_.unlock();
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
     } else {
-        task->cwd_vnode = vn;
+        kernel::cap::cwd_legacy_set(task->cwd, vn);
         task->cwd_lock_.unlock();
-        kernel::vfs::release(old);
+        kernel::vfs_client::local_release(old);
     }
     char canonical[256];
-    build_canonical_path(task->cwd, target, canonical, sizeof(canonical));
-    size_t i = 0;
-    while (canonical[i] && i < 255) { task->cwd[i] = canonical[i]; ++i; }
-    task->cwd[i] = '\0';
+    build_canonical_path(task->cwd.path, target, canonical, sizeof(canonical));
+    kernel::cap::cwd_set_handle(task->cwd, canonical, 0, 0);
 }
 
 void Shell::cmd_export(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: export VAR=value\n");
+        console_client::write("Usage: export VAR=value\n");
         return;
     }
 
@@ -3216,7 +3216,7 @@ void Shell::cmd_runelf(int argc, const char** argv) {
 #if defined(CONFIG_DEBUG)
         debug = true;
 #else
-        Terminal::write("Usage: runelf\n");
+        console_client::write("Usage: runelf\n");
         return;
 #endif
     } else if (argc != 1) {
@@ -3225,7 +3225,7 @@ void Shell::cmd_runelf(int argc, const char** argv) {
         // via the ElfLoader; runelf activates the retained completion).
         // With no completed image it reports "no elf loaded" instead of
         // failing.
-        Terminal::write("Usage: runelf\n");
+        console_client::write("Usage: runelf\n");
         return;
     }
 
@@ -3373,15 +3373,15 @@ void Shell::cmd_runelf(int argc, const char** argv) {
     // rerun gate checks CLEAN + code 0).
     kernel::elf::ElfLoader::note_launched(task->id);
 
-    Terminal::set_fg(COLOR_GREEN);
-    Terminal::write("Started task #");
+    console_client::set_fg(COLOR_GREEN);
+    console_client::write("Started task #");
     char buf[16];
     int pos = 0;
     uint64_t id = task->id;
     while (id > 0) { buf[pos++] = static_cast<char>('0' + (id % 10)); id /= 10; }
-    while (pos > 0) Terminal::putchar(buf[--pos]);
-    Terminal::putchar('\n');
-    Terminal::set_fg(COLOR_DEFAULT);
+    while (pos > 0) console_client::putchar(buf[--pos]);
+    console_client::putchar('\n');
+    console_client::set_fg(COLOR_DEFAULT);
     // Issue #234: user program start enters the ring (USERSPACE/INFO).
     kernel::log::dmesg_push_sev(kernel::log::ErrorSubsystem::USER,
                                 kernel::log::kDmesgBase_USER + 4,
@@ -3392,7 +3392,7 @@ void Shell::cmd_runelf(int argc, const char** argv) {
 /// @brief Built-in: start a background ELF load (returns immediately).
 void Shell::cmd_loadelf(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: loadelf <path.elf>\n");
+        console_client::write("Usage: loadelf <path.elf>\n");
         return;
     }
     const char* path = argv[1];
@@ -3419,9 +3419,9 @@ void Shell::cmd_cancel_load(int, const char**) {
     auto result = kernel::elf::ElfLoader::request_cancel();
     switch (result) {
     case kernel::elf::LoadResult::OK:
-        Terminal::write("loading ");
-        Terminal::write(kernel::elf::ElfLoader::current_path());
-        Terminal::write(" canceled\n");
+        console_client::write("loading ");
+        console_client::write(kernel::elf::ElfLoader::current_path());
+        console_client::write(" canceled\n");
         return;
     case kernel::elf::LoadResult::NOT_LOADING:
         shell_error("cancel-load", "not loading");
@@ -3432,11 +3432,11 @@ void Shell::cmd_cancel_load(int, const char**) {
 }
 
 void Shell::cmd_selftest(int argc, const char** argv) {
-    Terminal::write("Running kernel self-tests...\n");
+    console_client::write("Running kernel self-tests...\n");
     // Disable framebuffer: test activity may corrupt kernel page-table entries
     // (tests allocate/free pages, map/unmap memory).  Any subsequent
     // framebuffer access could fault.  Serial (COM1) is safe.
-    Terminal::set_fb_enabled(false);
+    console_client::set_fb_enabled(false);
 
     // Boost the runner's priority above the realtime daemons (init = 10) so
     // the suite is not starved after the long IRQs-disabled window inside
@@ -3480,9 +3480,9 @@ void Shell::cmd_selftest(int argc, const char** argv) {
             // Register each named class, then run all registered tests
             for (int i = 1; i < argc; ++i) {
                 if (!kernel::test::register_class(argv[i])) {
-                    Terminal::write("Unknown test class: ");
-                    Terminal::write(argv[i]);
-                    Terminal::write("\n");
+                    console_client::write("Unknown test class: ");
+                    console_client::write(argv[i]);
+                    console_client::write("\n");
                 }
             }
             // Enable auto-shutdown for explicit test class runs (e.g. "all")
@@ -3526,67 +3526,67 @@ void Shell::cmd_selftest(int argc, const char** argv) {
     if (init_task && init_task != self_task) {
         kernel::Scheduler::set_priority(*init_task, 0);
     }
-    Terminal::set_fb_enabled(true);
-    Terminal::write("Self-tests complete.\n");
+    console_client::set_fb_enabled(true);
+    console_client::write("Self-tests complete.\n");
 }
 
 void Shell::cmd_exit(int, const char**) {
-    Terminal::set_fg(COLOR_ERROR);
-    Terminal::write("\nShutting down...\n");
-    Terminal::set_fg(COLOR_DEFAULT);
+    console_client::set_fg(COLOR_ERROR);
+    console_client::write("\nShutting down...\n");
+    console_client::set_fg(COLOR_DEFAULT);
 
     arch::outw(arch::QEMU_ACPI_PORT, 0x2000);
     arch::outw(arch::QEMU_SHUTDOWN_PORT, 0x2000);
     arch::qemu_debug_exit(0);
 
     for (int i = 0; i < 100000000; ++i) arch::pause();
-    Terminal::write("Shutdown failed. Halting.\n");
+    console_client::write("Shutdown failed. Halting.\n");
     arch::cli(); arch::hlt();
 }
 
 void Shell::cmd_pwd(int, const char**) {
     auto* task = kernel::Scheduler::current_task();
     if (!task) return;
-    Terminal::write(task->cwd);
-    Terminal::putchar('\n');
+    console_client::write(task->cwd.path);
+    console_client::putchar('\n');
 }
 
 void Shell::cmd_which(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: which <command...>\n");
+        console_client::write("Usage: which <command...>\n");
         return;
     }
     for (int i = 1; i < argc; ++i) {
         bool found = false;
         for (size_t j = 0; j < num_commands_; ++j) {
             if (strcmp(argv[i], commands_[j].name) == 0) {
-                Terminal::write(commands_[j].name);
-                Terminal::write(" (shell built-in)\n");
+                console_client::write(commands_[j].name);
+                console_client::write(" (shell built-in)\n");
                 found = true;
                 break;
             }
         }
         if (!found) {
-            Terminal::write(argv[i]);
-            Terminal::write(": not found\n");
+            console_client::write(argv[i]);
+            console_client::write(": not found\n");
         }
     }
 }
 
 void Shell::cmd_env(int, const char**) {
     if (env_count_ == 0) {
-        Terminal::write("(no environment variables set)\n");
+        console_client::write("(no environment variables set)\n");
         return;
     }
     for (size_t i = 0; i < env_count_; ++i) {
-        Terminal::write(env_[i]);
-        Terminal::putchar('\n');
+        console_client::write(env_[i]);
+        console_client::putchar('\n');
     }
 }
 
 void Shell::cmd_sleep(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: sleep <seconds>\n");
+        console_client::write("Usage: sleep <seconds>\n");
         return;
     }
     uint64_t secs = 0;
@@ -3602,10 +3602,10 @@ void Shell::cmd_sleep(int argc, const char** argv) {
 
 void Shell::cmd_mkdir(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: mkdir <path>\n");
+        console_client::write("Usage: mkdir <path>\n");
         return;
     }
-    auto r = kernel::vfs::mkdir_err(argv[1], 0);
+    auto r = kernel::vfs_client::local_mkdir_err(argv[1], 0);
     if (r != kernel::errors::VFS_ERR_OK) {
         shell_vfs_error("mkdir", r);
     }
@@ -3613,10 +3613,10 @@ void Shell::cmd_mkdir(int argc, const char** argv) {
 
 void Shell::cmd_rm(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: rm <path>\n");
+        console_client::write("Usage: rm <path>\n");
         return;
     }
-    auto r = kernel::vfs::unlink_err(argv[1]);
+    auto r = kernel::vfs_client::local_unlink_err(argv[1]);
     if (r != kernel::errors::VFS_ERR_OK) {
         shell_vfs_error("rm", r);
     }
@@ -3624,10 +3624,10 @@ void Shell::cmd_rm(int argc, const char** argv) {
 
 void Shell::cmd_rmdir(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: rmdir <path>\n");
+        console_client::write("Usage: rmdir <path>\n");
         return;
     }
-    auto r = kernel::vfs::unlink_err(argv[1]);
+    auto r = kernel::vfs_client::local_unlink_err(argv[1]);
     if (r != kernel::errors::VFS_ERR_OK) {
         shell_vfs_error("rmdir", r);
     }
@@ -3635,13 +3635,13 @@ void Shell::cmd_rmdir(int argc, const char** argv) {
 
 void Shell::cmd_alias(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Aliases:\n");
+        console_client::write("Aliases:\n");
         for (size_t i = 0; i < alias_count_; ++i) {
-            Terminal::write("  ");
-            Terminal::write(aliases_[i].name);
-            Terminal::write("='");
-            Terminal::write(aliases_[i].value);
-            Terminal::write("'\n");
+            console_client::write("  ");
+            console_client::write(aliases_[i].name);
+            console_client::write("='");
+            console_client::write(aliases_[i].value);
+            console_client::write("'\n");
         }
         return;
     }
@@ -3653,10 +3653,10 @@ void Shell::cmd_alias(int argc, const char** argv) {
         // If alias exists, show its value
         for (size_t i = 0; i < alias_count_; ++i) {
             if (str_cmp(argv[1], aliases_[i].name) == 0) {
-                Terminal::write(aliases_[i].name);
-                Terminal::write("='");
-                Terminal::write(aliases_[i].value);
-                Terminal::write("'\n");
+                console_client::write(aliases_[i].name);
+                console_client::write("='");
+                console_client::write(aliases_[i].value);
+                console_client::write("'\n");
                 return;
             }
         }
@@ -3695,7 +3695,7 @@ void Shell::cmd_alias(int argc, const char** argv) {
 
 void Shell::cmd_unalias(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: unalias <name>\n");
+        console_client::write("Usage: unalias <name>\n");
         return;
     }
     for (size_t i = 0; i < alias_count_; ++i) {
@@ -3715,16 +3715,16 @@ void Shell::cmd_history(int, const char**) {
         int pos = 0;
         size_t n = i + 1;
         while (n > 0) { num[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; }
-        while (pos > 0) Terminal::putchar(num[--pos]);
-        Terminal::write("  ");
-        Terminal::write(history_[i].cmd);
-        Terminal::putchar('\n');
+        while (pos > 0) console_client::putchar(num[--pos]);
+        console_client::write("  ");
+        console_client::write(history_[i].cmd);
+        console_client::putchar('\n');
     }
 }
 
 void Shell::cmd_type(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: type <name...>\n");
+        console_client::write("Usage: type <name...>\n");
         return;
     }
     for (int i = 1; i < argc; ++i) {
@@ -3732,10 +3732,10 @@ void Shell::cmd_type(int argc, const char** argv) {
         bool found = false;
         for (size_t j = 0; j < alias_count_; ++j) {
             if (str_cmp(argv[i], aliases_[j].name) == 0) {
-                Terminal::write(argv[i]);
-                Terminal::write(" is an alias for '");
-                Terminal::write(aliases_[j].value);
-                Terminal::write("'\n");
+                console_client::write(argv[i]);
+                console_client::write(" is an alias for '");
+                console_client::write(aliases_[j].value);
+                console_client::write("'\n");
                 found = true;
                 break;
             }
@@ -3744,37 +3744,37 @@ void Shell::cmd_type(int argc, const char** argv) {
         // Check built-in
         for (size_t j = 0; j < num_commands_; ++j) {
             if (str_cmp(argv[i], commands_[j].name) == 0) {
-                Terminal::write(argv[i]);
-                Terminal::write(" is a shell built-in\n");
+                console_client::write(argv[i]);
+                console_client::write(" is a shell built-in\n");
                 found = true;
                 break;
             }
         }
         if (found) continue;
-        Terminal::write(argv[i]);
-        Terminal::write(": not found\n");
+        console_client::write(argv[i]);
+        console_client::write(": not found\n");
     }
 }
 
 void Shell::cmd_source(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: source <path>\n");
+        console_client::write("Usage: source <path>\n");
         return;
     }
-    auto* vn = kernel::vfs::resolve(argv[1]);
-    if (!vn || !(vn->mode & kernel::vfs::S_IFREG)) {
+    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
+    if (!vn || !kernel::vfs_client::local_is_reg(vn)) {
         shell_error_path("source", argv[1], "cannot read");
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
         return;
     }
-    if (!vn->ops->read) {
-        kernel::vfs::release(vn);
+    if (!kernel::vfs_client::local_has_read(vn)) {
+        kernel::vfs_client::local_release(vn);
         return;
     }
     uint8_t buf[4096];
-    int64_t nread = vn->ops->read(*vn, buf, sizeof(buf) - 1, 0);
+    int64_t nread = kernel::vfs_client::local_read(vn, buf, sizeof(buf) - 1, 0);
     if (nread <= 0) {
-        kernel::vfs::release(vn); // issue #268
+        kernel::vfs_client::local_release(vn); // issue #268
         return;
     }
     buf[nread] = '\0';
@@ -3790,26 +3790,26 @@ void Shell::cmd_source(int argc, const char** argv) {
         ++line;
     }
     if (*start) parse_and_exec(start);
-    kernel::vfs::release(vn); // issue #268: success path owns one release
+    kernel::vfs_client::local_release(vn); // issue #268: success path owns one release
 }
 
 void Shell::cmd_set(int argc, const char** argv) {
     if (argc < 2) {
         // Show all shell variables
-        Terminal::write("Shell options:\n");
-        Terminal::write("  positional args: ");
+        console_client::write("Shell options:\n");
+        console_client::write("  positional args: ");
         char buf[16];
         int pos = 0;
         int n = positional_argc_;
         if (n == 0) { buf[pos++] = '0'; }
         else { while (n > 0) { buf[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; } }
-        while (pos > 0) Terminal::putchar(buf[--pos]);
-        Terminal::putchar('\n');
+        while (pos > 0) console_client::putchar(buf[--pos]);
+        console_client::putchar('\n');
         // Show environment
         for (size_t i = 0; i < env_count_; ++i) {
-            Terminal::write("  ");
-            Terminal::write(env_[i]);
-            Terminal::putchar('\n');
+            console_client::write("  ");
+            console_client::write(env_[i]);
+            console_client::putchar('\n');
         }
         return;
     }
@@ -3821,11 +3821,11 @@ void Shell::cmd_set(int argc, const char** argv) {
             case 'e': shell_options_ |= 2; break;
             case 'u': shell_options_ |= 4; break;
             default:
-                Terminal::set_fg(COLOR_ERROR);
-                Terminal::write("set: unknown option: -");
-                Terminal::putchar(*p);
-                Terminal::putchar('\n');
-                Terminal::set_fg(COLOR_DEFAULT);
+                console_client::set_fg(COLOR_ERROR);
+                console_client::write("set: unknown option: -");
+                console_client::putchar(*p);
+                console_client::putchar('\n');
+                console_client::set_fg(COLOR_DEFAULT);
                 return;
             }
         }
@@ -3836,11 +3836,11 @@ void Shell::cmd_set(int argc, const char** argv) {
             case 'e': shell_options_ &= ~2; break;
             case 'u': shell_options_ &= ~4; break;
             default:
-                Terminal::set_fg(COLOR_ERROR);
-                Terminal::write("set: unknown option: +");
-                Terminal::putchar(*p);
-                Terminal::putchar('\n');
-                Terminal::set_fg(COLOR_DEFAULT);
+                console_client::set_fg(COLOR_ERROR);
+                console_client::write("set: unknown option: +");
+                console_client::putchar(*p);
+                console_client::putchar('\n');
+                console_client::set_fg(COLOR_DEFAULT);
                 return;
             }
         }
@@ -3879,10 +3879,10 @@ void Shell::cmd_read(int argc, const char** argv) {
         }
         if (c == '\r') c = '\n';
         if (c == '\n') { line[pos] = '\0'; break; }
-        if ((c == '\b' || c == 0x7F) && pos > 0) { --pos; Terminal::putchar('\b'); continue; }
-        if (pos < BUF_SIZE - 1) { line[pos++] = c; Terminal::putchar(c); }
+        if ((c == '\b' || c == 0x7F) && pos > 0) { --pos; console_client::putchar('\b'); continue; }
+        if (pos < BUF_SIZE - 1) { line[pos++] = c; console_client::putchar(c); }
     }
-    Terminal::putchar('\n');
+    console_client::putchar('\n');
     if (argc < 2) return;
     // Store into variable
     for (size_t i = 0; i < env_count_; ++i) {
@@ -3908,7 +3908,7 @@ void Shell::cmd_read(int argc, const char** argv) {
 
 void Shell::cmd_printf(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: printf <format> [args...]\n");
+        console_client::write("Usage: printf <format> [args...]\n");
         return;
     }
     const char* fmt = argv[1];
@@ -3917,7 +3917,7 @@ void Shell::cmd_printf(int argc, const char** argv) {
         if (*fmt == '%' && *(fmt + 1)) {
             ++fmt;
             if (*fmt == 's') {
-                if (arg_idx < argc) { Terminal::write(argv[arg_idx++]); }
+                if (arg_idx < argc) { console_client::write(argv[arg_idx++]); }
                 ++fmt;
             } else if (*fmt == 'd' || *fmt == 'i') {
                 int val = 0;
@@ -3930,11 +3930,11 @@ void Shell::cmd_printf(int argc, const char** argv) {
                 }
                 char num[16];
                 int npos = 0;
-                if (val < 0) { Terminal::putchar('-'); val = -val; }
-                if (val == 0) { Terminal::putchar('0'); }
+                if (val < 0) { console_client::putchar('-'); val = -val; }
+                if (val == 0) { console_client::putchar('0'); }
                 else {
                     while (val > 0) { num[npos++] = static_cast<char>('0' + (val % 10)); val /= 10; }
-                    while (npos > 0) Terminal::putchar(num[--npos]);
+                    while (npos > 0) console_client::putchar(num[--npos]);
                 }
                 ++fmt;
             } else if (*fmt == 'u') {
@@ -3945,17 +3945,17 @@ void Shell::cmd_printf(int argc, const char** argv) {
                 }
                 char num[16];
                 int npos = 0;
-                if (val == 0) { Terminal::putchar('0'); }
+                if (val == 0) { console_client::putchar('0'); }
                 else {
                     while (val > 0) { num[npos++] = static_cast<char>('0' + (val % 10)); val /= 10; }
-                    while (npos > 0) Terminal::putchar(num[--npos]);
+                    while (npos > 0) console_client::putchar(num[--npos]);
                 }
                 ++fmt;
             } else if (*fmt == 'c') {
-                if (arg_idx < argc) Terminal::putchar(argv[arg_idx++][0]);
+                if (arg_idx < argc) console_client::putchar(argv[arg_idx++][0]);
                 ++fmt;
             } else if (*fmt == '%') {
-                Terminal::putchar('%');
+                console_client::putchar('%');
                 ++fmt;
             } else if (*fmt == 'x' || *fmt == 'X') {
                 unsigned int val = 0;
@@ -3966,33 +3966,33 @@ void Shell::cmd_printf(int argc, const char** argv) {
                 }
                 char hex[16];
                 int hpos = 0;
-                if (val == 0) { Terminal::putchar('0'); }
+                if (val == 0) { console_client::putchar('0'); }
                 else {
                     while (val > 0) {
                         unsigned int d = val & 0xF;
                         hex[hpos++] = static_cast<char>(d < 10 ? '0' + d : (*fmt == 'X' ? 'A' : 'a') + (d - 10));
                         val >>= 4;
                     }
-                    while (hpos > 0) Terminal::putchar(hex[--hpos]);
+                    while (hpos > 0) console_client::putchar(hex[--hpos]);
                 }
                 ++fmt;
             } else {
-                Terminal::putchar('%');
-                Terminal::putchar(*fmt);
+                console_client::putchar('%');
+                console_client::putchar(*fmt);
                 ++fmt;
             }
         } else if (*fmt == '\\' && *(fmt + 1)) {
             ++fmt;
             switch (*fmt) {
-            case 'n': Terminal::putchar('\n'); break;
-            case 't': Terminal::putchar('\t'); break;
-            case 'r': Terminal::putchar('\r'); break;
-            case '\\': Terminal::putchar('\\'); break;
-            default: Terminal::putchar('\\'); Terminal::putchar(*fmt); break;
+            case 'n': console_client::putchar('\n'); break;
+            case 't': console_client::putchar('\t'); break;
+            case 'r': console_client::putchar('\r'); break;
+            case '\\': console_client::putchar('\\'); break;
+            default: console_client::putchar('\\'); console_client::putchar(*fmt); break;
             }
             ++fmt;
         } else {
-            Terminal::putchar(*fmt);
+            console_client::putchar(*fmt);
             ++fmt;
         }
     }
@@ -4062,18 +4062,18 @@ void Shell::cmd_test(int argc, const char** argv) {
             result = a[0] != '\0';
         } else if (op[0] == '-' && op[1] != '\0' && op[2] == '\0') {
             // File tests
-            auto* vn = kernel::vfs::resolve(a);
+            auto* vn = kernel::vfs_client::local_resolve(a);
             switch (op[1]) {
             case 'e':
             case 'r':
             case 'w':
             case 'x': result = vn != nullptr; break;
-            case 'f': result = vn && (vn->mode & kernel::vfs::S_IFREG); break;
-            case 'd': result = vn && (vn->mode & kernel::vfs::S_IFDIR); break;
-            case 's': result = vn && vn->size > 0; break;
+            case 'f': result = vn && kernel::vfs_client::local_is_reg(vn); break;
+            case 'd': result = vn && kernel::vfs_client::local_is_dir(vn); break;
+            case 's': result = vn && kernel::vfs_client::local_size(vn) > 0; break;
             default: result = false; break;
             }
-            kernel::vfs::release(vn); // issue #268
+            kernel::vfs_client::local_release(vn); // issue #268
         } else {
             result = false;
         }
@@ -4106,15 +4106,15 @@ void Shell::cmd_trap(int argc, const char** argv) {
                 char num[8];
                 int pos = 0;
                 int n = traps_[i].signo;
-                if (n == 0) { Terminal::write("  EXIT"); }
+                if (n == 0) { console_client::write("  EXIT"); }
                 else {
-                    Terminal::write("  ");
+                    console_client::write("  ");
                     while (n > 0) { num[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; }
-                    while (pos > 0) Terminal::putchar(num[--pos]);
+                    while (pos > 0) console_client::putchar(num[--pos]);
                 }
-                Terminal::write(": ");
-                Terminal::write(traps_[i].handler);
-                Terminal::putchar('\n');
+                console_client::write(": ");
+                console_client::write(traps_[i].handler);
+                console_client::putchar('\n');
             }
         }
         return;
@@ -4168,32 +4168,32 @@ void Shell::cmd_wait(int, const char**) {
 }
 
 void Shell::cmd_fg(int, const char**) {
-    Terminal::write("fg: job control not fully implemented\n");
+    console_client::write("fg: job control not fully implemented\n");
 }
 
 void Shell::cmd_bg(int, const char**) {
-    Terminal::write("bg: job control not fully implemented\n");
+    console_client::write("bg: job control not fully implemented\n");
 }
 
 void Shell::cmd_disown(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: disown <task-id>\n");
+        console_client::write("Usage: disown <task-id>\n");
         return;
     }
     uint64_t id = 0;
     for (const char* p = argv[1]; *p; ++p) id = id * 10 + (*p - '0');
     // Just mark as disowned — we don't track them separately
-    Terminal::write("disowned task ");
+    console_client::write("disowned task ");
     char buf[16];
     int pos = 0;
     uint64_t n = id;
     while (n > 0) { buf[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; }
-    while (pos > 0) Terminal::putchar(buf[--pos]);
-    Terminal::putchar('\n');
+    while (pos > 0) console_client::putchar(buf[--pos]);
+    console_client::putchar('\n');
 }
 
 void Shell::cmd_ulimit(int, const char**) {
-    Terminal::write("ulimit: not implemented (embedded system)\n");
+    console_client::write("ulimit: not implemented (embedded system)\n");
 }
 
 void Shell::cmd_umask(int argc, const char** argv) {
@@ -4206,8 +4206,8 @@ void Shell::cmd_umask(int argc, const char** argv) {
             buf[pos++] = static_cast<char>('0' + digit);
         }
         buf[pos] = '\0';
-        Terminal::write(buf);
-        Terminal::putchar('\n');
+        console_client::write(buf);
+        console_client::putchar('\n');
         return;
     }
     int new_mask = 0;
@@ -4224,21 +4224,21 @@ void Shell::cmd_times(int, const char**) {
     uint64_t hours = mins / 60;
     secs %= 60;
     mins %= 60;
-    Terminal::write("shell running time: ");
+    console_client::write("shell running time: ");
     char buf[16];
     int pos = 0;
     uint64_t n = hours;
     while (n > 0) { buf[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; }
-    while (pos > 0) Terminal::putchar(buf[--pos]);
-    Terminal::write("h");
+    while (pos > 0) console_client::putchar(buf[--pos]);
+    console_client::write("h");
     pos = 0; n = mins;
     while (n > 0) { buf[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; }
-    while (pos > 0) Terminal::putchar(buf[--pos]);
-    Terminal::write("m");
+    while (pos > 0) console_client::putchar(buf[--pos]);
+    console_client::write("m");
     pos = 0; n = secs;
     while (n > 0) { buf[pos++] = static_cast<char>('0' + (n % 10)); n /= 10; }
-    while (pos > 0) Terminal::putchar(buf[--pos]);
-    Terminal::write("s\n");
+    while (pos > 0) console_client::putchar(buf[--pos]);
+    console_client::write("s\n");
 }
 
 void Shell::cmd_logout(int argc, const char** argv) {
@@ -4249,31 +4249,31 @@ void Shell::cmd_logout(int argc, const char** argv) {
 }
 
 void Shell::cmd_dirs(int, const char**) {
-    Terminal::write("Directory stack:\n");
+    console_client::write("Directory stack:\n");
     for (size_t i = 0; i < dir_stack_count_; ++i) {
-        Terminal::write("  ");
-        Terminal::write(dir_stack_[i]);
-        Terminal::putchar('\n');
+        console_client::write("  ");
+        console_client::write(dir_stack_[i]);
+        console_client::putchar('\n');
     }
-    if (dir_stack_count_ == 0) Terminal::write("  (empty)\n");
+    if (dir_stack_count_ == 0) console_client::write("  (empty)\n");
 }
 
 void Shell::cmd_pushd(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: pushd <directory>\n");
+        console_client::write("Usage: pushd <directory>\n");
         return;
     }
     if (dir_stack_count_ >= Shell::MAX_DIR_STACK) {
         shell_error("pushd", "directory stack full");
         return;
     }
-    auto* vn = kernel::vfs::resolve(argv[1]);
-    if (!vn || !(vn->mode & kernel::vfs::S_IFDIR)) {
+    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
+    if (!vn || !kernel::vfs_client::local_is_dir(vn)) {
         shell_error_path("pushd", argv[1], "not a directory");
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
         return;
     }
-    kernel::vfs::release(vn); // probe only; cmd_cd resolves again
+    kernel::vfs_client::local_release(vn); // probe only; cmd_cd resolves again
     size_t pos = 0;
     for (const char* p = argv[1]; *p && pos < BUF_SIZE - 1; ++p) dir_stack_[dir_stack_count_][pos++] = *p;
     dir_stack_[dir_stack_count_][pos] = '\0';
@@ -4294,25 +4294,25 @@ void Shell::cmd_popd(int, const char**) {
 
 void Shell::cmd_ls(int argc, const char** argv) {
     const char* path = (argc < 2) ? "." : argv[1];
-    auto* vn = kernel::vfs::resolve(path);
+    auto* vn = kernel::vfs_client::local_resolve(path);
     if (!vn) {
         shell_error_path("ls", path, "cannot access");
         return;
     }
-    if (!(vn->mode & kernel::vfs::S_IFDIR)) {
-        Terminal::write(path);
-        Terminal::putchar('\n');
-        kernel::vfs::release(vn);
+    if (!kernel::vfs_client::local_is_dir(vn)) {
+        console_client::write(path);
+        console_client::putchar('\n');
+        kernel::vfs_client::local_release(vn);
         return;
     }
 
     uint64_t pos = 0;
     kernel::vfs::Dirent dent;
-    while (kernel::vfs::readdir_merged(*vn, pos, dent) == 0) {
+    while (kernel::vfs_client::local_readdir_merged(vn, pos, dent)) {
         if (dent.d_name[0] == '\0') continue;
         if (str_cmp(dent.d_name, ".") == 0 || str_cmp(dent.d_name, "..") == 0) continue;
 
-        auto* child = vn->ops->lookup(*vn, dent.d_name);
+        auto* child = kernel::vfs_client::local_lookup_child(vn, dent.d_name);
         if (!child) {
             // Mount-table overlay (#346): synthesized entries (e.g. a
             // child mount shadowing the directory) are invisible to the
@@ -4321,7 +4321,7 @@ void Shell::cmd_ls(int argc, const char** argv) {
             char dir_abs[256];
             auto* self_task = kernel::Scheduler::current_task();
             const char* cwd_str =
-                (self_task && self_task->cwd[0]) ? self_task->cwd : "/";
+                (self_task && self_task->cwd.path[0]) ? self_task->cwd.path : "/";
             build_canonical_path(cwd_str, path, dir_abs, sizeof(dir_abs));
             char child_abs[256];
             size_t abs_idx = 0;
@@ -4335,23 +4335,23 @@ void Shell::cmd_ls(int argc, const char** argv) {
                 child_abs[abs_idx++] = dent.d_name[name_idx++];
             }
             child_abs[abs_idx] = '\0';
-            child = kernel::vfs::resolve(child_abs);
+            child = kernel::vfs_client::local_resolve(child_abs);
         }
         if (child) {
-            if (child->mode & kernel::vfs::S_IFDIR) {
-                Terminal::set_fg(COLOR_DIR);
+            if (kernel::vfs_client::local_is_dir(child)) {
+                console_client::set_fg(COLOR_DIR);
             } else {
-                Terminal::set_fg(COLOR_DEFAULT);
+                console_client::set_fg(COLOR_DEFAULT);
             }
-            kernel::vfs::release(child); // issue #268: color probe is owned
+            kernel::vfs_client::local_release(child); // issue #268: color probe is owned
         } else {
-            Terminal::set_fg(COLOR_DEFAULT);
+            console_client::set_fg(COLOR_DEFAULT);
         }
-        Terminal::write(dent.d_name);
-        Terminal::set_fg(COLOR_DEFAULT);
-        Terminal::putchar('\n');
+        console_client::write(dent.d_name);
+        console_client::set_fg(COLOR_DEFAULT);
+        console_client::putchar('\n');
     }
-    kernel::vfs::release(vn);
+    kernel::vfs_client::local_release(vn);
 }
 
 static void print_ip(net::Ipv4Addr ip) {
@@ -4365,7 +4365,7 @@ static void print_ip(net::Ipv4Addr ip) {
         buf[pos++] = static_cast<char>('0' + (n % 10));
     }
     buf[pos] = '\0';
-    Terminal::write(buf);
+    console_client::write(buf);
 }
 
 static void print_mac(net::MacAddr mac) {
@@ -4378,7 +4378,7 @@ static void print_mac(net::MacAddr mac) {
         buf[pos++] = hex[mac.addr[i] & 0xF];
     }
     buf[pos] = '\0';
-    Terminal::write(buf);
+    console_client::write(buf);
 }
 
 void Shell::cmd_ifconfig(int argc, const char** argv) {
@@ -4429,23 +4429,23 @@ void Shell::cmd_ifconfig(int argc, const char** argv) {
             nic.gateway = net::Ipv4Addr{{a[0], a[1], a[2], a[3]}};
         }
 
-        Terminal::set_fg(COLOR_GREEN);
-        Terminal::write("ifconfig: interface configured\n");
-        Terminal::set_fg(COLOR_DEFAULT);
+        console_client::set_fg(COLOR_GREEN);
+        console_client::write("ifconfig: interface configured\n");
+        console_client::set_fg(COLOR_DEFAULT);
         return;
     }
 
     // Show status
-    Terminal::write(nic.name ? nic.name : "eth0");
-    Terminal::write(": ");
+    console_client::write(nic.name ? nic.name : "eth0");
+    console_client::write(": ");
     print_mac(nic.mac);
-    Terminal::write("\n  inet ");
+    console_client::write("\n  inet ");
     print_ip(nic.ip);
-    Terminal::write("  netmask ");
+    console_client::write("  netmask ");
     print_ip(nic.subnet);
-    Terminal::write("  gateway ");
+    console_client::write("  gateway ");
     print_ip(nic.gateway);
-    Terminal::write("\n");
+    console_client::write("\n");
 }
 
 static int parse_ip(const char* str, net::Ipv4Addr& out) {
@@ -4474,7 +4474,7 @@ static int parse_ip(const char* str, net::Ipv4Addr& out) {
 
 void Shell::cmd_ping(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: ping <ip> [count]\n");
+        console_client::write("Usage: ping <ip> [count]\n");
         return;
     }
 
@@ -4497,11 +4497,11 @@ void Shell::cmd_ping(int argc, const char** argv) {
         for (const char* p = argv[2]; *p; ++p) count = count * 10 + (*p - '0');
     }
 
-    Terminal::write("PING ");
+    console_client::write("PING ");
     print_ip(dst);
-    Terminal::write(" (");
+    console_client::write(" (");
     print_ip(dst);
-    Terminal::write(") 56(84) bytes of data.\n");
+    console_client::write(") 56(84) bytes of data.\n");
 
     uint64_t pkt_tx = 0, pkt_rx = 0;
     uint64_t start_tick = arch::Timer::ticks();
@@ -4539,21 +4539,21 @@ void Shell::cmd_ping(int argc, const char** argv) {
         if (reply && reply->ident == id && reply->seq == seq) {
             ++pkt_rx;
             uint64_t rtt = reply->rx_tick - sent_tick;
-            Terminal::write("64 bytes from ");
+            console_client::write("64 bytes from ");
             print_ip(reply->src);
-            Terminal::write(": icmp_seq=");
+            console_client::write(": icmp_seq=");
             char nbuf[16];
             int np = 0;
             uint16_t ns = seq;
             if (ns == 0) { nbuf[np++] = '0'; }
             while (ns > 0) { nbuf[np++] = static_cast<char>('0' + (ns % 10)); ns /= 10; }
-            while (np > 0) Terminal::putchar(nbuf[--np]);
-            Terminal::write(" ttl=64 time=");
+            while (np > 0) console_client::putchar(nbuf[--np]);
+            console_client::write(" ttl=64 time=");
             np = 0;
             uint64_t r = rtt;
             while (r > 0) { nbuf[np++] = static_cast<char>('0' + (r % 10)); r /= 10; }
-            while (np > 0) Terminal::putchar(nbuf[--np]);
-            Terminal::write(" ms\n");
+            while (np > 0) console_client::putchar(nbuf[--np]);
+            console_client::write(" ms\n");
         }
 
         uint64_t wait_end = arch::Timer::ticks() + 100;
@@ -4561,41 +4561,41 @@ void Shell::cmd_ping(int argc, const char** argv) {
     }
 
     uint64_t elapsed = arch::Timer::ticks() - start_tick;
-    Terminal::write("--- ");
+    console_client::write("--- ");
     print_ip(dst);
-    Terminal::write(" ping statistics ---\n");
+    console_client::write(" ping statistics ---\n");
     char nbuf[16];
     auto write_dec = [&](uint64_t v) {
         int np = 0;
-        if (v == 0) { Terminal::putchar('0'); return; }
+        if (v == 0) { console_client::putchar('0'); return; }
         while (v > 0) { nbuf[np++] = static_cast<char>('0' + (v % 10)); v /= 10; }
-        while (np > 0) Terminal::putchar(nbuf[--np]);
+        while (np > 0) console_client::putchar(nbuf[--np]);
     };
     write_dec(pkt_tx);
-    Terminal::write(" packets transmitted, ");
+    console_client::write(" packets transmitted, ");
     write_dec(pkt_rx);
-    Terminal::write(" received, ");
+    console_client::write(" received, ");
     uint64_t loss = (pkt_tx > 0) ? ((pkt_tx - pkt_rx) * 100 / pkt_tx) : 0;
     write_dec(loss);
-    Terminal::write("% packet loss, time ");
+    console_client::write("% packet loss, time ");
     write_dec(elapsed);
-    Terminal::write(" ms\n");
+    console_client::write(" ms\n");
 }
 
 void Shell::cmd_less(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: less <path>\n");
+        console_client::write("Usage: less <path>\n");
         return;
     }
 
-    auto* vn = kernel::vfs::resolve(argv[1]);
-    if (!vn || !(vn->mode & kernel::vfs::S_IFREG)) {
+    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
+    if (!vn || !kernel::vfs_client::local_is_reg(vn)) {
         shell_error_path("less", argv[1], "No such file");
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
         return;
     }
-    if (!vn->ops->read) {
-        kernel::vfs::release(vn);
+    if (!kernel::vfs_client::local_has_read(vn)) {
+        kernel::vfs_client::local_release(vn);
         return;
     }
 
@@ -4607,29 +4607,29 @@ void Shell::cmd_less(int argc, const char** argv) {
     int line_count = 0;
 
     for (;;) {
-        int64_t nread = vn->ops->read(*vn, buf, BUF_SIZE, offset);
+        int64_t nread = kernel::vfs_client::local_read(vn, buf, BUF_SIZE, offset);
         if (nread <= 0) break;
         offset += static_cast<uint64_t>(nread);
 
         for (int64_t i = 0; i < nread; ++i) {
-            Terminal::putchar(static_cast<char>(buf[i]));
+            console_client::putchar(static_cast<char>(buf[i]));
 
             if (buf[i] == '\n') {
                 ++line_count;
                 if (line_count >= LINES_PER_PAGE) {
-                    Terminal::write("--More--");
+                    console_client::write("--More--");
                     char c = 0;
                     for (;;) {
                         bool got = shell_try_get_key(c); // #245 + #340
                         if (got && (c == 'q' || c == 'Q')) {
-                            Terminal::putchar('\n');
-                            kernel::vfs::release(vn); // issue #268
+                            console_client::putchar('\n');
+                            kernel::vfs_client::local_release(vn); // issue #268
                             return;
                         }
                         if (got) break;
                         arch::pause();
                     }
-                    Terminal::putchar('\n');
+                    console_client::putchar('\n');
                     line_count = 0;
                 }
             }
@@ -4640,31 +4640,31 @@ void Shell::cmd_less(int argc, const char** argv) {
     for (;;) {
         bool got = shell_try_get_key(c); // issues #245 + #340: UART source
         if (got && (c == 'q' || c == 'Q')) {
-            Terminal::putchar('\n');
-            kernel::vfs::release(vn); // issue #268
+            console_client::putchar('\n');
+            kernel::vfs_client::local_release(vn); // issue #268
             return;
         }
         if (got) break;
         arch::pause();
     }
-    kernel::vfs::release(vn); // issue #268
+    kernel::vfs_client::local_release(vn); // issue #268
 }
 
 void Shell::cmd_cat(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: cat <path>\n");
+        console_client::write("Usage: cat <path>\n");
         return;
     }
 
-    auto* vn = kernel::vfs::resolve(argv[1]);
-    if (!vn || !(vn->mode & kernel::vfs::S_IFREG)) {
+    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
+    if (!vn || !kernel::vfs_client::local_is_reg(vn)) {
         shell_error_path("cat", argv[1], "No such file");
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
         return;
     }
-    if (!vn->ops->read) {
+    if (!kernel::vfs_client::local_has_read(vn)) {
         shell_error_path("cat", argv[1], "not readable");
-        kernel::vfs::release(vn);
+        kernel::vfs_client::local_release(vn);
         return;
     }
 
@@ -4673,23 +4673,23 @@ void Shell::cmd_cat(int argc, const char** argv) {
     uint64_t offset = 0;
 
     for (;;) {
-        int64_t nread = vn->ops->read(*vn, buf, BUF_SIZE, offset);
+        int64_t nread = kernel::vfs_client::local_read(vn, buf, BUF_SIZE, offset);
         if (nread <= 0)
             break;
         offset += static_cast<uint64_t>(nread);
         for (int64_t i = 0; i < nread; ++i)
-            Terminal::putchar(static_cast<char>(buf[i]));
+            console_client::putchar(static_cast<char>(buf[i]));
     }
-    kernel::vfs::release(vn); // issue #268
+    kernel::vfs_client::local_release(vn); // issue #268
 }
 
 void Shell::cmd_touch(int argc, const char** argv) {
     if (argc < 2) {
-        Terminal::write("Usage: touch <path>\n");
+        console_client::write("Usage: touch <path>\n");
         return;
     }
 
-    auto r = kernel::vfs::create_err(argv[1], kernel::vfs::S_IFREG);
+    auto r = kernel::vfs_client::local_create_err(argv[1], kernel::vfs::S_IFREG);
     if (r != kernel::errors::VFS_ERR_OK && r != kernel::errors::VFS_ERR_EXISTS) {
         shell_vfs_error("touch", r);
     }
@@ -4702,7 +4702,7 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
             human = true;
         } else if (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "-I") == 0 || strcmp(argv[1], "--inject") == 0) {
             if (argc < 4) {
-                Terminal::write("usage: dmesg -i|--inject <subsys> <err> [msg]\n");
+                console_client::write("usage: dmesg -i|--inject <subsys> <err> [msg]\n");
                 return;
             }
             unsigned subsys = 0; {
@@ -4714,7 +4714,7 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
             const char* msg = (argc >= 5) ? argv[4] : "(no message)";
             kernel::log::DmesgService::instance().push(
                 static_cast<kernel::log::ErrorSubsystem>(subsys), code, msg, 0);
-            Terminal::write("ok\n");
+            console_client::write("ok\n");
             return;
         }
     }
@@ -4725,7 +4725,7 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
     // serial stream (already emitted per char above) waits behind it.
     // Serial output is unaffected (gated separately); the framebuffer
     // simply misses the dumped lines.  Mirrors cmd_selftest's gate.
-    Terminal::set_fb_enabled(false);
+    console_client::set_fb_enabled(false);
     kernel::log::DmesgService::instance().for_each(
         [&](const kernel::log::LogEntry& e) {
         // Keep the UART FIFO drained while the dump owns the CPU.
@@ -4782,7 +4782,7 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
             *p++ = '\n';
             *p = '\0';
 
-            Terminal::write(buf);
+            console_client::write(buf);
             total += p - buf;
             return;
         }
@@ -4791,21 +4791,21 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         // single renderer (dmesg_task and sys_klog render identically).
         size_t rendered =
             kernel::log::format_dmesg_entry(buf, sizeof(buf), e);
-        Terminal::write(buf);
+        console_client::write(buf);
         total += rendered;
     });
-    Terminal::set_fb_enabled(true);
+    console_client::set_fb_enabled(true);
     if (total == 0) {
-        Terminal::write("Kernel log buffer is empty.\n");
+        console_client::write("Kernel log buffer is empty.\n");
     }
 }
 
 void Shell::cmd_lspci(int /*argc*/, const char** /*argv*/) {
 #if defined(CONFIG_ARCH_X86_64)
-    Terminal::write("PCI Device Tree:\n");
+    console_client::write("PCI Device Tree:\n");
     size_t n = arch::pci_device_count();
     if (n == 0) {
-        Terminal::write("  No PCI devices found.\n");
+        console_client::write("  No PCI devices found.\n");
         return;
     }
     const auto* devs = arch::pci_devices();
@@ -4825,11 +4825,11 @@ void Shell::cmd_lspci(int /*argc*/, const char** /*argv*/) {
         add("  [");
         hex(d.vendor_id); add(":"); hex(d.device_id);
         add("]  ");
-        Terminal::write(line);
-        Terminal::write("\n");
+        console_client::write(line);
+        console_client::write("\n");
     }
 #else
-    Terminal::write("PCI not supported on this architecture.\n");
+    console_client::write("PCI not supported on this architecture.\n");
 #endif
 }
 

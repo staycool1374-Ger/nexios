@@ -21,6 +21,8 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
+#include <kernel/task/sched_context_internal.hpp>
 #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
 #include <kernel/task/scheduler_registry_internal.hpp>
 #include <kernel/task/scheduler_admission_internal.hpp> // issue #323 LIU bounds/exempt
@@ -135,15 +137,15 @@ void Scheduler::set_priority(TaskControlBlock &task,
     SchedulerLockGuard guard(scheduler_lock_);
     if (new_prio == task.priority)
         return;
-    // Re-bucket in the O(1) ready queue if the task is queued, so the
-    // effective priority change is visible on the next tick.  move_priority
-    // must be called BEFORE writing the field (move uses the current bucket).
-    // Issue #25 C1: takes the global lock (was IrqGuard-only) — remote
-    // queues are written from task context only under the lock.
-    if (task.in_ready_queue_)
-        move_priority(task, task.priority, new_prio);
+    const uint64_t old_eff = effective_priority(&task);
     task.priority = new_prio;
     task.base_priority = new_prio;
+    sched_context_priority_sync_locked(task);
+    const uint64_t new_eff = effective_priority(&task);
+    if ((task.in_ready_queue_ || task.in_edf_queue_) &&
+        old_eff != new_eff) {
+        move_priority(task, old_eff, new_eff);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -574,6 +576,13 @@ void Scheduler::balancer_tick() noexcept {
 
 void Scheduler::set_task_ready(TaskControlBlock &task) noexcept {
     ENSURE(validate_task_ptr(&task, "set_task_ready"));
+    if (!sched_context_mark_ready_guarded(task)) {
+        return;
+    }
+    if (scheduler_lock_depth_own() != 0) {
+        set_task_ready_locked(task);
+        return;
+    }
     arch::IrqGuard irq_guard{};
     // F4 INV-ADM-1 layer a (issue #557): absorb before the liveness
     // capture below, hence before the READY write, the progress note,
@@ -642,6 +651,23 @@ void Scheduler::set_task_ready(TaskControlBlock &task) noexcept {
     enqueue_ready(task);
 }
 
+void Scheduler::set_task_ready_locked(TaskControlBlock &task) noexcept {
+    ENSURE(validate_task_ptr(&task, "set_task_ready_locked"));
+    if (!sched_context_mark_ready_guarded(task)) {
+        return;
+    }
+    if (Scheduler::admin_absorb_wake(task)) {
+        return;
+    }
+    if (task.state == TaskState::TERMINATED ||
+        task.state == TaskState::REAPED) {
+        return;
+    }
+    task.state = TaskState::READY;
+    idle_note_progress(task, arch::Timer::ticks());
+    enqueue_ready(task);
+}
+
 void Scheduler::init(const SchedulerConfig &cfg) {
     for (uint64_t i = 0; i < ID_TABLE_SIZE; ++i)
         id_table_[i] = nullptr;
@@ -652,7 +678,9 @@ void Scheduler::init(const SchedulerConfig &cfg) {
     // G2: after the panic guard the object is provably live — bind a
     // reference (docs/irqguard-ledger.md §G2-A).
     TaskControlBlock &idle = *idle_task_;
-    idle.state = TaskState::READY;
+    if (sched_context_mark_ready_guarded(idle)) {
+        idle.state = TaskState::READY;
+    }
     __builtin_strncpy(idle.name, "idle", CONFIG_TASK_NAME_LEN - 1);
     idle.name[CONFIG_TASK_NAME_LEN - 1] = '\0';
 
@@ -701,7 +729,9 @@ TaskControlBlock *Scheduler::create_ap_idle(uint64_t cpu) noexcept {
         kernel::integrity::ap_idle_main, 0, TaskControlBlock::NO_PERIOD);
     if (!idle)
         return nullptr;
-    idle->state = TaskState::READY;
+    if (sched_context_mark_ready_guarded(*idle)) {
+        idle->state = TaskState::READY;
+    }
     idle->cpu_affinity = static_cast<uint64_t>(1) << cpu;
     __builtin_strncpy(idle->name, "apidle", CONFIG_TASK_NAME_LEN - 1);
     idle->name[CONFIG_TASK_NAME_LEN - 1] = '\0';

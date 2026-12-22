@@ -33,6 +33,7 @@
 #include <kernel/arch/riscv64/hal/plic.hpp>
 #endif
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
@@ -314,6 +315,8 @@ bool VirtioBlkDriver::wait_request(uint16_t used_snapshot,
     if (!cur)
         return wait_request_poll(used_snapshot);
     if (CONFIG_TICK_HZ == 0)
+        return wait_request_poll(used_snapshot);
+    if (sched_context_forbids_blocking_wait(cur))
         return wait_request_poll(used_snapshot);
 
     // Same order as the retired 1M spin (~single-digit ms): fail fast.

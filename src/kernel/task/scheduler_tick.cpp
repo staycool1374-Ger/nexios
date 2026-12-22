@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/daemon/supervisor.hpp> // issue #191: owns_restart gate + tick poke
 #include <kernel/task/scheduler_tick_internal.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp>    // issue #323 tick/dispatch diagnostics
@@ -427,7 +428,8 @@ void Scheduler::on_tick() noexcept {
                 // F4 INV-ADM-1 layer a (issue #557): the monitor is a
                 // kernel task (never parkable via authority), but no
                 // READY write is exempt from the absorb rule.
-                if (!Scheduler::admin_absorb_wake(m)) {
+                if (!Scheduler::admin_absorb_wake(m) &&
+                    sched_context_mark_ready_guarded(m)) {
                     m.state = TaskState::READY;
                     enqueue_ready(m);
                 }
@@ -494,6 +496,9 @@ void Scheduler::on_tick() noexcept {
             if (Scheduler::admin_absorb_wake(*task)) {
                 continue;
             }
+            if (!sched_context_mark_ready_guarded(*task)) {
+                continue;
+            }
             if (task->state == TaskState::BLOCKED) {
                 task->state = TaskState::READY;
             } else if (task->state == TaskState::READY) {
@@ -536,6 +541,9 @@ void Scheduler::on_tick() noexcept {
             // F4 INV-ADM-1 layer a (issue #557): absorb before the
             // READY write below — the parked task keeps its waiter.
             if (Scheduler::admin_absorb_wake(*task)) {
+                continue;
+            }
+            if (!sched_context_mark_ready_guarded(*task)) {
                 continue;
             }
             if (task->state == TaskState::BLOCKED) {
@@ -611,6 +619,9 @@ void Scheduler::on_tick() noexcept {
                                   scan_pre, scan_flags);
             }
             if (scan_absorbed) {
+                continue;
+            }
+            if (!sched_context_mark_ready_guarded(*task)) {
                 continue;
             }
             if (task->state == TaskState::BLOCKED)
@@ -865,7 +876,7 @@ void Scheduler::on_tick() noexcept {
                                  backstop ? 1u : 0u,
                                  static_cast<unsigned>(sweep_cand_elapsed));
                 }
-                Scheduler::set_task_ready(*sweep_cand);
+                Scheduler::set_task_ready_locked(*sweep_cand);
                 sweep_cand->remaining_ticks = sweep_cand->period_ticks;
                 __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
                                  __ATOMIC_RELEASE);
@@ -880,6 +891,7 @@ void Scheduler::on_tick() noexcept {
         // deadline re-arm and alarms stay wall-clock for every affine
         // task (a parked READY task still consumes period and alarms).
         TaskControlBlock *const running = current_task();
+        sched_context_tick_scan_locked(current_tick);
         for (auto *task = all_tasks_.first_ptr(); task;
              task = all_tasks_.next_ptr(task)) {
             if (task->magic != TaskControlBlock::TCB_MAGIC)
@@ -898,8 +910,9 @@ void Scheduler::on_tick() noexcept {
                 (void)idle_note_exec_sample(*task);
             }
 
-            if (task->state == TaskState::RUNNING ||
-                task->state == TaskState::READY) {
+            if ((task->state == TaskState::RUNNING ||
+                 task->state == TaskState::READY) &&
+                !(task == running && sched_context_running_holds_sc(task))) {
                 uint64_t prev_rem = task->remaining_ticks;
                 if (task->remaining_ticks > 0)
                     --task->remaining_ticks;
@@ -1011,7 +1024,7 @@ void Scheduler::on_tick() noexcept {
                     // Sleepers only; set_task_ready is deferral-safe.
                     if (task->state == TaskState::BLOCKED &&
                         task->sleep_armed)
-                        Scheduler::set_task_ready(*task);
+                        Scheduler::set_task_ready_locked(*task);
                 }
             }
         }

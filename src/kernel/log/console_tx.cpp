@@ -31,13 +31,22 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/qemu_debugcon.hpp>
 #include <kernel/arch/serial.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/arch/hal/display_topology.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/nexios_config.h>
+#include <kernel/sync/spinlock.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp>
 #include <kernel/sync/spinlock_order.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
+#if !CONFIG_DRIVER_PD_FB
+#include <kernel/console/urc.hpp>
+#include <services/terminal/framebuffer.hpp>
 #include <services/terminal/terminal.hpp>
+#endif
+#include <string.hpp>
 
 namespace kernel::log {
 
@@ -418,7 +427,7 @@ void serial_tx_notify_pd() noexcept {
     }
     auto *srv = Scheduler::find_task(pid);
     if (srv != nullptr) {
-        srv->notify.notify(driver_pds::kSerialTxNotify);
+        srv->notify.notify(driver_client::kSerialTxNotify);
     }
 }
 
@@ -487,7 +496,7 @@ bool ensure_bound() noexcept {
     if (serial_isr_or_invalid_context()) {
         return false;
     }
-    if (!driver_pds::pd_bind_caps(sdf::PdRole::SERIAL)) {
+    if (!driver_client::pd_bind_caps(sdf::PdRole::SERIAL)) {
         return false;
     }
     s_serial_bound = true;
@@ -608,13 +617,13 @@ bool tx_flush_ack(uint64_t timeout_ticks) noexcept {
     if (cur == nullptr) {
         return false;
     }
-    driver_pds::DriverRpc req{};
-    req.op = static_cast<uint8_t>(driver_pds::DrvOp::FLUSH);
+    driver_client::DriverRpc req{};
+    req.op = static_cast<uint8_t>(driver_client::DrvOp::FLUSH);
     req.owner_id = static_cast<uint32_t>(cur->id);
     req.owner_gen = cur->generation;
     req.epoch = pd_registry::epoch();
-    driver_pds::DriverRpc reply{};
-    return driver_pds::pd_rpc(sdf::PdRole::SERIAL, req, reply) &&
+    driver_client::DriverRpc reply{};
+    return driver_client::pd_rpc(sdf::PdRole::SERIAL, req, reply) &&
            reply.status == 0;
 }
 
@@ -662,20 +671,610 @@ uint64_t tx_test_phys() noexcept {
 } // namespace kernel::serial_client
 
 // ---------------------------------------------------------------------------
-// Minimal console client sink (issue #476 S1; full console PD/client in S2).
+// Console client (issue #476 S1 minimal sink + S2 full console-PD
+// client): tagged BIND_CAP ring/status/capture/geometry.  Under
+// CONFIG_DRIVER_PD_FB ownership all display rendering/device programming
+// lives in userspace/console.c; with the knob off the API forwards to the
+// in-kernel Terminal/Framebuffer (default-off behavior unchanged).
 // ---------------------------------------------------------------------------
 namespace kernel::console_client {
 
-bool available() noexcept {
+namespace {
+
+#if CONFIG_DRIVER_PD_FB
+char *s_capture_buf = nullptr;
+size_t s_capture_size = 0;
+size_t s_capture_pos = 0;
+
+void capture_append(const char *data, uint64_t len) noexcept {
+    if (s_capture_buf == nullptr || s_capture_size == 0) {
+        return;
+    }
+    for (uint64_t i = 0; i < len && s_capture_pos < s_capture_size - 1; ++i) {
+        s_capture_buf[s_capture_pos++] = data[i];
+    }
+    s_capture_buf[s_capture_pos] = '\0';
+}
+
+uint64_t s_ring_phys = 0;
+uint64_t s_ring_pages = 0;
+uint64_t s_status_phys = 0;
+uint64_t s_status_pages = 0;
+uint64_t s_ring_bound_epoch = 0;
+uint32_t s_bind_epoch = 0;
+uint32_t s_failed_epoch = 0;
+uint64_t s_failed_pid = 0;
+uint64_t s_epoch_rejects = 0;
+bool s_bound = false;
+bool s_ring_ok = false;
+uint64_t s_dropped = 0;
+uint32_t s_fg = 0xC0C0C0;
+uint32_t s_bg = 0x000000;
+bool s_fb_enabled = true;
+bool s_cursor_visible = false;
+bool s_at_line_start = true;
+uint32_t s_cursor_col = 0;
+
+bool console_isr_or_invalid_context() noexcept {
+    if (Scheduler::current_task() == nullptr) {
+        return true;
+    }
+    if (!arch::interrupts_enabled()) {
+        return true;
+    }
+    if (kernel::isr_nesting_own() != 0) {
+        return true;
+    }
+    if (Scheduler::scheduler_lock_held()) {
+        return true;
+    }
+    if (sync::spinlock_held_by_current_count() != 0) {
+        return true;
+    }
+    return false;
+}
+
+bool resolve_ring_cache() noexcept {
+    if (s_ring_phys == 0 || s_status_phys == 0) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + s_ring_phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        s_ring_ok = false;
+        s_bound = false;
+        s_ring_phys = 0;
+        s_status_phys = 0;
+        return false;
+    }
+    if (!shm::shm_ring_epoch_ok(hdr, s_ring_bound_epoch)) {
+        __atomic_fetch_add(&s_epoch_rejects, 1, __ATOMIC_RELAXED);
+        s_ring_ok = false;
+        s_bound = false;
+        s_ring_phys = 0;
+        s_status_phys = 0;
+        return false;
+    }
+    s_ring_ok = true;
     return true;
+}
+
+bool bind_now() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::FB)) {
+        return false;
+    }
+    if (console_isr_or_invalid_context()) {
+        return false;
+    }
+    const uint32_t epoch = pd_registry::epoch();
+    const uint64_t pid = pd_registry::role_pid(sdf::PdRole::FB);
+    if (pid == 0 || !pd_registry::role_alive(sdf::PdRole::FB)) {
+        return false;
+    }
+    // Validate tagged FB caps before any RPC: ring + status + at least
+    // one scanout cap (a blind console sink is never bound).
+    uint64_t ring_idx = 0;
+    uint64_t status_idx = 0;
+    pd_registry::CapRecord ring{};
+    pd_registry::CapRecord status{};
+    if (!pd_registry::find_role_cap_by_tag(sdf::PdRole::FB,
+                                           sdf::CapTag::CONSOLE_RING,
+                                           ring_idx, ring) ||
+        ring.kind != static_cast<uint8_t>(sdf::CapKind::SHM) ||
+        ring.addr == 0 || ring.pages == 0) {
+        return false;
+    }
+    if (!pd_registry::find_role_cap_by_tag(sdf::PdRole::FB,
+                                           sdf::CapTag::CONSOLE_STATUS,
+                                           status_idx, status) ||
+        status.kind != static_cast<uint8_t>(sdf::CapKind::DMA_REGION) ||
+        status.addr == 0 || status.pages == 0) {
+        return false;
+    }
+    const uint64_t count = pd_registry::role_cap_count(sdf::PdRole::FB);
+    uint64_t scanout_count = 0;
+    bool any_bad = false;
+    for (uint64_t i = 0; i < count; ++i) {
+        pd_registry::CapRecord rec{};
+        if (!pd_registry::get_role_cap(sdf::PdRole::FB, i, rec)) {
+            any_bad = true;
+            break;
+        }
+        if (rec.tag != static_cast<uint8_t>(sdf::CapTag::SCANOUT)) {
+            continue;
+        }
+#if defined(CONFIG_ARCH_X86_64)
+        const bool kind_ok =
+            rec.kind == static_cast<uint8_t>(sdf::CapKind::MMIO);
+#else
+        const bool kind_ok =
+            rec.kind == static_cast<uint8_t>(sdf::CapKind::FRAME);
+#endif
+        if (!kind_ok || rec.addr == 0 || rec.size == 0) {
+            any_bad = true;
+            break;
+        }
+        ++scanout_count;
+    }
+    if (any_bad || scanout_count == 0 || scanout_count > 4) {
+        return false;
+    }
+    if (!driver_client::pd_bind_caps(sdf::PdRole::FB)) {
+        return false;
+    }
+    // CONSOLE_MODE finalizes the bind after all BIND_CAP descriptors:
+    // known topology geometry for x86 LFB / ramfb, zeros for virtio-gpu
+    // (the PD probes the device display mode itself).
+    const auto &topo = display_topology::get();
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return false;
+    }
+    driver_client::DriverRpc mode{};
+    mode.op = static_cast<uint8_t>(driver_client::DrvOp::CONSOLE_MODE);
+    mode.flags = (topo.width != 0 && topo.height != 0)
+                     ? static_cast<uint8_t>(topo.bpp)
+                     : 0;
+    mode.owner_id = static_cast<uint32_t>(cur->id);
+    mode.owner_gen = cur->generation;
+    mode.epoch = epoch;
+    mode.arg0 = (topo.width != 0 && topo.height != 0) ? topo.pitch : 0;
+    mode.arg1 = (topo.width != 0 && topo.height != 0) ? topo.width : 0;
+    mode.arg2 = (topo.width != 0 && topo.height != 0) ? topo.height : 0;
+    driver_client::DriverRpc reply{};
+    if (!driver_client::pd_rpc(sdf::PdRole::FB, mode, reply) ||
+        reply.status != 0 || reply.arg0 != 1) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + ring.addr);
+    if (!shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    s_ring_phys = ring.addr;
+    s_ring_pages = ring.pages;
+    s_status_phys = status.addr;
+    s_status_pages = status.pages;
+    s_ring_bound_epoch = shm::shm_ring_epoch(hdr);
+    s_bind_epoch = epoch;
+    s_failed_epoch = 0;
+    s_failed_pid = 0;
+    s_bound = true;
+    s_ring_ok = true;
+    return true;
+}
+
+bool resolve_console() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::FB)) {
+        return false;
+    }
+    const uint32_t epoch = pd_registry::epoch();
+    if (s_bound && s_bind_epoch == epoch) {
+        return resolve_ring_cache();
+    }
+    const uint64_t pid = pd_registry::role_pid(sdf::PdRole::FB);
+    // Transient failures (pre-spawn boot, ISR/locked context, dead role)
+    // must not poison the per-epoch bind latch: the boot set_fb_enabled()
+    // calls before reboot_from_table() spawns drv-fb would otherwise
+    // keep the console unbound for the whole epoch.
+    if (console_isr_or_invalid_context() || pid == 0 ||
+        !pd_registry::role_alive(sdf::PdRole::FB)) {
+        return false;
+    }
+    if (s_failed_epoch == epoch && s_failed_pid == pid) {
+        return false;
+    }
+    if (!bind_now()) {
+        s_bound = false;
+        s_ring_ok = false;
+        s_ring_phys = 0;
+        s_status_phys = 0;
+        s_failed_epoch = epoch;
+        s_failed_pid = pid;
+        return false;
+    }
+    return true;
+}
+
+bool ring_push_elem(const uint8_t elem[kRingElemSize]) noexcept {
+    if (!resolve_console()) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + s_ring_phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        s_ring_ok = false;
+        s_bound = false;
+        s_ring_phys = 0;
+        s_status_phys = 0;
+        return false;
+    }
+    if (!shm::shm_ring_epoch_ok(hdr, s_ring_bound_epoch)) {
+        __atomic_fetch_add(&s_epoch_rejects, 1, __ATOMIC_RELAXED);
+        s_ring_ok = false;
+        s_bound = false;
+        s_ring_phys = 0;
+        s_status_phys = 0;
+        return false;
+    }
+    uint8_t *data_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + s_ring_phys + arch::PAGE_SIZE);
+    return shm::shm_ring_push(hdr, data_base, elem);
+}
+
+bool push_control(uint8_t cmd, uint8_t a = 0, uint8_t b = 0,
+                  uint8_t c = 0, uint8_t d = 0, uint8_t e = 0) noexcept {
+    uint8_t elem[kRingElemSize] = {0, cmd, a, b, c, d, e, 0};
+    return ring_push_elem(elem);
+}
+
+uint64_t push_text(const char *data, uint64_t len) noexcept {
+    if (data == nullptr || len == 0) {
+        return 0;
+    }
+    if (!resolve_console()) {
+        __atomic_fetch_add(&s_dropped, len, __ATOMIC_RELAXED);
+        return 0;
+    }
+    uint64_t off = 0;
+    while (off < len) {
+        uint8_t elem[kRingElemSize] = {};
+        uint64_t chunk = len - off;
+        if (chunk > kRingElemSize - 1) {
+            chunk = kRingElemSize - 1;
+        }
+        elem[0] = static_cast<uint8_t>(chunk);
+        for (uint64_t i = 0; i < chunk; ++i) {
+            elem[1 + i] = static_cast<uint8_t>(data[off + i]);
+        }
+        if (!ring_push_elem(elem)) {
+            __atomic_fetch_add(&s_dropped, len - off, __ATOMIC_RELAXED);
+            break;
+        }
+        off += chunk;
+    }
+    return off;
+}
+
+void track_text(const char *data, uint64_t len) noexcept {
+    for (uint64_t i = 0; i < len; ++i) {
+        const char c = data[i];
+        if (c == '\n') {
+            s_cursor_col = 0;
+            s_at_line_start = true;
+        } else if (c == '\r') {
+            s_cursor_col = 0;
+            s_at_line_start = true;
+        } else if (c == '\b') {
+            if (s_cursor_col > 0) {
+                --s_cursor_col;
+            }
+            s_at_line_start = (s_cursor_col == 0);
+        } else {
+            ++s_cursor_col;
+            s_at_line_start = false;
+        }
+    }
+}
+
+void serial_wire_write(const char *data, uint64_t len) noexcept {
+    if (data == nullptr || len == 0) {
+        return;
+    }
+    if (serial_client::tx_write(data, len)) {
+        return;
+    }
+    for (uint64_t i = 0; i < len; ++i) {
+        arch::Serial::putchar(data[i]);
+    }
+    serial_client::note_wire_bytes(len);
+}
+
+uint32_t color_byte(uint32_t color, unsigned shift) noexcept {
+    return (color >> shift) & 0xFFU;
+}
+#endif // CONFIG_DRIVER_PD_FB
+
+} // namespace
+
+void init() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    (void)display_topology::capture();
+#else
+    service::Framebuffer::init();
+    service::Terminal::init();
+    if (service::Terminal::instance()) {
+        service::Terminal::show_splash();
+    }
+#endif
+}
+
+bool available() noexcept { return true; }
+
+bool display_available() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    const auto &topo = display_topology::get();
+    if (topo.backend == display_topology::Backend::None) {
+        return false;
+    }
+#if defined(CONFIG_ARCH_X86_64)
+    return true;
+#else
+    return topo.ram_backed && display_topology::dma_allowed();
+#endif
+#else
+    return service::Framebuffer::available() &&
+           service::Terminal::instance() != nullptr;
+#endif
+}
+
+const char *backend_name() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    return display_topology::get().name;
+#else
+    return service::Framebuffer::backend_name();
+#endif
 }
 
 uint64_t write(const char *data, uint64_t len) noexcept {
     if (data == nullptr || len == 0) {
         return 0;
     }
-    service::Terminal::write(data, len);
+#if CONFIG_DRIVER_PD_FB
+    capture_append(data, len);
+    serial_wire_write(data, len);
+    if (s_fb_enabled) {
+        track_text(data, len);
+        (void)push_text(data, len);
+    }
     return len;
+#else
+    // Legacy Terminal owns serial + capture + framebuffer rendering.
+    service::Terminal::write(data, static_cast<size_t>(len));
+    return len;
+#endif
+}
+
+uint64_t write(const char *data) noexcept {
+    if (data == nullptr) {
+        return 0;
+    }
+    uint64_t len = 0;
+    while (data[len] != '\0') {
+        ++len;
+    }
+    return write(data, len);
+}
+
+void putchar(char c) noexcept { (void)write(&c, 1); }
+
+void puts(const char *s) noexcept {
+    if (s == nullptr) {
+        return;
+    }
+    (void)write(s);
+    putchar('\n');
+}
+
+uint64_t ring_write(const char *data, uint64_t len) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (data == nullptr || len == 0) {
+        return 0;
+    }
+    return push_text(data, len);
+#else
+    (void)data;
+    (void)len;
+    return 0;
+#endif
+}
+
+void write_fb(const char *s) noexcept {
+    if (s == nullptr) {
+        return;
+    }
+#if CONFIG_DRIVER_PD_FB
+    if (!s_fb_enabled) {
+        return;
+    }
+    uint64_t len = 0;
+    while (s[len] != '\0') {
+        ++len;
+    }
+    track_text(s, len);
+    (void)push_text(s, len);
+#else
+    service::Terminal::write_fb(s);
+#endif
+}
+
+void set_fg(uint32_t color) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    s_fg = color;
+    (void)push_control(kCmdSetFg,
+                       static_cast<uint8_t>(color_byte(color, 16)),
+                       static_cast<uint8_t>(color_byte(color, 8)),
+                       static_cast<uint8_t>(color_byte(color, 0)));
+#else
+    service::Terminal::set_fg(color);
+#endif
+}
+
+void set_bg(uint32_t color) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    s_bg = color;
+    (void)push_control(kCmdSetBg,
+                       static_cast<uint8_t>(color_byte(color, 16)),
+                       static_cast<uint8_t>(color_byte(color, 8)),
+                       static_cast<uint8_t>(color_byte(color, 0)));
+#else
+    service::Terminal::set_bg(color);
+#endif
+}
+
+void clear() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    static constexpr char kAnsiClear[] = {'\033', '[', '2', 'J', '\033',
+                                          '[', 'H'};
+    serial_wire_write(kAnsiClear, sizeof(kAnsiClear));
+    s_cursor_col = 0;
+    s_at_line_start = true;
+    if (s_fb_enabled) {
+        (void)push_control(kCmdClear);
+    }
+#else
+    service::Terminal::clear();
+#endif
+}
+
+void scroll() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!s_fb_enabled) {
+        return;
+    }
+    (void)push_control(kCmdScroll);
+#else
+    service::Terminal::scroll();
+#endif
+}
+
+void set_fb_enabled(bool enabled) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    s_fb_enabled = enabled;
+    (void)push_control(kCmdFbEnabled, enabled ? 1 : 0);
+#else
+    service::Terminal::set_fb_enabled(enabled);
+#endif
+}
+
+void set_cursor_visible(bool visible) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    s_cursor_visible = visible;
+    (void)push_control(kCmdCursorVisible, visible ? 1 : 0);
+#else
+    service::Terminal::set_cursor_visible(visible);
+#endif
+}
+
+bool at_line_start() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    return s_at_line_start;
+#else
+    return service::Terminal::at_line_start();
+#endif
+}
+
+uint32_t cols() noexcept {
+    Geometry g{};
+    if (!geometry(g)) {
+        return 0;
+    }
+    return g.cols;
+}
+
+uint32_t rows() noexcept {
+    Geometry g{};
+    if (!geometry(g)) {
+        return 0;
+    }
+    return g.rows;
+}
+
+void draw_status_bar(const char *left, const char *right) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!s_fb_enabled) {
+        return;
+    }
+    (void)push_control(kCmdStatusClearL);
+    if (left != nullptr) {
+        uint64_t pos = 0;
+        while (left[pos] != '\0') {
+            uint8_t elem[kRingElemSize] = {};
+            elem[0] = 0;
+            elem[1] = kCmdStatusChunkL;
+            uint64_t n = 0;
+            while (n < 5 && left[pos + n] != '\0') {
+                elem[2 + n] = static_cast<uint8_t>(left[pos + n]);
+                ++n;
+            }
+            if (!ring_push_elem(elem)) {
+                break;
+            }
+            pos += n;
+        }
+    }
+    (void)push_control(kCmdStatusClearR);
+    if (right != nullptr) {
+        uint64_t pos = 0;
+        while (right[pos] != '\0') {
+            uint8_t elem[kRingElemSize] = {};
+            elem[0] = 0;
+            elem[1] = kCmdStatusChunkR;
+            uint64_t n = 0;
+            while (n < 5 && right[pos + n] != '\0') {
+                elem[2 + n] = static_cast<uint8_t>(right[pos + n]);
+                ++n;
+            }
+            if (!ring_push_elem(elem)) {
+                break;
+            }
+            pos += n;
+        }
+    }
+    (void)push_control(kCmdStatusDraw);
+#else
+    service::Terminal::draw_status_bar(left, right);
+#endif
+}
+
+void show_splash() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!display_available()) {
+        return;
+    }
+    (void)push_control(kCmdSplash);
+#else
+    service::Terminal::show_splash();
+#endif
+}
+
+void panic_line(const char *msg) noexcept {
+    if (msg == nullptr) {
+        return;
+    }
+#if CONFIG_DRIVER_PD_FB
+    // PD-owned display: panic output already went out through the raw
+    // emergency wire (Logger::fatal after begin_emergency); never call
+    // IPC/bind from the panic path.
+    (void)msg;
+#else
+    if (service::Terminal::instance()) {
+        service::Terminal::set_fg(0xFF0000);
+        service::Terminal::write("\nKERNEL PANIC: ");
+        service::Terminal::write(msg);
+        service::Terminal::set_fg(0xC0C0C0);
+    }
+#endif
 }
 
 void wire_write(const char *data, uint64_t len) noexcept {
@@ -729,19 +1328,447 @@ uint64_t tx_sequence() noexcept { return serial_client::tx_sequence(); }
 void flush_before_exit() noexcept { log::test_verdict::flush_before_exit(); }
 
 bool status(Status &out) noexcept {
+    out = Status{};
     out.tx_bytes = log::wire_bytes() + serial_client::tx_sequence();
     out.pending_bytes = log::pending_bytes();
     out.dropped_bytes = log::dropped_bytes();
+#if CONFIG_DRIVER_PD_FB
+    if (!resolve_console() || s_status_phys == 0) {
+        return false;
+    }
+    auto *st = reinterpret_cast<volatile driver_client::ConsoleStatus *>(
+        arch::HHDM_OFFSET + s_status_phys);
+    out.live = true;
+    out.rendered_cells =
+        __atomic_load_n(&st->rendered_cells, __ATOMIC_ACQUIRE);
+    out.pass_max_cells =
+        __atomic_load_n(&st->pass_max_cells, __ATOMIC_ACQUIRE);
+    out.passes = __atomic_load_n(&st->passes, __ATOMIC_ACQUIRE);
+    out.rejected = __atomic_load_n(&st->rejected, __ATOMIC_ACQUIRE);
+    out.dropped_full =
+        __atomic_load_n(&st->dropped_full, __ATOMIC_ACQUIRE);
+    out.mode_w = __atomic_load_n(&st->mode_w, __ATOMIC_ACQUIRE);
+    out.mode_h = __atomic_load_n(&st->mode_h, __ATOMIC_ACQUIRE);
+    out.pitch = __atomic_load_n(&st->pitch, __ATOMIC_ACQUIRE);
+    out.bpp = __atomic_load_n(&st->bpp, __ATOMIC_ACQUIRE);
+    out.cols = __atomic_load_n(&st->cols, __ATOMIC_ACQUIRE);
+    out.rows = __atomic_load_n(&st->rows, __ATOMIC_ACQUIRE);
+    out.cursor_row =
+        __atomic_load_n(&st->cursor_row, __ATOMIC_ACQUIRE);
+    out.scanout_mapped =
+        __atomic_load_n(&st->scanout_mapped, __ATOMIC_ACQUIRE) != 0;
+    out.status_mapped =
+        __atomic_load_n(&st->status_mapped, __ATOMIC_ACQUIRE) != 0;
+    out.ring_mapped =
+        __atomic_load_n(&st->ring_mapped, __ATOMIC_ACQUIRE) != 0;
+    out.dropped_bytes += __atomic_load_n(&s_dropped, __ATOMIC_RELAXED);
+#else
     out.live = serial_client::tx_live() ||
                service::Terminal::instance() != nullptr;
+    if (service::Framebuffer::available()) {
+        const auto &info = service::Framebuffer::info();
+        out.mode_w = info.width;
+        out.mode_h = info.height;
+        out.pitch = info.pitch;
+        out.bpp = info.bpp;
+        out.scanout_mapped = true;
+    }
+    out.cols = service::Terminal::cols();
+    out.rows = service::Terminal::rows();
+    out.ring_mapped = out.live;
+    out.status_mapped = true;
+#endif
     return true;
 }
 
-void capture_begin(char *buf, size_t size) noexcept {
-    service::Terminal::capture_begin(buf, size);
+bool geometry(Geometry &out) noexcept {
+    out = Geometry{};
+#if CONFIG_DRIVER_PD_FB
+    Status st{};
+    if (status(st) && st.cols != 0 && st.rows != 0) {
+        out.width = static_cast<uint32_t>(st.mode_w);
+        out.height = static_cast<uint32_t>(st.mode_h);
+        out.pitch = static_cast<uint32_t>(st.pitch);
+        out.bpp = static_cast<uint32_t>(st.bpp);
+        out.cols = static_cast<uint32_t>(st.cols);
+        out.rows = static_cast<uint32_t>(st.rows);
+        return true;
+    }
+    const auto &topo = display_topology::get();
+    if (topo.width == 0 || topo.height == 0) {
+        return false;
+    }
+    out.width = topo.width;
+    out.height = topo.height;
+    out.pitch = topo.pitch;
+    out.bpp = topo.bpp;
+    out.cols = topo.width / 8U;
+    const uint32_t rows = topo.height / 16U;
+    out.rows = rows > STATUS_BAR_ROWS ? rows - STATUS_BAR_ROWS : rows;
+    return out.cols != 0 && out.rows != 0;
+#else
+    if (service::Terminal::instance() == nullptr) {
+        return false;
+    }
+    out.cols = service::Terminal::cols();
+    out.rows = service::Terminal::rows();
+    if (service::Framebuffer::available()) {
+        const auto &info = service::Framebuffer::info();
+        out.width = info.width;
+        out.height = info.height;
+        out.pitch = info.pitch;
+        out.bpp = info.bpp;
+    }
+    return out.cols != 0 && out.rows != 0;
+#endif
 }
 
-void capture_end() noexcept { service::Terminal::capture_end(); }
+bool ensure_bound() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!sdf::pd_owns_device(sdf::PdRole::FB)) {
+        return false;
+    }
+    if (pd_registry::role_pid(sdf::PdRole::FB) == 0 ||
+        !pd_registry::role_alive(sdf::PdRole::FB)) {
+        return false;
+    }
+    return resolve_console();
+#else
+    return false;
+#endif
+}
+
+uint64_t shm_epoch_rejects() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    return __atomic_load_n(&s_epoch_rejects, __ATOMIC_RELAXED);
+#else
+    return 0;
+#endif
+}
+
+void capture_begin(char *buf, size_t size) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    s_capture_buf = buf;
+    s_capture_size = size;
+    s_capture_pos = 0;
+    if (buf != nullptr && size != 0) {
+        buf[0] = '\0';
+    }
+#else
+    (void)buf;
+    (void)size;
+    service::Terminal::capture_begin(buf, size);
+#endif
+}
+
+void capture_end() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    s_capture_buf = nullptr;
+    s_capture_size = 0;
+    s_capture_pos = 0;
+#else
+    service::Terminal::capture_end();
+#endif
+}
+
+bool test_hold(bool hold) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!resolve_console() || s_ring_phys == 0) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + s_ring_phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    __atomic_store_n(&hdr->drain_hold, hold ? 1ULL : 0ULL,
+                     __ATOMIC_RELEASE);
+    return true;
+#else
+    (void)hold;
+    return false;
+#endif
+}
+
+uint64_t test_ring_phys() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!resolve_console()) {
+        return 0;
+    }
+    return s_ring_phys;
+#else
+    return 0;
+#endif
+}
+
+bool test_pump() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (!resolve_console()) {
+        return false;
+    }
+    const uint64_t pid = pd_registry::role_pid(sdf::PdRole::FB);
+    if (pid == 0 || !pd_registry::role_alive(sdf::PdRole::FB)) {
+        return false;
+    }
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return false;
+    }
+    driver_client::DriverRpc req{};
+    req.op = static_cast<uint8_t>(driver_client::DrvOp::PRESENT);
+    req.owner_id = static_cast<uint32_t>(cur->id);
+    req.owner_gen = cur->generation;
+    req.epoch = pd_registry::epoch();
+    driver_client::DriverRpc reply{};
+    return driver_client::pd_rpc(sdf::PdRole::FB, req, reply) &&
+           reply.status == 0 && reply.arg0 == 1;
+#else
+    return false;
+#endif
+}
+
+#if CONFIG_DRIVER_PD_FB
+namespace {
+
+sync::SpinLock s_async_lock{};
+struct AsyncSlot {
+    char text[kLineMax] = {};
+    uint8_t len = 0;
+};
+AsyncSlot s_async_slots[kQueueDepth] = {};
+size_t s_async_head = 0;
+size_t s_async_tail = 0;
+size_t s_async_count = 0;
+char s_async_prefix[kMaxPrefixes][kPrefixMax] = {};
+bool s_async_prefix_used[kMaxPrefixes] = {};
+bool s_async_sealed = false;
+size_t s_async_dropped = 0;
+size_t s_async_dropped_seen = 0;
+size_t s_async_truncated = 0;
+size_t s_async_rejected = 0;
+
+void async_seed_prefixes() noexcept {
+    static const char *const kSeed[] = {"ELF", "KILL", "TST", "EXIT"};
+    for (size_t idx = 0;
+         idx < sizeof(kSeed) / sizeof(kSeed[0]) && idx < kMaxPrefixes; ++idx) {
+        size_t pos = 0;
+        for (const char *src = kSeed[idx];
+             *src != '\0' && pos < kPrefixMax - 1; ++src) {
+            s_async_prefix[idx][pos++] = *src;
+        }
+        s_async_prefix[idx][pos] = '\0';
+        s_async_prefix_used[idx] = true;
+    }
+}
+
+} // namespace
+#endif
+
+bool async_emit(AsyncTag tag, const char *line) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    if (!s_async_prefix_used[0]) {
+        async_seed_prefixes();
+    }
+    if (line == nullptr) {
+        ++s_async_rejected;
+        return false;
+    }
+    const auto id = static_cast<uint8_t>(tag);
+    if (id >= static_cast<uint8_t>(AsyncTag::Count) ||
+        !s_async_prefix_used[id]) {
+        ++s_async_rejected;
+        return false;
+    }
+    if (s_async_count >= kQueueDepth) {
+        ++s_async_dropped;
+        return false;
+    }
+    AsyncSlot *slot = &s_async_slots[s_async_tail];
+    size_t pos = 0;
+    slot->text[pos++] = '[';
+    for (size_t idx = 0; s_async_prefix[id][idx] != '\0' &&
+                         pos < kLineMax - 1;
+         ++idx) {
+        slot->text[pos++] = s_async_prefix[id][idx];
+    }
+    slot->text[pos++] = ']';
+    if (pos < kLineMax - 1) {
+        slot->text[pos++] = ' ';
+    }
+    bool truncated = false;
+    for (const char *src = line; *src != '\0'; ++src) {
+        if (pos >= kLineMax - 1) {
+            truncated = true;
+            break;
+        }
+        slot->text[pos++] = *src;
+    }
+    if (truncated) {
+        slot->text[kLineMax - 2] = '.';
+        slot->text[kLineMax - 3] = '.';
+        slot->text[kLineMax - 4] = '.';
+        ++s_async_truncated;
+    }
+    slot->text[pos < kLineMax ? pos : kLineMax - 1] = '\0';
+    slot->len =
+        static_cast<uint8_t>(pos < kLineMax ? pos : kLineMax - 1);
+    s_async_tail = (s_async_tail + 1) % kQueueDepth;
+    ++s_async_count;
+    return true;
+#else
+    return kernel::console::urc::emit(
+        static_cast<kernel::console::urc::Tag>(static_cast<uint8_t>(tag)),
+        line);
+#endif
+}
+
+bool async_pop(char *out, size_t cap) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (out == nullptr || cap == 0) {
+        return false;
+    }
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    if (s_async_count == 0) {
+        return false;
+    }
+    AsyncSlot *slot = &s_async_slots[s_async_head];
+    size_t take = slot->len;
+    if (take > cap - 1) {
+        take = cap - 1;
+    }
+    for (size_t idx = 0; idx < take; ++idx) {
+        out[idx] = slot->text[idx];
+    }
+    out[take] = '\0';
+    slot->len = 0;
+    s_async_head = (s_async_head + 1) % kQueueDepth;
+    --s_async_count;
+    return true;
+#else
+    return kernel::console::urc::pop(out, cap);
+#endif
+}
+
+bool async_pending() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    return s_async_count != 0;
+#else
+    return kernel::console::urc::pending();
+#endif
+}
+
+size_t async_take_dropped() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    const size_t delta = s_async_dropped - s_async_dropped_seen;
+    s_async_dropped_seen = s_async_dropped;
+    return delta;
+#else
+    return kernel::console::urc::take_dropped();
+#endif
+}
+
+size_t async_dropped_count() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    return s_async_dropped;
+#else
+    return kernel::console::urc::dropped_count();
+#endif
+}
+
+size_t async_truncated_count() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    return s_async_truncated;
+#else
+    return kernel::console::urc::truncated_count();
+#endif
+}
+
+size_t async_rejected_count() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    return s_async_rejected;
+#else
+    return kernel::console::urc::rejected_count();
+#endif
+}
+
+uint8_t async_register_prefix(const char *prefix) noexcept {
+#if CONFIG_DRIVER_PD_FB
+    if (prefix == nullptr) {
+        return kNoPrefix;
+    }
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    if (!s_async_prefix_used[0]) {
+        async_seed_prefixes();
+    }
+    if (s_async_sealed) {
+        ++s_async_rejected;
+        return kNoPrefix;
+    }
+    for (uint8_t id = 0; id < kMaxPrefixes; ++id) {
+        if (!s_async_prefix_used[id]) {
+            size_t pos = 0;
+            for (const char *src = prefix;
+                 *src != '\0' && pos < kPrefixMax - 1; ++src) {
+                s_async_prefix[id][pos++] = *src;
+            }
+            s_async_prefix[id][pos] = '\0';
+            s_async_prefix_used[id] = true;
+            return id;
+        }
+    }
+    ++s_async_rejected;
+    return kNoPrefix;
+#else
+    return kernel::console::urc::register_prefix(prefix);
+#endif
+}
+
+void async_seal() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    s_async_sealed = true;
+#else
+    kernel::console::urc::seal();
+#endif
+}
+
+bool async_sealed() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    return s_async_sealed;
+#else
+    return kernel::console::urc::sealed();
+#endif
+}
+
+void async_reset_for_test() noexcept {
+#if CONFIG_DRIVER_PD_FB
+    sync::IrqSpinLockGuard guard(s_async_lock);
+    s_async_head = 0;
+    s_async_tail = 0;
+    s_async_count = 0;
+    for (size_t idx = 0; idx < kQueueDepth; ++idx) {
+        s_async_slots[idx].len = 0;
+    }
+    for (size_t idx = static_cast<size_t>(AsyncTag::Count);
+         idx < kMaxPrefixes; ++idx) {
+        s_async_prefix_used[idx] = false;
+    }
+    s_async_sealed = false;
+    s_async_dropped = 0;
+    s_async_dropped_seen = 0;
+    s_async_truncated = 0;
+    s_async_rejected = 0;
+#else
+    kernel::console::urc::reset();
+#endif
+}
 
 } // namespace kernel::console_client
 

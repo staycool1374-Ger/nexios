@@ -1,0 +1,36 @@
+// NexIOS RTOS — Development Roadmap / Kernel Core
+// Copyright (C) 2026 Arnold Hasshold
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//
+// Single source of truth for the INV-DS-11 deferred-switch epilogue
+// depth-2 apply allowlist (issue #735).  Consumers:
+//   - src/kernel/arch/apply_gate_vectors.hpp (C++ binding/validator)
+//   - tools/meson/gen_apply_gate_vectors.py (asm .inc generator)
+//   - src/kernel/arch/x86_64/isr_stubs.asm (APPLY_GATE_X86_*)
+//   - src/kernel/arch/riscv64/syscall_entry.S (APPLY_GATE_RV64_*)
+// aarch64 is vacuous: nesting counter is identically 0, no depth-2
+// filter (INV-NEST-2/INV-DEPTH-6; vectors.S:360-370 apply_epilogue=0).
+// Width invariants: x86_64 vector <= 0xFF (imm8/uint8); riscv64 cause
+// <= 0x7FF (mirrors the unchanged asm `andi t0, t0, 0x7ff` mask).
+// Any value change requires cross-arch review (#722/#735) and a
+// matching update of docs/specs/irq-preemption-contract.md section 4.
+// This file is included by the C++ header via X-macro passes and is
+// parsed by the generator; only `//` comment lines and rows are valid.
+
+X86_APPLY_GATE_VECTOR(LEGACY_PIT, 32)
+X86_APPLY_GATE_VECTOR(APIC_TIMER, 0xE0)
+X86_APPLY_GATE_VECTOR(SCHED_APPLY, 0xE1)
+RV64_APPLY_GATE_CAUSE(S_TIMER, 5)
+RV64_APPLY_GATE_CAUSE(SSIP, 1)

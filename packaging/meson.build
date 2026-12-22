@@ -106,6 +106,11 @@ bin_elf_targets = []
 foreach src : userspace_srcs
   parts = src.split('/')
   out_name = parts[parts.length() - 1] + '.elf'
+  # #476 S4: stale legacy VFSD/block-pd ELFs are no longer staged (source
+  # files remain until S5 deletion; vfsd.c/block-srv.c are the owners).
+  if out_name == 'vfs-srv.c.elf' or out_name == 'vfs-srv-parity.c.elf' or out_name == 'block-pd.c.elf'
+    continue
+  endif
   # Probes with explicit link+strip targets below are skipped here to
   # avoid duplicate target names: errno_probe on x86_64 (embedded for
   # the Ring-3 TLS test), fork-marker on aarch64/riscv64 (embedded for

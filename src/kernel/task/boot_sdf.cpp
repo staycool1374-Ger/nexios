@@ -16,12 +16,27 @@
 // every build, issue #655).
 #include <constants.hpp>
 #include <kernel/task/task_fwd.hpp>
+#include <kernel/elf/boot_image.hpp>
+#include <kernel/ipc/vfs_client.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/arch/hal/device_regions.hpp>
+#include <kernel/arch/hal/display_topology.hpp>
 #include <kernel/arch/hal/irq_vectors.hpp>
+#include <kernel/iommu/iommu.hpp>
+#if !CONFIG_DRIVER_PD_FB
 #include <services/terminal/framebuffer.hpp>
+#endif
+#include <kernel/memory/address.hpp>
+#include <kernel/memory/pmm.hpp>
+#include <kernel/arch/virtio.hpp>
+#include <string.hpp>
+#if defined(CONFIG_ARCH_X86_64)
+#include <kernel/multiboot2.hpp>
+#else
+#include <kernel/arch/hal/fw_cfg.hpp>
+#endif
 
 namespace kernel {
 namespace sdf {
@@ -39,12 +54,173 @@ namespace {
 [[maybe_unused]] uint32_t g_block_ahci_bdf = 0;
 [[maybe_unused]] bool g_block_ahci_valid = false;
 
+// NET topology cells (#476 S3), written only by capture_net_topology()
+// from HAL discovery metadata; read by the always-compiled sdf_row(NET).
+[[maybe_unused]] bool g_net_present = false;
+[[maybe_unused]] uint64_t g_net_mmio_phys = 0;
+[[maybe_unused]] uint64_t g_net_mmio_size = 0;
+[[maybe_unused]] uint32_t g_net_irq_vector = 0;
+[[maybe_unused]] uint32_t g_net_pci_bdf = 0;
+[[maybe_unused]] bool g_net_msix = false;
+
 } // namespace
 
 // Composed cap records moved to pd_registry (#476 S1): publication/read
 // runs under the dense Leaf lock and is generalized per role/cap.
 
+bool capture_net_topology() {
+    g_net_present = false;
+    g_net_mmio_phys = 0;
+    g_net_mmio_size = 0;
+    g_net_irq_vector = 0;
+    g_net_pci_bdf = 0;
+    g_net_msix = false;
+    static const uint16_t net_ids[] = {
+        arch::VIRTIO_DEVICE_NET,        // 0x1041 modern-only
+        0x1043,                         // alternate modern id
+        arch::VIRTIO_DEVICE_NET_LEGACY  // 0x1000 transitional
+    };
+    for (uint16_t id : net_ids) {
+        arch::VirtioTopology topo{};
+        if (!arch::virtio_find_device_topology(id, topo) || !topo.found) {
+            continue;
+        }
+        if (topo.mmio_base_phys == 0 || topo.mmio_size == 0) {
+            continue;
+        }
+        g_net_present = true;
+        g_net_mmio_phys = topo.mmio_base_phys;
+        g_net_mmio_size = topo.mmio_size;
+        g_net_irq_vector = topo.irq;
+        g_net_pci_bdf = topo.pci_bdf;
+        g_net_msix = topo.msix;
+        break;
+    }
+    return g_net_present;
+}
+
 } // namespace sdf
+
+namespace display_topology {
+
+namespace {
+
+Topology g_topology{};
+
+} // namespace
+
+const Topology &get() noexcept { return g_topology; }
+
+bool dma_allowed() noexcept {
+#if defined(CONFIG_ARCH_X86_64)
+    // x86_64 has the VT-d gate; the LFB path itself needs no DMA.
+    return true;
+#else
+    // aarch64 SMMU (#168) / riscv IOMMU (#577) pending: without a probed
+    // IOMMU no DMA/IRQ/MMIO device caps are emitted (serial-only
+    // degraded console text).
+    return kernel::iommu::IoMmuManager::probe();
+#endif
+}
+
+bool capture() noexcept {
+    g_topology = Topology{};
+#if defined(CONFIG_ARCH_X86_64)
+    const uint64_t tag_addr = mb2_find_tag(8);
+    if (tag_addr != 0) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        const auto *tag =
+            reinterpret_cast<const FramebufferTag *>(tag_addr);
+        const uint64_t bytes =
+            static_cast<uint64_t>(tag->pitch) * tag->height;
+        const bool bpp_ok = tag->bpp == 8 || tag->bpp == 16 ||
+                            tag->bpp == 24 || tag->bpp == 32;
+        if ((tag->type_specific == 1 || tag->type_specific == 2) &&
+            tag->addr != 0 && tag->width != 0 && tag->height != 0 &&
+            tag->pitch != 0 && bpp_ok && bytes != 0) {
+            g_topology.backend = Backend::Multiboot2Lfb;
+            g_topology.name = "multiboot2";
+            g_topology.width = tag->width;
+            g_topology.height = tag->height;
+            g_topology.pitch = tag->pitch;
+            g_topology.bpp = tag->bpp;
+            g_topology.scanout_phys = tag->addr;
+            g_topology.scanout_bytes = bytes;
+            g_topology.ram_backed = false;
+            g_topology.needs_dma = false;
+        }
+    }
+#else
+    // Discovery-only: virtio-gpu transport window + IRQ from DTB/board
+    // tables, else fw_cfg `etc/ramfb` MMIO metadata. No device setup.
+    arch::VirtioTransport transport{};
+    if (arch::virtio_find_device(arch::VIRTIO_DEVICE_GPU, transport)) {
+        g_topology.backend = Backend::VirtioGpu;
+        g_topology.name = "virtio-gpu";
+        g_topology.scanout_bytes = kMaxScanoutBytes;
+        g_topology.ram_backed = true;
+        g_topology.needs_dma = true;
+        g_topology.virtio_mmio_phys = transport.mmio_base_phys;
+        g_topology.virtio_mmio_size = 0x1000U;
+        g_topology.virtio_irq = transport.mmio_irq;
+    } else {
+        uint16_t selector = 0;
+        if (kernel::fwcfg::fw_cfg_probe() &&
+            kernel::fwcfg::fw_cfg_find_file("etc/ramfb", selector)) {
+            g_topology.backend = Backend::Ramfb;
+            g_topology.name = "ramfb";
+            g_topology.width = kMaxScanoutWidth;
+            g_topology.height = kMaxScanoutHeight;
+            g_topology.pitch = kMaxScanoutWidth * (kMaxScanoutBpp / 8);
+            g_topology.bpp = static_cast<uint8_t>(kMaxScanoutBpp);
+            g_topology.scanout_bytes = kMaxScanoutBytes;
+            g_topology.ram_backed = true;
+            g_topology.needs_dma = true;
+            g_topology.fwcfg_mmio_phys = arch::FW_CFG_MMIO_BASE;
+            g_topology.fwcfg_mmio_size = 0x1000U;
+        }
+    }
+#endif
+    return g_topology.backend != Backend::None;
+}
+
+bool ensure_scanout_backing() noexcept {
+#if defined(CONFIG_ARCH_X86_64)
+    return g_topology.backend == Backend::Multiboot2Lfb &&
+           g_topology.scanout_phys != 0;
+#else
+    if (g_topology.backend == Backend::None) {
+        return false;
+    }
+    if (!g_topology.ram_backed) {
+        return g_topology.scanout_phys != 0;
+    }
+    if (!dma_allowed()) {
+        return false;
+    }
+    if (g_topology.scanout_phys != 0) {
+        return true;
+    }
+    if (g_topology.scanout_bytes == 0) {
+        return false;
+    }
+    const uint64_t pages =
+        (g_topology.scanout_bytes + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
+    if (pages == 0) {
+        return false;
+    }
+    const uint64_t phys = PMM::alloc_user_contiguous(pages);
+    if (phys == 0) {
+        return false;
+    }
+    void *va = reinterpret_cast<void *>(arch::HHDM_OFFSET + phys);
+    memset(va, 0, static_cast<size_t>(pages) * arch::PAGE_SIZE);
+    g_topology.scanout_phys = phys;
+    return true;
+#endif
+}
+
+} // namespace display_topology
 } // namespace kernel
 
 #if NEXIOS_SDF_COMPOSE_ENABLED
@@ -63,7 +239,6 @@ namespace {
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/ipc/shm_ring.hpp>
-#include <kernel/vfs/vfs_srv.hpp>
 
 namespace kernel {
 namespace sdf {
@@ -156,7 +331,10 @@ int mint_one(TaskControlBlock &task, const CapSpec &spec, uint32_t *gen_out) {
         break;
     }
     case CapKind::DMA: {
-        auto *cap = cap::IoMmuDmaCap::create();
+        // #476 S3 NET row: bind the DMA domain to the PD task that will
+        // hold the cap, not the composing kernel task (idle/init).
+        auto *cap = cap::IoMmuDmaCap::create_for_task(
+            static_cast<uint32_t>(task.id));
         if (cap == nullptr) {
             return -1;
         }
@@ -482,19 +660,107 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 #endif
     }
     case PdRole::FB: {
-        // Console PD row (issue #51): #48 owns the device cap, #51 the
-        // emulation policy. Fixed indices so the client never guesses:
-        //   0 = SHM text ring (kernel → console PD, element {len, char[7]})
-        //   1 = DMA_REGION status page (PD render counters, raw window)
-        //   2..N = scanout, split into slot-sized chunks (a 1024x768x32
-        //          scanout is 3 MiB; a user MMIO/frame slot holds 2 MiB).
-        //          MMIO chunks for true device memory (x86 VGA VRAM),
-        //          FRAME pins for RAM-backed scanouts (virtio-gpu/ramfb —
-        //          SYS_MMIO_MAP refuses RAM, SYS_FRAME_MAP refuses
-        //          kernel pages, so the kind follows the backing).
-        // Degraded compose (no framebuffer backend) yields the two
-        // channel caps only — the client then refuses to bind (a blind
-        // console sink is never bound); the kernel keeps its own path.
+#if CONFIG_DRIVER_PD_FB
+        // Console PD row (#476 S2): parse by tag, never fixed index:
+        //   CONSOLE_RING   SHM text ring (kernel -> console PD);
+        //   CONSOLE_STATUS DMA_REGION render/status counters;
+        //   SCANOUT x1..4  scanout chunks (x86_64 LFB MMIO; off-x86
+        //                  FRAME pins over the SDF-minted PMM backing);
+        //   off-x86 transport caps (only with a DMA gate): virtio-gpu
+        //                  VIRTIO_MMIO (4 KiB) + VIRTIO_IRQ + DMA_REGION
+        //                  (2 pages), or ramfb FWCFG_MMIO (4 KiB) +
+        //                  DMA_REGION (2 pages). No fw_cfg I/O-port caps
+        //                  and no x86 fw_cfg/ramfb.
+        // A truncated/undiscovered display row returns only the two
+        // channel caps; the client refuses to bind (serial-only fallback).
+        uint64_t n = 0;
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::SHM, 0,
+                               kConsoleRingPages * arch::PAGE_SIZE, 0, 0, 0,
+                               0, CapTag::CONSOLE_RING};
+        }
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                               kConsoleStatusPages * arch::PAGE_SIZE, 0, 0,
+                               0, 0, CapTag::CONSOLE_STATUS};
+        }
+        const display_topology::Topology &topo = display_topology::get();
+        if (topo.backend == display_topology::Backend::None ||
+            topo.scanout_bytes == 0 || topo.scanout_phys == 0) {
+            return n;
+        }
+#if !defined(CONFIG_ARCH_X86_64)
+        if (!topo.ram_backed || !display_topology::dma_allowed()) {
+            return n;
+        }
+#endif
+        const uint64_t chunk =
+            topo.ram_backed ? kConsoleFrameChunk : kConsoleMmioChunk;
+        if (chunk == 0) {
+            return n;
+        }
+        const uint64_t bytes = topo.scanout_bytes;
+        const uint64_t chunks = (bytes + chunk - 1) / chunk;
+        if (chunks == 0 || chunks > kConsoleMaxScanoutChunks) {
+            return n;
+        }
+        uint64_t transport = 0;
+#if !defined(CONFIG_ARCH_X86_64)
+        if (topo.backend == display_topology::Backend::VirtioGpu) {
+            if (topo.virtio_mmio_phys == 0 || topo.virtio_irq == 0 ||
+                topo.virtio_mmio_size == 0) {
+                return n;
+            }
+            transport = 3;
+        } else if (topo.backend == display_topology::Backend::Ramfb) {
+            if (topo.fwcfg_mmio_phys == 0 || topo.fwcfg_mmio_size == 0) {
+                return n;
+            }
+            transport = 2;
+        } else {
+            return n;
+        }
+#endif
+        if (n + chunks + transport > kMaxCapsPerRole) {
+            // Never hand the PD a truncated scanout.
+            return n;
+        }
+        const sdf::CapKind kind =
+            topo.ram_backed ? CapKind::FRAME : CapKind::MMIO;
+        for (uint64_t i = 0; i < chunks; ++i) {
+            const uint64_t off = i * chunk;
+            uint64_t size = bytes - off;
+            if (size > chunk) {
+                size = chunk;
+            }
+            out[n++] = CapSpec{kind, topo.scanout_phys + off, size, 0, 0, 0,
+                               0, CapTag::SCANOUT};
+        }
+#if !defined(CONFIG_ARCH_X86_64)
+        if (topo.backend == display_topology::Backend::VirtioGpu) {
+            out[n++] = CapSpec{CapKind::MMIO, topo.virtio_mmio_phys,
+                               topo.virtio_mmio_size, 0, 0, 0, 0,
+                               CapTag::VIRTIO_MMIO};
+            out[n++] = CapSpec{CapKind::IRQ, 0, 0, topo.virtio_irq, 0, 0, 0,
+                               CapTag::VIRTIO_IRQ};
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                               2 * arch::PAGE_SIZE, 0, 0, 0, 0,
+                               CapTag::DMA_REGION};
+        } else {
+            out[n++] = CapSpec{CapKind::MMIO, topo.fwcfg_mmio_phys,
+                               topo.fwcfg_mmio_size, 0, 0, 0, 0,
+                               CapTag::FWCFG_MMIO};
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                               2 * arch::PAGE_SIZE, 0, 0, 0, 0,
+                               CapTag::DMA_REGION};
+        }
+#endif
+        (void)transport;
+        return n;
+#else
+        // Default-off (#476 S2 behavior unchanged): pre-S2 row driven by
+        // the legacy kernel Framebuffer probe (fixed order SHM ring,
+        // DMA status, scanout chunks of MMIO/FRAME per backing).
         uint64_t n = 0;
         out[n++] = CapSpec{CapKind::SHM, 0,
                            kConsoleRingPages * arch::PAGE_SIZE, 0, 0};
@@ -506,11 +772,8 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
             const bool ram = service::Framebuffer::scanout_ram_backed();
             const uint64_t chunk =
                 ram ? kConsoleFrameChunk : kConsoleMmioChunk;
-            uint64_t chunks = (bytes + chunk - 1) / chunk;
+            const uint64_t chunks = (bytes + chunk - 1) / chunk;
             if (chunks > kConsoleMaxScanoutChunks) {
-                // More chunks than the row can carry would hand the PD a
-                // truncated scanout: fail closed (no device cap) instead
-                // of binding a console that paints half a frame.
                 return n;
             }
             const CapKind kind = ram ? CapKind::FRAME : CapKind::MMIO;
@@ -524,132 +787,154 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
             }
         }
         return n;
+#endif
     }
     case PdRole::BLOCK:
-    case PdRole::NET:
-        // Rows dispatch on live PCI/virtio topology at compose time
-        // (planned S3 #476); the shape (MSI-X/INTID + DMA + SHM) is declared
-        // in docs/specs/driver-pds.md. No static row yet.
+        // Retired (#476): block-srv is the sole block owner; drv-block is
+        // not registered/spawned (legacy files deleted in S5).
         return 0;
-    case PdRole::VFS_SRV: {
-        // VFS backend server row (issue #47 step-b3): exactly one
-        // DMA_REGION shared window (kVfsRegionPages). No FRAME cap:
-        // the initrd image lives in kernel pages, which the FRAME mint
-        // rejects (PMM::is_user_page gate), and D5 mandates a private
-        // copy anyway — so the kernel stages raw backend bytes into the
-        // window per op and the PD parses. The row carries no device
-        // caps (MMIO/IRQ/DMA-device), so sdf_policy_only still holds.
-        // Issue #564 F11 Stage B: kVfsRegionPages is `#if CONFIG_VFS_SRV`-
-        // guarded in vfs_srv.hpp, so a knob-ON build without VFS_SRV
-        // (e.g. PROC_MGR-only) must not name it — the row never composes
-        // there (compose is per-enabled-row), and zero keeps the row a
-        // well-formed empty demand.
-        uint64_t n = 0;
-        if (n + 1 > kMaxCapsPerRole) {
+    case PdRole::NET: {
+        // NET PD row (#476 S3): parse by tag, never fixed index:
+        //   NET_MMIO          virtio transport window (HAL topology only)
+        //   NET_IRQ           IRQ / MSI-X cap (x86 MSI-X when present)
+        //   NET_DMA           IOMMU DMA domain grant (x86_64 VT-d gate)
+        //   NET_RX_RING       kernel-consumed RX descriptor SHM ring
+        //   NET_TX_RING       kernel-produced TX descriptor SHM ring
+        //   NET_SHARED_WINDOW packet slots + virtqueue staging window
+        // Zero caps is the explicit degraded no-device row: no topology
+        // captured, or no DMA gate (x86_64 VT-d absent / aarch64 SMMU #168 /
+        // riscv IOMMU #577 pending -> fail-closed no device caps;
+        // sdf_zero_caps_allowed).
+        if (!g_net_present || g_net_mmio_phys == 0 ||
+            g_net_mmio_size == 0) {
             return 0;
         }
+        if (!kernel::iommu::IoMmuManager::probe()) {
+            return 0;
+        }
+        if (!g_net_msix && g_net_irq_vector == 0) {
+            return 0;
+        }
+        uint64_t n = 0;
+        if (n + 6 > kMaxCapsPerRole) {
+            return 0;
+        }
+        out[n++] = CapSpec{CapKind::MMIO, g_net_mmio_phys,
+                           g_net_mmio_size, 0, 0, 0, 0,
+                           CapTag::NET_MMIO};
+        if (g_net_msix) {
+            out[n++] = CapSpec{CapKind::MSIX, 0, 0, 0, 0, g_net_pci_bdf,
+                               0, CapTag::NET_IRQ};
+        } else {
+            out[n++] = CapSpec{CapKind::IRQ, 0, 0, g_net_irq_vector, 0, 0,
+                               0, CapTag::NET_IRQ};
+        }
+        out[n++] = CapSpec{CapKind::DMA, 0, 0, 0, 0, 0, 0,
+                           CapTag::NET_DMA};
+        out[n++] = CapSpec{CapKind::SHM, 0,
+                           kNetRxRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                           CapTag::NET_RX_RING};
+        out[n++] = CapSpec{CapKind::SHM, 0,
+                           kNetTxRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                           CapTag::NET_TX_RING};
         out[n++] = CapSpec{CapKind::DMA_REGION, 0,
-#if CONFIG_VFS_SRV
-                           kernel::vfs_srv::kVfsRegionPages *
-#else
-                           0 *
-#endif
+                           kNetSharedWindowPages * arch::PAGE_SIZE, 0, 0,
+                           0, 0, CapTag::NET_SHARED_WINDOW};
+        return n;
+    }
+    case PdRole::VFS_SRV: {
+        // VFSD row (#476 S4): control DMA_REGION (4 pages, TAG_VFS_CONTROL)
+        // + up to 3 initrd DMA_REGION chunks (each <= 2 MiB,
+        // TAG_VFS_INITRD_CHUNK, order-indexed).  The kernel copies the
+        // linked initrd image into the chunks via HHDM at compose.  The
+        // row carries no device caps (MMIO/IRQ/DMA-device), so
+        // sdf_policy_only still holds.  An oversized initrd fails closed
+        // (row metadata returns zero; sdf_compose refuses explicitly).
+        uint64_t n = 0;
+        out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                           kernel::vfs_client::kControlPages *
                                arch::PAGE_SIZE,
-                           0, 0};
+                           0, 0, 0, 0, CapTag::VFS_CONTROL};
+        if (kernel::boot_image::initrd_oversize()) {
+            return 0;
+        }
+        const uint64_t chunks = kernel::boot_image::initrd_chunk_count();
+        if (chunks > CONFIG_VFS_INITRD_MAX_CHUNKS) {
+            return 0;
+        }
+        for (uint64_t i = 0; i < chunks; ++i) {
+            const uint64_t size = kernel::boot_image::initrd_chunk_size(i);
+            if (size == 0 || size > CONFIG_USER_SHM_REGION_SIZE ||
+                n >= kMaxCapsPerRole) {
+                return 0;
+            }
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0, size, 0, 0, 0, 0,
+                               CapTag::VFS_INITRD_CHUNK};
+        }
         return n;
     }
     case PdRole::BLOCK_SRV: {
-        // Block-storage server row (issue #47 step-b2): static
-        // arch-switched shape + shared data window + IRQ caps (polled
-        // completion stays as the fallback; IRQ delegation rides
-        // WAIT_ACK delivery).
-        // x86_64: ATA PIO command blocks (primary 0x1F0 + secondary
-        // 0x170, 8 ports each, IO-type) + control blocks (0x3F6/0x376,
-        // 1 port each, for the nIEN device-control write) + IRQ caps
-        // (IRQ14 → vector 46 for primary, IRQ15 → vector 47 for
-        // secondary; addr carries the command-block base so the PD
-        // matches the IRQ to the channel) + 4-page shared window.
-        // AHCI MSI variant (CONFIG_BLOCK_SRV_AHCI_MSI=1, HBA captured):
-        // ABAR window + MSIX (bdf, entry 0) + shared window; conveyance
-        // only — no live AHCI backend in b2 (config default 0).
-        // aarch64/riscv64: first captured virtio transport window
-        // (page-aligned by capture_block_topology) + IRQ cap (addr =
-        // transport phys, vector = captured GIC INTID / PLIC source) +
-        // 4-page window.
-        // Degraded (no controller captured off-x86) composes zero caps
-        // — allowed explicitly, logged by the caller.
+        // Block-storage server row (issue #47 step-b2; #476 S4 tags):
+        // order [BLOCK_SHARED, BLOCK_MMIO, BLOCK_IRQ].  x86_64 ATA PIO
+        // command/control port caps + IRQ caps; AHCI MSI variant when
+        // captured; aarch64/riscv64 virtio-blk only behind the probed
+        // IOMMU gate (#168/#577 pending -> degraded zero).  The shared
+        // 4-page sector/queue window is the first cap.  Degraded rows
+        // compose zero caps (explicit allowlist, logged by caller).
         uint64_t n = 0;
-#if defined(CONFIG_ARCH_X86_64)
-#if CONFIG_BLOCK_SRV_AHCI_MSI
-        if (g_block_ahci_valid && n + 3 <= kMaxCapsPerRole) {
-            out[n++] = CapSpec{CapKind::MMIO, 0, 0, 0, 0};
-            out[n++] = CapSpec{CapKind::MSIX, 0, 0, 0, 0};
-            // Patch the captured window + BDF in below (transport slot
-            // 0 doubles as the ABAR record when the HBA was captured).
-            out[n - 2].addr = g_block_mmio_count > 0
-                                  ? g_block_mmio[0].addr
-                                  : 0;
-            out[n - 2].size = g_block_mmio_count > 0
-                                  ? g_block_mmio[0].size
-                                  : 0;
-            out[n - 1].pci_bdf = g_block_ahci_bdf;
-            out[n - 1].msix_entry = 0;
-            if (out[n - 2].addr != 0) {
-                if (n < kMaxCapsPerRole) {
-                    out[n++] = CapSpec{CapKind::DMA_REGION, 0,
-                                       4 * arch::PAGE_SIZE, 0, 0};
-                }
-                return n;
-            }
-            n = 0;
-        }
-#endif
-        if (n < kMaxCapsPerRole) {
-            out[n++] =
-                CapSpec{CapKind::MMIO, 0x1F0, 8, 0, 1};
-        }
-        if (n < kMaxCapsPerRole) {
-            out[n++] =
-                CapSpec{CapKind::MMIO, 0x170, 8, 0, 1};
-        }
-        if (n < kMaxCapsPerRole) {
-            out[n++] =
-                CapSpec{CapKind::MMIO, 0x3F6, 1, 0, 1};
-        }
-        if (n < kMaxCapsPerRole) {
-            out[n++] =
-                CapSpec{CapKind::MMIO, 0x376, 1, 0, 1};
-        }
-        if (n < kMaxCapsPerRole) {
-            out[n++] = CapSpec{CapKind::IRQ, 0x1F0, 0, 46, 0};
-        }
-        if (n < kMaxCapsPerRole) {
-            out[n++] = CapSpec{CapKind::IRQ, 0x170, 0, 47, 0};
-        }
-#else
-        if (g_block_mmio_count > 0 && n < kMaxCapsPerRole) {
-            out[n++] = g_block_mmio[0];
-        }
-        if (g_block_irq_vector != 0 && n < kMaxCapsPerRole) {
-            const uint32_t irq_vec =
-                static_cast<uint32_t>(g_block_irq_vector);
-            if (arch::irq_cap_vector_valid(
-                    static_cast<uint16_t>(irq_vec))) {
-                out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0,
-                                   irq_vec, 0};
-            }
-        }
-#endif
-        // Shared sector/queue window: 4 pages (see block_srv.hpp
-        // kBlockRegionPages; the PD mirrors the constants).
         if (n < kMaxCapsPerRole) {
             out[n++] = CapSpec{CapKind::DMA_REGION, 0,
-                               4 * arch::PAGE_SIZE, 0, 0};
+                               4 * arch::PAGE_SIZE, 0, 0, 0, 0,
+                               CapTag::BLOCK_SHARED};
         }
-#if !defined(CONFIG_ARCH_X86_64)
-        if (n == 1) {
-            // Only the window, no transport: degraded, compose capless.
+#if defined(CONFIG_ARCH_X86_64)
+#if CONFIG_BLOCK_SRV_AHCI_MSI
+        if (g_block_ahci_valid && n + 2 <= kMaxCapsPerRole &&
+            g_block_mmio_count > 0 && g_block_mmio[0].addr != 0) {
+            out[n] = CapSpec{CapKind::MMIO, g_block_mmio[0].addr,
+                             g_block_mmio[0].size, 0, 0, 0, 0,
+                             CapTag::BLOCK_MMIO};
+            ++n;
+            out[n] = CapSpec{CapKind::MSIX, 0, 0, 0, 0, g_block_ahci_bdf,
+                             0, CapTag::BLOCK_IRQ};
+            ++n;
+            return n;
+        }
+#endif
+        const uint64_t ports[4] = {0x1F0, 0x170, 0x3F6, 0x376};
+        const uint64_t counts[4] = {8, 8, 1, 1};
+        for (uint64_t i = 0; i < 4 && n < kMaxCapsPerRole; ++i) {
+            out[n++] = CapSpec{CapKind::MMIO, ports[i], counts[i], 0, 1,
+                               0, 0, CapTag::BLOCK_MMIO};
+        }
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::IRQ, 0x1F0, 0, 46, 0, 0, 0,
+                               CapTag::BLOCK_IRQ};
+        }
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::IRQ, 0x170, 0, 47, 0, 0, 0,
+                               CapTag::BLOCK_IRQ};
+        }
+#else
+        // aarch64/riscv64: no probed IOMMU -> fail-closed degraded row.
+        if (!kernel::iommu::IoMmuManager::probe() ||
+            g_block_mmio_count == 0 || g_block_irq_vector == 0) {
             return 0;
+        }
+        if (n < kMaxCapsPerRole) {
+            CapSpec mmio = g_block_mmio[0];
+            mmio.tag = CapTag::BLOCK_MMIO;
+            out[n++] = mmio;
+        }
+        if (n < kMaxCapsPerRole) {
+            const uint32_t irq_vec =
+                static_cast<uint32_t>(g_block_irq_vector);
+            if (arch::irq_cap_vector_valid(static_cast<uint16_t>(irq_vec))) {
+                out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0,
+                                   irq_vec, 0, 0, 0, CapTag::BLOCK_IRQ};
+            } else {
+                return 0;
+            }
         }
 #endif
         return n;
@@ -727,11 +1012,13 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
-    // + SHM_MGR + ENTROPY_SRV + SCHED_POLICY_SRV (empty sets by design) and
-    // degraded BLOCK_SRV (no controller/IOMMU captured) may start capless.
+    // + SHM_MGR + ENTROPY_SRV + SCHED_POLICY_SRV (empty sets by design),
+    // degraded BLOCK_SRV (no controller/IOMMU captured) and degraded NET
+    // (no NIC captured or no DMA gate off-x86) may start capless.
     // Every other zero-cap row is a compose failure.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::BLOCK_SRV ||
+           role == PdRole::NET ||
            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
            role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||
@@ -779,6 +1066,18 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     // under the registry's short Leaf lock; nothing is republished until
     // the whole row composed.
     pd_registry::clear_role_caps(role);
+    if (role == PdRole::VFS_SRV && boot_image::initrd_oversize()) {
+        return false; // fail closed: initrd exceeds CONFIG_VFS_INITRD_MAX_BYTES
+    }
+#if CONFIG_DRIVER_PD_FB
+    // SDF mint allocates the single contiguous PMM scanout backing for
+    // RAM-backed displays before the FB row is built; degraded/no-SMMU
+    // builds leave scanout_phys zero and the row returns channel caps
+    // only (console client refuses to bind -> serial-only fallback).
+    if (role == PdRole::FB) {
+        (void)display_topology::ensure_scanout_backing();
+    }
+#endif
     const uint64_t count = sdf_row(role, specs);
     if (count > kMaxCapsPerRole) {
         return false;
@@ -859,6 +1158,32 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         } else if (specs[i].kind == CapKind::SHM) {
             shm_phys[i] = g_last_shm_phys;
             shm_pages[i] = g_last_shm_pages;
+        }
+    }
+    // #476 S4: VFSD initrd chunk copy via HHDM at compose.  The row's
+    // TAG_VFS_INITRD_CHUNK DMA_REGION caps are fresh user frames; copy
+    // each chunk's initrd slice into its HHDM alias (bounded by the
+    // CONFIG_VFS_INITRD_MAX_BYTES/CHUNKS budget).  Roll back the whole
+    // row on copy failure (fail-closed, nothing published).
+    if (role == PdRole::VFS_SRV) {
+        uint64_t chunk_index = 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (specs[i].kind != CapKind::DMA_REGION ||
+                specs[i].tag != CapTag::VFS_INITRD_CHUNK) {
+                continue;
+            }
+            const uint64_t len = boot_image::initrd_chunk_size(chunk_index);
+            const uint64_t off = chunk_index * CONFIG_USER_SHM_REGION_SIZE;
+            if (len == 0 || dma_phys[i] == 0 ||
+                !boot_image::copy_initrd(
+                    off,
+                    reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET +
+                                                dma_phys[i]),
+                    len)) {
+                rollback(task, slots, count);
+                return false;
+            }
+            ++chunk_index;
         }
     }
     // Publish the generalized per-cap record set into pd_registry: (slot,

@@ -92,15 +92,17 @@ proxy + PD + docs ship on main.
 
 ## #517 Option C contract (r9 — supersedes the #47 shadow-only notes)
 
-**Compile-time configuration / ON guard.** The wire channel count is a
-pinned literal on both sides (`kVfsMaxChannels=4` kernel,
-`VFS_MAX_CHANNELS=4` PD; no channel-count knob). `CONFIG_VFS_SRV=1`
-guards `13 <= CONFIG_CAP_MAX_FRAME_MAPS <= 16` (4 per-open channels +
-1 staging window + 8 ramdiskd segment reserve) and requires the SHM VA
-window end `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
+**Compile-time configuration / ON guard.** #517 pinned the wire channel
+count at 4 on both sides; #476 S4 supersedes it with
+`CONFIG_VFS_MAX_CHANNELS=16` (`kVfsMaxChannels` kernel,
+`VFS_MAX_CHANNELS` vfsd.c/PD). `CONFIG_VFS_SRV=1` guards the S4
+mapping budget: `13 + 2*CONFIG_VFS_MAX_CHANNELS (45) <=
+CONFIG_CAP_MAX_FRAME_MAPS <= 64` (13 static maps: serial TX/RX 2, kbd
+input 1, console text/status/4 scanout 6, VFSD control + up to 3 initrd
+chunks 4; plus 2 maps per per-open channel = 32; 19 spare) and requires
+the SHM VA window end `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
 CONFIG_USER_SHM_REGION_SIZE` to be `<= CONFIG_USER_THREAD_STACK_BASE`
-(defaults: `0x62000000 + 16*0x200000 = 0x64000000 ==
-CONFIG_USER_THREAD_STACK_BASE <= mem::STACK_VADDR 0x70000000`).
+(S4 target: `0x62000000 + 64*0x200000 = 0x6A000000 <= 0x6C000000`).
 `task.cpp`'s SHM/thread-stack disjointness `static_assert` derives the
 end from the constants instead of hardcoding `0x63000000`. ON gate
 recipe (comma form in `config_defs`):
@@ -111,8 +113,16 @@ meson setup build/meson-<arch>-vfssrv --cross-file cross/<arch>-elf.txt \
   "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=16"
 ```
 
-OFF emits zero new symbols/tables/fields (`FileDescription` keeps its
-32 B layout; `open_id` exists only under `CONFIG_VFS_SRV`).
+OFF emits zero new symbols/tables/fields: `FileDescription` (now in
+`cap/fd_table.hpp`, aliased by the retained legacy vfs header until S5)
+keeps its 32 B layout; `open_id` exists only under `CONFIG_VFS_SRV`.
+The S4 target-budget ON gate recipe is:
+
+```
+meson setup build/meson-<arch>-s4 --cross-file cross/<arch>-elf.txt \
+  -Darch=<arch> \
+  "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_BLOCK_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=64,-DCONFIG_SHM_MGR_MAX_RINGS=64,-DCONFIG_USER_THREAD_STACK_BASE=0x6C000000"
+```
 
 **Wire ABI (both sides static-asserted).** `VfsRpc` stays 48 B
 (op@0, flags@1, rsvd@2, epoch@4, owner_id@8, owner_gen@12, ino@16,
@@ -304,7 +314,44 @@ matrix. The legacy #47 contract above remains the base wire/backends
 description; this section supersedes its shadow-only/no-routing
 limitations.
 
-## #476 S0 VFSD closure contract (planned; no default change)
+## #476 S4 VFSD closure (landed code; defaults pending QE gate)
+
+S4 landed the contract below as code on all three arches (default and
+target-budget override builds compile): `userspace/vfsd.c` is the
+authoritative VFSD (namespace/backends/procfs/open/policy, 16 per-open
+channels, bounded 48 B `VfsRpc`, close/revoke/epoch restart, control cap
+index 0 + initrd chunk caps index 1..3 each ≤2 MiB, legacy `VfsdMsg`
+authorization ABI 100..113 answered in-PD for the compatibility
+window), and `userspace/block-srv.c` is the sole block owner.  The
+`VFS_SRV` TaskDef/row is the single `"vfsd"` entry (`bin/vfsd.c.elf`,
+hooks `pd_set_vfs_srv`/`pd_pid_vfs_srv`, role `VFS_SRV`); the legacy
+`"vfs-srv"` alias row and `drv-block` are removed from the table.  The
+SDF row carries `TAG_VFS_CONTROL` (4 pages) + `TAG_VFS_INITRD_CHUNK`
+chunks (`CONFIG_VFS_INITRD_MAX_BYTES=0x600000`,
+`CONFIG_VFS_INITRD_MAX_CHUNKS=3`; kernel copies via HHDM at compose
+from `_binary_initrd_cpio_start/_end`; oversize fails closed).
+`cap/fd_table.hpp` (impl `cap/cap.cpp`) owns `FdKind` (`CHANNEL`,
+`PIPE_CHANNEL`, `DEV_NULL/TTY/CONSOLE/KBD/RANDOM`, `TIMERFD`), channel
+cap/gen/epoch/owner/offset/refcount and local lseek/fstat/fcntl/dup/fork;
+`cap/cwd.hpp` owns the packed cwd handle/epoch + cached path (legacy
+vnode in a side table until S5); `ipc/vfs_types.hpp` publishes
+`VfsStat`, `Dirent`, `OpenChannelDesc`, `VfsRpc`, channel wire layout and
+VFSD errors; `ipc/vfs_client.hpp` and `ipc/vfs_channel_client.hpp` own
+the bind/TaskDef/fault hooks and per-open channel/route client (impl
+retained in legacy `vfs/vfs.cpp` until S5; callers include only the new
+headers); `elf/boot_image.hpp` (impl `elf_loader.cpp`) owns the
+uniform initrd linker-symbol access; `time/timerfd.hpp` (impl
+`posix_time.cpp`) owns timerfd fd-kind semantics (no vnode); `vfsd.hpp/.cpp`
+is a thin PID accessor forwarding to `pd_registry::role_pid(VFS_SRV)`
+(S5 deletes it).  `tools/vfsd-parity.sh` invokes `vfsd_live`;
+`tools/vfs-srv-parity.sh` is a compatibility stub; packaging no longer
+stages legacy `vfs-srv`/`vfs-srv-parity`/`block-pd` ELFs.  Pending at the
+S4 QE gate (not flipped in code yet): defaults `CONFIG_CAP_MAX_FRAME_MAPS
+8→64`, `CONFIG_SHM_MGR_MAX_RINGS 8→64`, `CONFIG_USER_THREAD_STACK_BASE
+0x64000000→0x6C000000`, `CONFIG_VFS_SRV`/`CONFIG_BLOCK_SRV` 0→1, plus
+the five legacy test migrations and `vfsd_live`/`block_srv_live` rows.
+
+## #476 S0 VFSD closure contract (historical planning note; superseded by S4)
 
 Approved `audits/plan-476.md` (r8): after #517 lands/green, S4 repurposes the
 `VFS_SRV` SDF row/TaskDef to `userspace/vfsd.c` while keeping the daemon entry

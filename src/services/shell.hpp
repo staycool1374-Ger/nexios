@@ -140,16 +140,16 @@ private:
     /// @brief Diagnostic: terminate sched-policy PD (issue #568 fault drill).
     static void cmd_schedfault(int argc, const char** argv);
 #endif
-#if CONFIG_TERM_SRV
-    /// @brief Probe term-srv PD liveness (issue #51 parity harness).
+#if CONFIG_DRIVER_PD_FB
+    /// @brief Probe console PD liveness/status (issue #476 S2).
     static void cmd_termprobe(int argc, const char** argv);
 #endif
 #if CONFIG_LOG_SRV
     /// @brief Probe log-srv PD liveness (issue #51 parity harness).
     static void cmd_logprobe(int argc, const char** argv);
 #endif
-#if CONFIG_TERM_SRV_FAULT_INJECT && CONFIG_TERM_SRV
-    /// @brief Diagnostic: terminate term-srv PD (issue #51 fault drill).
+#if CONFIG_DRIVER_PD_FAULT_INJECT && CONFIG_DRIVER_PD_FB
+    /// @brief Diagnostic: terminate console PD (issue #476 S2 fault drill).
     static void cmd_termfault(int argc, const char** argv);
 #endif
 #if CONFIG_LOG_SRV_FAULT_INJECT && CONFIG_LOG_SRV
@@ -172,7 +172,7 @@ private:
     static void cmd_driverfault(int argc, const char** argv);
 #endif
 #if CONFIG_VFS_SRV_FAULT_INJECT && CONFIG_VFS_SRV
-    /// @brief Diagnostic: terminate vfs-srv PD (issue #47 fault drill).
+    /// @brief Diagnostic: terminate vfsd PD (issue #47 fault drill).
     static void cmd_vfsfault(int argc, const char** argv);
 #endif
 #if CONFIG_BLOCK_SRV_FAULT_INJECT && CONFIG_BLOCK_SRV

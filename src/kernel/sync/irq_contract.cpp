@@ -10,6 +10,7 @@
 #include <kernel/log/dmesg.hpp>
 #include <kernel/sync/spinlock_order.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/sched_context_hooks.hpp>
 #include <kernel/kernel.hpp>
 
 namespace kernel {
@@ -270,13 +271,24 @@ void reset_for_test() noexcept {
 }
 
 DeclaredWaitScope::DeclaredWaitScope(const char *row) noexcept
-    : row_(row) {
+    : row_(row), token_(0) {
     if (!declared_wait_enter(row)) {
         enforce(ViolClass::C3, row, 0);
+    }
+    auto *cur = __atomic_load_n(&kernel::current_cpu().current,
+                                __ATOMIC_ACQUIRE);
+    if (cur != nullptr && cur->magic == TaskControlBlock::TCB_MAGIC) {
+        token_ = sched_context_wait_scope_enter(*cur);
     }
 }
 
 DeclaredWaitScope::~DeclaredWaitScope() noexcept {
+    auto *cur = __atomic_load_n(&kernel::current_cpu().current,
+                                __ATOMIC_ACQUIRE);
+    if (cur != nullptr && cur->magic == TaskControlBlock::TCB_MAGIC &&
+        token_ != 0) {
+        sched_context_wait_scope_exit(*cur, token_);
+    }
     if (!declared_wait_exit_ok(row_)) {
         enforce(ViolClass::C3, row_, 0);
     }

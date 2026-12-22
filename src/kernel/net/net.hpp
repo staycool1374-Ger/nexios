@@ -22,6 +22,7 @@
 /// @brief Network stack core — NIC interface, packet dispatch.
 
 #include <types.hpp>
+#include <kernel/nexios_config.h>
 #include <kernel/net/ether.hpp>
 #include <kernel/net/arp.hpp>
 #include <kernel/net/ipv4.hpp>
@@ -97,5 +98,13 @@ const IcmpEchoReply *net_icmp_last_reply();
 /// Poll the NIC for an incoming frame and dispatch it.
 /// Non-blocking — returns false if nothing available.
 bool net_poll(Nic &nic);
+
+#if CONFIG_DRIVER_PD_NET
+/// @brief Temporary S3 net_client consumer (#476 S3): fill @p nic with
+///        the net-PD ring callbacks and the PD-published MAC.  The
+///        caller binds the net_client channel in task context first.
+///        Fail-closed false when the channel/header is unavailable.
+bool net_client_attach(Nic &nic);
+#endif
 
 } // namespace net

@@ -277,4 +277,22 @@ struct console_status {
     volatile uint64_t ring_mapped;
 };
 
+/* #476 S2 console text-ring control elements (mirror kernel
+ * log/console_client.hpp console_client::kCmd*): element byte 0 = len
+ * (0 marks a control element), byte 1 = command, bytes 2..7 = payload.
+ * Text elements carry len 1..7 text bytes starting at byte 1. */
+#define CONSOLE_CMD_SET_FG 1
+#define CONSOLE_CMD_SET_BG 2
+#define CONSOLE_CMD_CLEAR 3
+#define CONSOLE_CMD_CURSOR_VISIBLE 4
+#define CONSOLE_CMD_FB_ENABLED 5
+#define CONSOLE_CMD_SCROLL 6
+#define CONSOLE_CMD_STATUS_CLEAR_L 7
+#define CONSOLE_CMD_STATUS_CHUNK_L 8
+#define CONSOLE_CMD_STATUS_CLEAR_R 9
+#define CONSOLE_CMD_STATUS_CHUNK_R 10
+#define CONSOLE_CMD_STATUS_DRAW 11
+#define CONSOLE_CMD_SPLASH 12
+#define CONSOLE_STATUS_BAR_ROWS 2
+
 #endif

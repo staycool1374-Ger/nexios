@@ -40,6 +40,7 @@ Endpoint *Endpoint::create(uint32_t badge) {
     new (endpoint) Endpoint;
     endpoint->mark_pool_backed();
     endpoint->badge = badge;
+    endpoint->lock_.set_rank(sync::LockRank::Queue);
     endpoint->q.init();
     endpoint->q.owner = nullptr;
     kernel::test::ResourceTracker::instance().track_cap_object_add();
@@ -87,9 +88,20 @@ void Endpoint::dispose() noexcept {
         disposed_ = true; // publish BEFORE waking senders (they re-check it)
     }
 
-    bound_receiver = nullptr;
+    {
+        SpinLockGuard<sync::SpinLock> ep_guard(lock_);
+        bound_receiver = nullptr;
+    }
     kernel::test::ResourceTracker::instance().track_cap_object_remove();
     MemPool::free(this);
+}
+
+void Endpoint::bind_receiver(TaskControlBlock *task) noexcept {
+    SpinLockGuard<sync::SpinLock> guard(lock_);
+    if (revoked() || disposed_) {
+        return;
+    }
+    bound_receiver = task;
 }
 
 } // namespace kernel::cap

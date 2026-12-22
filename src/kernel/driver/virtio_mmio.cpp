@@ -182,6 +182,29 @@ bool virtio_find_device(uint16_t device_id, VirtioTransport &transport) {
     Logger::info("virtio-mmio: no matching device (wanted %d)", device_id);
     return false;
 }
+
+// #476 S3 topology-only discovery: reuse the read-only DTB/slot walker
+// (magic/version/device-ID reads only; no reset, feature or queue writes).
+bool virtio_find_device_topology(uint16_t device_id,
+                                 VirtioTopology &topology) {
+    topology = VirtioTopology{};
+    VirtioTransport transport{};
+    if (!virtio_find_device(device_id, transport)) {
+        return false;
+    }
+    topology.found = true;
+    topology.mmio = transport.mmio;
+    topology.modern = transport.modern;
+    topology.mmio_base_phys = transport.mmio_base_phys;
+    topology.mmio_size = transport.common_cfg.length != 0
+                             ? transport.common_cfg.length
+                             : VIRTIO_MMIO_REGION_SIZE;
+    topology.irq = transport.mmio_irq;
+    topology.pci_bdf = 0;
+    topology.device_id = static_cast<uint16_t>(device_id);
+    topology.msix = false;
+    return true;
+}
 #endif // !CONFIG_ARCH_X86_64
 
 } // namespace arch

@@ -22,6 +22,7 @@
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp> // #718 holder-side IRQ safety
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
@@ -164,6 +165,9 @@ uint64_t Notify::wait() {
                     notify_value_ = 0;
                     return value;
                 }
+                if (sched_context_forbids_blocking_wait(task)) {
+                    return NOTIFY_INVALID;
+                }
                 waiter_ = task;
                 waiter_gen_ = task->generation;
                 task->state = TaskState::BLOCKED;
@@ -238,6 +242,9 @@ errors::SyncError Notify::wait_err(uint64_t *out_value) {
                 *out_value = notify_value_;
             notify_value_ = 0;
             return errors::SYNC_ERR_OK;
+        }
+        if (sched_context_forbids_blocking_wait(task)) {
+            return errors::SYNC_ERR_INTERRUPTED;
         }
 
         waiter_ = task;

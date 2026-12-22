@@ -54,3 +54,8 @@ Approved `audits/plan-476.md` (r8): S2 moves terminal/console policy to the sing
 `termprobe`/`termfault` migrate to console diagnostics, and legacy
 `fb-pd.c`/`term-srv.c`/`term-srv-parity.c` plus term parity/fault scripts are
 retired after gates. S0 changes no knob (`CONFIG_TERM_SRV=0` unchanged).
+
+S2 landed: `TERM_SRV` TaskDef/hooks are removed; shell `termprobe`/
+`termfault` probe/terminate the console PD (`drv-fb`); legacy term parity
+and fault scripts plus `fb-pd.c`/`term-srv*.c` artifacts remain pending
+S5 deletion.

@@ -211,6 +211,11 @@ size_t pci_scan_all();
 const PciDeviceInfo *pci_devices();
 size_t pci_device_count();
 const PciDeviceInfo *pci_find_device(uint8_t class_code, uint8_t subclass);
+/// @brief Topology-only lookup of the first scanned device with
+///        @p vendor_id/@p device_id (#476 S3).  Pure read of the scan
+///        cache; never maps MMIO or programs the device.
+const PciDeviceInfo *pci_find_vendor_device(uint16_t vendor_id,
+                                            uint16_t device_id);
 void pci_parse_bars(PciDeviceInfo &info);
 PciDeviceInfo pci_read_device_info(PciBdf bdf);
 

@@ -24,18 +24,20 @@
 
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // issue #546-C wait-loop coverage
 #include <kernel/task/task.hpp>
-#include <kernel/driver/driver_pds.hpp>
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/arch/hal/rtc.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/time/posix_time.hpp>
+#include <kernel/time/timerfd.hpp>
 #include <kernel/time/rtc_client.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/memory/checked_ptr.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 
 namespace kernel::time {
 namespace timer_srv {
@@ -201,8 +203,8 @@ bool ensure_bound() {
     // resyncs after every epoch bump. Task context (syscall), bounded,
     // fail-closed — the server stays DEGRADED when the PD is absent.
     // Never from the tick path (restart hooks only invalidate the cell).
-    (void)kernel::driver_pds::pd_bind_rtc();
-    (void)kernel::driver_pds::pd_rtc_push_epoch();
+    (void)kernel::time::rtc_client::ensure_bound();
+    (void)kernel::time::rtc_client::push_anchor_epoch();
     return true;
 }
 
@@ -279,6 +281,9 @@ int64_t wait_for_fire(uint64_t server_pid, TimerSrvOp expect_op,
                       uint64_t expect_token, uint64_t &out_count) {
     auto *cur = Scheduler::current_task();
     if (cur == nullptr) {
+        return -kPosixErrAgain;
+    }
+    if (sched_context_forbids_blocking_wait(cur)) {
         return -kPosixErrAgain;
     }
     bool was_blocked = false;
@@ -535,8 +540,8 @@ void refresh_anchor() noexcept {
     // server without this would re-latch a stale anchor with clear flags.
     // Both calls are bounded fail-closed; a dead/absent PD simply leaves the
     // server (and the cell) DEGRADED.
-    (void)kernel::driver_pds::pd_bind_rtc();
-    (void)kernel::driver_pds::pd_rtc_push_epoch();
+    (void)kernel::time::rtc_client::ensure_bound();
+    (void)kernel::time::rtc_client::push_anchor_epoch();
     TimerRpc req{};
     req.op = static_cast<uint8_t>(TimerSrvOp::ANCHOR_PUSH);
     if (!fill_owner(req)) {
@@ -994,16 +999,13 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
         // post-op generation (STALE_TOKEN cancel marker on disarm).
         const int timerfd_fd = static_cast<int>(arg1);
         auto *desc = cur->fd_table.get(timerfd_fd);
-        if (desc == nullptr || !vfs::fd_is_kernel_kind(*desc)) {
+        if (desc == nullptr ||
+            !cap::fd_is_kind(*desc, cap::FdKind::TIMERFD)) {
             return -kPosixErrBadFd;
         }
-        auto *tnode = vfs::fd_vnode(*desc);
-        if (!is_timerfd_vnode(tnode)) {
-            return -kPosixErrBadFd;
-        }
-        // The vnode tag is (slot_gen << 32) | index (handlers TU layout).
+        // S4: the fd offset carries the packed tag (gen << 32) | index.
         const uint64_t tag =
-            reinterpret_cast<uint64_t>(tnode->private_data);
+            time::timerfd::resolve_tag(desc->offset);
         const uint32_t resolved_index =
             static_cast<uint32_t>(tag & 0xFFFFFFFFULL);
         const uint32_t resolved_gen =
@@ -1016,8 +1018,9 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
             return armed;
         }
         if (new_gen != resolved_gen) {
-            tnode->private_data = reinterpret_cast<void *>(
-                (static_cast<uint64_t>(new_gen) << 32) | resolved_index);
+            desc->offset =
+                (static_cast<uint64_t>(new_gen) << 32) | resolved_index;
+            time::timerfd::set_tag(tag, desc->offset);
         }
         return 0;
     }

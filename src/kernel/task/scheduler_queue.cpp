@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/task/scheduler_switch_internal.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp>
@@ -405,6 +406,9 @@ uint64_t Scheduler::effective_priority(const TaskControlBlock *t) noexcept {
     // snapshot.  IrqGuard is a no-op when IRQs are already disabled (ISR
     // context) and cheap otherwise; on single-core it excludes the timer ISR.
     arch::IrqGuard irq_guard{};
+    if (t != nullptr && sched_context_controls_priority(t)) {
+        return sched_context_effective_priority(t);
+    }
     if (t && t->get_sporadic_server()) {
         uintptr_t ss = reinterpret_cast<uintptr_t>(t->get_sporadic_server());
         if (!TaskControlBlock::is_kernel_pointer(
@@ -420,6 +424,9 @@ uint64_t Scheduler::effective_priority(const TaskControlBlock *t) noexcept {
 
 void Scheduler::enqueue_ready(TaskControlBlock &task) noexcept {
     ENSURE(validate_task_ptr(&task, "enqueue_ready"));
+    if (!sched_context_mark_ready_guarded(task)) {
+        return;
+    }
     // F4 INV-ADM-1 layer b (issue #557): structural owning refusal.
     // The scheduler OWNS this TCB (unlike the H2 orphan above), so the
     // refusal restores BLOCKED and latches the wake — the one
@@ -519,6 +526,9 @@ void Scheduler::enqueue_ready(TaskControlBlock &task) noexcept {
 // it cannot create a queued-while-current window).
 void Scheduler::enqueue_ready_inner(TaskControlBlock &task) noexcept {
     ENSURE(validate_task_ptr(&task, "enqueue_ready_inner"));
+    if (!sched_context_mark_ready_guarded(task)) {
+        return;
+    }
     // F4 INV-ADM-1 layer b (issue #557): same owning refusal as
     // enqueue_ready — the routing half is reachable without passing
     // through the H2/deferral gates above.

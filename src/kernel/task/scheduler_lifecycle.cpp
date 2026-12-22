@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_lifecycle_internal.hpp>
 #include <kernel/ipc/death_notify.hpp>  // issue #516 deferred-kill cause slot
 #include <kernel/task/scheduler_path.hpp>  // issue #324 Tick 13 teardown trace
@@ -33,8 +34,7 @@
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <kernel/console/urc.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/msr.hpp>
@@ -866,8 +866,8 @@ void Scheduler::fb_terminated_line(const char *name, uint64_t id,
                                    bool exited) noexcept {
     char line[160] = {};
     format_terminated_line(line, sizeof(line), name, id, exited);
-    service::Terminal::write_fb(line);
-    service::Terminal::write_fb("\n");
+    kernel::console_client::write_fb(line);
+    kernel::console_client::write_fb("\n");
 }
 // ---------------------------------------------------------------------------
 // reap_orphans
@@ -1018,7 +1018,9 @@ void Scheduler::reap_orphans() noexcept {
                 kernel::integrity::idle_task_main, 0,
                 TaskControlBlock::NO_PERIOD);
             if (created) {
-                created->state = TaskState::READY;
+                if (sched_context_mark_ready_guarded(*created)) {
+                    created->state = TaskState::READY;
+                }
                 note_termination_and_free(t);
                 new_idle = created;
             } else {

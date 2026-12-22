@@ -23,6 +23,7 @@
 #include <kernel/sync/queue.hpp>
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
 #include <kernel/arch/io.hpp>
@@ -216,6 +217,8 @@ bool Queue::send(const uint8_t *data, size_t size) {
                 wake_recv_one();
                 return true;
             }
+            if (sched_context_forbids_blocking_wait(task))
+                return false;
             boost_receiver(*task);
             if (!add_send_waiter(*task))
                 return false;
@@ -280,6 +283,8 @@ errors::SyncError Queue::send_err(const uint8_t *data, size_t size,
                     *sent_bytes = size;
                 return errors::SYNC_ERR_OK;
             }
+            if (sched_context_forbids_blocking_wait(task))
+                return errors::SYNC_ERR_INTERRUPTED;
             if (send_waiters_count_ >= MAX_WAITERS)
                 return errors::SYNC_ERR_MAX_WAITERS;
             boost_receiver(*task);
@@ -380,6 +385,8 @@ bool Queue::receive(uint8_t *buf, size_t *size) {
                 wake_send_one();
                 return true;
             }
+            if (sched_context_forbids_blocking_wait(task))
+                return false;
             boost_sender(*task);
             if (!add_recv_waiter(*task))
                 return false;
@@ -445,6 +452,8 @@ errors::SyncError Queue::receive_err(uint8_t *buf, size_t *size,
                     *received_bytes = copy_size;
                 return errors::SYNC_ERR_OK;
             }
+            if (sched_context_forbids_blocking_wait(task))
+                return errors::SYNC_ERR_INTERRUPTED;
             if (recv_waiters_count_ >= MAX_WAITERS)
                 return errors::SYNC_ERR_MAX_WAITERS;
             boost_sender(*task);

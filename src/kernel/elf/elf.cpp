@@ -23,6 +23,7 @@
 #include <kernel/elf/elf.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/cap/mmio.hpp>
@@ -42,8 +43,7 @@
 #include <kernel/arch/x86_64/hal/pcid.hpp>
 #endif
 #include <kernel/arch/timer.hpp>
-#include <kernel/vfs/vfs.hpp>
-#include <kernel/vfs/initrd_fs.hpp>
+#include <kernel/ipc/vfs_client.hpp>
 #include <constants.hpp>
 #include <string.hpp>
 #include <assert.hpp>
@@ -473,28 +473,7 @@ recover_argv:
 
 /// @brief Open /dev/tty as stdin/stdout/stderr for a new task.
 static void open_std_fds(TaskControlBlock &tcb) {
-    vfs::Vnode *tty = vfs::resolve("/dev/tty");
-    if (!tty)
-        return;
-    for (int std_fd = 0; std_fd < 3; ++std_fd) {
-        int fd = tcb.fd_table.alloc();
-        if (fd == std_fd) {
-#if CONFIG_VFS_SRV
-            vfs::fd_install_kernel(tcb.fd_table.fds[fd], tty, 0);
-#else
-            tcb.fd_table.fds[fd].vnode = tty;
-            tcb.fd_table.fds[fd].offset = 0;
-            tcb.fd_table.fds[fd].flags = 0;
-#endif
-            // Issue #268: each fd holds its own reference (FdTable::free
-            // drops one per slot); the resolve() reference is released
-            // after the loop below.
-            vfs::vnode_ref_inc(tty);
-            if (tty->ops && tty->ops->open)
-                tty->ops->open(*tty, 0);
-        }
-    }
-    vfs::release(tty);
+    vfs_client::local_open_std_fds(tcb);
 }
 
 static void install_segment_canaries(TaskControlBlock *tcb,
@@ -580,7 +559,9 @@ TaskControlBlock *finalize_loaded_task(const ELF64Header *hdr, uint64_t pml4,
     tcb->admin_wdog_expiry_tick = 0;
     tcb->magic = TaskControlBlock::TCB_MAGIC;
     tcb->id = kernel::Scheduler::alloc_id();
-    tcb->state = TaskState::READY;
+    if (sched_context_mark_ready_guarded(*tcb)) {
+        tcb->state = TaskState::READY;
+    }
     tcb->priority = 2;
     tcb->period_ticks = 0;
     tcb->base_priority = 2;
@@ -731,6 +712,8 @@ bool finalize_user_tcb_tail(TaskControlBlock *tcb, const ELF64Header *hdr,
 
     // v0.4.0 MP-3: arm segment-boundary canaries (TEXT/DATA/STACK/HEAP +
     // kernel-stack) after the address space is fully mapped.
+    sched_context_birth_note(*tcb, task::TaskBirthKind::USER_ELF,
+                             hdr->entry, 0, 0, user_rsp, true);
     install_segment_canaries(tcb, hdr, phdr_image, file_size);
 
     // Capture user-image segment sizes (text/data/bss) for the `tasks`
@@ -850,6 +833,10 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
     auto *tcb = Scheduler::current_task();
     if (!tcb)
         return false;
+    // INV-SC-14: an in-flight SchedContext/exec interaction is refused
+    // internally (ProcSvc::exec also pre-gates typed).
+    if (sched_context_task_has_sc(tcb))
+        return false;
 
     uint64_t new_pml4 = VMM::clone_kernel_pml4();
     if (!new_pml4)
@@ -938,40 +925,7 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
     tcb->program_break_start = mem::HEAP_VADDR;
     tcb->program_break = mem::HEAP_VADDR + INITIAL_HEAP_SIZE;
 
-    {
-        vfs::Vnode *tty = vfs::resolve("/dev/tty");
-        bool keep = (tty && tcb->fd_table.get(0) &&
-                     tcb->fd_table.get(0)->vnode == tty);
-        vfs::release(tty); // issue #268: probe only, not retained
-        if (!keep) {
-            for (int std_fd = 0; std_fd < 3; ++std_fd) {
-                if (tcb->fd_table.get(std_fd)) {
-                    tcb->fd_table.free(std_fd);
-                }
-            }
-            vfs::Vnode *tty2 = vfs::resolve("/dev/tty");
-            if (tty2) {
-                for (int std_fd = 0; std_fd < 3; ++std_fd) {
-                    int fd = tcb->fd_table.alloc();
-                    if (fd == std_fd) {
-#if CONFIG_VFS_SRV
-                        vfs::fd_install_kernel(tcb->fd_table.fds[fd], tty2, 0);
-#else
-                        tcb->fd_table.fds[fd].vnode = tty2;
-                        tcb->fd_table.fds[fd].offset = 0;
-                        tcb->fd_table.fds[fd].flags = 0;
-#endif
-                        // Issue #268: one reference per fd (see
-                        // open_std_fds); drop the resolve() reference after.
-                        vfs::vnode_ref_inc(tty2);
-                        if (tty2->ops && tty2->ops->open)
-                            tty2->ops->open(*tty2, 0);
-                    }
-                }
-                vfs::release(tty2);
-            }
-        }
-    }
+    vfs_client::local_prepare_exec_std_fds(*tcb);
 
 #if defined(CONFIG_ARCH_X86_64)
     regs[17] = hdr->entry;
@@ -1029,6 +983,8 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
         sched_verify::note_live_root_tag_mismatch("exec-tail");
     }
 
+    sched_context_birth_note(*tcb, task::TaskBirthKind::USER_ELF,
+                             hdr->entry, 0, 0, user_rsp, true);
     return true;
 }
 

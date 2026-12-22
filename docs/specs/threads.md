@@ -85,10 +85,23 @@ executable, #325-D) with a guard page below each slot.
 - CR3-reload elision for same-root switches is a future optimization
   under a separate audit (v1 always reloads).
 
-## #476 S0 thread-window plan (planned for S4; current base unchanged)
+## #476 S4 thread-window code (landed; default flip pending QE gate)
 
 The thread-stack window base stays `0x64000000` through S0-S3. In S4, with the
 mapping-budget flip to 64 FrameUserMap slots (SHM window ends `0x6A000000`), the
 base moves to `0x6C000000` together with `test_shm_mgr_live`/capacity-test migration
 and static-assert updates; thread-stack sizing and disjointness from
 HEAP/MMIO/SHM/STACK remain pinned by `task.cpp`.
+
+
+### S4 landed assertions / pending default flip
+
+`task.cpp` now pins the S4 invariants (SHM base `0x62000000`, region
+page-divisible, thread base page-aligned, maps ≤64, SHM window end
+≤ thread base ≤ `mem::STACK_VADDR`, thread window end below
+`STACK_VADDR`).  The target configuration (64 maps, thread base
+`0x6C000000`, SHM window `0x62000000..0x6A000000`) is verified by the
+override build on all three arches.  Default remains
+`CONFIG_USER_THREAD_STACK_BASE=0x64000000` until the S4 QE gate flips it
+together with `CONFIG_CAP_MAX_FRAME_MAPS 8→64` and the capacity-test
+migration.

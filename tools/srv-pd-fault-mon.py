@@ -35,7 +35,7 @@ def parse_args(argv=None):
     p = ap.ArgumentParser(description=__doc__)
     p.add_argument("--iso", required=True)
     p.add_argument("--probe", default=None,
-                   help="initrd probe path, e.g. /bin/vfs-srv-parity.c.elf")
+                   help="initrd probe path, e.g. /bin/vfsd.c.elf")
     p.add_argument("--probe-cmd", default=None,
                    help="shell command emitting tag lines, e.g. logprobe "
                         "(alternative to --probe loadelf/runelf flow)")

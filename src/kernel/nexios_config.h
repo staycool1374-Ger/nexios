@@ -854,6 +854,15 @@
 /// role so each PD flips independently; 0 = in-kernel driver (shipped
 /// default, bit-identical behavior). All driver-PD kernel code is
 /// `#if`-guarded (empty TUs when 0); no runtime `if` on these knobs.
+///
+/// DMA-owner policy (#476 S3): only x86_64 has a probed IOMMU gate
+/// (VT-d, issues #4/#9).  aarch64 SMMU (#168) and riscv64 IOMMU (#577)
+/// are pending: DMA-owning PDs — block-srv, net-pd, and console
+/// virtio-gpu/ramfb — receive no DMA/IRQ/MMIO device caps on those
+/// arches and run fail-closed/degraded (serial console text / no NIC)
+/// until those issues land.  x86_64 is the DMA gate; the SDF NET row
+/// returns zero caps (explicit degraded allowlist) when no device or DMA
+/// gate is captured.
 #ifndef CONFIG_DRIVER_PD_SERIAL
 #define CONFIG_DRIVER_PD_SERIAL 0
 #endif
@@ -874,9 +883,16 @@
 #ifndef CONFIG_DRIVER_PD_FB
 #define CONFIG_DRIVER_PD_FB 0
 #endif
+/// Retired (#476): block-srv is the sole block owner; enabling this
+/// build-errors below directing to CONFIG_BLOCK_SRV.  Kept defined only
+/// so existing `#if` guards stay well-formed.
 #ifndef CONFIG_DRIVER_PD_BLOCK
 #define CONFIG_DRIVER_PD_BLOCK 0
 #endif
+/// NET PD externalization (issue #48 + #476 S3 real SDF row/PD).
+/// 0 = in-kernel virtio-net probe (shipped default pending QE migration);
+/// 1 = net-pd owns the NIC via tagged NET caps/rings; kernel keeps a
+/// net_client ring consumer and never probes/programs the device.
 #ifndef CONFIG_DRIVER_PD_NET
 #define CONFIG_DRIVER_PD_NET 0
 #endif
@@ -2251,6 +2267,31 @@ extern "C" void panic(const char *msg);
 #define CONFIG_VFS_SRV 0
 #endif
 
+/// VFSD initrd handoff budget (issue #476 S4): up to 3 DMA_REGION chunks
+/// of 2 MiB each (6 MiB total).  The kernel copies the linked initrd image
+/// into the chunks at compose; an oversized image fails closed.
+#ifndef CONFIG_VFS_INITRD_MAX_BYTES
+#define CONFIG_VFS_INITRD_MAX_BYTES 0x600000ULL
+#endif
+#ifndef CONFIG_VFS_INITRD_MAX_CHUNKS
+#define CONFIG_VFS_INITRD_MAX_CHUNKS 3
+#endif
+/// Per-open VFS channel budget (issue #476 S4): 16 channels, 2 FrameUserMap
+/// slots reserved per channel in the mapping budget (32 slots).
+#ifndef CONFIG_VFS_MAX_CHANNELS
+#define CONFIG_VFS_MAX_CHANNELS 16
+#endif
+#if CONFIG_VFS_INITRD_MAX_CHUNKS < 1 || CONFIG_VFS_INITRD_MAX_CHUNKS > 3
+#error "CONFIG_VFS_INITRD_MAX_CHUNKS must be in [1, 3] (issue #476 S4)"
+#endif
+#if CONFIG_VFS_INITRD_MAX_BYTES != \
+    (CONFIG_VFS_INITRD_MAX_CHUNKS * CONFIG_USER_SHM_REGION_SIZE)
+#error "CONFIG_VFS_INITRD_MAX_BYTES must equal chunks * 2 MiB (CONFIG_USER_SHM_REGION_SIZE)"
+#endif
+#if CONFIG_VFS_MAX_CHANNELS < 1 || CONFIG_VFS_MAX_CHANNELS > 16
+#error "CONFIG_VFS_MAX_CHANNELS must be in [1, 16] (4-bit wake-tag slot field)"
+#endif
+
 // Issue #517 (Option C VFS microkernel completion): when the vfs-srv PD is
 // authoritative the kernel pins four per-open channels (kVfsMaxChannels=4 /
 // the PD's VFS_MAX_CHANNELS=4 — no channel-count knob, the wire ABI literal
@@ -2265,8 +2306,17 @@ extern "C" void panic(const char *msg);
 // The SHM window (CONFIG_USER_SHM_VA_BASE + maps * CONFIG_USER_SHM_REGION_SIZE)
 // must never overlap the thread-stack window base.
 #if CONFIG_VFS_SRV
-#if CONFIG_CAP_MAX_FRAME_MAPS < 13 || CONFIG_CAP_MAX_FRAME_MAPS > 16
-#error "CONFIG_VFS_SRV requires 13 <= CONFIG_CAP_MAX_FRAME_MAPS <= 16 (use =16; 4 channels + 1 staging + 8 ramdiskd reserve)"
+// #476 S4 mapping budget: 13 static maps (serial TX/RX=2, kbd input=1,
+// console text/status/4 scanout=6, VFSD control+up-to-3 initrd chunks=4)
+// + 2 maps per per-open channel (CONFIG_VFS_MAX_CHANNELS=16 => 32) = 45
+// <= CONFIG_CAP_MAX_FRAME_MAPS <= 64 (19 spare).  S4 target override uses
+// CONFIG_CAP_MAX_FRAME_MAPS=64; the default build keeps CONFIG_VFS_SRV=0.
+#if CONFIG_CAP_MAX_FRAME_MAPS < \
+    (13 + 2 * CONFIG_VFS_MAX_CHANNELS)
+#error "CONFIG_VFS_SRV requires CONFIG_CAP_MAX_FRAME_MAPS >= 13 + 2*CONFIG_VFS_MAX_CHANNELS (45 for 16 channels)"
+#endif
+#if CONFIG_CAP_MAX_FRAME_MAPS > 64
+#error "CONFIG_VFS_SRV requires CONFIG_CAP_MAX_FRAME_MAPS <= 64 (S4 mapping budget)"
 #endif
 #if CONFIG_USER_SHM_VA_BASE + \
         CONFIG_CAP_MAX_FRAME_MAPS * CONFIG_USER_SHM_REGION_SIZE > \
@@ -2278,8 +2328,9 @@ extern "C" void panic(const char *msg);
 /// block-srv externalization master switch (issue #47, strangler step a).
 /// 0 = in-kernel block probing (shipped default, bit-identical behavior).
 /// 1 = block-srv PD serves block I/O via SDF MMIO/DMA; the kernel skips
-/// AHCI/ATA + virtio-blk probing. Mutually exclusive with
-/// CONFIG_DRIVER_PD_BLOCK (hard error below). Default: 0.
+/// AHCI/ATA + virtio-blk probing.  Sole block owner (#476): the retired
+/// CONFIG_DRIVER_PD_BLOCK knob hard-errors below directing here.
+/// Default: 0.
 #ifndef CONFIG_BLOCK_SRV
 #define CONFIG_BLOCK_SRV 0
 #endif
@@ -2301,18 +2352,13 @@ extern "C" void panic(const char *msg);
 #if CONFIG_DRIVER_PD_MAX_CAPS < 1
 #error "CONFIG_DRIVER_PD_MAX_CAPS must be >= 1 (default 8)"
 #endif
-// Issue #48 (VERIFY NEED step-a blocker 1): block/net SDF rows land with
-// S5/S6 (PCI/virtio discovery binds). Enabling these knobs before the
-// rows exist would compose-fail the PD at boot while the kernel already
-// yielded the devices — fail closed here instead (build-time,
-// unmistakable), never a runtime wedge. The FB row landed with #51
-// (console PD: scanout chunks + text ring + status page), so
-// CONFIG_DRIVER_PD_FB is a supported configuration.
+// Issue #48/#476: the FB (#51/#476 S2) and NET (#476 S3) rows exist, so
+// CONFIG_DRIVER_PD_FB / CONFIG_DRIVER_PD_NET are supported configurations.
+// CONFIG_DRIVER_PD_BLOCK is retired: block-srv (CONFIG_BLOCK_SRV) is the
+// sole block owner (#476).  Direct callers to the supported knob instead
+// of letting a retired knob compose-fail at boot.
 #if CONFIG_DRIVER_PD_BLOCK
-#error "CONFIG_DRIVER_PD_BLOCK=1 needs the S5 block-device rows (not landed yet)"
-#endif
-#if CONFIG_DRIVER_PD_NET
-#error "CONFIG_DRIVER_PD_NET=1 needs the S6 net-device row (not landed yet)"
+#error "CONFIG_DRIVER_PD_BLOCK is retired (#476): use CONFIG_BLOCK_SRV=1 (block-srv is the sole block owner)"
 #endif
 #if CONFIG_IOPB_MAX_TASKS < 1
 #error "CONFIG_IOPB_MAX_TASKS must be >= 1 (default 8)"

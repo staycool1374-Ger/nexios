@@ -15,6 +15,20 @@
 # arch_flags, build_flags, kernel_includes.)
 src_root = meson.project_source_root() / 'src'
 
+# --- Apply-gate single-source table (#735) ---
+apply_gate_gen = files('../tools/meson/gen_apply_gate_vectors.py')
+apply_gate_def = files('kernel/arch/apply_gate_vectors.def')
+apply_gate_x86_inc = custom_target('apply_gate_vectors_x86_inc',
+  input : apply_gate_def,
+  output : 'apply_gate_vectors_x86.inc',
+  command : [py3, apply_gate_gen, '--syntax', 'nasm', '@INPUT@', '@OUTPUT@'],
+  build_by_default : true)
+apply_gate_rv64_inc = custom_target('apply_gate_vectors_rv64_inc',
+  input : apply_gate_def,
+  output : 'apply_gate_vectors_rv64.inc',
+  command : [py3, apply_gate_gen, '--syntax', 'gas', '@INPUT@', '@OUTPUT@'],
+  build_by_default : true)
+
 # --- Test sources: discovery + registry codegen (Phase 2) ---
 test_src_dir = src_root / 'kernel' / 'test'
 test_find = run_command('find', test_src_dir, '-name', '*.cpp',
@@ -172,10 +186,21 @@ if arch == 'x86_64'
     '-name', '*.asm',
     check : true)
   foreach s : x86_asm_find.stdout().strip().split('\n')
-    if s != '' and not s.endswith('/syscall/syscall_entry.asm')
+    if s != '' and not s.endswith('/syscall/syscall_entry.asm') \
+        and not s.endswith('/isr_stubs.asm')
       asm_inputs += [nasm_gen.process(s)]
     endif
   endforeach
+  # Issue #735: isr_stubs.asm is the documented exception — it includes
+  # the generated apply_gate_vectors_x86.inc and is compiled via an
+  # explicit custom_target with a depends edge (no depfile reliance).
+  isr_stubs_obj = custom_target('isr_stubs_asm_o',
+    input : files('kernel/arch/x86_64/isr_stubs.asm'),
+    output : 'isr_stubs_asm.o',
+    command : [nasm_prog, '-f', 'elf64',
+      '-I' + meson.current_build_dir(), '-o', '@OUTPUT@', '@INPUT@'],
+    depends : [apply_gate_x86_inc])
+  asm_inputs += [isr_stubs_obj]
 endif
 
 kernel_includes = [kernel_includes, include_directories('.')]
@@ -188,17 +213,31 @@ kernel_cpp = files(generic_srcs + arch_srcs)
 # in-tree .S through the C++ rule, which breaks flag parity (the .S
 # units picked up cpp flags, missing -O2 -static; issue #433 H).
 # CCFLAGS-equivalent args make the parity test see Make-identical flags.
-# The .S inputs are self-contained (no .include), so like nasm/crt0 no
-# depfile is emitted. Generated .o outputs are invisible to the
-# source-set gate on both sides (like nasm), while the link still
-# fails loudly on a missing object.
+# All other .S inputs are self-contained (no .include), so like nasm/crt0
+# no depfile is emitted.  Issue #735: riscv64/syscall_entry.S is the
+# documented exception — it includes the generated
+# apply_gate_vectors_rv64.inc and is compiled via an explicit
+# custom_target with a depends edge (no depfile reliance). Generated .o
+# outputs are invisible to the source-set gate on both sides (like
+# nasm), while the link still fails loudly on a missing object.
 s_gen = generator(cc_prog,
   output : '@BASENAME@.o',
   arguments : cc_base_flags + cc_arch_flags + cc_includes + cc_build_flags + ['-c', '@INPUT@', '-o', '@OUTPUT@'])
 asm_s_inputs = []
 foreach s : generic_s + arch_s
+  if s.endswith('/riscv64/syscall_entry.S')
+    continue
+  endif
   asm_s_inputs += [s_gen.process(s)]
 endforeach
+if arch == 'riscv64'
+  syscall_entry_obj = custom_target('syscall_entry_s_o',
+    input : files('kernel/arch/riscv64/syscall_entry.S'),
+    output : 'syscall_entry_s.o',
+    command : [cc_prog] + cc_base_flags + cc_arch_flags + cc_includes + cc_build_flags + ['-I' + meson.current_build_dir(), '-c', '@INPUT@', '-o', '@OUTPUT@'],
+    depends : [apply_gate_rv64_inc])
+  asm_s_inputs += [syscall_entry_obj]
+endif
 
 # --- crt0 (in-tree userspace entry; userspace links consume it) ---
 # Installed to the SDK staging tree (issue #171 P5) alongside libc.a.

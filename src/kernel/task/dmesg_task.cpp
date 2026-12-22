@@ -13,7 +13,6 @@
 #include <kernel/log/console_client.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/sync/sync_errors.hpp>
-#include <kernel/vfs/vfs_errors.hpp>
 #include <kernel/memory/mempool_errors.hpp>
 #include <kernel/task/scheduler_errors.hpp>
 #include <kernel/ipc/ipc_errors.hpp>

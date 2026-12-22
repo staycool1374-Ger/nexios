@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_path.hpp>            // issue #324 Tick 13 teardown trace
 #include <kernel/task/scheduler_switch_internal.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp>
@@ -143,6 +144,7 @@ void Scheduler::publish_task_death(TaskControlBlock &dead,
     ipc::DeathNotify::DeathPokes pokes{};
     latch_task_death(dead, cause, pokes);
     deliver_task_death(dead, cause, pokes);
+    sched_context_on_tcb_death(dead);
 }
 
 /// @brief Latch the death record for @p dead (phase 1 of 2, issue #665).
@@ -423,6 +425,7 @@ Scheduler::terminate_err(TaskControlBlock &task,
     // syscall_handlers_misc.cpp:108-109); must stay outside the lock.
     // Issue #672: same unconditionality for the late-corpse release.
     deliver_task_death(task, cause, death_pokes);
+    sched_context_on_tcb_death(task);
 
     // M1 scope B: successor selection + deferred-switch arm under a fresh
     // lock (peek helpers read scheduler state).  The peek runs after the
@@ -593,6 +596,7 @@ errors::SchedulerError Scheduler::terminate_err_from_trap(
     // Issue #665: latch already ran before release_zombie (INV-665-1);
     // this delivers the collected pokes after the removal.
     deliver_task_death(task, cause, trap_pokes);
+    sched_context_on_tcb_death(task);
     return errors::SCHED_ERR_OK;
 }
 

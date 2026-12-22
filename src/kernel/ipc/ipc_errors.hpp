@@ -40,7 +40,14 @@ namespace kernel::errors {
     X(PEER_DIED, 10, "Destination task died before replying")                  \
     X(REPLY_STALE, 11, "Reply token already consumed or mismatched")           \
     X(REPLY_NO_TOKEN, 12, "No live reply token for this server")              \
-    X(REPLY_BAD_ARGS, 13, "Bad reply_recv arguments")
+    X(REPLY_BAD_ARGS, 13, "Bad reply_recv arguments")                          \
+    X(NO_SCHED_CONTEXT, 14, "Caller holds no SchedContext")                    \
+    X(DONATION_DEPTH, 15, "Donation chain depth bound exceeded")               \
+    X(BUDGET_OVERRUN, 16, "Donated SchedContext budget overrun")               \
+    X(DONATION_TARGET_BUSY, 17, "Donation target busy")                        \
+    X(SCHED_CONTEXT_REVOKED, 18, "Donated SchedContext revoked")               \
+    X(DONATION_UNWOUND, 19, "Donation chain unwound")                          \
+    X(DONATION_REFUSED, 20, "Donation refused")
 
 /// @brief IPC subsystem error codes.
 // NOLINTNEXTLINE(performance-enum-size)

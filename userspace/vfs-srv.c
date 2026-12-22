@@ -1340,7 +1340,7 @@ static int map_cap(unsigned idx, unsigned kind, unsigned long handle,
     g_caps[idx].phys = phys;
     g_caps[idx].size = size;
     g_caps[idx].va = (unsigned long)va;
-    if (kind == 6) {
+    if (kind == 6 && idx == 0) {
         g_win_va = g_caps[idx].va;
         g_win_phys = phys;
         stats_publish();

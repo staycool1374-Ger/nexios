@@ -23,11 +23,12 @@
 #include <assert.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // M2 §6.2: idle resync checkpoint
 #include <kernel/task/task.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <constants.hpp>
 
 namespace kernel {
@@ -186,6 +187,7 @@ void idle_task_main() {
     }
     for (;;) {
         Scheduler::cleanup_step();
+        sched_context_service_pending();
         check_section_markers();
         crc_process_chunk();
         auth_verify_poll();
@@ -231,8 +233,8 @@ void auth_verify_poll() {
                             log::kDmesgBase_ELF + 14, log::LogSeverity::FATAL,
                             msg, static_cast<uintptr_t>(killed_id));
         Logger::error("%s", msg);
-        service::Terminal::write_fb(msg);
-        service::Terminal::write_fb("\n");
+        kernel::console_client::write_fb(msg);
+        kernel::console_client::write_fb("\n");
     }
 }
 

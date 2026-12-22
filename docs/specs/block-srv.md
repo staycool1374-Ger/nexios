@@ -7,7 +7,7 @@ kernel probing stays (gated off only when the PD owns the device).
 
 ## Wire
 
-48 B `BlockRpc` (`kernel/driver/block_srv.hpp`, mirrors `TimerRpc`):
+48 B `BlockRpc` (`kernel/ipc/block_client.hpp`; legacy `kernel/driver/block_srv.hpp` forwards there until S5, mirrors `TimerRpc`):
 op/flags/rsvd/epoch/owner id+gen/lba/arg/handle/status-op/status/aux.
 Ops: BIND, GEOMETRY, READ_BLOCK, WRITE_BLOCK, FLUSH, DMA_MAP,
 DMA_UNMAP, LOOPBACK, INJECT_MID_TRANSFER, CAP_GET (9),
@@ -113,4 +113,23 @@ sole block owner; `CONFIG_DRIVER_PD_BLOCK`/`block-pd.c`/`BLOCK`/`drv-block` are
 retired (config errors direct to `CONFIG_BLOCK_SRV`). Block row caps use tags
 `TAG_BLOCK_SHARED`/`TAG_BLOCK_MMIO`/`TAG_BLOCK_IRQ`; VFSD consumes block-srv
 channels; DMA/IOMMU is fail-closed/degraded on aarch64 (#168) and riscv64 (#577).
-S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged).
+S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged). #476 S3 landed the config
+retirement: `CONFIG_DRIVER_PD_BLOCK=1` build-errors directing to
+`CONFIG_BLOCK_SRV`, and `drv-block` is no longer registered/spawned (legacy
+`userspace/block-pd.c`/`src/kernel/driver` files remain only for S5 deletion).
+
+
+## #476 S4 block closure (landed code; defaults pending QE gate)
+
+`kernel/ipc/block_client.hpp` is the S4 client header home (52-line
+wrapper; namespace `block_srv` retained with `block_client` alias). The
+`BLOCK_SRV` SDF row now emits tagged caps in order `[TAG_BLOCK_SHARED,
+TAG_BLOCK_MMIO xN, TAG_BLOCK_IRQ xN]`: the 4-page shared sector/queue
+window first, x86_64 ATA PIO port caps + IRQ14/15 caps (or captured AHCI
+MMIO+MSIX when `CONFIG_BLOCK_SRV_AHCI_MSI=1`), and aarch64/riscv64
+virtio-blk MMIO+IRQ only behind the probed IOMMU gate (#168/#577
+pending ⇒ degraded zero-cap row). `userspace/block-srv.c` remains the
+sole block owner; `block-pd.c` is filtered out of packaging/initrd
+staging and `drv-block`/`CONFIG_DRIVER_PD_BLOCK` stay retired (source
+files deleted in S5). Defaults remain `CONFIG_BLOCK_SRV=0` pending the
+S4 QE gate (`block_srv_live` arch rows).

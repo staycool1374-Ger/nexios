@@ -20,6 +20,10 @@
 /// @brief Network stack core implementation.
 
 #include <kernel/net/net.hpp>
+#include <kernel/nexios_config.h>
+#if CONFIG_DRIVER_PD_NET
+#include <kernel/ipc/net_client.hpp>
+#endif
 #include <kernel/log/dmesg.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/arch/timer.hpp>
@@ -401,5 +405,36 @@ bool net_send_icmp_echo(Nic &nic, Ipv4Addr dst_ip, uint16_t id, uint16_t seq,
 
     return nic.send_frame(buf, frame_len);
 }
+
+#if CONFIG_DRIVER_PD_NET
+namespace {
+
+bool net_client_send_hook(const uint8_t *data, size_t len) {
+    return kernel::net_client::tx_send(data, len);
+}
+
+bool net_client_poll_hook(uint8_t *buf, size_t &len) {
+    return kernel::net_client::rx_poll(buf, len);
+}
+
+} // namespace
+
+bool net_client_attach(Nic &nic) {
+    uint8_t mac[6] = {};
+    if (!kernel::net_client::mac(mac)) {
+        return false;
+    }
+    nic = Nic{};
+    nic.name = "eth0";
+    for (size_t i = 0; i < 6; ++i) {
+        nic.mac.addr[i] = mac[i];
+    }
+    nic.send_frame = net_client_send_hook;
+    nic.poll_frame = net_client_poll_hook;
+    nic.on_frame = nullptr;
+    nic.driver_data = nullptr;
+    return true;
+}
+#endif // CONFIG_DRIVER_PD_NET
 
 } // namespace net

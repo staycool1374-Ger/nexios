@@ -63,6 +63,19 @@ static_assert(CONFIG_USER_SHM_REGION_SIZE >= arch::PAGE_SIZE,
               "user SHM region must hold at least one page");
 static_assert(CONFIG_CAP_MAX_FRAME_MAPS > 0,
               "CONFIG_CAP_MAX_FRAME_MAPS must be positive");
+// #476 S4 mapping budget (target 64 slots; S0-S3 default 8 kept until the
+// S4 QE gate flips CONFIG_CAP_MAX_FRAME_MAPS together with tests).
+static_assert(CONFIG_CAP_MAX_FRAME_MAPS <= 64,
+              "frame-map budget ceiling is 64 slots (#476 S4)");
+static_assert(CONFIG_USER_SHM_REGION_SIZE % arch::PAGE_SIZE == 0,
+              "SHM region size must be page-divisible");
+static_assert(CONFIG_USER_SHM_VA_BASE +
+                      static_cast<uint64_t>(CONFIG_CAP_MAX_FRAME_MAPS) *
+                          CONFIG_USER_SHM_REGION_SIZE <=
+                  CONFIG_USER_THREAD_STACK_BASE,
+              "SHM VA window must stay below the thread-stack window");
+static_assert(CONFIG_USER_SHM_VA_BASE == 0x62000000ULL,
+              "SHM VA window base is pinned at 0x62000000");
 
 FrameUserMap::Slot FrameUserMap::s_slots_[FrameUserMap::kMaxMaps];
 sync::SpinLock FrameUserMap::s_lock_{};

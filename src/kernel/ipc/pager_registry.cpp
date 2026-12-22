@@ -36,6 +36,7 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/core/global_state.hpp>
@@ -490,6 +491,8 @@ bool PagerRegistry::delegate_fault(kernel::TaskControlBlock &client,
     const uint64_t fault_va =
         cr2 & ~(static_cast<uint64_t>(arch::PAGE_SIZE) - 1);
     if (cr2 >= USER_SPACE_LIMIT)
+        return false;
+    if (sched_context_forbids_blocking_wait(&client))
         return false;
 
     // F8 + record creation (under the lock).

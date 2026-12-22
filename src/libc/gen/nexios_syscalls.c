@@ -633,3 +633,21 @@ long nexios_sys_health_status(
         SYS_HEALTH_STATUS, arg0, arg1, arg2, arg3, 0));
 }
 
+long nexios_sys_sc_bind(
+    long arg0, long arg1, long arg2, long arg3) {
+    return nexios_stub_map_err(__syscall5r(
+        SYS_SC_BIND, arg0, arg1, arg2, arg3, 0));
+}
+
+long nexios_sys_sc_unbind(
+    long arg0, long arg1, long arg2, long arg3) {
+    return nexios_stub_map_err(__syscall5r(
+        SYS_SC_UNBIND, arg0, arg1, arg2, arg3, 0));
+}
+
+long nexios_sys_sc_donate(
+    long arg0, long arg1, long arg2, long arg3) {
+    return nexios_stub_map_err(__syscall5r(
+        SYS_SC_DONATE, arg0, arg1, arg2, arg3, 0));
+}
+

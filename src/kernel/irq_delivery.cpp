@@ -673,22 +673,30 @@ void IrqDelivery::wait_timeout_fire(void *context) noexcept {
     auto *task = static_cast<TaskControlBlock *>(context);
     if (!TaskControlBlock::is_valid(task))
         return;
+    // Issue #738: acquire-load armed before reading plain irq_wait_gen.
+    const bool armed =
+        __atomic_load_n(&task->irq_wait_armed, __ATOMIC_ACQUIRE);
     if (task->generation != task->irq_wait_gen)
         return;
-    if (!__atomic_load_n(&task->irq_wait_armed, __ATOMIC_ACQUIRE))
+    if (!armed)
         return;
     __atomic_store_n(&task->irq_wait_timed_out, true, __ATOMIC_RELEASE);
 }
 
 bool IrqDelivery::wait_timeout_arm(TaskControlBlock &task,
                                    uint64_t timeout_ticks) {
-    // Consume any stale expiry from a previous wait first (mirrors
-    // IPC::recv_wait_arm: the resume path only sets this flag).
-    __atomic_store_n(&task.irq_wait_timed_out, false, __ATOMIC_RELEASE);
-    if (timeout_ticks == 0)
+    if (timeout_ticks == 0) {
+        __atomic_store_n(&task.irq_wait_timed_out, false, __ATOMIC_RELEASE);
         return true;
-    if (CONFIG_TICK_HZ == 0)
+    }
+    if (CONFIG_TICK_HZ == 0) {
+        __atomic_store_n(&task.irq_wait_timed_out, false, __ATOMIC_RELEASE);
         return false;
+    }
+    // Issue #738: defensive cancel-first before clearing the expiry flag.
+    if (__atomic_load_n(&task.irq_wait_armed, __ATOMIC_ACQUIRE))
+        wait_timeout_cancel(task);
+    __atomic_store_n(&task.irq_wait_timed_out, false, __ATOMIC_RELEASE);
     // Ticks to ns without 64-bit overflow (decompose around 1e9).
     const uint64_t whole = timeout_ticks / CONFIG_TICK_HZ;
     const uint64_t part = timeout_ticks % CONFIG_TICK_HZ;
@@ -708,15 +716,14 @@ bool IrqDelivery::wait_timeout_arm(TaskControlBlock &task,
     if (expiry_ns < now_ns)
         expiry_ns = 0xFFFFFFFFFFFFFFFFULL;
     task.irq_wait_gen = task.generation;
-    // Defensive cancel-first: never overwrite a live arm.
-    if (__atomic_load_n(&task.irq_wait_armed, __ATOMIC_ACQUIRE))
-        wait_timeout_cancel(task);
+    // Issue #738: publish armed=true BEFORE TimerWheel::arm (IF-restore
+    // boundary; single-owner invariant).
+    __atomic_store_n(&task.irq_wait_armed, true, __ATOMIC_RELEASE);
     if (!time::TimerWheel::arm(0, expiry_ns, wait_timeout_fire, &task,
                                &task.irq_wait_handle)) {
         __atomic_store_n(&task.irq_wait_armed, false, __ATOMIC_RELEASE);
         return false;
     }
-    __atomic_store_n(&task.irq_wait_armed, true, __ATOMIC_RELEASE);
     return true;
 }
 

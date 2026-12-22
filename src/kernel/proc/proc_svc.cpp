@@ -36,7 +36,8 @@
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/task/sched_context.hpp>
+#include <kernel/ipc/vfs_client.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/mempool.hpp>
@@ -328,6 +329,8 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
         // alloc/log/IPC and no reschedule/park in this scope.  The
         // #590 seam guard inside fire_wait_publish nests (depth 2)
         // and cannot emit a stray sti (irq_was_=false there).
+        if (sched_context_forbids_blocking_wait(cur))
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         const uint64_t child_id = child->id;
         {
             arch::IrqGuard publish_guard{};
@@ -515,7 +518,12 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     auto *exec_task = syscall_task();
     if (exec_task != nullptr && exec_task->is_thread())
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-    vfs::Vnode *vn = nullptr;
+    if (exec_task != nullptr && sched_context_task_has_sc(exec_task)) {
+        return static_cast<uint64_t>(
+            -errors::from_sched_context_error(static_cast<uint64_t>(
+                task::SchedContextError::OPERATION_FORBIDDEN)));
+    }
+    vfs_client::LocalNode *vn = nullptr;
     char path_buf[SYSCALL_MAX_PATH];
 #if CONFIG_PROC_MGR
     // Issue #564 F11 Stage B: verdict after the early presence gates
@@ -531,7 +539,7 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     if (!strncpy_from_user(path_buf, reinterpret_cast<const char *>(arg0),
                            SYSCALL_MAX_PATH))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-    vn = vfs::resolve(path_buf);
+    vn = vfs_client::local_resolve(path_buf);
     if (!vn)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -542,29 +550,30 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     // accumulate the combined string length for the stack-reservation check.
     uint64_t str_total = 0;
     if (!validate_argv_envp(argv, true, &str_total)) {
-        vfs::release(vn); // issue #268: vn already owned here
+        vfs_client::local_release(vn); // issue #268: vn already owned here
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     if (!validate_argv_envp(envp, true, &str_total)) {
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-    if (vn->size == 0 || vn->size > 512_KiB) {
-        vfs::release(vn); // issue #268
+    const uint64_t vn_size = vfs_client::local_size(vn);
+    if (vn_size == 0 || vn_size > 512_KiB) {
+        vfs_client::local_release(vn); // issue #268
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-    size_t file_pages = (static_cast<size_t>(vn->size) + 4095) / 4096;
+    size_t file_pages = (static_cast<size_t>(vn_size) + 4095) / 4096;
     uint64_t file_phys = PMM::alloc_contiguous(file_pages);
     if (!file_phys) {
-        vfs::release(vn); // issue #268
+        vfs_client::local_release(vn); // issue #268
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     uint8_t *file_buf =
         reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + file_phys);
-    uint64_t want_size = vn->size; // capture before release below
-    int64_t r = vn->ops->read(*vn, file_buf, want_size, 0);
-    vfs::release(vn); // issue #268: image is buffered, vnode unneeded below
+    uint64_t want_size = vn_size; // capture before release below
+    int64_t r = vfs_client::local_read(vn, file_buf, want_size, 0);
+    vfs_client::local_release(vn); // issue #268: image is buffered, vnode unneeded below
     if (r <= 0 || static_cast<uint64_t>(r) != want_size) {
         for (size_t i = 0; i < file_pages; ++i)
             PMM::free_page(file_phys + i * 4096);

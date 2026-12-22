@@ -96,8 +96,8 @@ tracking issue; it is never presented as already true.
 | Time | 80–83 live in-kernel (`sys_clock_gettime`, `sys_nanosleep`, `sys_timer_create`, `sys_timerfd_create`); timer-srv PD + real proxy behind `CONFIG_TIMER_SRV` (default 0, increment 1: proxy + PD land, OFF leg retained, QE port gates increment 2) | kernel keeps tick + replenishment + timeout faults; POSIX time is timer-srv RPC | #194 |
 | VFS / FS | `vfs.cpp` core + 7 backends + fd table; vfs-srv shadows the kernel path (`vfs/vfs_srv.cpp`) | capability-mediated split with per-open channels; backends in PD | #517 (supersedes #47) |
 | Block | in-kernel AHCI / ATA / virtio; block-srv live path (`driver/block_srv.cpp`) | block PD owns device via SDF caps + IOMMU domain | #517 |
-| Drivers | PD sources `userspace/{serial,kbd,rtc,fb,block,net}-pd.c`; kernel probing retained | PDs own devices; kernel keeps routing slots only | #476 |
-| Console / FB | `fb-pd.c` console PD over SHM; in-kernel `Terminal` and shell remain | emulation in PD; kernel keeps panic raw write only | #476 |
+| Drivers | PD sources `userspace/console.c` + `userspace/{serial,kbd,rtc,net}-pd.c` (legacy fb/block artifacts pending S5 deletion); kernel probing retained behind per-role knobs (NET row/PD + `net_client` landed in #476 S3; kernel virtio-net probe gated OFF under `CONFIG_DRIVER_PD_NET=1`) | PDs own devices; kernel keeps routing slots only | #476 |
+| Console / FB | `userspace/console.c` on `PdRole::FB` (tagged FB caps, bounded render/status/capture); kernel legacy `Framebuffer`/`Terminal` only when `CONFIG_DRIVER_PD_FB=0` and panic raw write | emulation in PD (#476 S2 landed; demo unregistered; legacy `fb-pd`/`term-srv` artifacts pending S5 deletion) | #476 |
 | Supervision | in-kernel `daemon_mgr` (`MAX_RESTART_COUNT = 10`, no backoff, polled from `on_tick`); death notify syscalls 66–68 | supervisor PD with restart policy, cap re-derive, client rebind | #191, #516 |
 | Caps | `CapType` {Null, Task, Endpoint, Frame, CNode, Untyped, Mmio, Irq, IoMmuDma, Msix, Wdog} | add TCB, VSpace, PageTable, Notification, SchedContext; split delete/revoke | #50, F1, F2 |
 | Process mgmt | `FORK/EXEC/WAITPID/KILL/GETPID` in kernel | proc-mgr PD over TCB/VSpace mechanisms | F11 |
@@ -362,11 +362,21 @@ message between servers SHALL fit 48 B (`BlockRpc` is `static_assert`ed
 - Donated: the caller's SchedContext (budget, period, priority).
 - Lifetime: lent on Call, returned exactly once on reply, on timeout fault,
   or on server death. A SchedContext SHALL NOT be held by two TCBs at once.
-- Chain depth bound: `TBD at API freeze`; a Call that would exceed it fails
-  with a typed error before blocking.
-- Overrun: budget exhaustion inside a passive server raises a timeout fault
-  to the server's fault endpoint; the handler resets the server to its
-  receive state and error-replies the client.
+- Chain depth bound: `kSchedContextMaxChainDepth = 4` (#190 M13); a Call
+  that would exceed it fails with typed `DEPTH_EXCEEDED` (IPC
+  DONATION_DEPTH) before blocking.
+- Overrun: budget exhaustion inside a passive server is handled
+  kernel-side (`reset_with_notify`): the chain unwinds, SC returns to
+  root exactly once, the server is parked/reset to receive with
+  `reset_pending`, root observes `IPC_ERR_BUDGET_OVERRUN` (614–620 block),
+  and a 48 B timeout fault record (`SchedContextFaultMsg`, type
+  0x53434654, sender_id=0 kernel-origin sentinel, consumed/budget ticks)
+  is delivered to the handler bound via `Endpoint::bind_receiver` (task
+  msg_queue; no endpoint syscall; handler is application-level recovery
+  only, kernel reset is authoritative). Explicit loans reset to UNBOUND
+  with deferred loan-pin release. Fault queue-full: attempts < 4
+  retained, attempt 4 dropped and counted; `service_pending` is invoked
+  only in task context at Syscall/receive/send_sync/idle sites.
 - Passive server initialisation: a passive server SHALL be started on a
   temporary SchedContext, reach its receive point, and then unbind (N8). The
   same sequence is mandatory after every restart (§9.3).
@@ -573,13 +583,29 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    (`ready_queue_manager.cpp`); REQUIRED: an exhausted server SHALL NOT be
    demoted to level 0 unless the SDF declares it background-only, or the
    breaker SHALL be able to serve it.
-3. **Protocol.** §5.5. Budget replenishment bounded by an `extra_refills`
-   style limit per SchedContext, value `TBD at API freeze`.
-4. **Failure.** Timeout fault → server fault endpoint; server death →
-   donation returned to the client with a typed error (§10 D1).
+3. **Protocol.** §5.5. `extra_refills = 0`; window advance
+   `remaining = budget_c`, `period_t >= budget_c >= 1`; tick scan charges
+   the running holder once (BOUND depth 0 / DONATED / LOANED) and skips
+   the legacy TCB `remaining_ticks` charge for SC-held tasks. Depth-0
+   owner overrun demotes to `kSchedContextExhaustedPriority = 1` until
+   the next window. N7–N9 syscalls 108–110 (`MAX_SYSCALL = 111`),
+   typed error block 1301–1320 and IPC block 614–620; implicit Call
+   donation only targets PASSIVE servers (NORMAL path byte-identical);
+   plain sends to PASSIVE require an explicit LOANED holder; explicit
+   loan nesting is refused (`DONATED`); return-on-reply fires at all
+   receive exits (publish guard close and RUNNING exits) with deferred
+   client wake flags.
+4. **Failure.** Timeout fault → kernel reset + 48 B fault record to the
+   bound handler (queue-full attempts ≤ 4, then counted drop); server
+   death → total chain unwind (dead intermediate/root included, direct
+   `(id,gen)` sidecar lookup, purge stale queued requests via
+   `probe_pop_from_sender`) and SC returned once with root
+   `abort_code = DONATION_UNWOUND` → IPC `DONATION_UNWOUND` (§10 D1).
 5. **Verification.** `cap_schedctx`: donate/return exactly once; overrun
    fault; three-hop chain keeps the client's priority at every hop; server
-   killed mid-call returns the donation; ResourceTracker delta 0.
+   killed mid-call returns the donation; return-on-reply all sites;
+   explicit-loan nesting refusal; purge drain; fault delivery/payload;
+   lock-free readers under held lock; ResourceTracker delta 0.
 
 ### 8.2 Memory manager and frame/region manager (#193)
 
@@ -747,11 +773,12 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    death clears only that task's op/waiter state outside locks (sibling
    shared-fd refs keep OPEN). block-srv death: device quiesced and IOMMU
    domain detached before frames are reclaimed (§10 D2).
-5. **Verification.** ON gate per arch: `vfs_srv_live` (14),
-   `vfs_chan_live` (7), `vfs_route_live` (5), `vfs_chan_fault` (8),
-   `vfs_chan_epoch` (2); `block_srv_live` parity (byte-identical to the
-   kernel path); `vfs_server_restart`; `block_dma_isolated`;
-   `vfs_authorize_toctou`. OFF gate: full 2×3 `run_all_classes.sh`.
+5. **Verification.** ON gate per arch: `vfsd_live` (replaces retired
+   `vfs_srv_live`; #476 S4), `vfs_chan_live` (7), `vfs_route_live` (5),
+   `vfs_chan_fault` (8), `vfs_chan_epoch` (2); `block_srv_live` parity
+   (byte-identical to the kernel path); `vfs_server_restart`;
+   `block_dma_isolated`; `vfs_authorize_toctou`. OFF gate: full 2×3
+   `run_all_classes.sh`.
    Overhead counters assert zero kernel-task LOCAL vfs/channel/wake/
    notify/auth, zero REMOTE VFS RPC with `service==ops`, `notify==ops`,
    and `auth_calls==ops` separately on the user path. Shadow-mode flip
@@ -1423,3 +1450,85 @@ S0 contract details (normative; implemented per slice):
   channels make map/read/write/fstat zero-RPC after map; close/revoke is
   async and epoch invalidation wakes clients with typed errors; initrd is
   chunked (`≤3×2 MiB`, symbols `_binary_initrd_cpio_start/_end`); see §8.5.
+
+## #476 S3 — NET row/PD, HAL/virtio split, DMA policy (landed; default 0)
+
+S3 lands the NET SDF row (`NET_MMIO`, `NET_IRQ`, `NET_DMA`, `NET_RX_RING`,
+`NET_TX_RING`, `NET_SHARED_WINDOW`; zero caps = explicit degraded no-device
+row in `sdf_zero_caps_allowed`), HAL-only `capture_net_topology()` +
+`arch::virtio_find_device_topology` (topology metadata only; no queue/device
+programming), `userspace/net-pd.c` real virtio-net PD + `userspace/driver_lib.h`
+static-inline helpers, `kernel/ipc/net_client.hpp` implementation in
+`kernel/ipc/ipc.cpp` (bounded RX/TX packet rings, epoch validation, no
+register access), and the temporary `src/kernel/net/net.cpp` consumer.
+`CONFIG_DRIVER_PD_NET` stays 0 pending QE migration (`net_pd_caps`,
+`net_degraded_no_device`, `net_aarch64_riscv_fail_closed_no_iommu`, plus
+`drivers`/`network_core`); the row/code builds with NET=1 on all three arches.
+`CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
+`drv-block` is not registered/spawned. DMA-owner policy is enforced by the
+row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
+riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps and run degraded
+fail-closed. Legacy `driver/virtio_*` net programming is compiled out under
+the flip (old files remain for S5 deletion).
+
+
+## #476 S4 — VFSD/block externalization, mapping-budget code, compatibility (landed code; defaults pending QE gate)
+
+S4 landed the VFSD/block ABI and budget code on all three arches while
+keeping the shipped defaults until the S4 QE gate:
+
+- **VFSD ABI/homes.** `ipc/vfs_types.hpp` publishes `VfsStat`, `Dirent`,
+  `OpenChannelDesc`, `VfsRpc`, the 48 B wire layout, per-open channel
+  layout/wake tag and VFS error table; `ipc/vfs_client.hpp` owns
+  bind/PID/epoch/restart/fault hooks; `ipc/vfs_channel_client.hpp`
+  owns the route/channel/close/revoke/fault operations (both impls
+  retained in `vfs/vfs.cpp` until S5 so callers never include legacy
+  `kernel/vfs` headers);
+  `cap/fd_table.hpp` (`cap/cap.cpp`) owns `FdKind` (`CHANNEL`,
+  `PIPE_CHANNEL`, `DEV_NULL/TTY/CONSOLE/KBD/RANDOM`, `TIMERFD`),
+  channel cap/gen/epoch/owner/offset/refcount and local lseek/fstat/
+  fcntl/dup/fork; `cap/cwd.hpp` owns packed cwd handle/epoch + cached
+  path (legacy vnode side table until S5); `elf/boot_image.hpp`
+  (`elf_loader.cpp`) reads uniform `_binary_initrd_cpio_start/_end` and
+  fails closed above `CONFIG_VFS_INITRD_MAX_BYTES`; `time/timerfd.hpp`
+  (`posix_time.cpp`) owns timerfd fd-kind semantics (no vnode);
+  `ipc/block_client.hpp` is the block client header home.
+- **Userspace.** `userspace/vfsd.c` is authoritative (16 channels,
+  control cap index 0 + initrd chunks index 1..3, bounded VfsRpc,
+  close/revoke/epoch restart, legacy VfsdMsg 100..113 compatibility
+  policy); `userspace/block-srv.c` remains sole block owner; legacy
+  `vfs-srv.c`/`vfs-srv-parity.c`/`block-pd.c` files stay for S5 but
+  packaging no longer stages their ELFs. `tools/vfsd-parity.sh` targets
+  `vfsd_live`; `tools/vfs-srv-parity.sh` is a compatibility stub.
+- **SDF/TaskDef.** `sdf_row(VFS_SRV)` = `TAG_VFS_CONTROL` (4 pages) +
+  up to 3 `TAG_VFS_INITRD_CHUNK` caps ≤2 MiB each; compose copies the
+  initrd via HHDM and refuses oversize. `sdf_row(BLOCK_SRV)` emits
+  tagged `[BLOCK_SHARED, BLOCK_MMIO?, BLOCK_IRQ?]` real caps (x86 ATA/
+  AHCI; off-x86 virtio-blk only with probed IOMMU; else degraded zero).
+  `taskdefs.cpp` has exactly one `"vfsd"` row (`bin/vfsd.c.elf`,
+  VFS_SRV role/hooks when enabled) and one `block-srv` row; `vfs-srv`
+  alias and `drv-block` are gone. `vfsd.hpp/.cpp` is a thin PID
+  accessor forwarding to `pd_registry::role_pid(VFS_SRV)`; `pd_registry`
+  snapshot/reset covers VFS_SRV and iocd PID cells; `src/lib/test.cpp`
+  logs via `pd_registry`/`iocd_client`.
+- **Budget.** 64 FrameUserMap slots / 64 SHM rings / 128 foreign slots
+  / SHM VA `0x62000000..0x6A000000` / thread base `0x6C000000` /
+  16 channels / initrd 6 MiB in 3×2 MiB chunks: implemented and pinned
+  by static asserts; verified by the target-budget override build
+  (`-DCONFIG_VFS_SRV=1,-DCONFIG_BLOCK_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=64,
+  -DCONFIG_SHM_MGR_MAX_RINGS=64,-DCONFIG_USER_THREAD_STACK_BASE=0x6C000000`)
+  on x86_64/aarch64/riscv64. Defaults stay 8/8/`0x64000000`/VFS_SRV=0/
+  BLOCK_SRV=0 until the S4 QE gate flips them with the test migrations
+  (exact pending hunks in `configuration.md` §1.14a).
+- **S4 caller migration.** Production callers (`kernel.cpp`,
+  `syscall_handlers_fs.cpp`, `syscall.cpp`, `proc_svc.cpp`,
+  `elf.cpp`/`elf_shared.cpp`/`elf_loader.cpp`, `shell.cpp`, `cap.cpp`,
+  `ipc.cpp`) no longer include legacy `kernel/vfs` or `kernel/driver`
+  headers; they call the S4 clients/facades (`vfs_client`,
+  `vfs_channel_client`, `driver_client`, `procfs_client`,
+  `arch/hal/fw_cfg.hpp`) whose implementations remain in retained legacy
+  TUs (`vfs.cpp`, `driver/driver.cpp`, `driver_pds.cpp`,
+  `driver/virtio_net.cpp`) until S5. Remaining legacy includes live only
+  in those retained dirs, tests and userspace. S5 migrates the 62-entry
+  test scan and removes `src/kernel/vfs/**` + `src/kernel/driver/**`
+  (keeping only the new client/header homes and `ipc/pd_registry.cpp`).

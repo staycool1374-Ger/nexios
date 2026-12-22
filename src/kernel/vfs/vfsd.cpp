@@ -17,32 +17,27 @@
  */
 
 /// @file vfsd.cpp
-/// @brief VFS daemon PID management.
+/// @brief S4 compatibility accessor: VFSD PID forwards to the
+///        pd_registry VFS_SRV role cell (removed in S5).
 
 #include <kernel/vfs/vfsd.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/task/scheduler.hpp>
 
 namespace kernel {
 namespace vfsd {
 
-static uint64_t g_vfsd_pid = 0;
-
-/// @brief Record the PID of the VFS daemon task.
 void set_vfsd_pid(uint64_t pid) {
-    g_vfsd_pid = pid;
+    pd_registry::set_role_pid(sdf::PdRole::VFS_SRV, pid);
 }
 
-/// @brief Get the recorded VFS daemon PID.
-/// @return The PID, or 0 if not yet set.
 uint64_t get_vfsd_pid() {
-    return g_vfsd_pid;
+    return pd_registry::role_pid(sdf::PdRole::VFS_SRV);
 }
 
-/// @brief Check if the current task is the VFS daemon.
-/// @return true if the current task's PID matches the daemon PID.
 bool is_vfsd_task() {
     auto *cur = Scheduler::current_task();
-    return cur && cur->id == g_vfsd_pid;
+    return cur && cur->id == pd_registry::role_pid(sdf::PdRole::VFS_SRV);
 }
 
 } // namespace vfsd

@@ -35,6 +35,7 @@
 #include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/sync/irq_contract.hpp> // issue #546-A DeclaredWaitScope (W-3)
 #include <kernel/task/task.hpp>
 #include <kernel/kernel.hpp>
@@ -562,6 +563,10 @@ uint64_t Syscall::sys_thread_join(uint64_t arg0, uint64_t arg1, uint64_t arg2,
             __atomic_store_n(&cur->join_target_id_, uint64_t{0},
                              __ATOMIC_RELEASE);
             return static_cast<uint64_t>(errors::SYS_ERR_OK);
+        }
+        if (sched_context_forbids_blocking_wait(cur)) {
+            cur->thread_join_unregister();
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         }
         // Register as the joiner (CAS: exactly one joiner wins) unless
         // already registered from a previous pass.  The slot write is

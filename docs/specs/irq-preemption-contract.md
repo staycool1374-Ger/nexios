@@ -156,23 +156,35 @@ neither a WCET concern (§8) nor a park interaction: the park predicate's
 the clear never calls into park or reschedule code.  Console wire I/O under
 locks/IRQ-off/ISR is covered separately by §8.1.
 
-### Deferred-switch epilogue depth-2 apply allowlist (#722)
+### Deferred-switch epilogue depth-2 apply allowlist (#722, consolidated #735)
 
 The deferred-switch epilogue applies an arm only at the arm's own depth
 (INV-DS-11). Depth <= 1 applies at any vector/cause; depth >= 3 always
 restores with the arm retained. At depth 2 only the listed vectors/causes
-may apply:
+may apply. Consolidated in #735 (no behavior change): the single source
+is `src/kernel/arch/apply_gate_vectors.def`, bound by
+`src/kernel/arch/apply_gate_vectors.hpp` (compile-time validator),
+consumed by `src/kernel/arch/x86_64/isr_stubs.asm` and
+`src/kernel/arch/riscv64/syscall_entry.S` via generated
+`apply_gate_vectors_{x86,rv64}.inc` custom targets
+(`tools/meson/gen_apply_gate_vectors.py`).
 
 | Arch | Depth-2 apply allowlist | Anchor |
 |---|---|---|
-| x86_64 | vector `32` (legacy PIT/IRQ0 parity), `0xE0` (APIC timer), `0xE1` (SCHED_APPLY self-trigger) | `src/kernel/arch/x86_64/isr_stubs.asm` |
-| riscv64 | cause `5` (S-timer), cause `1` (SSIP self-trigger) | `src/kernel/arch/riscv64/syscall_entry.S` |
-| aarch64 | none (nesting counter identically 0, INV-NEST-2/INV-DEPTH-6; unconditional apply at depth 0) | `src/kernel/arch/aarch64/vectors.S` |
+| x86_64 | vector `32` (legacy PIT/IRQ0 parity), `0xE0` (APIC timer), `0xE1` (SCHED_APPLY self-trigger) | `src/kernel/arch/apply_gate_vectors.def`; asm consumer `src/kernel/arch/x86_64/isr_stubs.asm` |
+| riscv64 | cause `5` (S-timer), cause `1` (SSIP self-trigger) | `src/kernel/arch/apply_gate_vectors.def`; asm consumer `src/kernel/arch/riscv64/syscall_entry.S` |
+| aarch64 | none (nesting counter identically 0, INV-NEST-2/INV-DEPTH-6; unconditional apply at depth 0; proof anchor `src/kernel/arch/aarch64/vectors.S:360-370`) | `src/kernel/arch/aarch64/vectors.S:360-370` |
 
+Cross-arch review (#735, no behavior change): x86_64 depth-2 allows
+`32`/`0xE0`/`0xE1` from the single source (APIC timer/self-trigger
+identifiers derive from it); riscv64 depth-2 allows causes `5`/`1`
+(interrupt controller cause constants derive from it); aarch64 has no
+depth-2 filter (`vectors.S:360-370` apply_epilogue=0, INV-DEPTH-6).
 Observed dynamic traffic at depth 2 is only `0xE0`/`0xE1`; vector 32 is
 retained for legacy parity and vector 0 redirects to restore. Any allowlist
-change requires cross-arch review and single-source vector registration
-tracking in #735.
+change requires cross-arch review and a single-source update in
+`src/kernel/arch/apply_gate_vectors.def` (consolidated in #735, no behavior
+change).
 
 ## 4b. INV-LOCK-1..4: one spinlock story, enforced (issue #546-B)
 

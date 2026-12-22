@@ -20,17 +20,20 @@
 /// @brief POSIX time/timer registries over the HRT clock + wheel (issue #76).
 
 #include <kernel/time/posix_time.hpp>
+#include <kernel/time/timerfd.hpp>
+#include <kernel/time/timer_srv.hpp>
 #include <kernel/time/rtc_client.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/arch/hal/rtc.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
 #include <kernel/sync/spinlock_order.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/park_trace.hpp> // issue #647 Phase-2 arm/fire witness
 #include <kernel/test/resource_tracker.hpp>
 
@@ -136,7 +139,7 @@ uint64_t read_seconds() noexcept {
             return g_cached_secs; // PD-dead: cached boot epoch (degraded)
         }
         if (!g_rtc_bound || g_rtc_bound_epoch != epoch) {
-            if (driver_pds::pd_bind_rtc()) {
+            if (driver_client::pd_bind_rtc()) {
                 g_rtc_bound = true;
                 g_rtc_bound_epoch = epoch;
             }
@@ -148,13 +151,13 @@ uint64_t read_seconds() noexcept {
         if (cur == nullptr) {
             return g_cached_secs;
         }
-        driver_pds::DriverRpc req{};
-        req.op = static_cast<uint8_t>(driver_pds::DrvOp::RTC_READ);
+        driver_client::DriverRpc req{};
+        req.op = static_cast<uint8_t>(driver_client::DrvOp::RTC_READ);
         req.owner_id = static_cast<uint32_t>(cur->id);
         req.owner_gen = cur->generation;
         req.epoch = epoch;
-        driver_pds::DriverRpc reply{};
-        if (driver_pds::pd_rpc(sdf::PdRole::RTC, req, reply) &&
+        driver_client::DriverRpc reply{};
+        if (driver_client::pd_rpc(sdf::PdRole::RTC, req, reply) &&
             reply.status == 0 && reply.arg0 != 0) {
             g_cached_secs = reply.arg0;
             return g_cached_secs;
@@ -208,6 +211,14 @@ void read_time(arch::tm &out) noexcept {
     out.tm_wday = 0;
     out.tm_yday = 0;
     out.tm_isdst = 0;
+}
+
+bool ensure_bound() noexcept {
+    return driver_client::pd_bind_rtc();
+}
+
+bool push_anchor_epoch() noexcept {
+    return driver_client::pd_rtc_push_epoch();
 }
 
 } // namespace rtc_client
@@ -671,31 +682,23 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
     if (budget_ns == 0) {
         return true;
     }
-    __atomic_store_n(&task.sleep_expired, false, __ATOMIC_RELEASE);
-    task.sleep_gen = task.generation;
-    // Defensive cancel-first: never overwrite a live arm (unreachable
-    // under single-arm discipline, closed by construction — recv pattern).
+    // Issue #738: defensive cancel-first (older arm) before clearing the
+    // expiry flag so a late fire from the cancelled slot cannot re-set it.
     if (__atomic_load_n(&task.sleep_armed, __ATOMIC_ACQUIRE)) {
         sleep_cancel(task);
     }
+    __atomic_store_n(&task.sleep_expired, false, __ATOMIC_RELEASE);
+    task.sleep_gen = task.generation;
     const uint64_t now_ns = arch::Timer::ns_monotonic();
     uint64_t expiry_ns = sat_add(now_ns, budget_ns);
     if (expiry_ns < now_ns) {
         expiry_ns = kUint64Max;
     }
     task.sleep_expiry_ns = expiry_ns;
-    if (!TimerWheel::arm(0, expiry_ns, sleep_fire, &task,
-                         &task.sleep_handle)) {
-        __atomic_store_n(&task.sleep_armed, false, __ATOMIC_RELEASE);
-        return false;
-    }
-    __atomic_store_n(&task.sleep_armed, true, __ATOMIC_RELEASE);
 #if CONFIG_PARK_DIAG
     {
-        // #647: record the arm (reuse the now_ns sample above — no new
-        // clock read). Clear first so a reused slot never shows a stale
-        // fire stamp; task context here, no lock needed (single writer
-        // per task: the task's own arm path; readers generation-check).
+        // #647: initialize the record BEFORE publishing armed/arming so a
+        // valid fire cannot be erased by a post-arm reset; reuse now_ns.
         SleepDiagRecord &rec =
             g_sleep_diag[task.id % kSleepDiagSlots];
         rec.task_id = task.id;
@@ -706,19 +709,34 @@ bool PosixTime::sleep_arm(TaskControlBlock &task,
         rec.fire_ns = 0;
         rec.budget_ns = budget_ns;
         rec.fired = 0;
+    }
+#endif
+    // Issue #738: publish armed=true BEFORE TimerWheel::arm — the wheel
+    // guard restores IF on return and a pending tick can fire the slot
+    // immediately; a callback must never observe a live slot unarmed.
+    // Single-owner: no cancel targets a task concurrent with its own arm.
+    __atomic_store_n(&task.sleep_armed, true, __ATOMIC_RELEASE);
+    if (!TimerWheel::arm(0, expiry_ns, sleep_fire, &task,
+                         &task.sleep_handle)) {
+        __atomic_store_n(&task.sleep_armed, false, __ATOMIC_RELEASE);
+#if CONFIG_PARK_DIAG
+        SleepDiagRecord &rec = g_sleep_diag[task.id % kSleepDiagSlots];
+        rec.task_id = 0;
+        rec.generation = 0;
+#endif
+        return false;
+    }
+#if CONFIG_PARK_DIAG
+    {
+        // Success-only accounting after the slot is live.
         __atomic_fetch_add(&g_sleep_arm_total, 1, __ATOMIC_RELAXED);
-        // #647 Phase-2: arm witness. Ticks from the same integer
-        // formula as the PARK-DIAG budget_ticks (ceil-free).
-        {
-            const uint64_t arm_ticks =
-                CONFIG_TICK_HZ != 0
-                    ? (budget_ns *
-                       static_cast<uint64_t>(CONFIG_TICK_HZ)) /
-                          1000000000ULL
-                    : 0;
-            park_trace_record(ParkTraceKind::SleepArm, task, arm_ticks,
-                              0);
-        }
+        const uint64_t arm_ticks =
+            CONFIG_TICK_HZ != 0
+                ? (budget_ns *
+                   static_cast<uint64_t>(CONFIG_TICK_HZ)) /
+                      1000000000ULL
+                : 0;
+        park_trace_record(ParkTraceKind::SleepArm, task, arm_ticks, 0);
     }
 #endif
     return true;
@@ -796,6 +814,9 @@ void PosixTime::reapply_wakes(uint32_t sched_cpu) noexcept {
         if (Scheduler::admin_absorb_wake(*waiter)) {
             continue;
         }
+        if (!sched_context_mark_ready_guarded(*waiter)) {
+            continue;
+        }
         if (waiter->state == TaskState::BLOCKED) {
             waiter->state = TaskState::READY;
         } else if (waiter->state != TaskState::READY) {
@@ -832,6 +853,8 @@ void PosixTime::sleep_fire(void *context) noexcept {
 #endif
         return;
     }
+    // Issue #738: acquire-load armed before reading plain sleep_gen.
+    const bool armed = __atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE);
     if (task->generation != task->sleep_gen) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_generation, 1, __ATOMIC_RELAXED);
@@ -840,7 +863,7 @@ void PosixTime::sleep_fire(void *context) noexcept {
 #endif
         return;
     }
-    if (!__atomic_load_n(&task->sleep_armed, __ATOMIC_ACQUIRE)) {
+    if (!armed) {
 #if CONFIG_PARK_DIAG
         __atomic_fetch_add(&g_sleep_drop_unarmed, 1, __ATOMIC_RELAXED);
         // #647 Phase-2: fire witness, gate index 3 (unarmed).
@@ -1006,6 +1029,176 @@ void PosixTime::posix_time_diag_snapshot(SleepDiagSnapshot &out) noexcept {
     }
 }
 #endif
+
+
+namespace timerfd {
+
+namespace {
+
+struct TimerfdShareRef {
+    uint64_t current;
+    uint32_t refs;
+};
+
+constexpr size_t kMaxShareRefs = 64;
+sync::SpinLock g_share_refs_lock{sync::LockRank::Leaf};
+TimerfdShareRef g_share_refs[kMaxShareRefs] = {};
+
+// Match by timerfd slot index (low 32 bits of the packed tag): TIMER_SRV
+// bumps the slot generation on every disarm, so every generation ever
+// carried by a descriptor of the same slot must resolve to the latest
+// published tag (chained disarm/dup transitions stay transitive).
+bool share_ref_entry_matches(const TimerfdShareRef &e,
+                             uint64_t tag) noexcept {
+    return e.refs != 0 &&
+           (e.current & 0xFFFFFFFFULL) == (tag & 0xFFFFFFFFULL);
+}
+
+void share_ref_retain(uint64_t tag) noexcept {
+    if (tag == 0) {
+        return;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    size_t free_idx = kMaxShareRefs;
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], tag)) {
+            if (g_share_refs[i].refs < 0xFFFFFFFFU) {
+                g_share_refs[i].refs++;
+            }
+            return;
+        }
+        if (g_share_refs[i].refs == 0 && free_idx == kMaxShareRefs) {
+            free_idx = i;
+        }
+    }
+    if (free_idx < kMaxShareRefs) {
+        g_share_refs[free_idx].current = tag;
+        g_share_refs[free_idx].refs = 2;
+    }
+}
+
+uint64_t share_ref_resolve(uint64_t tag) noexcept {
+    if (tag == 0) {
+        return 0;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], tag)) {
+            return g_share_refs[i].current;
+        }
+    }
+    return tag;
+}
+
+void share_ref_retag(uint64_t old_tag, uint64_t new_tag) noexcept {
+    if (old_tag == 0 || new_tag == 0) {
+        return;
+    }
+    if ((old_tag & 0xFFFFFFFFULL) != (new_tag & 0xFFFFFFFFULL)) {
+        return;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], old_tag)) {
+            g_share_refs[i].current = new_tag;
+            return;
+        }
+    }
+}
+
+bool share_ref_release(uint64_t tag, uint64_t &out_resolved) noexcept {
+    out_resolved = tag;
+    if (tag == 0) {
+        return true;
+    }
+    sync::IrqSpinLockGuard guard(g_share_refs_lock);
+    for (size_t i = 0; i < kMaxShareRefs; ++i) {
+        if (share_ref_entry_matches(g_share_refs[i], tag)) {
+            out_resolved = g_share_refs[i].current;
+            if (g_share_refs[i].refs > 1) {
+                g_share_refs[i].refs--;
+                return false;
+            }
+            g_share_refs[i].current = 0;
+            g_share_refs[i].refs = 0;
+            return true;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+int64_t create(uint64_t clock_id, uint64_t owner_id, uint32_t owner_gen,
+               uint32_t &out_slot, uint32_t &out_gen) noexcept {
+    out_slot = 0;
+    out_gen = 0;
+    const int64_t idx = PosixTime::timerfd_slot_alloc(clock_id, owner_id,
+                                                      owner_gen);
+    if (idx < 0) {
+        return idx;
+    }
+    const uint32_t gen =
+        PosixTime::timerfd_slot_gen_for_owner(static_cast<uint32_t>(idx),
+                                              owner_id, owner_gen);
+    if (gen == 0) {
+        PosixTime::timerfd_slot_free(static_cast<uint32_t>(idx), 0, owner_id,
+                                     owner_gen);
+        return -kPosixErrBadFd;
+    }
+    out_slot = static_cast<uint32_t>(idx);
+    out_gen = gen;
+    return 0;
+}
+
+int64_t settime(uint32_t slot, uint32_t slot_gen, const ItimerspecU &spec,
+                uint64_t owner_id, uint32_t owner_gen) noexcept {
+    return PosixTime::timerfd_settime(slot, slot_gen, spec, owner_id,
+                                      owner_gen);
+}
+
+int64_t read(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+             uint32_t owner_gen, uint64_t &out_count) noexcept {
+    return PosixTime::timerfd_consume(slot, slot_gen, owner_id, owner_gen,
+                                      out_count);
+}
+
+void close(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+           uint32_t owner_gen) noexcept {
+    PosixTime::timerfd_slot_free(slot, slot_gen, owner_id, owner_gen);
+}
+
+uint64_t resolve_tag(uint64_t tag) noexcept {
+    return share_ref_resolve(tag);
+}
+
+void set_tag(uint64_t old_tag, uint64_t new_tag) noexcept {
+    share_ref_retag(old_tag, new_tag);
+}
+
+void retain_tag(uint64_t tag) noexcept { share_ref_retain(tag); }
+
+void close_tag(uint64_t tag, uint64_t owner_id, uint32_t owner_gen) noexcept {
+    uint64_t resolved = 0;
+    if (!share_ref_release(tag, resolved)) {
+        return;
+    }
+    if (resolved == 0) {
+        return;
+    }
+    const uint32_t slot = static_cast<uint32_t>(resolved & 0xFFFFFFFFULL);
+    const uint32_t gen =
+        static_cast<uint32_t>((resolved >> 32) & 0xFFFFFFFFULL);
+#if CONFIG_TIMER_SRV
+    timer_srv::timerfd_disarm(slot, gen);
+    (void)owner_id;
+    (void)owner_gen;
+#else
+    PosixTime::timerfd_slot_free(slot, gen, owner_id, owner_gen);
+#endif
+}
+
+} // namespace timerfd
 
 } // namespace time
 } // namespace kernel

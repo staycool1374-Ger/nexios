@@ -114,6 +114,17 @@ ANNOTATIONS = {
     'current_sp': 'bounded',      # reads the live RSP
     'count': 'bounded',           # counter read
     'live_claim': 'bounded',      # ASID/PCID bitmap claim
+    # Reviewed 2026-12-21 (M13 #190): locked SchedContext helpers execute
+    # under one SchedulerLockGuard; service_pending does bounded sequential
+    # try_lock on Queue/Leaf locks (never nested/spinning) and park_reset is
+    # the idempotent dequeue + sidecar-field update (bounded, no allocation).
+    'service_pending_locked': 'bounded',
+    'park_reset_receive_locked': 'bounded',
+    # Reviewed 2026-12-21 (M13 #190): locked set_task_ready_locked is the
+    # bounded READY-mark + enqueue_ready helper for callers that already
+    # hold the scheduler lock (on_tick); its only IO symbol is the
+    # validate_task_ptr ENSURE failure diagnostic (never taken on green).
+    'set_task_ready_locked': 'bounded',
 }
 
 # generic names that must never be followed transitively by bare name

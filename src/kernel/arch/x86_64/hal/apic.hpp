@@ -2,6 +2,7 @@
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
+#include <kernel/arch/apply_gate_vectors.hpp>
 #include <kernel/arch/msr.hpp>
 
 namespace arch {
@@ -148,7 +149,8 @@ public:
     // Issue #26: moved 64 -> 0xE0 so the tick sits above every TPR class
     // (class 0xE > TPR_CLASS_MAX 0xD0 — unmaskable, INV-TPR5).
     // §1 frozen (ABI v1, issue #67); allocator + claim reject.
-    static constexpr uint8_t APIC_TIMER_VECTOR = 0xE0;
+    static constexpr uint8_t APIC_TIMER_VECTOR = static_cast<uint8_t>(
+        arch::apply_gate::X86_APIC_TIMER_VECTOR);
     /// @brief Cross-CPU scheduler wake vector (issue #25 C1): a FIXED IPI
     ///        telling the target CPU to drain its wake mailbox and arm its
     ///        reschedule flag.  Free (timer 0xE0, syscall 0x80, self-test
@@ -167,7 +169,8 @@ public:
     ///        allowlist).  Unregistered C++ handler by design: the vector
     ///        exists only to take the trap; IDT::handle_interrupt no-ops.
     ///        Free (class 0xE, alongside 0xE0/0xEC; above TPR_CLASS_MAX).
-    static constexpr uint8_t SCHED_APPLY_VECTOR = 0xE1;
+    static constexpr uint8_t SCHED_APPLY_VECTOR = static_cast<uint8_t>(
+        arch::apply_gate::X86_SCHED_APPLY_VECTOR);
     /// @brief Send a self-IPI (M3 apply trigger): ICR destination
     ///        shorthand = self (bits 18-19 = 01), FIXED delivery.
     ///        Bounded delivery-status poll like send_ipi; loss degrades

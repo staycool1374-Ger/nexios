@@ -161,6 +161,72 @@ bool virtio_find_device(uint16_t device_id, VirtioTransport &transport) {
                  bdf.bus, bdf.device, bdf.function, transport.modern);
     return true;
 }
+
+// #476 S3 topology-only discovery: read the PCI scan cache + config-space
+// capabilities and return metadata only.  No VMM map, no device reset, no
+// feature negotiation, no queue programming — the net PD owns all of that.
+bool virtio_find_device_topology(uint16_t device_id,
+                                 VirtioTopology &topology) {
+    topology = VirtioTopology{};
+    pci_scan_all();
+    const PciDeviceInfo *dev =
+        pci_find_vendor_device(VIRTIO_PCI_VENDOR, device_id);
+    if (dev == nullptr) {
+        return false;
+    }
+    const PciBdf bdf = dev->bdf;
+    uint64_t min_phys = 0;
+    uint64_t max_end = 0;
+    bool any_window = false;
+    auto merge = [&](uint64_t phys, uint32_t length) {
+        if (phys == 0 || length == 0) {
+            return;
+        }
+        const uint64_t end = phys + length;
+        if (end < phys) {
+            return;
+        }
+        if (!any_window || phys < min_phys) {
+            min_phys = phys;
+        }
+        if (!any_window || end > max_end) {
+            max_end = end;
+        }
+        any_window = true;
+    };
+    uint8_t cap_offset = pci_find_capability(bdf, 0x09);
+    while (cap_offset != 0) {
+        VirtioPciCap cap{};
+        parse_virtio_cap(bdf, cap_offset, cap);
+        if (cap.cfg_type >= VIRTIO_CFG_COMMON &&
+            cap.cfg_type <= VIRTIO_CFG_DEVICE && cap.bar < 6) {
+            const PciBar &bar = dev->bars[cap.bar];
+            if (bar.address != 0 && bar.type != PciBarType::IO &&
+                (bar.size == 0 ||
+                 static_cast<uint64_t>(cap.offset) + cap.length <=
+                     bar.size)) {
+                merge(bar.address + static_cast<uint64_t>(cap.offset),
+                      cap.length);
+            }
+        }
+        cap_offset = cap.cap_next;
+    }
+    if (!any_window || min_phys == 0 || max_end <= min_phys) {
+        return false;
+    }
+    topology.found = true;
+    topology.mmio = false;
+    topology.modern = (device_id & 0xFFF0) == 0x1040;
+    topology.mmio_base_phys = min_phys;
+    topology.mmio_size = max_end - min_phys;
+    topology.pci_bdf = (static_cast<uint32_t>(bdf.bus) << 16) |
+                       (static_cast<uint32_t>(bdf.device) << 8) |
+                       static_cast<uint32_t>(bdf.function);
+    topology.device_id = device_id;
+    topology.msix =
+        pci_find_capability(bdf, arch::PCI_CAP_ID_MSIX) != 0;
+    return true;
+}
 #endif // CONFIG_ARCH_X86_64
 
 bool virtio_init_transport(VirtioTransport &transport) {

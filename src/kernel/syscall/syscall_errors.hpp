@@ -23,6 +23,7 @@
 
 #include <types.hpp>
 #include <assert.hpp>
+#include <kernel/task/sched_context_errors.hpp>
 
 namespace kernel::errors {
 
@@ -97,6 +98,14 @@ namespace kernel::errors {
     X(IPC_INVALID_MSG, 607, "Invalid message")                                 \
     X(IPC_NO_BUFFER, 608, "No buffer")                                         \
     X(IPC_INVALID_ARGS, 609, "Invalid arguments")                              \
+    /* SchedContext donation IPC errors (614-620, M13 #190) */                  \
+    X(IPC_NO_SCHED_CONTEXT, 614, "Caller holds no SchedContext")               \
+    X(IPC_DONATION_DEPTH, 615, "Donation depth bound exceeded")                \
+    X(IPC_BUDGET_OVERRUN, 616, "Donated SchedContext budget overrun")          \
+    X(IPC_DONATION_TARGET_BUSY, 617, "Donation target busy")                   \
+    X(IPC_SCHED_CONTEXT_REVOKED, 618, "Donated SchedContext revoked")          \
+    X(IPC_DONATION_UNWOUND, 619, "Donation chain unwound")                     \
+    X(IPC_DONATION_REFUSED, 620, "Donation refused")                           \
     /* BufferPool subsystem errors (700+) */                                   \
     X(BUF_OOM, 701, "Buffer OOM")                                              \
     X(BUF_MAX_BUFFERS, 702, "Max buffers reached")                             \
@@ -158,7 +167,28 @@ namespace kernel::errors {
     /* IRQ slot errors (1200+, F8 #561) */                                       \
     X(IRQ_ALREADY_WAITING, 1201, "IRQ slot already has a waiter")                 \
     /* R-MEM supervisor slot (1202, issue #575) */                               \
-    X(MEMPRESSURE_SUPERVISOR_TAKEN, 1202, "Pressure supervisor slot held by a live task")
+    X(MEMPRESSURE_SUPERVISOR_TAKEN, 1202, "Pressure supervisor slot held by a live task") \
+    /* SchedContext syscall errors (1301-1320, M13 #190) */                     \
+    X(SCHEDCTX_INVALID_ARGS, 1301, "Invalid SchedContext arguments")           \
+    X(SCHEDCTX_BAD_HANDLE, 1302, "SchedContext handle invalid")                \
+    X(SCHEDCTX_BAD_OBJECT, 1303, "Handle is not a SchedContext object")        \
+    X(SCHEDCTX_ALREADY_BOUND, 1304, "SchedContext already bound")              \
+    X(SCHEDCTX_NOT_BOUND, 1305, "SchedContext not bound")                      \
+    X(SCHEDCTX_DONATED, 1306, "SchedContext donated/loaned")                   \
+    X(SCHEDCTX_DEPTH_EXCEEDED, 1307, "Donation depth exceeded")                \
+    X(SCHEDCTX_NO_CONTEXT, 1308, "No SchedContext held")                       \
+    X(SCHEDCTX_TARGET_NOT_PASSIVE, 1309, "Target not passive")                 \
+    X(SCHEDCTX_TARGET_NOT_AT_RECEIVE, 1310, "Target not at receive")           \
+    X(SCHEDCTX_TARGET_HAS_ARMED_WAIT, 1311, "Target has armed wait")           \
+    X(SCHEDCTX_NO_RESET_CONTEXT, 1312, "No reset context")                     \
+    X(SCHEDCTX_TARGET_HAS_SPORADIC, 1313, "Target has sporadic server")        \
+    X(SCHEDCTX_SC_UNCONFIGURED, 1314, "SchedContext unconfigured")             \
+    X(SCHEDCTX_ENDPOINT_INVALID, 1315, "Fault endpoint invalid")               \
+    X(SCHEDCTX_TARGET_OFFLINE, 1316, "Target offline")                         \
+    X(SCHEDCTX_SC_REVOKED, 1317, "SchedContext revoked")                       \
+    X(SCHEDCTX_TARGET_BUSY, 1318, "Target busy")                               \
+    X(SCHEDCTX_OPERATION_FORBIDDEN, 1319, "Operation forbidden")               \
+    X(SCHEDCTX_DONATION_UNWOUND, 1320, "Donation unwound")
 
 /// @brief System-call-level error codes (aggregated from all kernel
 /// subsystems).
@@ -228,6 +258,14 @@ inline SyscallError from_tcb_control_error(uint64_t e) {
 ///        returned — the handler maps OK to SYS_ERR_OK first).
 inline SyscallError from_vspace_error(uint64_t e) {
     return static_cast<SyscallError>(1100 + e);
+}
+/// @brief Convert a SchedContext error to SyscallError (1300-block; 0 maps
+///        to SYS_ERR_OK, e>0 to 1300+e).
+inline SyscallError from_sched_context_error(uint64_t e) {
+    return e == 0 ? SYS_ERR_OK : static_cast<SyscallError>(1300 + e);
+}
+inline SyscallError from_sched_context_error(task::SchedContextError e) {
+    return from_sched_context_error(static_cast<uint64_t>(e));
 }
 
 } // namespace kernel::errors

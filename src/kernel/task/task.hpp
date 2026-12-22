@@ -32,7 +32,8 @@
 #include <kernel/arch/riscv64/hal/fpu.hpp>
 #endif
 #include <kernel/task/task_errors.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/cap/cwd.hpp>
 #include <kernel/sync/notify.hpp>
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/time/timer_wheel.hpp>
@@ -231,6 +232,7 @@ struct PagerFault; // issue #107 (pager_registry.hpp) — pointer only
 
 namespace task {
 class SporadicServer;
+enum class TaskBirthKind : uint8_t;
 void dmesg_task_main();
 /// @brief VA of the user-mode yield stub mapped into create_user() tasks
 ///        whose saved entry is a kernel-half placeholder (issue #226:
@@ -402,7 +404,7 @@ struct TaskControlBlock {
            program_break_start(0), kstack_low_water_(0), text_size_(0),
            data_size_(0), bss_size_(0), ro_crc32_(0),
            ro_verify_state_(RoVerifyState::UNVERIFIED), ro_verify_off_(0),
-           ro_verify_acc_(0), ro_seg_count_(0), fd_table({}), cwd_vnode(nullptr),
+           ro_verify_acc_(0), ro_seg_count_(0), fd_table(), cwd(),
           needed_lib_count(0),
           runq_next_(nullptr), runq_prev_(nullptr), dl_next_(nullptr),
           dl_prev_(nullptr), pri_next_(nullptr), pri_prev_(nullptr),
@@ -628,6 +630,30 @@ struct TaskControlBlock {
     /// @return The adopted TCB (infallible after the region is carved).
     static TaskControlBlock *create_carved(TaskControlBlock &parent,
                                            uint64_t region_phys) noexcept;
+    /// @brief Zero TCB data members for SchedContext reset (INV-SC-16):
+    ///        rebuild the saved entry frame from the task birth metadata,
+    ///        cancel wheel/reply/timers, clear wait fields and assert the
+    ///        forbidden wait pointers are null.  Returns false when no
+    ///        valid birth metadata exists (NO_RESET_CONTEXT).
+    /// @return true on a rebuilt entry frame.
+    bool reset_to_entry() noexcept;
+    /// @brief Reset-safe wait-state clear used by reset_to_entry (no
+    ///        locking; the task is BLOCKED and off-CPU).
+    void clear_wait_state_for_reset() noexcept;
+    /// @brief Build the exact per-kind/per-arch reset frame (INV-SC-16).
+    /// @param kind Birth task kind.
+    /// @param entry Entry address (or trampoline rewrite rule).
+    /// @param entry_arg First argument/thread context.
+    /// @param thread_tid Thread tid (THREAD kind).
+    /// @param initial_user_rsp Initial user stack pointer.
+    void build_birth_frame(task::TaskBirthKind kind, uint64_t entry,
+                           uint64_t entry_arg, uint64_t thread_tid,
+                           uint64_t initial_user_rsp) noexcept;
+    /// @brief Park a task at a reset-receive point under the scheduler
+    ///        lock (INV-SC-20); dequeue_ready is idempotent.
+    /// @param abort_code SchedContextError numeric latch (0 keeps).
+    void park_reset_receive_locked(uint8_t abort_code) noexcept;
+
     /// @brief Install a carved VSpace root + context ID on an unpublished
     ///        TCB (issue #564, F11 Stage C activation): sets page_table_
     ///        + pcid_ + VspaceKind::CARVED.  No register write (INV-CARVE-6
@@ -864,9 +890,8 @@ struct TaskControlBlock {
     ///        floor 0). Reuses the 32-bit budget group's padding.
     uint16_t object_count_{0};
 
-    vfs::FdTable fd_table;
-    char cwd[CONFIG_VFS_MAX_PATH];
-    vfs::Vnode *cwd_vnode;
+    cap::FdTable fd_table;
+    cap::CwdState cwd;
     /// @brief Shared libs acquired for this task's mappings (issue #95):
     ///        sonames owned in SharedLibCache.  Released — with shared RO
     ///        pages unmapped first — in TCB::cleanup before page-table
@@ -877,7 +902,7 @@ struct TaskControlBlock {
     static constexpr size_t kMaxLibSoname = 128;
     uint64_t needed_lib_count;
     char needed_libs[kMaxTaskLibs][kMaxLibSoname];
-    /// @brief Guards the cwd_vnode read-modify-write in sys_chdir (VULN-C5/C6).
+    /// @brief Guards the cwd state read-modify-write in sys_chdir (VULN-C5/C6).
     sync::SpinLock cwd_lock_;
 
     /// @brief Intrusive linked-list pointers for O(1) ready queue.

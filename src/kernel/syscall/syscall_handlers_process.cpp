@@ -34,7 +34,6 @@
 #if CONFIG_SCHED_POLICY_SRV
 #include <kernel/task/sched_policy_srv.hpp>
 #endif
-#include <kernel/vfs/vfs.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/mempool.hpp>

@@ -26,7 +26,7 @@
 #include <lib/error.hpp>
 #include <lib/utils.hpp>
 #include <kernel/sync/sync_errors.hpp>
-#include <kernel/vfs/vfs_errors.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/memory/mempool_errors.hpp>
 #include <kernel/memory/pmm_errors.hpp>
 #include <kernel/memory/vmm_errors.hpp>

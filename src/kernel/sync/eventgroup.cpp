@@ -22,6 +22,7 @@
 #include <kernel/sync/eventgroup.hpp>
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
 #include <kernel/arch/io.hpp>
@@ -170,6 +171,9 @@ uint64_t EventGroup::wait_bits(uint64_t wanted, bool clear_on_exit) {
                     bits_ &= ~wanted;
                 return bits_;
             }
+            if (sched_context_forbids_blocking_wait(task)) {
+                return bits_;
+            }
             added = add_waiter(*task, wanted, clear_on_exit);
             if (added) {
                 // Issue #737: IF=0-atomic BLOCKED flip + lock release (see
@@ -223,6 +227,9 @@ errors::SyncError EventGroup::wait_bits_err(uint64_t wanted, bool clear_on_exit,
             if (out_bits)
                 *out_bits = bits_;
             return errors::SYNC_ERR_OK;
+        }
+        if (sched_context_forbids_blocking_wait(task)) {
+            return errors::SYNC_ERR_INTERRUPTED;
         }
 
         if (wait_count_ >= MAX_WAITERS) {

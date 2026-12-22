@@ -27,8 +27,10 @@
 #include <kernel/sync/irq_contract.hpp>    // issue #546-A exit epilogue
 #include <kernel/core/global_state.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/cap/fd_table.hpp>
 #include <kernel/arch/msr.hpp>
 #include <kernel/arch/io.hpp>
 #include <constants.hpp>
@@ -106,18 +108,20 @@ bool syscall_is_user_task() {
 /// @brief Open a vnode as a file descriptor in the current task's fd table.
 /// @return The fd index, or SYS_ERR_GENERIC_FAIL (ABI -1) when the table is
 ///         full (issue #257 H6: named, never raw -1).
-int syscall_task_open(vfs::Vnode *vn, uint64_t flags) {
+int syscall_task_open(void *raw_vn, uint64_t flags) {
     int fd = syscall_task()->fd_table.alloc();
     if (fd < 0)
         return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
-    syscall_task()->fd_table.fds[fd].vnode = vn;
-    syscall_task()->fd_table.fds[fd].offset = 0;
-    syscall_task()->fd_table.fds[fd].flags = flags;
+    cap::FileDescription &desc = syscall_task()->fd_table.fds[fd];
+    cap::fd_set_local_node(desc, raw_vn);
+    desc.kind = 0;
+    desc.offset = 0;
+    desc.flags = flags;
 #if CONFIG_VFS_SRV
-    syscall_task()->fd_table.fds[fd].open_id = 0;
+    desc.open_id = 0;
 #endif
-    if (vn->ops->open)
-        vn->ops->open(*vn, flags);
+    vfs_client::local_node_open(
+        reinterpret_cast<vfs_client::LocalNode *>(raw_vn), flags);
     return fd;
 }
 
@@ -125,12 +129,13 @@ int syscall_task_open(vfs::Vnode *vn, uint64_t flags) {
 /// @return The fd index, or SYS_ERR_GENERIC_FAIL (ABI -1) when resolution
 ///         or creation fails (issue #257 H6).
 int syscall_path_open(const char *path, uint64_t flags) {
-    vfs::Vnode *vn = vfs::resolve(path);
+    vfs_client::LocalNode *vn = vfs_client::local_resolve(path);
     if (!vn) {
         if (flags & vfs::O_CREAT) {
-            if (vfs::create(path, vfs::S_IFREG) != 0)
+            if (vfs_client::local_create_err(path, vfs::S_IFREG) !=
+                errors::VFS_ERR_OK)
                 return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
-            vn = vfs::resolve(path);
+            vn = vfs_client::local_resolve(path);
         }
         if (!vn)
             return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
@@ -140,10 +145,12 @@ int syscall_path_open(const char *path, uint64_t flags) {
 
 uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
                          uint64_t arg2, uint64_t arg3, uint64_t *regs) {
+    sched_context_service_pending();
     if (number >= static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL)) {
         kernel::tick_watchdog::checkpoint("syscall_entry:handle:bounds");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle:bounds_fail");
+        sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
 
@@ -175,7 +182,10 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
             "syscall_entry:handle:fast_pre_dispatch");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle:fast_post_dispatch");
-        return syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+        const uint64_t ret =
+            syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+        sched_context_service_pending();
+        return ret;
     }
 
     // FULL path: MP-3 canary verify of user segments (page-table reads, no
@@ -189,21 +199,26 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
         kernel::tick_watchdog::checkpoint("syscall_entry:handle:canary_fail");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle:canary_fail");
+        sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
 
     kernel::tick_watchdog::checkpoint("syscall_entry:handle:full_pre_dispatch");
     kernel::irq_contract::syscall_exit_epilogue(
         "syscall_exit:handle:full_post_dispatch");
-    return syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    const uint64_t ret = syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    sched_context_service_pending();
+    return ret;
 }
 
 uint64_t Syscall::handle_fast(uint64_t number, uint64_t arg0, uint64_t arg1,
                               uint64_t arg2, uint64_t arg3, uint64_t *regs) {
+    sched_context_service_pending();
     if (number >= static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL)) {
         kernel::tick_watchdog::checkpoint("syscall_entry:handle_fast:bounds");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle_fast:bounds_fail");
+        sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     // Issue #225: same U-trap proof as handle() (fast-path syscalls trap
@@ -216,7 +231,10 @@ uint64_t Syscall::handle_fast(uint64_t number, uint64_t arg0, uint64_t arg1,
     kernel::tick_watchdog::checkpoint("syscall_entry:handle_fast:pre_dispatch");
     kernel::irq_contract::syscall_exit_epilogue(
         "syscall_exit:handle_fast:post_dispatch");
-    return syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    const uint64_t ret =
+        syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    sched_context_service_pending();
+    return ret;
 }
 
 } // namespace kernel

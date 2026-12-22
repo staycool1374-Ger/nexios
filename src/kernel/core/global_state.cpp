@@ -43,6 +43,7 @@
 #include <kernel/arch/riscv64/hal/fpu.hpp>
 #endif
 #include <kernel/task/task.hpp>
+#include <kernel/task/sched_context_hooks.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_errors.hpp>
 #include <kernel/task/scheduler_integrity.hpp> // issue #368: task_stack_ptr
@@ -2240,3 +2241,28 @@ void Scheduler::lockpark_reset_for_test() noexcept {
 }
 
 } // namespace kernel
+
+// ---------------------------------------------------------------------------
+// Out-of-line SyscallTrapScope (M13 #190): trap-scope token publication
+// via the scheduler SchedContext hooks (no irq_guard.hpp dependency).
+// ---------------------------------------------------------------------------
+namespace arch {
+SyscallTrapScope::SyscallTrapScope() noexcept
+    : tag_(arch::syscall_trap_enter()), scope_token_(0) {
+    auto *cur = __atomic_load_n(&kernel::current_cpu().current,
+                                __ATOMIC_ACQUIRE);
+    if (cur != nullptr && cur->magic == kernel::TaskControlBlock::TCB_MAGIC) {
+        scope_token_ = kernel::sched_context_trap_scope_enter(*cur);
+    }
+}
+
+SyscallTrapScope::~SyscallTrapScope() noexcept {
+    auto *cur = __atomic_load_n(&kernel::current_cpu().current,
+                                __ATOMIC_ACQUIRE);
+    if (cur != nullptr && cur->magic == kernel::TaskControlBlock::TCB_MAGIC &&
+        scope_token_ != 0) {
+        kernel::sched_context_trap_scope_exit(*cur, scope_token_);
+    }
+    arch::syscall_trap_exit(tag_);
+}
+} // namespace arch
