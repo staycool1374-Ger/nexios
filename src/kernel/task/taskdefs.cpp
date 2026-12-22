@@ -39,7 +39,6 @@
 #endif
 #include <kernel/vfs/vfs_srv.hpp>
 #include <kernel/driver/block_srv.hpp>
-#include <kernel/term/term_srv.hpp>
 #include <kernel/log/log_srv.hpp>
 #include <kernel/cap/cap_broker.hpp>
 #include <kernel/vfs/procfs_srv.hpp>
@@ -279,24 +278,6 @@ void pd_set_block_srv(uint64_t pid) {
     kernel::block_srv::set_block_srv_pid(pid);
 }
 #endif
-#if CONFIG_TERM_SRV
-void pd_restart_term_srv(uint64_t pid) {
-    auto *t = kernel::Scheduler::find_task(pid);
-    if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
-        return;
-    }
-    if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::TERM_SRV)) {
-        return;
-    }
-    kernel::term_srv::term_srv_on_restart(pid);
-}
-uint64_t pd_pid_term_srv() {
-    return kernel::term_srv::get_term_srv_pid();
-}
-void pd_set_term_srv(uint64_t pid) {
-    kernel::term_srv::set_term_srv_pid(pid);
-}
-#endif
 #if CONFIG_LOG_SRV
 void pd_restart_log_srv(uint64_t pid) {
     auto *t = kernel::Scheduler::find_task(pid);
@@ -447,10 +428,10 @@ constexpr TaskDef g_task_defs[] = {
      ServerMode::SPORADIC, pd_restart_rtc, 2},
 #endif
 #if CONFIG_DRIVER_PD_FB
-    // drv-fb: framebuffer device PD (caps + PD isolation only;
-    // emulation stays #51 term-srv; zero IRQ by design).
+    // drv-fb / console: single console/terminal/framebuffer PD (#476 S2,
+    // userspace/console.c; tagged FB caps + render/status/capture).
     {"drv-fb", TaskType::SPORADIC_SERVER, true, nullptr,
-     "bin/fb-pd.c.elf", 20, 10, 0, 1, 10, 0, "drv-fb",
+     "bin/console.c.elf", 20, 10, 0, 1, 10, 0, "drv-fb",
      pd_set_fb, pd_pid_fb, 1, 0, false,
      ServerMode::SPORADIC, pd_restart_fb, 3},
 #endif
@@ -495,15 +476,6 @@ constexpr TaskDef g_task_defs[] = {
      "bin/block-srv.c.elf", 20, 10, 0, 1, 10, 0, "block-srv",
      pd_set_block_srv, pd_pid_block_srv, 1, 0, false,
      ServerMode::SPORADIC, pd_restart_block_srv, 7},
-#endif
-#if CONFIG_TERM_SRV
-    // term-srv: terminal/emulation policy PD (issue #51, strangler step a).
-    // Sporadic server SS(1,10,0); policy only, no device caps (SDF row is
-    // the empty set by structural rule). Kernel keeps panic raw_write.
-    {"term-srv", TaskType::SPORADIC_SERVER, true, nullptr,
-     "bin/term-srv.c.elf", 20, 10, 0, 1, 10, 0, "term-srv",
-     pd_set_term_srv, pd_pid_term_srv, 1, 0, false,
-     ServerMode::SPORADIC, pd_restart_term_srv, 8},
 #endif
 #if CONFIG_LOG_SRV
     // log-srv: Klog/Dmesg sink PD (issue #51, strangler step a; F16 #569

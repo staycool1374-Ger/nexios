@@ -25,7 +25,6 @@
 #include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // issue #546-C wait-loop coverage
 #include <kernel/task/task.hpp>
-#include <services/terminal/terminal.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/ipc/serial_client.hpp>

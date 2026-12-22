@@ -104,11 +104,8 @@
 #include <kernel/arch/riscv64/hal/smp.hpp>
 #endif
 #include <initrd/initrd.hpp>
-#include <services/terminal/framebuffer.hpp>
-#include <services/terminal/terminal.hpp>
 #include <services/program.hpp>
 #include <services/shell.hpp>
-#include <programs/demo/demo.hpp>
 #include <logger.hpp>
 #include <test.hpp>
 #include <kernel/task/taskdefs.hpp>
@@ -695,12 +692,12 @@ void init_task_main() {
         (void)kernel::serial_client::ensure_bound();
 #endif
 #if CONFIG_DRIVER_PD_FB
-        // Issue #51: establish the console channel before the first test
-        // snapshot. The first SYS_MMIO_MAP of the scanout chunks grows the
-        // PD's page tables (one-time PMM delta); binding it here keeps
-        // per-test ResourceTracker deltas at zero. Best-effort — a dead
-        // PD just means the tests take the degraded path.
-        (void)kernel::driver_pds::pd_bind_console();
+        // #476 S2: establish the tagged console-PD channel before the
+        // first test snapshot (BIND_CAP + CONSOLE_MODE warm bind); the
+        // lazy PD map RPCs then never land inside a test window.
+        // Best-effort — a dead/absent PD just means the degraded
+        // serial-only path stays in use.
+        (void)kernel::console_client::ensure_bound();
 #endif
 #if CONFIG_TIMER_SRV
         // Issue #194: rendezvous rtc-pd with timer-srv (epoch feed, PD to
@@ -1598,15 +1595,12 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     // CONFIG_STATIC_POOLS_ONLY while probes and task spawn still allocate.
     boot_mark(kernel::BootStage::MEMORY_INIT);
 
-    // Issue #48/#51: the probe always runs — with the fb-device PD live
-    // the kernel skips every render path (Framebuffer::device_owned) but
-    // still needs the geometry + scanout phys to mint the PD's scanout
-    // caps (MmioCap or FRAME pins, per backing).
-    service::Framebuffer::init();
-    service::Terminal::init();
-    if (service::Terminal::instance()) {
-        service::Terminal::show_splash();
-    }
+    // Issue #476 S2: console init captures display topology (discovery
+    // only) and, with CONFIG_DRIVER_PD_FB=0, keeps the legacy in-kernel
+    // Framebuffer/Terminal path unchanged.  Under PD ownership the
+    // single console PD (userspace/console.c on PdRole::FB) owns all
+    // device programming and render.
+    kernel::console_client::init();
 
 #if defined(CONFIG_ARCH_X86_64)
     init_pic();
@@ -1817,9 +1811,6 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
                                             nullptr, nullptr, 0);
 
     service::ProgramRegistry::init();
-    service::ProgramRegistry::register_program(
-        "demo", "Mandelbrot set + spinning rectangles (framebuffer)",
-        programs::demo_main);
 
     kernel::BufferPool::init();
     kernel::daemon::init();
@@ -1829,8 +1820,8 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     // truth for daemon priorities/periods.  Pre-reboot daemon loads were dead
     // weight (killed unconditionally by reboot_from_table).
 
-    if (service::Terminal::instance()) {
-        service::Terminal::set_fb_enabled(false);
+    if (kernel::console_client::display_available()) {
+        kernel::console_client::set_fb_enabled(false);
     }
 
     kernel::test::Registry::init();
@@ -1859,8 +1850,8 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
         g_run_tests = true;
     }
 
-    if (service::Terminal::instance()) {
-        service::Terminal::set_fb_enabled(true);
+    if (kernel::console_client::display_available()) {
+        kernel::console_client::set_fb_enabled(true);
     }
 
     // Register shell commands before the shell task starts
@@ -1969,12 +1960,9 @@ extern "C" void panic(const char *msg) {
     // under locks); no lock, no allocation here.
     kernel::log::begin_emergency();
     kernel::Logger::fatal("KERNEL PANIC: %s", msg);
-    if (service::Terminal::instance()) {
-        service::Terminal::set_fg(0xFF0000);
-        service::Terminal::write("\nKERNEL PANIC: ");
-        service::Terminal::write(msg);
-        service::Terminal::set_fg(0xC0C0C0);
-    }
+    // Legacy OFF path draws the panic line on the in-kernel Terminal
+    // (framebuffer); the PD-owned path keeps raw emergency output only.
+    kernel::console_client::panic_line(msg);
     for (uint64_t _i = 0; _i < UINT64_MAX; ++_i) {
         arch::hlt();
     }
@@ -2353,8 +2341,8 @@ void report_user_task_end(kernel::TaskControlBlock &task, bool clean,
     // Framebuffer console (user request): Logger serves serial/dmesg only.
     // write_fb renders pixels without touching serial (no duplicate lines)
     // or the shell capture buffer.
-    service::Terminal::write_fb(slot);
-    service::Terminal::write_fb("\n");
+    kernel::console_client::write_fb(slot);
+    kernel::console_client::write_fb("\n");
 }
 
 static bool deliver_signal_to_user(kernel::TaskControlBlock *task, uint64_t sig,

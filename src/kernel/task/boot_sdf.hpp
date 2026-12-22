@@ -92,13 +92,14 @@ enum class CapTag : uint8_t {
     NET_SHARED_WINDOW = 26,///< NET row: shared packet window
 };
 
-/// @brief Planned per-role cap order/tag contract (#476 S0; implemented in
-///        S1-S4 per slice):
+/// @brief Per-role cap order/tag contract (#476 S0; implemented per slice):
 ///        SERIAL: [SERIAL_UART, SERIAL_TX, SERIAL_RX] (3 caps);
 ///        KBD (x86_64 only): [KBD_IRQ, KBD_MMIO, KBD_INPUT] (3 caps);
-///        RTC: [RTC_MMIO, RTC_IRQ?]; FB: [CONSOLE_RING, CONSOLE_STATUS,
-///        SCANOUT x1..4, transport caps (VIRTIO_MMIO, VIRTIO_IRQ,
-///        DMA_REGION) or (FWCFG_MMIO, DMA_REGION) off-x86];
+///        RTC: [RTC_MMIO, RTC_IRQ?]; FB (S2): [CONSOLE_RING,
+///        CONSOLE_STATUS, SCANOUT x1..4, transport caps: none on x86_64
+///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 4KiB, VIRTIO_IRQ,
+///        DMA_REGION 2 pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION
+///        2 pages), only when the DMA/IOMMU gate allows device caps];
 ///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3];
 ///        BLOCK_SRV: [BLOCK_SHARED, BLOCK_MMIO?, BLOCK_IRQ?];
 ///        NET: [NET_MMIO, NET_IRQ, NET_DMA, NET_RX_RING, NET_TX_RING,

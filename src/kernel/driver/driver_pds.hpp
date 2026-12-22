@@ -228,15 +228,17 @@ uint64_t serial_tx_test_phys();
 #endif
 
 #if CONFIG_DRIVER_PD_FB
-/// @brief Bind the console PD (issue #51): BIND conveys the scanout
-///        MmioCap, CONSOLE_MODE the live geometry, MAP_SHM the text ring
-///        (row index 0) and MAP_STATUS the counter page (row index 1).
+/// @brief Bind the console PD (issue #476 S2): BIND_CAP conveys every
+///        tagged FB cap (CONSOLE_RING, CONSOLE_STATUS, SCANOUT chunks,
+///        arch transport caps); CONSOLE_MODE finalizes the bind with
+///        topology geometry (or zeros for PD-probed virtio-gpu).
 ///        Idempotent per epoch; fail-closed false when the role is dead,
-///        the row lacks the caps, or the PD answers a typed error.
+///        the row lacks scanout caps, or the PD answers a typed error.
 /// @return true when the console channel is live.
 [[nodiscard]] bool pd_bind_console();
-/// @brief Push console text into the PD ring: packs 7 bytes per 8 B
-///        element and drops (counted) past a full ring — never blocks.
+/// @brief Push console text into the PD ring (delegates to
+///        console_client): packs 7 bytes per 8 B element and drops
+///        (counted) past a full ring — never blocks.
 ///        Requires a successful pd_bind_console() for this epoch.
 /// @param data Text bytes.
 /// @param len  Byte count.

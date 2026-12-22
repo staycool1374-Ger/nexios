@@ -34,8 +34,7 @@
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <kernel/console/urc.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/msr.hpp>
@@ -867,8 +866,8 @@ void Scheduler::fb_terminated_line(const char *name, uint64_t id,
                                    bool exited) noexcept {
     char line[160] = {};
     format_terminated_line(line, sizeof(line), name, id, exited);
-    service::Terminal::write_fb(line);
-    service::Terminal::write_fb("\n");
+    kernel::console_client::write_fb(line);
+    kernel::console_client::write_fb("\n");
 }
 // ---------------------------------------------------------------------------
 // reap_orphans

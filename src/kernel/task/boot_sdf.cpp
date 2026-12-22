@@ -20,8 +20,21 @@
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
 #include <kernel/arch/hal/device_regions.hpp>
+#include <kernel/arch/hal/display_topology.hpp>
 #include <kernel/arch/hal/irq_vectors.hpp>
+#include <kernel/iommu/iommu.hpp>
+#if !CONFIG_DRIVER_PD_FB
 #include <services/terminal/framebuffer.hpp>
+#endif
+#include <kernel/memory/address.hpp>
+#include <kernel/memory/pmm.hpp>
+#include <string.hpp>
+#if defined(CONFIG_ARCH_X86_64)
+#include <kernel/multiboot2.hpp>
+#else
+#include <kernel/arch/virtio.hpp>
+#include <kernel/driver/fw_cfg.hpp>
+#endif
 
 namespace kernel {
 namespace sdf {
@@ -45,6 +58,127 @@ namespace {
 // runs under the dense Leaf lock and is generalized per role/cap.
 
 } // namespace sdf
+
+namespace display_topology {
+
+namespace {
+
+Topology g_topology{};
+
+} // namespace
+
+const Topology &get() noexcept { return g_topology; }
+
+bool dma_allowed() noexcept {
+#if defined(CONFIG_ARCH_X86_64)
+    // x86_64 has the VT-d gate; the LFB path itself needs no DMA.
+    return true;
+#else
+    // aarch64 SMMU (#168) / riscv IOMMU (#577) pending: without a probed
+    // IOMMU no DMA/IRQ/MMIO device caps are emitted (serial-only
+    // degraded console text).
+    return kernel::iommu::IoMmuManager::probe();
+#endif
+}
+
+bool capture() noexcept {
+    g_topology = Topology{};
+#if defined(CONFIG_ARCH_X86_64)
+    const uint64_t tag_addr = mb2_find_tag(8);
+    if (tag_addr != 0) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        const auto *tag =
+            reinterpret_cast<const FramebufferTag *>(tag_addr);
+        const uint64_t bytes =
+            static_cast<uint64_t>(tag->pitch) * tag->height;
+        const bool bpp_ok = tag->bpp == 8 || tag->bpp == 16 ||
+                            tag->bpp == 24 || tag->bpp == 32;
+        if ((tag->type_specific == 1 || tag->type_specific == 2) &&
+            tag->addr != 0 && tag->width != 0 && tag->height != 0 &&
+            tag->pitch != 0 && bpp_ok && bytes != 0) {
+            g_topology.backend = Backend::Multiboot2Lfb;
+            g_topology.name = "multiboot2";
+            g_topology.width = tag->width;
+            g_topology.height = tag->height;
+            g_topology.pitch = tag->pitch;
+            g_topology.bpp = tag->bpp;
+            g_topology.scanout_phys = tag->addr;
+            g_topology.scanout_bytes = bytes;
+            g_topology.ram_backed = false;
+            g_topology.needs_dma = false;
+        }
+    }
+#else
+    // Discovery-only: virtio-gpu transport window + IRQ from DTB/board
+    // tables, else fw_cfg `etc/ramfb` MMIO metadata. No device setup.
+    arch::VirtioTransport transport{};
+    if (arch::virtio_find_device(arch::VIRTIO_DEVICE_GPU, transport)) {
+        g_topology.backend = Backend::VirtioGpu;
+        g_topology.name = "virtio-gpu";
+        g_topology.scanout_bytes = kMaxScanoutBytes;
+        g_topology.ram_backed = true;
+        g_topology.needs_dma = true;
+        g_topology.virtio_mmio_phys = transport.mmio_base_phys;
+        g_topology.virtio_mmio_size = 0x1000U;
+        g_topology.virtio_irq = transport.mmio_irq;
+    } else {
+        uint16_t selector = 0;
+        if (kernel::fwcfg::fw_cfg_probe() &&
+            kernel::fwcfg::fw_cfg_find_file("etc/ramfb", selector)) {
+            g_topology.backend = Backend::Ramfb;
+            g_topology.name = "ramfb";
+            g_topology.width = kMaxScanoutWidth;
+            g_topology.height = kMaxScanoutHeight;
+            g_topology.pitch = kMaxScanoutWidth * (kMaxScanoutBpp / 8);
+            g_topology.bpp = static_cast<uint8_t>(kMaxScanoutBpp);
+            g_topology.scanout_bytes = kMaxScanoutBytes;
+            g_topology.ram_backed = true;
+            g_topology.needs_dma = true;
+            g_topology.fwcfg_mmio_phys = arch::FW_CFG_MMIO_BASE;
+            g_topology.fwcfg_mmio_size = 0x1000U;
+        }
+    }
+#endif
+    return g_topology.backend != Backend::None;
+}
+
+bool ensure_scanout_backing() noexcept {
+#if defined(CONFIG_ARCH_X86_64)
+    return g_topology.backend == Backend::Multiboot2Lfb &&
+           g_topology.scanout_phys != 0;
+#else
+    if (g_topology.backend == Backend::None) {
+        return false;
+    }
+    if (!g_topology.ram_backed) {
+        return g_topology.scanout_phys != 0;
+    }
+    if (!dma_allowed()) {
+        return false;
+    }
+    if (g_topology.scanout_phys != 0) {
+        return true;
+    }
+    if (g_topology.scanout_bytes == 0) {
+        return false;
+    }
+    const uint64_t pages =
+        (g_topology.scanout_bytes + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
+    if (pages == 0) {
+        return false;
+    }
+    const uint64_t phys = PMM::alloc_user_contiguous(pages);
+    if (phys == 0) {
+        return false;
+    }
+    void *va = reinterpret_cast<void *>(arch::HHDM_OFFSET + phys);
+    memset(va, 0, static_cast<size_t>(pages) * arch::PAGE_SIZE);
+    g_topology.scanout_phys = phys;
+    return true;
+#endif
+}
+
+} // namespace display_topology
 } // namespace kernel
 
 #if NEXIOS_SDF_COMPOSE_ENABLED
@@ -482,19 +616,107 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 #endif
     }
     case PdRole::FB: {
-        // Console PD row (issue #51): #48 owns the device cap, #51 the
-        // emulation policy. Fixed indices so the client never guesses:
-        //   0 = SHM text ring (kernel → console PD, element {len, char[7]})
-        //   1 = DMA_REGION status page (PD render counters, raw window)
-        //   2..N = scanout, split into slot-sized chunks (a 1024x768x32
-        //          scanout is 3 MiB; a user MMIO/frame slot holds 2 MiB).
-        //          MMIO chunks for true device memory (x86 VGA VRAM),
-        //          FRAME pins for RAM-backed scanouts (virtio-gpu/ramfb —
-        //          SYS_MMIO_MAP refuses RAM, SYS_FRAME_MAP refuses
-        //          kernel pages, so the kind follows the backing).
-        // Degraded compose (no framebuffer backend) yields the two
-        // channel caps only — the client then refuses to bind (a blind
-        // console sink is never bound); the kernel keeps its own path.
+#if CONFIG_DRIVER_PD_FB
+        // Console PD row (#476 S2): parse by tag, never fixed index:
+        //   CONSOLE_RING   SHM text ring (kernel -> console PD);
+        //   CONSOLE_STATUS DMA_REGION render/status counters;
+        //   SCANOUT x1..4  scanout chunks (x86_64 LFB MMIO; off-x86
+        //                  FRAME pins over the SDF-minted PMM backing);
+        //   off-x86 transport caps (only with a DMA gate): virtio-gpu
+        //                  VIRTIO_MMIO (4 KiB) + VIRTIO_IRQ + DMA_REGION
+        //                  (2 pages), or ramfb FWCFG_MMIO (4 KiB) +
+        //                  DMA_REGION (2 pages). No fw_cfg I/O-port caps
+        //                  and no x86 fw_cfg/ramfb.
+        // A truncated/undiscovered display row returns only the two
+        // channel caps; the client refuses to bind (serial-only fallback).
+        uint64_t n = 0;
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::SHM, 0,
+                               kConsoleRingPages * arch::PAGE_SIZE, 0, 0, 0,
+                               0, CapTag::CONSOLE_RING};
+        }
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                               kConsoleStatusPages * arch::PAGE_SIZE, 0, 0,
+                               0, 0, CapTag::CONSOLE_STATUS};
+        }
+        const display_topology::Topology &topo = display_topology::get();
+        if (topo.backend == display_topology::Backend::None ||
+            topo.scanout_bytes == 0 || topo.scanout_phys == 0) {
+            return n;
+        }
+#if !defined(CONFIG_ARCH_X86_64)
+        if (!topo.ram_backed || !display_topology::dma_allowed()) {
+            return n;
+        }
+#endif
+        const uint64_t chunk =
+            topo.ram_backed ? kConsoleFrameChunk : kConsoleMmioChunk;
+        if (chunk == 0) {
+            return n;
+        }
+        const uint64_t bytes = topo.scanout_bytes;
+        const uint64_t chunks = (bytes + chunk - 1) / chunk;
+        if (chunks == 0 || chunks > kConsoleMaxScanoutChunks) {
+            return n;
+        }
+        uint64_t transport = 0;
+#if !defined(CONFIG_ARCH_X86_64)
+        if (topo.backend == display_topology::Backend::VirtioGpu) {
+            if (topo.virtio_mmio_phys == 0 || topo.virtio_irq == 0 ||
+                topo.virtio_mmio_size == 0) {
+                return n;
+            }
+            transport = 3;
+        } else if (topo.backend == display_topology::Backend::Ramfb) {
+            if (topo.fwcfg_mmio_phys == 0 || topo.fwcfg_mmio_size == 0) {
+                return n;
+            }
+            transport = 2;
+        } else {
+            return n;
+        }
+#endif
+        if (n + chunks + transport > kMaxCapsPerRole) {
+            // Never hand the PD a truncated scanout.
+            return n;
+        }
+        const sdf::CapKind kind =
+            topo.ram_backed ? CapKind::FRAME : CapKind::MMIO;
+        for (uint64_t i = 0; i < chunks; ++i) {
+            const uint64_t off = i * chunk;
+            uint64_t size = bytes - off;
+            if (size > chunk) {
+                size = chunk;
+            }
+            out[n++] = CapSpec{kind, topo.scanout_phys + off, size, 0, 0, 0,
+                               0, CapTag::SCANOUT};
+        }
+#if !defined(CONFIG_ARCH_X86_64)
+        if (topo.backend == display_topology::Backend::VirtioGpu) {
+            out[n++] = CapSpec{CapKind::MMIO, topo.virtio_mmio_phys,
+                               topo.virtio_mmio_size, 0, 0, 0, 0,
+                               CapTag::VIRTIO_MMIO};
+            out[n++] = CapSpec{CapKind::IRQ, 0, 0, topo.virtio_irq, 0, 0, 0,
+                               CapTag::VIRTIO_IRQ};
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                               2 * arch::PAGE_SIZE, 0, 0, 0, 0,
+                               CapTag::DMA_REGION};
+        } else {
+            out[n++] = CapSpec{CapKind::MMIO, topo.fwcfg_mmio_phys,
+                               topo.fwcfg_mmio_size, 0, 0, 0, 0,
+                               CapTag::FWCFG_MMIO};
+            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                               2 * arch::PAGE_SIZE, 0, 0, 0, 0,
+                               CapTag::DMA_REGION};
+        }
+#endif
+        (void)transport;
+        return n;
+#else
+        // Default-off (#476 S2 behavior unchanged): pre-S2 row driven by
+        // the legacy kernel Framebuffer probe (fixed order SHM ring,
+        // DMA status, scanout chunks of MMIO/FRAME per backing).
         uint64_t n = 0;
         out[n++] = CapSpec{CapKind::SHM, 0,
                            kConsoleRingPages * arch::PAGE_SIZE, 0, 0};
@@ -506,11 +728,8 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
             const bool ram = service::Framebuffer::scanout_ram_backed();
             const uint64_t chunk =
                 ram ? kConsoleFrameChunk : kConsoleMmioChunk;
-            uint64_t chunks = (bytes + chunk - 1) / chunk;
+            const uint64_t chunks = (bytes + chunk - 1) / chunk;
             if (chunks > kConsoleMaxScanoutChunks) {
-                // More chunks than the row can carry would hand the PD a
-                // truncated scanout: fail closed (no device cap) instead
-                // of binding a console that paints half a frame.
                 return n;
             }
             const CapKind kind = ram ? CapKind::FRAME : CapKind::MMIO;
@@ -524,6 +743,7 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
             }
         }
         return n;
+#endif
     }
     case PdRole::BLOCK:
     case PdRole::NET:
@@ -779,6 +999,15 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     // under the registry's short Leaf lock; nothing is republished until
     // the whole row composed.
     pd_registry::clear_role_caps(role);
+#if CONFIG_DRIVER_PD_FB
+    // SDF mint allocates the single contiguous PMM scanout backing for
+    // RAM-backed displays before the FB row is built; degraded/no-SMMU
+    // builds leave scanout_phys zero and the row returns channel caps
+    // only (console client refuses to bind -> serial-only fallback).
+    if (role == PdRole::FB) {
+        (void)display_topology::ensure_scanout_backing();
+    }
+#endif
     const uint64_t count = sdf_row(role, specs);
     if (count > kMaxCapsPerRole) {
         return false;

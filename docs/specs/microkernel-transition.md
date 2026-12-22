@@ -97,7 +97,7 @@ tracking issue; it is never presented as already true.
 | VFS / FS | `vfs.cpp` core + 7 backends + fd table; vfs-srv shadows the kernel path (`vfs/vfs_srv.cpp`) | capability-mediated split with per-open channels; backends in PD | #517 (supersedes #47) |
 | Block | in-kernel AHCI / ATA / virtio; block-srv live path (`driver/block_srv.cpp`) | block PD owns device via SDF caps + IOMMU domain | #517 |
 | Drivers | PD sources `userspace/{serial,kbd,rtc,fb,block,net}-pd.c`; kernel probing retained | PDs own devices; kernel keeps routing slots only | #476 |
-| Console / FB | `fb-pd.c` console PD over SHM; in-kernel `Terminal` and shell remain | emulation in PD; kernel keeps panic raw write only | #476 |
+| Console / FB | `userspace/console.c` on `PdRole::FB` (tagged FB caps, bounded render/status/capture); kernel legacy `Framebuffer`/`Terminal` only when `CONFIG_DRIVER_PD_FB=0` and panic raw write | emulation in PD (#476 S2 landed; demo unregistered; legacy `fb-pd`/`term-srv` artifacts pending S5 deletion) | #476 |
 | Supervision | in-kernel `daemon_mgr` (`MAX_RESTART_COUNT = 10`, no backoff, polled from `on_tick`); death notify syscalls 66–68 | supervisor PD with restart policy, cap re-derive, client rebind | #191, #516 |
 | Caps | `CapType` {Null, Task, Endpoint, Frame, CNode, Untyped, Mmio, Irq, IoMmuDma, Msix, Wdog} | add TCB, VSpace, PageTable, Notification, SchedContext; split delete/revoke | #50, F1, F2 |
 | Process mgmt | `FORK/EXEC/WAITPID/KILL/GETPID` in kernel | proc-mgr PD over TCB/VSpace mechanisms | F11 |

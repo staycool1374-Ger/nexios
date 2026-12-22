@@ -28,7 +28,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <constants.hpp>
 
 namespace kernel {
@@ -233,8 +233,8 @@ void auth_verify_poll() {
                             log::kDmesgBase_ELF + 14, log::LogSeverity::FATAL,
                             msg, static_cast<uintptr_t>(killed_id));
         Logger::error("%s", msg);
-        service::Terminal::write_fb(msg);
-        service::Terminal::write_fb("\n");
+        kernel::console_client::write_fb(msg);
+        kernel::console_client::write_fb("\n");
     }
 }
 

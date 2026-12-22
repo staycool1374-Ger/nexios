@@ -32,7 +32,6 @@
 #include <kernel/log/dmesg.hpp>
 #include <kernel/elf/elf.hpp>
 #include <crc32.hpp>
-#include <services/terminal/terminal.hpp>
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/posix_time.hpp>

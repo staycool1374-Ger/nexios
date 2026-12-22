@@ -82,7 +82,7 @@ ring 0, fundamentally. Unchanged. (Userspace path uses `int $0x80` via
 | Component | Ring | HW Access | R3? | Status 2026-11 |
 |---|---|---|---|---|
 | Shell | 0 + R3 | kbd/serial/Terminal | **YES** | `userspace/sh.c` (442 lines) runs in R3; kernel `src/services/shell.cpp` retained |
-| Terminal/framebuffer | 0 + PD | fb MMIO, serial | partial | `userspace/fb-pd.c` scaffold (48 lines); `src/services/terminal/` still kernel (#51 full acceptance open) |
+| Terminal/framebuffer | 0 + PD | tagged FB caps (MMIO/DMA), serial | userspace owner | `userspace/console.c` sole console/FB PD on `PdRole::FB` (#476 S2); kernel legacy `src/services/terminal/` only when `CONFIG_DRIVER_PD_FB=0` |
 | Program registry | 0 | none | YES (userspace ELFs) | unchanged |
 
 ## 10. Drivers (driver/)

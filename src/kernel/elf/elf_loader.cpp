@@ -30,7 +30,6 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <kernel/console/urc.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
@@ -39,7 +38,7 @@
 #include <kernel/arch/x86_64/hal/pcid.hpp>
 #endif
 #include <kernel/arch/timer.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/test/resource_tracker.hpp>
 #include <logger.hpp>
@@ -1375,15 +1374,16 @@ void ElfLoader::post_event(uint64_t code, const char *verb, uint64_t ticks,
     // the next prompt redraw — no raw interleave with typed input.  The
     // queue is bounded: on overflow the legacy immediate pair keeps the
     // line visible, so no notice disappears.
-    if (!kernel::console::urc::emit(kernel::console::urc::Tag::Elf, slot)) {
+    if (!kernel::console_client::async_emit(
+            kernel::console_client::AsyncTag::Elf, slot)) {
         kernel::Logger::info("%s", slot);
         // Live-session finding (#77 report): loader progress must ALSO reach
         // the framebuffer console — Logger serves serial/dmesg only, so
         // framebuffer users never saw completions.  write_fb renders pixels
         // without touching serial (no duplicate lines) or the shell capture
         // buffer (async loader text must not pollute redirections).
-        service::Terminal::write_fb(slot);
-        service::Terminal::write_fb("\n");
+        kernel::console_client::write_fb(slot);
+        kernel::console_client::write_fb("\n");
     }
 }
 

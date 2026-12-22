@@ -11,7 +11,7 @@ Strangler step a (no flip): userspace driver PDs behind per-role
 | serial | serial-pd.c.elf | Mmio COM1 (io_port) | TX+RX owned (#51 step-c); kernel keeps panic raw_write fallback only |
 | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
 | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |
-| fb | fb-pd.c.elf | SHM text ring + DMA status page + scanout chunks (MMIO or FRAME; § Console PD flip) | zero IRQ (polled); emulation = #51 |
+| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ on x86; off-x86 virtio-gpu IRQ + DMA_REGION or ramfb FWCFG_MMIO; emulation = #51/#476 |
 | block | block-pd.c.elf | MSI/MSI-X + DMA domain + SHM | virtio/AHCI via SDF dispatch |
 | net | net-pd.c.elf | MSI-X/INTID + DMA domain + SHM | RX rings + TX, per-domain DMA |
 
@@ -197,6 +197,13 @@ rows: `sdf_policy_only()` is true, `sdf_compose` rejects any non-empty
 variant, and `pd_owns_device` is unconditionally false for both. The
 #48 SDF boundary test asserts this: no device cap may name a term/log
 role. See `docs/specs/term-srv.md` for the wire/lifecycle contract.
+
+#476 S2: the FB row is owned by `userspace/console.c` (`console.c.elf`);
+`TERM_SRV` TaskDef/hooks are retired; shell `termprobe`/`termfault` are
+console diagnostics (`CONFIG_DRIVER_PD_FB`); `fb-pd.c`/`term-srv.c` legacy
+artifacts are retired and pending S5 deletion. `CONFIG_DRIVER_PD_MAX_CAPS`
+raises 8→16 with `test_sdf_bounds` migration; `CONFIG_DRIVER_PD_FB` flips
+to 1 after QE migration.
 
 ## #476 S0 per-role closure contract (planned; no default change)
 

@@ -293,6 +293,12 @@ exactly as a knob-on build and can never install a cap.
 Same discipline as §1.12 (OFF = bit-identical in-kernel behavior;
 fault-inject requires its server knob).
 
+### 1.13a #476 S2 pending config gate
+`CONFIG_DRIVER_PD_MAX_CAPS` 8→16 with `test_sdf_bounds` migration and
+`CONFIG_DRIVER_PD_FB` 0→1 after QE console/capture migration; `CONFIG_TERM_SRV`
+spawning/TaskDef/hooks are retired (legacy artifacts pending S5 deletion).
+Defaults remain 8/0 until the S2 gate lands.
+
 ### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)
 
 Approved `audits/plan-476.md` (r8) leaves all current defaults unchanged in S0.

@@ -42,16 +42,17 @@ uint64_t Framebuffer::scanout_bytes_ = 0;
 bool Framebuffer::scanout_ram_backed_ = false;
 #if !defined(CONFIG_ARCH_X86_64)
 // One-shot gap line (issue #357): boot path only, pre-scheduler.
-static bool gap_logged = false;
+[[maybe_unused]] static bool gap_logged = false;
 // Issue #394: runtime backend selection (Slice A: virtio-gpu; Slice B
 // appends ramfb before the gap fallthrough).
-static const char *backend_name_ = kernel::build_info::fb_backend;
-static kernel::gpu::FbBackend backend_kind_ =
+[[maybe_unused]] static const char *backend_name_ =
+    kernel::build_info::fb_backend;
+[[maybe_unused]] static kernel::gpu::FbBackend backend_kind_ =
     kernel::gpu::FbBackend::None;
-static bool init_attempted = false;
-static bool init_result = false;
-static uint32_t dirty_y0_ = 0;
-static uint32_t dirty_y1_ = 0;
+[[maybe_unused]] static bool init_attempted = false;
+[[maybe_unused]] static bool init_result = false;
+[[maybe_unused]] static uint32_t dirty_y0_ = 0;
+[[maybe_unused]] static uint32_t dirty_y1_ = 0;
 #endif
 
 const char *Framebuffer::backend_name() {
@@ -87,6 +88,12 @@ void Framebuffer::invalidate() {
 }
 
 bool Framebuffer::init() {
+#if CONFIG_DRIVER_PD_FB
+    // Issue #476 S2: the single console PD (userspace/console.c) owns
+    // display discovery/programming/render; the kernel Framebuffer is
+    // never initialised under the flip.
+    return false;
+#else
 #if defined(CONFIG_ARCH_X86_64)
     uint64_t tag_addr = mb2_find_tag(8);
     if (!tag_addr) {
@@ -249,6 +256,7 @@ bool Framebuffer::init() {
     }
     return false;
 #endif
+#endif // !CONFIG_DRIVER_PD_FB
 }
 
 void Framebuffer::clear(uint32_t color) {
