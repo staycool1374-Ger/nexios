@@ -96,7 +96,7 @@ tracking issue; it is never presented as already true.
 | Time | 80–83 live in-kernel (`sys_clock_gettime`, `sys_nanosleep`, `sys_timer_create`, `sys_timerfd_create`); timer-srv PD + real proxy behind `CONFIG_TIMER_SRV` (default 0, increment 1: proxy + PD land, OFF leg retained, QE port gates increment 2) | kernel keeps tick + replenishment + timeout faults; POSIX time is timer-srv RPC | #194 |
 | VFS / FS | `vfs.cpp` core + 7 backends + fd table; vfs-srv shadows the kernel path (`vfs/vfs_srv.cpp`) | capability-mediated split with per-open channels; backends in PD | #517 (supersedes #47) |
 | Block | in-kernel AHCI / ATA / virtio; block-srv live path (`driver/block_srv.cpp`) | block PD owns device via SDF caps + IOMMU domain | #517 |
-| Drivers | PD sources `userspace/{serial,kbd,rtc,fb,block,net}-pd.c`; kernel probing retained | PDs own devices; kernel keeps routing slots only | #476 |
+| Drivers | PD sources `userspace/console.c` + `userspace/{serial,kbd,rtc,net}-pd.c` (legacy fb/block artifacts pending S5 deletion); kernel probing retained behind per-role knobs (NET row/PD + `net_client` landed in #476 S3; kernel virtio-net probe gated OFF under `CONFIG_DRIVER_PD_NET=1`) | PDs own devices; kernel keeps routing slots only | #476 |
 | Console / FB | `userspace/console.c` on `PdRole::FB` (tagged FB caps, bounded render/status/capture); kernel legacy `Framebuffer`/`Terminal` only when `CONFIG_DRIVER_PD_FB=0` and panic raw write | emulation in PD (#476 S2 landed; demo unregistered; legacy `fb-pd`/`term-srv` artifacts pending S5 deletion) | #476 |
 | Supervision | in-kernel `daemon_mgr` (`MAX_RESTART_COUNT = 10`, no backoff, polled from `on_tick`); death notify syscalls 66–68 | supervisor PD with restart policy, cap re-derive, client rebind | #191, #516 |
 | Caps | `CapType` {Null, Task, Endpoint, Frame, CNode, Untyped, Mmio, Irq, IoMmuDma, Msix, Wdog} | add TCB, VSpace, PageTable, Notification, SchedContext; split delete/revoke | #50, F1, F2 |
@@ -1449,3 +1449,23 @@ S0 contract details (normative; implemented per slice):
   channels make map/read/write/fstat zero-RPC after map; close/revoke is
   async and epoch invalidation wakes clients with typed errors; initrd is
   chunked (`≤3×2 MiB`, symbols `_binary_initrd_cpio_start/_end`); see §8.5.
+
+## #476 S3 — NET row/PD, HAL/virtio split, DMA policy (landed; default 0)
+
+S3 lands the NET SDF row (`NET_MMIO`, `NET_IRQ`, `NET_DMA`, `NET_RX_RING`,
+`NET_TX_RING`, `NET_SHARED_WINDOW`; zero caps = explicit degraded no-device
+row in `sdf_zero_caps_allowed`), HAL-only `capture_net_topology()` +
+`arch::virtio_find_device_topology` (topology metadata only; no queue/device
+programming), `userspace/net-pd.c` real virtio-net PD + `userspace/driver_lib.h`
+static-inline helpers, `kernel/ipc/net_client.hpp` implementation in
+`kernel/ipc/ipc.cpp` (bounded RX/TX packet rings, epoch validation, no
+register access), and the temporary `src/kernel/net/net.cpp` consumer.
+`CONFIG_DRIVER_PD_NET` stays 0 pending QE migration (`net_pd_caps`,
+`net_degraded_no_device`, `net_aarch64_riscv_fail_closed_no_iommu`, plus
+`drivers`/`network_core`); the row/code builds with NET=1 on all three arches.
+`CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
+`drv-block` is not registered/spawned. DMA-owner policy is enforced by the
+row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
+riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps and run degraded
+fail-closed. Legacy `driver/virtio_*` net programming is compiled out under
+the flip (old files remain for S5 deletion).

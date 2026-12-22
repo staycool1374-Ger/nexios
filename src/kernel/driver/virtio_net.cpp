@@ -20,6 +20,7 @@
 /// @brief Virtio-net NIC driver implementation.
 
 #include <kernel/driver/virtio_net.hpp>
+#include <kernel/nexios_config.h>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/timer.hpp>
@@ -33,6 +34,11 @@
 using namespace kernel;
 using namespace arch;
 using sync::IrqSpinLockGuard;
+
+// #476 S3: with CONFIG_DRIVER_PD_NET=1 the net PD owns the NIC and all
+// virtio queue programming.  The kernel legacy driver is compiled out
+// (fail-closed stubs only) and the old file is scheduled for S5 deletion.
+#if !CONFIG_DRIVER_PD_NET
 
 namespace kernel::net {
 
@@ -475,3 +481,24 @@ void virtio_net_destroy() {
 }
 
 } // namespace kernel::net
+
+#else // CONFIG_DRIVER_PD_NET
+
+namespace kernel::net {
+
+bool virtio_net_probe(Nic &nic) {
+    (void)nic;
+    return false; // net PD owns the NIC under #476 S3
+}
+
+bool virtio_net_poll(uint8_t *buf, size_t &len) {
+    (void)buf;
+    (void)len;
+    return false;
+}
+
+void virtio_net_destroy() {}
+
+} // namespace kernel::net
+
+#endif // CONFIG_DRIVER_PD_NET

@@ -90,8 +90,8 @@ ring 0, fundamentally. Unchanged. (Userspace path uses `int $0x80` via
 | Component | Ring | HW Access | R3? | Status 2026-11 |
 |---|---|---|---|---|
 | Driver registry | 0 | none | YES (tracking service) | unchanged |
-| Block (AtaPio/Ahci/VirtioBlk) | 0 + PD | IRQ/DMA/MMIO | **YES → block PD** | #47 step-a: `block_srv` + `userspace/block-srv.c` + parity (no flip); `userspace/block-pd.c` scaffold; IRQ/DMA still kernel |
-| Net | 0 + PD | NIC MMIO/IRQ | **YES → net PD** | `userspace/net-pd.c` present; driver still kernel |
+| Block (AtaPio/Ahci/VirtioBlk) | 0 + PD | IRQ/DMA/MMIO | **YES → block PD** | #47 step-a: `block_srv` + `userspace/block-srv.c` + parity (no flip); `block-pd.c`/`CONFIG_DRIVER_PD_BLOCK`/`drv-block` retired (#476 S3; legacy files pending S5 deletion); IRQ/DMA still kernel when knob 0 |
+| Net | 0 + PD | tagged NIC MMIO/IRQ + DMA + packet rings | **YES → net PD** | #476 S3: `userspace/net-pd.c` owns virtio-net on `PdRole::NET` when `CONFIG_DRIVER_PD_NET=1`; kernel keeps HAL topology discovery + `net_client` ring consumer only; off-x86 no device caps until SMMU #168/IOMMU #577 |
 
 ## 11. Libraries (lib/)
 

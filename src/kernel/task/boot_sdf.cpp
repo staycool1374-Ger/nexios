@@ -28,11 +28,11 @@
 #endif
 #include <kernel/memory/address.hpp>
 #include <kernel/memory/pmm.hpp>
+#include <kernel/arch/virtio.hpp>
 #include <string.hpp>
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/multiboot2.hpp>
 #else
-#include <kernel/arch/virtio.hpp>
 #include <kernel/driver/fw_cfg.hpp>
 #endif
 
@@ -52,10 +52,50 @@ namespace {
 [[maybe_unused]] uint32_t g_block_ahci_bdf = 0;
 [[maybe_unused]] bool g_block_ahci_valid = false;
 
+// NET topology cells (#476 S3), written only by capture_net_topology()
+// from HAL discovery metadata; read by the always-compiled sdf_row(NET).
+[[maybe_unused]] bool g_net_present = false;
+[[maybe_unused]] uint64_t g_net_mmio_phys = 0;
+[[maybe_unused]] uint64_t g_net_mmio_size = 0;
+[[maybe_unused]] uint32_t g_net_irq_vector = 0;
+[[maybe_unused]] uint32_t g_net_pci_bdf = 0;
+[[maybe_unused]] bool g_net_msix = false;
+
 } // namespace
 
 // Composed cap records moved to pd_registry (#476 S1): publication/read
 // runs under the dense Leaf lock and is generalized per role/cap.
+
+bool capture_net_topology() {
+    g_net_present = false;
+    g_net_mmio_phys = 0;
+    g_net_mmio_size = 0;
+    g_net_irq_vector = 0;
+    g_net_pci_bdf = 0;
+    g_net_msix = false;
+    static const uint16_t net_ids[] = {
+        arch::VIRTIO_DEVICE_NET,        // 0x1041 modern-only
+        0x1043,                         // alternate modern id
+        arch::VIRTIO_DEVICE_NET_LEGACY  // 0x1000 transitional
+    };
+    for (uint16_t id : net_ids) {
+        arch::VirtioTopology topo{};
+        if (!arch::virtio_find_device_topology(id, topo) || !topo.found) {
+            continue;
+        }
+        if (topo.mmio_base_phys == 0 || topo.mmio_size == 0) {
+            continue;
+        }
+        g_net_present = true;
+        g_net_mmio_phys = topo.mmio_base_phys;
+        g_net_mmio_size = topo.mmio_size;
+        g_net_irq_vector = topo.irq;
+        g_net_pci_bdf = topo.pci_bdf;
+        g_net_msix = topo.msix;
+        break;
+    }
+    return g_net_present;
+}
 
 } // namespace sdf
 
@@ -290,7 +330,10 @@ int mint_one(TaskControlBlock &task, const CapSpec &spec, uint32_t *gen_out) {
         break;
     }
     case CapKind::DMA: {
-        auto *cap = cap::IoMmuDmaCap::create();
+        // #476 S3 NET row: bind the DMA domain to the PD task that will
+        // hold the cap, not the composing kernel task (idle/init).
+        auto *cap = cap::IoMmuDmaCap::create_for_task(
+            static_cast<uint32_t>(task.id));
         if (cap == nullptr) {
             return -1;
         }
@@ -746,11 +789,58 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 #endif
     }
     case PdRole::BLOCK:
-    case PdRole::NET:
-        // Rows dispatch on live PCI/virtio topology at compose time
-        // (planned S3 #476); the shape (MSI-X/INTID + DMA + SHM) is declared
-        // in docs/specs/driver-pds.md. No static row yet.
+        // Retired (#476): block-srv is the sole block owner; drv-block is
+        // not registered/spawned (legacy files deleted in S5).
         return 0;
+    case PdRole::NET: {
+        // NET PD row (#476 S3): parse by tag, never fixed index:
+        //   NET_MMIO          virtio transport window (HAL topology only)
+        //   NET_IRQ           IRQ / MSI-X cap (x86 MSI-X when present)
+        //   NET_DMA           IOMMU DMA domain grant (x86_64 VT-d gate)
+        //   NET_RX_RING       kernel-consumed RX descriptor SHM ring
+        //   NET_TX_RING       kernel-produced TX descriptor SHM ring
+        //   NET_SHARED_WINDOW packet slots + virtqueue staging window
+        // Zero caps is the explicit degraded no-device row: no topology
+        // captured, or no DMA gate (x86_64 VT-d absent / aarch64 SMMU #168 /
+        // riscv IOMMU #577 pending -> fail-closed no device caps;
+        // sdf_zero_caps_allowed).
+        if (!g_net_present || g_net_mmio_phys == 0 ||
+            g_net_mmio_size == 0) {
+            return 0;
+        }
+        if (!kernel::iommu::IoMmuManager::probe()) {
+            return 0;
+        }
+        if (!g_net_msix && g_net_irq_vector == 0) {
+            return 0;
+        }
+        uint64_t n = 0;
+        if (n + 6 > kMaxCapsPerRole) {
+            return 0;
+        }
+        out[n++] = CapSpec{CapKind::MMIO, g_net_mmio_phys,
+                           g_net_mmio_size, 0, 0, 0, 0,
+                           CapTag::NET_MMIO};
+        if (g_net_msix) {
+            out[n++] = CapSpec{CapKind::MSIX, 0, 0, 0, 0, g_net_pci_bdf,
+                               0, CapTag::NET_IRQ};
+        } else {
+            out[n++] = CapSpec{CapKind::IRQ, 0, 0, g_net_irq_vector, 0, 0,
+                               0, CapTag::NET_IRQ};
+        }
+        out[n++] = CapSpec{CapKind::DMA, 0, 0, 0, 0, 0, 0,
+                           CapTag::NET_DMA};
+        out[n++] = CapSpec{CapKind::SHM, 0,
+                           kNetRxRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                           CapTag::NET_RX_RING};
+        out[n++] = CapSpec{CapKind::SHM, 0,
+                           kNetTxRingPages * arch::PAGE_SIZE, 0, 0, 0, 0,
+                           CapTag::NET_TX_RING};
+        out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                           kNetSharedWindowPages * arch::PAGE_SIZE, 0, 0,
+                           0, 0, CapTag::NET_SHARED_WINDOW};
+        return n;
+    }
     case PdRole::VFS_SRV: {
         // VFS backend server row (issue #47 step-b3): exactly one
         // DMA_REGION shared window (kVfsRegionPages). No FRAME cap:
@@ -947,11 +1037,13 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
-    // + SHM_MGR + ENTROPY_SRV + SCHED_POLICY_SRV (empty sets by design) and
-    // degraded BLOCK_SRV (no controller/IOMMU captured) may start capless.
+    // + SHM_MGR + ENTROPY_SRV + SCHED_POLICY_SRV (empty sets by design),
+    // degraded BLOCK_SRV (no controller/IOMMU captured) and degraded NET
+    // (no NIC captured or no DMA gate off-x86) may start capless.
     // Every other zero-cap row is a compose failure.
     return role == PdRole::VFS_SRV || role == PdRole::TERM_SRV ||
            role == PdRole::LOG_SRV || role == PdRole::BLOCK_SRV ||
+           role == PdRole::NET ||
            role == PdRole::CAP_BROKER || role == PdRole::WDOG_MON ||
            role == PdRole::PROCFS_SRV || role == PdRole::PROC_MGR ||
            role == PdRole::TIMER_SRV || role == PdRole::SUPERVISOR ||

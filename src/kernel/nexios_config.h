@@ -854,6 +854,15 @@
 /// role so each PD flips independently; 0 = in-kernel driver (shipped
 /// default, bit-identical behavior). All driver-PD kernel code is
 /// `#if`-guarded (empty TUs when 0); no runtime `if` on these knobs.
+///
+/// DMA-owner policy (#476 S3): only x86_64 has a probed IOMMU gate
+/// (VT-d, issues #4/#9).  aarch64 SMMU (#168) and riscv64 IOMMU (#577)
+/// are pending: DMA-owning PDs — block-srv, net-pd, and console
+/// virtio-gpu/ramfb — receive no DMA/IRQ/MMIO device caps on those
+/// arches and run fail-closed/degraded (serial console text / no NIC)
+/// until those issues land.  x86_64 is the DMA gate; the SDF NET row
+/// returns zero caps (explicit degraded allowlist) when no device or DMA
+/// gate is captured.
 #ifndef CONFIG_DRIVER_PD_SERIAL
 #define CONFIG_DRIVER_PD_SERIAL 0
 #endif
@@ -874,9 +883,16 @@
 #ifndef CONFIG_DRIVER_PD_FB
 #define CONFIG_DRIVER_PD_FB 0
 #endif
+/// Retired (#476): block-srv is the sole block owner; enabling this
+/// build-errors below directing to CONFIG_BLOCK_SRV.  Kept defined only
+/// so existing `#if` guards stay well-formed.
 #ifndef CONFIG_DRIVER_PD_BLOCK
 #define CONFIG_DRIVER_PD_BLOCK 0
 #endif
+/// NET PD externalization (issue #48 + #476 S3 real SDF row/PD).
+/// 0 = in-kernel virtio-net probe (shipped default pending QE migration);
+/// 1 = net-pd owns the NIC via tagged NET caps/rings; kernel keeps a
+/// net_client ring consumer and never probes/programs the device.
 #ifndef CONFIG_DRIVER_PD_NET
 #define CONFIG_DRIVER_PD_NET 0
 #endif
@@ -2278,8 +2294,9 @@ extern "C" void panic(const char *msg);
 /// block-srv externalization master switch (issue #47, strangler step a).
 /// 0 = in-kernel block probing (shipped default, bit-identical behavior).
 /// 1 = block-srv PD serves block I/O via SDF MMIO/DMA; the kernel skips
-/// AHCI/ATA + virtio-blk probing. Mutually exclusive with
-/// CONFIG_DRIVER_PD_BLOCK (hard error below). Default: 0.
+/// AHCI/ATA + virtio-blk probing.  Sole block owner (#476): the retired
+/// CONFIG_DRIVER_PD_BLOCK knob hard-errors below directing here.
+/// Default: 0.
 #ifndef CONFIG_BLOCK_SRV
 #define CONFIG_BLOCK_SRV 0
 #endif
@@ -2301,18 +2318,13 @@ extern "C" void panic(const char *msg);
 #if CONFIG_DRIVER_PD_MAX_CAPS < 1
 #error "CONFIG_DRIVER_PD_MAX_CAPS must be >= 1 (default 8)"
 #endif
-// Issue #48 (VERIFY NEED step-a blocker 1): block/net SDF rows land with
-// S5/S6 (PCI/virtio discovery binds). Enabling these knobs before the
-// rows exist would compose-fail the PD at boot while the kernel already
-// yielded the devices — fail closed here instead (build-time,
-// unmistakable), never a runtime wedge. The FB row landed with #51
-// (console PD: scanout chunks + text ring + status page), so
-// CONFIG_DRIVER_PD_FB is a supported configuration.
+// Issue #48/#476: the FB (#51/#476 S2) and NET (#476 S3) rows exist, so
+// CONFIG_DRIVER_PD_FB / CONFIG_DRIVER_PD_NET are supported configurations.
+// CONFIG_DRIVER_PD_BLOCK is retired: block-srv (CONFIG_BLOCK_SRV) is the
+// sole block owner (#476).  Direct callers to the supported knob instead
+// of letting a retired knob compose-fail at boot.
 #if CONFIG_DRIVER_PD_BLOCK
-#error "CONFIG_DRIVER_PD_BLOCK=1 needs the S5 block-device rows (not landed yet)"
-#endif
-#if CONFIG_DRIVER_PD_NET
-#error "CONFIG_DRIVER_PD_NET=1 needs the S6 net-device row (not landed yet)"
+#error "CONFIG_DRIVER_PD_BLOCK is retired (#476): use CONFIG_BLOCK_SRV=1 (block-srv is the sole block owner)"
 #endif
 #if CONFIG_IOPB_MAX_TASKS < 1
 #error "CONFIG_IOPB_MAX_TASKS must be >= 1 (default 8)"

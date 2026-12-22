@@ -102,9 +102,12 @@ enum class CapTag : uint8_t {
 ///        2 pages), only when the DMA/IOMMU gate allows device caps];
 ///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3];
 ///        BLOCK_SRV: [BLOCK_SHARED, BLOCK_MMIO?, BLOCK_IRQ?];
-///        NET: [NET_MMIO, NET_IRQ, NET_DMA, NET_RX_RING, NET_TX_RING,
-///        NET_SHARED_WINDOW].  Tags are conveyed by BIND_CAP
-///        descriptors; rows with fewer caps return their actual count.
+///        NET (S3): [NET_MMIO, NET_IRQ, NET_DMA, NET_RX_RING, NET_TX_RING,
+///        NET_SHARED_WINDOW] on x86_64 when a NIC topology was captured;
+///        zero caps (explicit degraded allowlist) when no device or no
+///        DMA gate (aarch64 SMMU #168 / riscv IOMMU #577 pending).  Tags
+///        are conveyed by BIND_CAP descriptors; rows with fewer caps
+///        return their actual count.
 
 /// @brief One mint instruction inside a role row.
 struct CapSpec {
@@ -244,6 +247,18 @@ inline constexpr uint64_t kConsoleRingPages = 4;
 /// @brief Console PD status page count (render counters the kernel test
 /// reads directly through the HHDM alias; raw window, no header).
 inline constexpr uint64_t kConsoleStatusPages = 1;
+
+/// @brief NET PD packet-ring page counts (#476 S3): RX/TX SHM rings each
+/// 2 pages (header + 4 KiB data area, 8 B descriptor elements).  Mirrors
+/// userspace/driver_lib.h NET_RING_ELEM_SIZE / ring layout.
+inline constexpr uint64_t kNetRxRingPages = 2;
+inline constexpr uint64_t kNetTxRingPages = 2;
+/// @brief NET PD shared packet window pages (#476 S3): header + 8 RX DMA
+/// slots + 8 RX delivery slots + 8 TX slots (4 KiB each) + 2 queue pages
+/// = 27 pages.  Mirrors userspace/driver_lib.h NET_WINDOW_PAGES.
+inline constexpr uint64_t kNetSharedWindowPages = 27;
+static_assert(kNetSharedWindowPages == 27,
+              "userspace/driver_lib.h NET_WINDOW_PAGES mirrors this value");
 
 /// @brief Static row: exactly-declared cap set for @p role.
 /// @param out Filled with the row (untouched on unknown role).
@@ -394,13 +409,23 @@ bool sdf_policy_only(PdRole role);
 /// @return true when capture ran (row may still be empty on unknown hw).
 bool capture_block_topology();
 
+/// @brief Capture NET topology for the NET row (#476 S3): HAL-only
+///        discovery of a virtio-net transport (x86_64 PCI metadata /
+///        off-x86 DTB/board slots).  Discovery only — never maps MMIO,
+///        resets the device, negotiates features or programs a queue.
+///        Idempotent; clears the captured cells first.  Off-x86 the row
+///        still returns zero caps until the SMMU/IOMMU gate lands.
+/// @return true when a NIC topology was discovered.
+bool capture_net_topology();
+
 /// @brief True when @p role may compose with zero caps (explicit
 /// allowlist): VFS_SRV always (no ambient authority — the row is its
 /// memory-only data window; a zero-cap compose still starts the PD
 /// endpoint-only); degraded BLOCK_SRV when no controller/IOMMU was captured
-/// (logged at the call site; never a silent start); the policy-only PDs
-/// (TERM_SRV/LOG_SRV/CAP_BROKER/WDOG_MON/PROCFS_SRV/PROC_MGR, empty sets
-/// by structural rule).
+/// (logged at the call site; never a silent start); degraded NET when no
+/// NIC was discovered or the DMA gate is absent off-x86 (explicit
+/// no-device row); the policy-only PDs (TERM_SRV/LOG_SRV/CAP_BROKER/
+/// WDOG_MON/PROCFS_SRV/PROC_MGR, empty sets by structural rule).
 /// Compiled in every build (issue #655): pure allowlist, never mints.
 bool sdf_zero_caps_allowed(PdRole role);
 

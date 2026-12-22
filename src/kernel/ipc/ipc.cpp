@@ -22,6 +22,13 @@
 
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
+#include <kernel/ipc/net_client.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/shm_ring.hpp>
+#include <kernel/driver/driver_pds.hpp>
+#include <kernel/memory/address.hpp>
+#include <kernel/sync/spinlock_order.hpp>
+#include <kernel/task/boot_sdf.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/hal/sched_trigger.hpp>
@@ -2252,5 +2259,348 @@ void IPC::recv_wait_cancel(TaskControlBlock &task) noexcept {
     __atomic_store_n(&task.recv_timeout_armed, false, __ATOMIC_RELEASE);
     time::TimerWheel::cancel(task.recv_timeout_handle);
 }
+
+// ---------------------------------------------------------------------------
+// Kernel net-PD ring client (issue #476 S3).  Bounded SPSC rings + shared
+// packet window only: no register or device access.  Binding is a bounded
+// task-context BIND_CAP RPC; steady-state ring ops are lock-free.
+// ---------------------------------------------------------------------------
+namespace net_client {
+
+namespace {
+
+uint64_t s_rx_phys = 0;
+uint64_t s_tx_phys = 0;
+uint64_t s_window_phys = 0;
+uint64_t s_rx_bound_epoch = 0;
+uint64_t s_tx_bound_epoch = 0;
+uint32_t s_bind_epoch = 0;
+uint32_t s_failed_epoch = 0;
+uint64_t s_failed_pid = 0;
+bool s_bound = false;
+uint64_t s_tx_dropped = 0;
+uint64_t s_rx_dropped = 0;
+uint64_t s_epoch_rejects = 0;
+
+bool isr_or_invalid_context() noexcept {
+    if (Scheduler::current_task() == nullptr) {
+        return true;
+    }
+    if (!arch::interrupts_enabled()) {
+        return true;
+    }
+    if (kernel::isr_nesting_own() != 0) {
+        return true;
+    }
+    if (Scheduler::scheduler_lock_held()) {
+        return true;
+    }
+    if (sync::spinlock_held_by_current_count() != 0) {
+        return true;
+    }
+    return false;
+}
+
+void invalidate_bound() noexcept {
+    s_bound = false;
+    s_rx_phys = 0;
+    s_tx_phys = 0;
+    s_window_phys = 0;
+    s_rx_bound_epoch = 0;
+    s_tx_bound_epoch = 0;
+    s_bind_epoch = 0;
+}
+
+bool fail_latch(uint32_t epoch, uint64_t pid) noexcept {
+    s_failed_epoch = epoch;
+    s_failed_pid = pid;
+    return false;
+}
+
+bool find_cap(sdf::CapTag tag, pd_registry::CapRecord &out) noexcept {
+    uint64_t idx = 0;
+    return pd_registry::find_role_cap_by_tag(sdf::PdRole::NET, tag, idx,
+                                             out);
+}
+
+bool window_ready() noexcept {
+    if (s_window_phys == 0) {
+        return false;
+    }
+    const auto *hdr = reinterpret_cast<const NetSharedHeader *>(
+        arch::HHDM_OFFSET + s_window_phys + kWindowHeaderOffset);
+    if (__atomic_load_n(&hdr->magic, __ATOMIC_ACQUIRE) != kWindowMagic) {
+        return false;
+    }
+    if (__atomic_load_n(&hdr->version, __ATOMIC_ACQUIRE) !=
+        kWindowVersion) {
+        return false;
+    }
+    return __atomic_load_n(&hdr->ready, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool ring_ok(uint64_t phys, uint64_t bound_epoch) noexcept {
+    if (phys == 0) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    if (!shm::shm_ring_epoch_ok(hdr, bound_epoch)) {
+        __atomic_fetch_add(&s_epoch_rejects, 1ULL, __ATOMIC_RELAXED);
+        invalidate_bound();
+        return false;
+    }
+    return __atomic_load_n(&hdr->element_size, __ATOMIC_ACQUIRE) ==
+           kRingElemSize;
+}
+
+} // namespace
+
+bool ensure_bound() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::NET)) {
+        return false;
+    }
+    const uint32_t epoch = pd_registry::epoch();
+    if (s_bound && s_bind_epoch == epoch) {
+        // A cached binding is valid only while its PD is alive: a dead PD
+        // frees its SHM/DMA_REGION frames immediately (before the restart
+        // epoch bump), so a blind true would let tx_send/rx_poll access
+        // freed physical pages.
+        if (pd_registry::role_pid(sdf::PdRole::NET) == 0 ||
+            !pd_registry::role_alive(sdf::PdRole::NET)) {
+            invalidate_bound();
+            return false;
+        }
+        return true;
+    }
+    if (isr_or_invalid_context()) {
+        return false;
+    }
+    const uint64_t pid = pd_registry::role_pid(sdf::PdRole::NET);
+    if (pid == 0 || !pd_registry::role_alive(sdf::PdRole::NET)) {
+        return false;
+    }
+    if (s_failed_epoch == epoch && s_failed_pid == pid) {
+        return false;
+    }
+    pd_registry::CapRecord mmio{};
+    pd_registry::CapRecord irq{};
+    pd_registry::CapRecord dma{};
+    pd_registry::CapRecord rx{};
+    pd_registry::CapRecord tx{};
+    pd_registry::CapRecord win{};
+    if (!find_cap(sdf::CapTag::NET_MMIO, mmio) ||
+        mmio.kind != static_cast<uint8_t>(sdf::CapKind::MMIO) ||
+        mmio.addr == 0 || mmio.size == 0) {
+        return fail_latch(epoch, pid);
+    }
+    if (!find_cap(sdf::CapTag::NET_IRQ, irq) ||
+        (irq.kind != static_cast<uint8_t>(sdf::CapKind::MSIX) &&
+         irq.kind != static_cast<uint8_t>(sdf::CapKind::IRQ))) {
+        return fail_latch(epoch, pid);
+    }
+    if (!find_cap(sdf::CapTag::NET_DMA, dma) ||
+        dma.kind != static_cast<uint8_t>(sdf::CapKind::DMA)) {
+        return fail_latch(epoch, pid);
+    }
+    if (!find_cap(sdf::CapTag::NET_RX_RING, rx) ||
+        rx.kind != static_cast<uint8_t>(sdf::CapKind::SHM) ||
+        rx.addr == 0 || rx.pages < 2) {
+        return fail_latch(epoch, pid);
+    }
+    if (!find_cap(sdf::CapTag::NET_TX_RING, tx) ||
+        tx.kind != static_cast<uint8_t>(sdf::CapKind::SHM) ||
+        tx.addr == 0 || tx.pages < 2) {
+        return fail_latch(epoch, pid);
+    }
+    if (!find_cap(sdf::CapTag::NET_SHARED_WINDOW, win) ||
+        win.kind != static_cast<uint8_t>(sdf::CapKind::DMA_REGION) ||
+        win.addr == 0 || win.pages < kWindowPages) {
+        return fail_latch(epoch, pid);
+    }
+    if (!driver_pds::pd_bind_caps(sdf::PdRole::NET)) {
+        return fail_latch(epoch, pid);
+    }
+    auto *rx_hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + rx.addr);
+    auto *tx_hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + tx.addr);
+    if (!shm::shm_ring_valid(rx_hdr) || !shm::shm_ring_valid(tx_hdr) ||
+        __atomic_load_n(&rx_hdr->element_size, __ATOMIC_ACQUIRE) !=
+            kRingElemSize ||
+        __atomic_load_n(&tx_hdr->element_size, __ATOMIC_ACQUIRE) !=
+            kRingElemSize) {
+        return fail_latch(epoch, pid);
+    }
+    s_rx_phys = rx.addr;
+    s_tx_phys = tx.addr;
+    s_window_phys = win.addr;
+    s_rx_bound_epoch = shm::shm_ring_epoch(rx_hdr);
+    s_tx_bound_epoch = shm::shm_ring_epoch(tx_hdr);
+    s_bind_epoch = epoch;
+    s_failed_epoch = 0;
+    s_failed_pid = 0;
+    s_bound = true;
+    if (!window_ready()) {
+        invalidate_bound();
+        return fail_latch(epoch, pid);
+    }
+    return true;
+}
+
+bool tx_send(const uint8_t *data, size_t len) noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::NET) || data == nullptr ||
+        len == 0 || len > kMaxPacketBytes || len + kFrameOffset > kSlotBytes) {
+        return false;
+    }
+    if (!ensure_bound()) {
+        return false;
+    }
+    if (!window_ready() || !ring_ok(s_tx_phys, s_tx_bound_epoch)) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + s_tx_phys);
+    const uint64_t head =
+        __atomic_load_n(&hdr->head, __ATOMIC_RELAXED);
+    const uint64_t tail =
+        __atomic_load_n(&hdr->tail, __ATOMIC_ACQUIRE);
+    if (head < tail ||
+        (head - tail) >= kRingMaxInFlight * kRingElemSize) {
+        __atomic_fetch_add(&s_tx_dropped, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint64_t seq = head / kRingElemSize;
+    const uint16_t slot =
+        static_cast<uint16_t>(seq % kRingMaxInFlight);
+    uint8_t *slot_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + s_window_phys + kWindowTxOffset +
+        static_cast<uint64_t>(slot) * kSlotBytes);
+    for (uint64_t i = 0; i < kFrameOffset; ++i) {
+        slot_base[i] = 0;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        slot_base[kFrameOffset + i] = data[i];
+    }
+    NetPacketDesc desc{};
+    desc.slot = slot;
+    desc.len = static_cast<uint16_t>(len);
+    desc.flags = 0;
+    uint8_t raw[kRingElemSize] = {};
+    __builtin_memcpy(raw, &desc, sizeof(desc));
+    uint8_t *data_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + s_tx_phys + arch::PAGE_SIZE);
+    if (!shm::shm_ring_push(hdr, data_base, raw)) {
+        __atomic_fetch_add(&s_tx_dropped, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    return true;
+}
+
+bool rx_poll(uint8_t *buf, size_t &len) noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::NET) || buf == nullptr) {
+        return false;
+    }
+    if (!ensure_bound()) {
+        return false;
+    }
+    if (!window_ready() || !ring_ok(s_rx_phys, s_rx_bound_epoch)) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + s_rx_phys);
+    const uint64_t cap =
+        __atomic_load_n(&hdr->capacity, __ATOMIC_ACQUIRE);
+    const uint64_t esz =
+        __atomic_load_n(&hdr->element_size, __ATOMIC_ACQUIRE);
+    if (cap == 0 || esz != kRingElemSize) {
+        return false;
+    }
+    const uint64_t head =
+        __atomic_load_n(&hdr->head, __ATOMIC_ACQUIRE);
+    const uint64_t tail =
+        __atomic_load_n(&hdr->tail, __ATOMIC_RELAXED);
+    if (head == tail) {
+        return false;
+    }
+    uint8_t *data_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + s_rx_phys + arch::PAGE_SIZE);
+    const uint64_t elem_off = (tail & (cap - 1));
+    uint8_t raw[kRingElemSize] = {};
+    for (uint64_t i = 0; i < kRingElemSize; ++i) {
+        raw[i] = data_base[elem_off + i];
+    }
+    NetPacketDesc desc{};
+    __builtin_memcpy(&desc, raw, sizeof(desc));
+    if (desc.slot >= kRingMaxInFlight || desc.flags != 0 ||
+        desc.len > kMaxPacketBytes ||
+        desc.len + kFrameOffset > kSlotBytes) {
+        __atomic_store_n(&hdr->tail, tail + kRingElemSize,
+                         __ATOMIC_RELEASE);
+        __atomic_fetch_add(&s_rx_dropped, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint8_t *slot_base = reinterpret_cast<const uint8_t *>(
+        arch::HHDM_OFFSET + s_window_phys + kWindowRxDeliveryOffset +
+        static_cast<uint64_t>(desc.slot) * kSlotBytes);
+    for (uint64_t i = 0; i < desc.len; ++i) {
+        buf[i] = slot_base[kFrameOffset + i];
+    }
+    __atomic_store_n(&hdr->tail, tail + kRingElemSize, __ATOMIC_RELEASE);
+    len = desc.len;
+    return len > 0;
+}
+
+bool mac(uint8_t out[6]) noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::NET) || out == nullptr) {
+        return false;
+    }
+    if (!ensure_bound() || !window_ready()) {
+        return false;
+    }
+    const auto *hdr = reinterpret_cast<const NetSharedHeader *>(
+        arch::HHDM_OFFSET + s_window_phys + kWindowHeaderOffset);
+    for (uint64_t i = 0; i < 6; ++i) {
+        out[i] = hdr->mac[i];
+    }
+    return true;
+}
+
+bool tx_live() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::NET)) {
+        return false;
+    }
+    if (!s_bound || s_bind_epoch != pd_registry::epoch()) {
+        return false;
+    }
+    return window_ready() && ring_ok(s_tx_phys, s_tx_bound_epoch);
+}
+
+bool rx_live() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::NET)) {
+        return false;
+    }
+    if (!s_bound || s_bind_epoch != pd_registry::epoch()) {
+        return false;
+    }
+    return window_ready() && ring_ok(s_rx_phys, s_rx_bound_epoch);
+}
+
+uint64_t tx_dropped() noexcept {
+    return __atomic_load_n(&s_tx_dropped, __ATOMIC_RELAXED);
+}
+
+uint64_t rx_dropped() noexcept {
+    return __atomic_load_n(&s_rx_dropped, __ATOMIC_RELAXED);
+}
+
+uint64_t shm_epoch_rejects() noexcept {
+    return __atomic_load_n(&s_epoch_rejects, __ATOMIC_RELAXED);
+}
+
+} // namespace net_client
 
 } // namespace kernel

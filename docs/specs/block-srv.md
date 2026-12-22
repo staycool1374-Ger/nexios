@@ -113,4 +113,7 @@ sole block owner; `CONFIG_DRIVER_PD_BLOCK`/`block-pd.c`/`BLOCK`/`drv-block` are
 retired (config errors direct to `CONFIG_BLOCK_SRV`). Block row caps use tags
 `TAG_BLOCK_SHARED`/`TAG_BLOCK_MMIO`/`TAG_BLOCK_IRQ`; VFSD consumes block-srv
 channels; DMA/IOMMU is fail-closed/degraded on aarch64 (#168) and riscv64 (#577).
-S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged).
+S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged). #476 S3 landed the config
+retirement: `CONFIG_DRIVER_PD_BLOCK=1` build-errors directing to
+`CONFIG_BLOCK_SRV`, and `drv-block` is no longer registered/spawned (legacy
+`userspace/block-pd.c`/`src/kernel/driver` files remain only for S5 deletion).

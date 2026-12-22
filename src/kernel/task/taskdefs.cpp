@@ -47,6 +47,7 @@
 #include <kernel/proc/proc_mgr_proxy.hpp>
 #endif
 #include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/task/dmesg_task.hpp>
 #include <initrd/initrd.hpp>
 #include <services/shell.hpp>
@@ -92,7 +93,7 @@ uint64_t g_debugd_pid_cell = 0;
 namespace {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
-    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||     \
+    CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||                               \
     CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV
 void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
     auto *t = kernel::Scheduler::find_task(pid);
@@ -208,26 +209,15 @@ void pd_set_fb(uint64_t pid) {
     kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::FB, pid);
 }
 #endif
-#if CONFIG_DRIVER_PD_BLOCK
-void pd_restart_block(uint64_t pid) {
-    pd_rebind_role(kernel::sdf::PdRole::BLOCK, pid);
-}
-uint64_t pd_pid_block() {
-    return kernel::driver_pds::get_pd_pid(kernel::sdf::PdRole::BLOCK);
-}
-void pd_set_block(uint64_t pid) {
-    kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::BLOCK, pid);
-}
-#endif
 #if CONFIG_DRIVER_PD_NET
 void pd_restart_net(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::NET, pid);
 }
 uint64_t pd_pid_net() {
-    return kernel::driver_pds::get_pd_pid(kernel::sdf::PdRole::NET);
+    return kernel::pd_registry::role_pid(kernel::sdf::PdRole::NET);
 }
 void pd_set_net(uint64_t pid) {
-    kernel::driver_pds::set_pd_pid(kernel::sdf::PdRole::NET, pid);
+    kernel::pd_registry::set_role_pid(kernel::sdf::PdRole::NET, pid);
 }
 #endif
 #if CONFIG_VFS_SRV
@@ -435,15 +425,9 @@ constexpr TaskDef g_task_defs[] = {
      pd_set_fb, pd_pid_fb, 1, 0, false,
      ServerMode::SPORADIC, pd_restart_fb, 3},
 #endif
-#if CONFIG_DRIVER_PD_BLOCK
-    // drv-block: block-storage PD (AHCI/virtio-blk, DMA domains).
-    {"drv-block", TaskType::SPORADIC_SERVER, true, nullptr,
-     "bin/block-pd.c.elf", 20, 10, 0, 1, 10, 0, "drv-block",
-     pd_set_block, pd_pid_block, 1, 0, false,
-     ServerMode::SPORADIC, pd_restart_block, 4},
-#endif
 #if CONFIG_DRIVER_PD_NET
-    // drv-net: virtio-net PD (RX rings + TX + DMA domain).
+    // drv-net: virtio-net PD (#476 S3: tagged NET caps/rings, role 5).
+    // Legacy drv-block is retired (#476: block-srv is the sole block owner).
     {"drv-net", TaskType::SPORADIC_SERVER, true, nullptr,
      "bin/net-pd.c.elf", 20, 10, 0, 1, 10, 0, "drv-net",
      pd_set_net, pd_pid_net, 1, 0, false,
@@ -794,6 +778,11 @@ void reboot_from_table() {
     // discovery must never run under IrqGuard (no IRQ-off allocation).
     kernel::sdf::capture_block_topology();
 #endif
+#if CONFIG_DRIVER_PD_NET
+    // #476 S3: HAL-only NET topology capture (read-only discovery; no
+    // device programming).  Must run before IrqGuard like block capture.
+    kernel::sdf::capture_net_topology();
+#endif
     arch::IrqGuard guard{};
 
     auto *idle = Scheduler::get_idle_task();
@@ -1035,7 +1024,7 @@ void reboot_from_table() {
             }
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
-    CONFIG_DRIVER_PD_BLOCK || CONFIG_DRIVER_PD_NET ||                         \
+    CONFIG_DRIVER_PD_NET ||                                                   \
     CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \

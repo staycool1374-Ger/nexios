@@ -329,6 +329,28 @@ inline bool virtio_is_virtio_device(const PciDeviceInfo &info) {
     return info.vendor_id == VIRTIO_PCI_VENDOR;
 }
 
+/// @brief Topology-only discovery result (#476 S3): device address/window
+///        metadata captured from config space / DTB without mapping a BAR,
+///        resetting the device, negotiating features or programming a
+///        queue.  Used by the NET SDF row capture (capture_net_topology).
+struct VirtioTopology {
+    bool found = false;       ///< Device discovered.
+    bool mmio = false;        ///< true = MMIO transport (off-x86).
+    bool modern = false;      ///< modern (v1.0+) transport.
+    uint64_t mmio_base_phys = 0; ///< x86 common window / off-x86 region.
+    uint64_t mmio_size = 0;   ///< covering span bytes.
+    uint32_t irq = 0;         ///< off-x86 INTID/source (x86 uses MSI-X).
+    uint32_t pci_bdf = 0;     ///< packed bus<<16|device<<8|function (x86).
+    uint16_t device_id = 0;   ///< virtio PCI/MMIO device id.
+    bool msix = false;        ///< MSI-X capability present (x86).
+};
+
+/// @brief Topology-only Virtio device discovery (#476 S3): read-only
+///        metadata only; never maps MMIO, resets, negotiates or programs
+///        queues.  Fail-closed false when absent or metadata incomplete.
+bool virtio_find_device_topology(uint16_t device_id,
+                                 VirtioTopology &topology);
+
 /// Find the first Virtio device with the given device ID.
 /// @return true if found, populates @p transport.
 bool virtio_find_device(uint16_t device_id, VirtioTransport &transport);

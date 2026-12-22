@@ -66,6 +66,7 @@
 #include <kernel/log/console_client.hpp>
 #include <kernel/log/test_verdict.hpp>
 #include <kernel/ipc/serial_client.hpp>
+#include <kernel/ipc/net_client.hpp>
 #include <kernel/time/rtc_client.hpp>
 #include <kernel/driver/iocd.hpp>
 #include <kernel/driver/ata_pio.hpp>
@@ -626,6 +627,26 @@ void init_task_main() {
         }
     }
 
+#if CONFIG_DRIVER_PD_NET
+    // #476 S3: with the net PD live the kernel never probes/programs
+    // virtio-net.  Bind the net-pd shared packet rings in task context
+    // (after the daemon set is live) and expose them as the net stack
+    // NIC; degraded/absent caps fail closed with no NIC.
+    {
+        static net::Nic g_net_client_nic{};
+        if (kernel::net_client::ensure_bound() &&
+            net::net_client_attach(g_net_client_nic)) {
+            net::net_init(g_net_client_nic, g_net_client_nic.mac,
+                          net::Ipv4Addr{{10, 0, 2, 15}},
+                          net::Ipv4Addr{{255, 255, 255, 0}},
+                          net::Ipv4Addr{{10, 0, 2, 2}});
+            debug_write("[BOOT] Net PD NIC bound, IP=10.0.2.15\n");
+        } else {
+            debug_write("[BOOT] Net PD NIC unavailable (degraded)\n");
+        }
+    }
+#endif // CONFIG_DRIVER_PD_NET
+
     // ── Run tests from init-task context (IF=1) ──────────────────
 #if defined(CONFIG_DEBUG)
     kernel::Logger::info(
@@ -698,6 +719,12 @@ void init_task_main() {
         // Best-effort — a dead/absent PD just means the degraded
         // serial-only path stays in use.
         (void)kernel::console_client::ensure_bound();
+#endif
+#if CONFIG_DRIVER_PD_NET
+        // #476 S3: warm-bind the net-PD ring channel before the first
+        // test snapshot (idempotent with the attach above; degraded
+        // when the row is capless/off-x86).
+        (void)kernel::net_client::ensure_bound();
 #endif
 #if CONFIG_TIMER_SRV
         // Issue #194: rendezvous rtc-pd with timer-srv (epoch feed, PD to

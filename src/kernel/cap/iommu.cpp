@@ -41,7 +41,7 @@ namespace kernel::cap {
 /// @brief Live IoMmuDmaCap count, bounded by CONFIG_CAP_MAX_IOMMU.
 static uint32_t g_live_iommus = 0;
 
-IoMmuDmaCap *IoMmuDmaCap::create() {
+IoMmuDmaCap *IoMmuDmaCap::create_for_task(uint32_t owner_task_id) {
     if (__atomic_load_n(&g_live_iommus, __ATOMIC_RELAXED) >=
         static_cast<uint32_t>(CONFIG_CAP_MAX_IOMMU))
         return nullptr;
@@ -50,12 +50,7 @@ IoMmuDmaCap *IoMmuDmaCap::create() {
     if (!iommu::IoMmuManager::probe())
         return nullptr;
 
-    auto *t = Scheduler::current_task();
-    if (!t)
-        return nullptr;
-
-    int16_t idx =
-        iommu::IoMmuManager::domain_create(static_cast<uint32_t>(t->id));
+    int16_t idx = iommu::IoMmuManager::domain_create(owner_task_id);
     if (idx < 0)
         return nullptr; // domain table exhausted — fail closed
 
@@ -68,10 +63,17 @@ IoMmuDmaCap *IoMmuDmaCap::create() {
     new (dma) IoMmuDmaCap;
     dma->mark_pool_backed();
     dma->domain_idx_ = idx;
-    dma->owner_task_id_ = static_cast<uint32_t>(t->id);
+    dma->owner_task_id_ = owner_task_id;
     __atomic_fetch_add(&g_live_iommus, 1U, __ATOMIC_RELAXED);
     kernel::test::ResourceTracker::instance().track_cap_object_add();
     return dma;
+}
+
+IoMmuDmaCap *IoMmuDmaCap::create() {
+    auto *t = Scheduler::current_task();
+    if (!t)
+        return nullptr;
+    return create_for_task(static_cast<uint32_t>(t->id));
 }
 
 void IoMmuDmaCap::dispose() noexcept {

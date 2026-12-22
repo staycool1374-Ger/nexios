@@ -527,6 +527,17 @@ const PciDeviceInfo *pci_find_device(uint8_t class_code, uint8_t subclass) {
     return nullptr;
 }
 
+const PciDeviceInfo *pci_find_vendor_device(uint16_t vendor_id,
+                                            uint16_t device_id) {
+    for (size_t i = 0; i < g_device_count; ++i) {
+        if (g_devices[i].vendor_id == vendor_id &&
+            g_devices[i].device_id == device_id) {
+            return &g_devices[i];
+        }
+    }
+    return nullptr;
+}
+
 void pci_parse_bars(PciDeviceInfo &info) {
     // Zero out all BARs first
     for (uint8_t i = 0; i < 6; ++i)

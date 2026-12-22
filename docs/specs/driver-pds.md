@@ -12,8 +12,8 @@ Strangler step a (no flip): userspace driver PDs behind per-role
 | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
 | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |
 | fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ on x86; off-x86 virtio-gpu IRQ + DMA_REGION or ramfb FWCFG_MMIO; emulation = #51/#476 |
-| block | block-pd.c.elf | MSI/MSI-X + DMA domain + SHM | virtio/AHCI via SDF dispatch |
-| net | net-pd.c.elf | MSI-X/INTID + DMA domain + SHM | RX rings + TX, per-domain DMA |
+| block | block-pd.c.elf (retired) | — (sole owner: `block-srv.c.elf` on `PdRole::BLOCK_SRV`) | `CONFIG_DRIVER_PD_BLOCK`/`drv-block` retired (#476 S3); legacy files pending S5 deletion |
+| net | net-pd.c.elf | tagged `NET_MMIO` + `NET_IRQ` + `NET_DMA` + `NET_RX_RING` + `NET_TX_RING` + `NET_SHARED_WINDOW` (#476 S3) | real virtio-net PD on x86_64; zero caps explicit degraded/no-device row; off-x86 no caps until SMMU #168 / IOMMU #577 |
 
 Rules: no ambient authority (fail-closed at claim/arm/map); one owner per
 device (compile-time gate); restart re-derives via `sdf_rebind` (never
@@ -185,10 +185,10 @@ aarch64 (FRAME); riscv64 blocked by a platform scheduler/timer issue
   composed) starts capless with a logged warning — allowed, never
   silent. Slot/frame persistence covers all roles (`kPdRoleCount`).
   See `docs/specs/block-srv.md`.
-- Single device owner: `CONFIG_DRIVER_PD_BLOCK` and `CONFIG_BLOCK_SRV`
-  are mutually exclusive (hard build error); kernel probing is gated
-  off only by exactly one of them; #47 owns this table's block row
-  (S4/S5/S6 wire the fb/block/net PDs here).
+- Single device owner: `CONFIG_DRIVER_PD_BLOCK` is retired (#476 S3;
+  enabling it hard-errors directing to `CONFIG_BLOCK_SRV`); `block-srv.c`
+  is the sole block owner and the legacy `drv-block` TaskDef is not
+  registered/spawned (files pending S5 deletion).
 
 ## Term/log PDs (issue #51, share this table)
 
@@ -204,6 +204,40 @@ console diagnostics (`CONFIG_DRIVER_PD_FB`); `fb-pd.c`/`term-srv.c` legacy
 artifacts are retired and pending S5 deletion. `CONFIG_DRIVER_PD_MAX_CAPS`
 raises 8→16 with `test_sdf_bounds` migration; `CONFIG_DRIVER_PD_FB` flips
 to 1 after QE migration.
+
+## #476 S3 NET PD row/caps and net_client (#476 S3, default 0 pending QE)
+
+`PdRole::NET` (role 5) row order/tags: `NET_MMIO`, `NET_IRQ`, `NET_DMA`,
+`NET_RX_RING`, `NET_TX_RING`, `NET_SHARED_WINDOW` (maximum 6 caps; parsed by
+tag, never fixed index). `capture_net_topology()` in `task/boot_sdf.cpp` is
+HAL-only discovery (`arch::virtio_find_device_topology`, PCI/DTB/MMIO
+metadata only — no device reset, feature negotiation or queue programming).
+`arch/pci.{hpp,cpp}` adds a read-only vendor/device scan-cache query;
+`arch/virtio.hpp` publishes `VirtioTopology`/`virtio_find_device_topology`.
+Legacy `driver/virtio_pci.cpp`/`virtio_mmio.cpp` programming helpers remain
+for non-net consumers until S5; `driver/virtio_net.cpp` compiles to
+fail-closed stubs under `CONFIG_DRIVER_PD_NET=1` (no kernel probe/queue under
+the flip; old files pending S5 deletion). `taskdefs.cpp` keeps `drv-net`
+under `CONFIG_DRIVER_PD_NET` (role 5, restart hooks via `pd_registry`) and
+retires `drv-block` registration/spawn.
+
+`userspace/driver_lib.h` provides static-inline bounded mapping/IRQ/MMIO
+helpers and the net packet-window wire mirror (`kernel/ipc/net_client.hpp`).
+`userspace/net-pd.c` maps the tagged caps, programs virtio queues (RX/TX
+size 8), exchanges packet descriptors through the two 2-page SHM rings, and
+publishes the MAC/status header in the 27-page shared window; missing/wrong
+caps or failed init/feature handshake fail the bind closed. The kernel
+temporary consumer (`kernel/ipc/ipc.cpp` `net_client` + `net/net.cpp`
+`net_client_attach`) binds in task context, validates epochs/headers, bounds
+in-flight frames to 8 and never touches registers; `kernel.cpp` keeps the
+direct virtio-net probe gated OFF under `CONFIG_DRIVER_PD_NET=1`.
+
+Zero caps is the explicit degraded row (no NIC discovered or no DMA gate;
+`sdf_zero_caps_allowed(NET)`). The x86_64 VT-d gate (and pending aarch64
+SMMU #168 / riscv64 IOMMU #577 gates) is checked in `sdf_row(NET)`: when the
+gate is absent the row returns zero caps so the PD runs degraded with no
+device; when it is present the x86_64 row carries `NET_DMA` (IOMMU DMA cap)
+and no DMA/IRQ/MMIO device caps are emitted off-x86.
 
 ## #476 S0 per-role closure contract (planned; no default change)
 

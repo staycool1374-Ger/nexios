@@ -266,10 +266,13 @@ harness recovers a digit-free-suffixed summary block (F21 residuals,
 `CONFIG_*_FAULT_INJECT` (0 each) · `CONFIG_DRIVER_PD_MAX_CAPS` (6).
 All default 0 = in-kernel behavior, bit-identical. Rules enforced by
 `#error` guards in `nexios_config.h`: every knob is 0|1; fault-inject
-requires its server knob; `CONFIG_BLOCK_SRV` and `CONFIG_DRIVER_PD_BLOCK`
-are mutually exclusive (single block owner); fb/block/net PD knobs fail
-closed until the S4/S5/S6 SDF rows land. See `docs/specs/driver-pds.md`,
-`docs/specs/timer-srv.md`, `docs/specs/vfs-srv.md`, `docs/specs/block-srv.md`.
+requires its server knob; `CONFIG_DRIVER_PD_BLOCK` is retired (#476 — the
+sole block owner is `CONFIG_BLOCK_SRV`, and enabling the retired knob
+build-errors directing there); `CONFIG_DRIVER_PD_FB` and
+`CONFIG_DRIVER_PD_NET` now have real SDF rows (S2/S3) and are supported
+configurations (defaults stay 0 until their QE gates). See
+`docs/specs/driver-pds.md`, `docs/specs/timer-srv.md`,
+`docs/specs/vfs-srv.md`, `docs/specs/block-srv.md`.
 
 ### 1.12.1 Serial TX via SHM ring (issue #51, step-c-prime)
 `CONFIG_SERIAL_TX_SHM` (0) · 0|1 `#error`-guarded.
@@ -299,6 +302,20 @@ fault-inject requires its server knob).
 spawning/TaskDef/hooks are retired (legacy artifacts pending S5 deletion).
 Defaults remain 8/0 until the S2 gate lands.
 
+### 1.13b #476 S3 NET row / DMA-owner config policy
+`CONFIG_DRIVER_PD_NET` keeps its shipped default 0 pending QE migration of the
+`drivers`/`network_core` classes and the new `net_pd_caps` /
+`net_degraded_no_device` / `net_aarch64_riscv_fail_closed_no_iommu` tests; the
+S3 NET SDF row, `capture_net_topology()` HAL discovery, `net_client` ring
+consumer and `userspace/net-pd.c` are compiled and verified with the OFF
+default and `-DCONFIG_DRIVER_PD_NET=1` on all three arches.
+`CONFIG_DRIVER_PD_BLOCK` is retired (enabling it build-errors and directs to
+`CONFIG_BLOCK_SRV`). DMA-owner policy: only x86_64 has a probed IOMMU gate
+(VT-d, #4/#9); aarch64 SMMU (#168) and riscv64 IOMMU (#577) are pending, so
+DMA-owning PDs — block-srv, net-pd, console virtio-gpu/ramfb — get no
+DMA/IRQ/MMIO device caps on those arches and run degraded/fail-closed (the NET
+row composes zero caps via the explicit allowlist) until those land.
+
 ### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)
 
 Approved `audits/plan-476.md` (r8) leaves all current defaults unchanged in S0.
@@ -306,8 +323,9 @@ Planned by slice: S1 enables `CONFIG_DRIVER_PD_SERIAL=1`/`CONFIG_DRIVER_PD_RTC=1
 debug all arches and `CONFIG_DRIVER_PD_KBD=1` debug x86_64 only (off-x86 compile
 guard; requires `CONFIG_SERIAL_TX_SHM=1`); S2 raises
 `CONFIG_DRIVER_PD_MAX_CAPS` 8→16 with `test_sdf_bounds` migration and flips
-`CONFIG_DRIVER_PD_FB`; S3 removes NET placeholder errors and retires
-`CONFIG_DRIVER_PD_BLOCK` (directs to `CONFIG_BLOCK_SRV`); S4 flips
+`CONFIG_DRIVER_PD_FB`; S3 removes NET placeholder errors (NET row/PD lands;
+default stays 0 pending QE) and retires `CONFIG_DRIVER_PD_BLOCK` (directs to
+`CONFIG_BLOCK_SRV`); S4 flips
 `CONFIG_CAP_MAX_FRAME_MAPS` 8→64, `CONFIG_SHM_MGR_MAX_RINGS` 8→64,
 `CONFIG_USER_THREAD_STACK_BASE` 0x64000000→0x6C000000, adds
 `CONFIG_VFS_INITRD_MAX_BYTES=0x600000` (`CONFIG_VFS_INITRD_MAX_CHUNKS=3`)/`CONFIG_VFS_MAX_CHANNELS=16`, sets

@@ -46,6 +46,13 @@ class IoMmuDmaCap : public KernelObject {
     ///        or on allocation failure (any partial state is rolled back).
     static IoMmuDmaCap *create();
 
+    /// @brief Same as create(), but binds the domain/owner to explicit task
+    ///        id @p owner_task_id instead of Scheduler::current_task().
+    ///        Used by SDF compose to mint a DMA cap for the target PD task
+    ///        (not the composing kernel task); fails closed when no IOMMU or
+    ///        the domain table is exhausted.
+    static IoMmuDmaCap *create_for_task(uint32_t owner_task_id);
+
     /// @brief Final teardown: destroys the IOMMU domain (all mappings and
     ///        table pages freed) and releases the MemPool block.
     ///        Idempotent on an already-destroyed domain.
