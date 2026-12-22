@@ -823,4 +823,28 @@ long nexios_sys_mem_pressure_recv(
 /// @return raw success value, or -1 with errno set.
 long nexios_sys_health_status(
     long arg0, long arg1, long arg2, long arg3);
+/// @brief Generated stub for SYS_SC_BIND (108).
+/// @param arg0 first syscall argument.
+/// @param arg1 second syscall argument.
+/// @param arg2 third syscall argument.
+/// @param arg3 fourth syscall argument.
+/// @return raw success value, or -1 with errno set.
+long nexios_sys_sc_bind(
+    long arg0, long arg1, long arg2, long arg3);
+/// @brief Generated stub for SYS_SC_UNBIND (109).
+/// @param arg0 first syscall argument.
+/// @param arg1 second syscall argument.
+/// @param arg2 third syscall argument.
+/// @param arg3 fourth syscall argument.
+/// @return raw success value, or -1 with errno set.
+long nexios_sys_sc_unbind(
+    long arg0, long arg1, long arg2, long arg3);
+/// @brief Generated stub for SYS_SC_DONATE (110).
+/// @param arg0 first syscall argument.
+/// @param arg1 second syscall argument.
+/// @param arg2 third syscall argument.
+/// @param arg3 fourth syscall argument.
+/// @return raw success value, or -1 with errno set.
+long nexios_sys_sc_donate(
+    long arg0, long arg1, long arg2, long arg3);
 

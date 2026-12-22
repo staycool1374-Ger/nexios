@@ -22,6 +22,7 @@
 ///        the AP dispatch tick.  Pure move out of scheduler.cpp.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_integrity.hpp>   // issue #369 T1c validate_task_ptr
 #include <kernel/task/scheduler_switch_internal.hpp> // current_sp (#706)
 #include <kernel/kernel.hpp>
@@ -312,6 +313,9 @@ void Scheduler::mailbox_drain() noexcept {
         // drain is a wake-decision site (the only READY write in this
         // TU) — absorb before the READY write below.
         if (Scheduler::admin_absorb_wake(*task)) {
+            continue;
+        }
+        if (!sched_context_mark_ready_guarded(*task)) {
             continue;
         }
         task->state = TaskState::READY;

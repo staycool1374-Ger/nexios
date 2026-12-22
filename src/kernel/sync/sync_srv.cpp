@@ -40,6 +40,7 @@
 
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/tick_watchdog.hpp> // issue #546-C wait-loop coverage
 #include <kernel/arch/hal/irq_guard.hpp>
@@ -369,6 +370,9 @@ uint64_t sys_event_set_srv(uint64_t target_id, uint64_t bits) {
 uint64_t sys_event_wait_srv(uint64_t wanted, uint64_t clear_on_exit) {
     auto *cur = Scheduler::current_task();
     if (cur == nullptr) {
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+    if (sched_context_forbids_blocking_wait(cur)) {
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     const bool irq_on_entry = arch::interrupts_enabled();

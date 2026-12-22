@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_switch_internal.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp> // #718 INV-CLR-2 detach
 #include <kernel/task/scheduler_integrity.hpp>
@@ -1030,7 +1031,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
     }
 #endif
 
-    if (current->state == TaskState::RUNNING || cur_is_boot_stack) {
+    if ((current->state == TaskState::RUNNING || cur_is_boot_stack) &&
+        sched_context_mark_ready_guarded(*current)) {
         current->state = TaskState::READY;
         Scheduler::enqueue_ready(*current);
     }
@@ -1045,7 +1047,8 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         current->ready_deferred_ = false;
         if (!current->in_ready_queue_ && !current->in_edf_queue_ &&
             (current->state == TaskState::READY ||
-             current->state == TaskState::RUNNING)) {
+             current->state == TaskState::RUNNING) &&
+            sched_context_mark_ready_guarded(*current)) {
             if (current->state == TaskState::RUNNING)
                 current->state = TaskState::READY;
             Scheduler::enqueue_ready_inner(*current);
@@ -1298,7 +1301,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
         // (published first inside the IRQ-guarded block below).
         tls_pub = next->is_user_ ? next->tls_base_ : 0;
 
-        if (exiting.state == TaskState::RUNNING) {
+        if (exiting.state == TaskState::RUNNING &&
+            sched_context_mark_ready_guarded(exiting)) {
             exiting.state = TaskState::READY;
             Scheduler::enqueue_ready(exiting);
         }

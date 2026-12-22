@@ -31,6 +31,7 @@
 #include <kernel/sync/spinlock_order.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/park_trace.hpp> // issue #647 Phase-2 arm/fire witness
 #include <kernel/test/resource_tracker.hpp>
 
@@ -801,6 +802,9 @@ void PosixTime::reapply_wakes(uint32_t sched_cpu) noexcept {
         // F4 INV-ADM-1 layer a (issue #557): absorb before the READY
         // write below — the parked task keeps its timerfd waiter.
         if (Scheduler::admin_absorb_wake(*waiter)) {
+            continue;
+        }
+        if (!sched_context_mark_ready_guarded(*waiter)) {
             continue;
         }
         if (waiter->state == TaskState::BLOCKED) {

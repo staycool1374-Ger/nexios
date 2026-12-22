@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_lifecycle_internal.hpp>
 #include <kernel/ipc/death_notify.hpp>  // issue #516 deferred-kill cause slot
 #include <kernel/task/scheduler_path.hpp>  // issue #324 Tick 13 teardown trace
@@ -1018,7 +1019,9 @@ void Scheduler::reap_orphans() noexcept {
                 kernel::integrity::idle_task_main, 0,
                 TaskControlBlock::NO_PERIOD);
             if (created) {
-                created->state = TaskState::READY;
+                if (sched_context_mark_ready_guarded(*created)) {
+                    created->state = TaskState::READY;
+                }
                 note_termination_and_free(t);
                 new_idle = created;
             } else {

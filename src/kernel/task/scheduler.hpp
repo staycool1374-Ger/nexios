@@ -377,6 +377,11 @@ class Scheduler {
     ///        callers always run on (the zombie window is open).
     static uint64_t resched_park_entries_count() noexcept;
     static uint64_t resched_park_wakeups_count() noexcept;
+    /// @brief Public accessor for the global scheduler lock (M13 #190
+    ///        wrapper classes take SchedulerLockGuard on it).
+    static sync::SpinLock &scheduler_lock_ref() noexcept {
+        return scheduler_lock_;
+    }
     /// @brief True while this CPU holds scheduler_lock_ (issue #582
     ///        INV-APPLY-1 diagnostic conjunct: ISR epilogues must defer,
     ///        never apply, while set).  Always compiled (release-safe).
@@ -697,6 +702,10 @@ class Scheduler {
     ///        Call this instead of directly setting `task.state = READY`
     ///        to keep the ready-queue bitmap in sync.
     static void set_task_ready(TaskControlBlock &task) noexcept;
+    /// @brief Lock-held READY mark helper (no reentrant scheduler_lock_
+    ///        take; guarded by mark_ready_guarded).  Used by the tick scan
+    ///        inside the adopted lock and by locked delivery paths.
+    static void set_task_ready_locked(TaskControlBlock &task) noexcept;
     /// @brief F4 admin stop: park a live task (issue #557, INV-ADM-1..16).
     ///        Task-context only (ENSURE depth 0 + IrqGuard +
     ///        SchedulerLockGuard, debugger_resume precedent).  READY ->

@@ -306,3 +306,37 @@ values once §4 lands.
 - No kernel pointers across the ABI (§2); ENSURE-free reachable
   paths (CODING_STYLE §5 — version query, table-full, bad clockid
   return codes).
+
+## 13. #190 M13 SchedContext ABI (N7–N9)
+
+- Syscalls: `SC_BIND = 108`, `SC_UNBIND = 109`, `SC_DONATE = 110`,
+  `MAX_SYSCALL = 111`; libc `SYS_SC_BIND/UNBIND/DONATE` and
+  `SYS_MAX = 111` (generated stubs verified).
+- `SC_BIND(arg0=TcbCap, arg1=SchedContext WRITE, arg2=budget_c,
+  arg3=period_t)`: `arg2=arg3=0` binds a preconfigured UNBOUND SC
+  (bind-only); both nonzero configures an UNCONFIGURED SC and binds
+  it (`budget_c >= 1`, `period_t >= budget_c`, priority =
+  target priority); mixed args are INVALID_ARGS.
+- `SC_UNBIND(arg0=TcbCap, arg1=bound SchedContext WRITE, arg2=arg3=0)`
+  transitions to PASSIVE only for a BLOCKED+blocked_in_recv target
+  with empty inbox, no armed wait, no sporadic server, CPU0 affinity,
+  valid birth context and no pending latches.
+- `SC_DONATE(arg0=configured UNBOUND SchedContext WRITE,
+  arg1=PASSIVE TcbCap, arg2=arg3=0)` explicit loan (depth 1, donor 0).
+- Typed errors: `SYS_ERR_SCHEDCTX_INVALID_ARGS = 1301` …
+  `SYS_ERR_SCHEDCTX_DONATION_UNWOUND = 1320` (`from_sched_context_error(e)
+  = 1300 + e`, OK = 0). Implicit Call mapping adds `IPC_*` 614–620:
+  NO_SCHED_CONTEXT, DONATION_DEPTH, BUDGET_OVERRUN,
+  DONATION_TARGET_BUSY, SCHED_CONTEXT_REVOKED, DONATION_UNWOUND,
+  DONATION_REFUSED.
+- `TCB_CONFIGURE` (99) bits: bit0 priority (arg2), bit1 affinity
+  (arg3), bit2 SchedContext cap (arg2), bit3 fault endpoint cap or 0
+  (arg3). Allowed masks exactly `{0},{1},{2},{3},{0,1},{0,3},{1,2},
+  {2,3}`; conflicts/out-of-range bits return INVALID_ARGS before any
+  mutation.
+- Fault record (48 B Message, type 0x53434654, sender_id=0 kernel
+  sentinel bypassing reply/token rules): version/reason, server id,
+  server gen/flags, consumed ticks, budget ticks, reserved.
+- Frame reset matrix: x86_64 22 qwords (CS/SS/RFLAGS/RSP/RIP per kind),
+  aarch64 36 qwords (stacked ELR frame[32], SPSR 0x345 kernel),
+  riscv64 37 qwords (SEPC/SSTATUS, SPIE|FS=11 user).

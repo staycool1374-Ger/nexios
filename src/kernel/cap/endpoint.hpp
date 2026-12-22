@@ -52,6 +52,12 @@ class Endpoint : public KernelObject {
     ///        initialises the embedded queue.  Returns nullptr on failure.
     static Endpoint *create(uint32_t badge);
 
+    /// @brief Kernel API: set or clear the bound receiver under the ep
+    ///        lock.  Rejects revoked or disposed endpoints; M13 #190
+    ///        fault-handler delivery requires a live receiver binding.
+    /// @param task Receiver TCB, or nullptr to clear.
+    void bind_receiver(TaskControlBlock *task) noexcept;
+
     /// @brief Final teardown: detaches the receiver binding and returns the
     ///        block to the MemPool.
     void dispose() noexcept override;

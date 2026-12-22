@@ -25,6 +25,7 @@
 ///        allocates or log-floods (INV-ADM-8).
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_integrity.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/park_trace.hpp>
@@ -571,7 +572,8 @@ Scheduler::admin_resume_err(TaskControlBlock &target) noexcept {
     __atomic_store_n(&target.admin_wake_pending, false, __ATOMIC_RELEASE);
     __atomic_store_n(&target.admin_stop_requested, false, __ATOMIC_RELEASE);
     __atomic_store_n(&target.admin_wdog_expiry_tick, 0, __ATOMIC_RELEASE);
-    if (wake_pending || prev != AdminPrevState::BLOCKED) {
+    if ((wake_pending || prev != AdminPrevState::BLOCKED) &&
+        sched_context_mark_ready_guarded(target)) {
         target.state = TaskState::READY;
         Scheduler::enqueue_ready(target);
     }

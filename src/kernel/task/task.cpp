@@ -31,6 +31,8 @@
 #include <kernel/elf/elf_loader.hpp>
 #include <kernel/task/tcb_write_log.hpp>
 #include <kernel/task/sporadic_server.hpp>
+#include <kernel/task/sched_context.hpp>
+#include <kernel/task/sched_context_hooks.hpp>
 #include <kernel/debug/dump.hpp>
 #include <logger.hpp>
 #include <string.hpp>
@@ -824,6 +826,43 @@ static bool install_user_yield_stub(TaskControlBlock &tcb) {
     return true;
 }
 
+/// @brief True when create_user()'s saved entry is still the kernel-half
+///        placeholder (same per-arch gate as install_user_yield_stub).
+static bool create_user_entry_is_placeholder(const TaskControlBlock &tcb) {
+#if defined(CONFIG_ARCH_X86_64)
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *frame = reinterpret_cast<uint64_t *>(tcb.context.rsp);
+    if (frame == nullptr) {
+        return false;
+    }
+    const size_t slots =
+        (tcb.kernel_stack_top - tcb.context.rsp) / sizeof(uint64_t);
+    for (size_t i = 0; i < slots; ++i) {
+        if (TaskControlBlock::is_kernel_address(frame[i])) {
+            return true;
+        }
+    }
+    return false;
+#elif defined(CONFIG_ARCH_RISCV64)
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *frame = reinterpret_cast<uint64_t *>(tcb.context.sp);
+    return frame != nullptr && TaskControlBlock::is_kernel_address(frame[31]);
+#elif defined(CONFIG_ARCH_AARCH64)
+    const uint64_t frame_va = tcb.context.sp_el0;
+    if (frame_va < reinterpret_cast<uint64_t>(tcb.kernel_stack) ||
+        frame_va + kAa64TrapFrameQwords * sizeof(uint64_t) >
+            tcb.kernel_stack_top) {
+        return false;
+    }
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *frame = reinterpret_cast<uint64_t *>(frame_va);
+    return TaskControlBlock::is_kernel_address(frame[kAa64FrameElrIdx]);
+#else
+    (void)tcb;
+    return false;
+#endif
+}
+
 static uint64_t alloc_kslot(uint64_t stack_size) {
     // #434 P1: arch-neutral. Window tables are wired by the build-selected
     // backend (x86_64/aa64); rv64 stub returns false -> exhaustion-0 path
@@ -1262,6 +1301,7 @@ TaskControlBlock *TaskControlBlock::create_carved(TaskControlBlock &parent,
     // creation-time state, and the parent may outlive the armed window.
     tcb->park_test_member = kernel::test::seam_mark_on_create() &&
                             Scheduler::is_test_active();
+    sched_context_birth_copy(parent, *tcb);
 
     return tcb;
 }
@@ -1657,6 +1697,9 @@ done_stack:
     tcb->context.sp = reinterpret_cast<uint64_t>(stack);
 #endif
 
+    sched_context_birth_note(
+        *tcb, task::TaskBirthKind::KERNEL,
+        reinterpret_cast<uint64_t>(entry), 0, 0, 0, false);
     kernel::task_step(kernel::TaskCreateSteps::FrameBuild); // issue #347 Slice C
     return tcb;
 }
@@ -1889,9 +1932,23 @@ TaskControlBlock::create_user(void (*entry)(), uint64_t priority,
     // BUGS.md#020: install a real user-mode entry (yield-forever stub) so this
     // task is SAFE to dispatch.  Without it the saved frame's RIP is the
     // caller's kernel-address lambda -> user-mode fetch of kernel .text -> #PF.
-    // A failure to map the stub is not fatal for container-only use (the task
-    // is simply never dispatched), so we leave the frame as-is.
-    (void)install_user_yield_stub(*tcb);
+    // Classification (INV-SC-16): a real user entry is USER(original), a
+    // placeholder with a successful stub install is USER(stub), and a
+    // placeholder whose stub could not be installed is NONE (NO_RESET_CONTEXT).
+    const bool placeholder = create_user_entry_is_placeholder(*tcb);
+    const bool stub_installed = install_user_yield_stub(*tcb);
+    const uint64_t orig_entry = reinterpret_cast<uint64_t>(entry);
+    if (!placeholder) {
+        sched_context_birth_note(*tcb, task::TaskBirthKind::USER, orig_entry,
+                                 0, 0, user_rsp, true);
+    } else if (stub_installed) {
+        sched_context_birth_note(*tcb, task::TaskBirthKind::USER,
+                                 task::kUserYieldStubVa, 0, 0, user_rsp,
+                                 true);
+    } else {
+        sched_context_birth_note(*tcb, task::TaskBirthKind::NONE, 0, 0, 0, 0,
+                                 false);
+    }
 
     return tcb;
 }
@@ -2535,6 +2592,7 @@ TaskControlBlock *TaskControlBlock::clone(uint64_t *regs) {
         canary_install_user_segments(tcb);
     }
 
+    sched_context_birth_copy(*parent, *tcb);
     return tcb;
 }
 
@@ -2945,7 +3003,162 @@ TaskControlBlock *TaskControlBlock::spawn_thread(TaskControlBlock &owner,
     tcb->context.sp = reinterpret_cast<uint64_t>(frame);
 #endif
 
+    sched_context_birth_note(*tcb, task::TaskBirthKind::THREAD, entry,
+                             entry_arg, tcb->id, user_rsp, true);
     return tcb;
+}
+
+void TaskControlBlock::clear_wait_state_for_reset() noexcept {
+    // Reset-safe: the task is BLOCKED in a receive wait and off-CPU; all
+    // other wait channels must be empty (INV-SC-16).
+    ENSURE(waiting_on_mutex == nullptr);
+    ENSURE(waiting_on_semaphore == nullptr);
+    ENSURE(waiting_on_eventgroup == nullptr);
+    ENSURE(waiting_on_queue == nullptr);
+    ENSURE(blocked_on_pager_fault == nullptr);
+    ENSURE(blocked_on_queue == nullptr);
+    __atomic_store_n(&reply_wait, false, __ATOMIC_RELEASE);
+    reply_wait_dest_id = 0;
+    reply_wait_dest_gen = 0;
+    reply_ticket = 0;
+    if (__atomic_load_n(&recv_timeout_armed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&recv_timeout_armed, false, __ATOMIC_RELEASE);
+        time::TimerWheel::cancel(recv_timeout_handle);
+    }
+    __atomic_store_n(&recv_timed_out, false, __ATOMIC_RELEASE);
+    recv_timeout_gen = 0;
+    if (__atomic_load_n(&irq_wait_armed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&irq_wait_armed, false, __ATOMIC_RELEASE);
+        time::TimerWheel::cancel(irq_wait_handle);
+    }
+    __atomic_store_n(&irq_wait_timed_out, false, __ATOMIC_RELEASE);
+    irq_wait_gen = 0;
+    if (__atomic_load_n(&sleep_armed, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&sleep_armed, false, __ATOMIC_RELEASE);
+        time::TimerWheel::cancel(sleep_handle);
+    }
+    __atomic_store_n(&sleep_expired, false, __ATOMIC_RELEASE);
+    sleep_gen = 0;
+    sleep_expiry_ns = 0;
+    sync_srv_wait_token = 0;
+}
+
+void TaskControlBlock::build_birth_frame(task::TaskBirthKind kind,
+                                         uint64_t entry, uint64_t entry_arg,
+                                         uint64_t thread_tid,
+                                         uint64_t initial_user_rsp) noexcept {
+    if (kernel_stack_top == 0) {
+        return;
+    }
+#if defined(CONFIG_ARCH_X86_64)
+    // 22 qwords: rax..r15, vector, error, RIP, CS, RFLAGS, RSP, SS.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    uint64_t *frame = reinterpret_cast<uint64_t *>(kernel_stack_top);
+    frame -= 22;
+    __builtin_memset(frame, 0, 22 * sizeof(uint64_t));
+    const bool is_kernel = kind == task::TaskBirthKind::KERNEL;
+    const bool is_thread = kind == task::TaskBirthKind::THREAD;
+    const bool is_user_entry = kind == task::TaskBirthKind::USER;
+    frame[21] = is_kernel ? arch::SEG_KERNEL_DATA : arch::SEG_USER_DATA;
+    frame[20] = is_kernel ? kernel_stack_top : initial_user_rsp;
+    frame[19] = arch::RFLAGS_DEFAULT;
+    frame[18] = is_kernel ? arch::SEG_KERNEL_CODE : arch::SEG_USER_CODE;
+    frame[17] = is_kernel ? reinterpret_cast<uint64_t>(_task_trampoline)
+                          : entry;
+    frame[5] = is_kernel ? entry
+                         : (is_thread ? entry_arg
+                                      : (is_user_entry ? entry : 0));
+    if (is_thread) {
+        frame[4] = thread_tid;
+    }
+    context.rsp = reinterpret_cast<uint64_t>(frame);
+#elif defined(CONFIG_ARCH_AARCH64)
+    // 36 qwords: X0-X30, SP_EL0, ELR_EL1, SPSR_EL1, two padding qwords.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    uint64_t *frame = reinterpret_cast<uint64_t *>(kernel_stack_top);
+    frame -= 36;
+    __builtin_memset(frame, 0, 36 * sizeof(uint64_t));
+    const bool is_kernel = kind == task::TaskBirthKind::KERNEL;
+    const bool is_thread = kind == task::TaskBirthKind::THREAD;
+    uint64_t elr = entry;
+    uint64_t spsr = 0;
+    uint64_t sp_el0 = initial_user_rsp;
+    if (is_kernel) {
+        elr = reinterpret_cast<uint64_t>(_task_trampoline);
+        spsr = 0x345;
+        sp_el0 = 0;
+        frame[0] = entry;
+    } else {
+        spsr = 0x0;
+        frame[31] = sp_el0;
+        frame[0] = is_thread ? entry_arg : 0;
+        if (is_thread) {
+            frame[1] = thread_tid;
+        }
+    }
+    frame[31] = sp_el0;
+    frame[32] = elr;
+    frame[33] = spsr;
+    context.sp_el0 = reinterpret_cast<uint64_t>(frame);
+    context.elr_el1 = elr;
+    context.spsr_el1 = spsr;
+    context.vector = 0;
+    context.error_code = 0;
+#elif defined(CONFIG_ARCH_RISCV64)
+    // 37 qwords: [1]=SP, [9]=A0, [10]=A1, [31]=SEPC, [32]=SSTATUS.
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    uint64_t *frame = reinterpret_cast<uint64_t *>(kernel_stack_top);
+    frame -= 37;
+    __builtin_memset(frame, 0, 37 * sizeof(uint64_t));
+    const bool is_kernel = kind == task::TaskBirthKind::KERNEL;
+    const bool is_thread = kind == task::TaskBirthKind::THREAD;
+    constexpr uint64_t kSstatusSpie = 1ULL << 5;
+    constexpr uint64_t kSstatusSpp = 1ULL << 8;
+    if (is_kernel) {
+        frame[31] = reinterpret_cast<uint64_t>(_task_trampoline);
+        frame[9] = entry;
+        frame[32] = kSstatusSpie | kSstatusSpp;
+    } else {
+        frame[1] = initial_user_rsp;
+        frame[31] = entry;
+        frame[32] = kSstatusSpie | (3ULL << 13);
+        frame[9] = is_thread ? entry_arg : 0;
+        if (is_thread) {
+            frame[10] = thread_tid;
+        }
+    }
+    context.sp = reinterpret_cast<uint64_t>(frame);
+    context.sepc = frame[31];
+#else
+    (void)kind;
+    (void)entry;
+    (void)entry_arg;
+    (void)thread_tid;
+    (void)initial_user_rsp;
+#endif
+}
+
+bool TaskControlBlock::reset_to_entry() noexcept {
+    task::TaskBirthInfo birth{};
+    if (!sched_context_birth_get(*this, birth) || !birth.valid) {
+        return false;
+    }
+    if (state != TaskState::BLOCKED || in_ready_queue_) {
+        return false;
+    }
+    if (Scheduler::is_current_on_any_cpu(this)) {
+        return false;
+    }
+    clear_wait_state_for_reset();
+    sched_context_release_scopes_for_reset(*this);
+    build_birth_frame(birth.kind, birth.entry_addr, birth.entry_arg,
+                      birth.thread_tid, birth.initial_user_rsp);
+    sched_context_reset_built(*this);
+    return true;
+}
+
+void TaskControlBlock::park_reset_receive_locked(uint8_t abort_code) noexcept {
+    sched_context_park_reset_sidecar_locked(*this, abort_code);
 }
 
 void TaskControlBlock::add_child(TaskControlBlock *child) noexcept {    if (!child)
@@ -3301,6 +3514,10 @@ void TaskControlBlock::complete_teardown() noexcept {
     // (a repeat delivery finds an empty poke list and emits nothing).
     Scheduler::deliver_task_death(*this, kernel::ipc::DeathCause::Teardown,
                                   teardown_pokes);
+
+    // M13 (#190): release SchedContext sidecar references/pins and birth
+    // metadata before the TCB is freed (no scheduler lock held here).
+    sched_context_on_tcb_teardown(*this);
 
     // Issue #226: debugger stop routing — publish the task-death stop
     // event (reserved slot, never dropped) while bindings, Notify, and

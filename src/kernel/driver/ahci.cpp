@@ -34,6 +34,7 @@
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/vmm_errors.hpp> // issue #366 Q1a: checked maps
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
@@ -554,6 +555,8 @@ bool AhciDriver::wait_cmd(uint8_t port, uint8_t slot, uint64_t timeout_us) {
     if (!cur)
         return wait_cmd_poll(port, slot, timeout_us);
     if (CONFIG_TICK_HZ == 0)
+        return wait_cmd_poll(port, slot, timeout_us);
+    if (sched_context_forbids_blocking_wait(cur))
         return wait_cmd_poll(port, slot, timeout_us);
 
     // us → coarse ticks (CONFIG_TICK_HZ = 1000 → ms), same budget as poll.

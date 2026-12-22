@@ -318,6 +318,10 @@ static inline long sys_getrandom(void* buf, unsigned long len, unsigned int flag
 // Issue #712 — health test hook: arg0 = HealthMetrics buffer, arg1 =
 // sizeof(HealthMetrics), arg2/arg3 = 0; kernel tasks only (EACCES).
 #define SYS_HEALTH_STATUS 107
+// M13 issue #190 — SchedContext syscalls (N7-N9).
+#define SYS_SC_BIND         108
+#define SYS_SC_UNBIND       109
+#define SYS_SC_DONATE       110
 
 static inline long sys_watchdog_create(unsigned long period_ticks) {
     return __syscall5(SYS_WATCHDOG_CREATE, (long)period_ticks, 0, 0, 0);
@@ -422,10 +426,11 @@ static inline long sys_vspace_activate(unsigned long vspace_handle,
 // 99–101 are TCB_CONFIGURE/SUSPEND/RESUME (F4 #557); 102 is VSPACE_MAP
 // (F5 #558); 103/104 are VSPACE_FRAME_MAP/VSPACE_ACTIVATE (F11 #564);
 // 105/106 are MEM_PRESSURE_WATCH/RECV (R-MEM #575); 107 is HEALTH_STATUS
-// (health test hook, issue #712).
+// (health test hook, issue #712); 108-110 are SC_BIND/SC_UNBIND/SC_DONATE
+// (M13 #190).
 #define NEXIOS_ABI_MAJOR 1
 #define NEXIOS_ABI_MINOR 0
-#define SYS_MAX          108
+#define SYS_MAX          111
 
 // SDK internal versioning macros live in sdk_version.h (spec §14,
 // issue #171) so kernel test TUs can consume them without libc types.

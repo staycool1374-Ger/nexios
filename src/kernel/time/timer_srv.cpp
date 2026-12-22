@@ -24,6 +24,7 @@
 
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // issue #546-C wait-loop coverage
 #include <kernel/task/task.hpp>
 #include <kernel/driver/driver_pds.hpp>
@@ -279,6 +280,9 @@ int64_t wait_for_fire(uint64_t server_pid, TimerSrvOp expect_op,
                       uint64_t expect_token, uint64_t &out_count) {
     auto *cur = Scheduler::current_task();
     if (cur == nullptr) {
+        return -kPosixErrAgain;
+    }
+    if (sched_context_forbids_blocking_wait(cur)) {
         return -kPosixErrAgain;
     }
     bool was_blocked = false;

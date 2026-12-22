@@ -36,6 +36,7 @@
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // issue #546-C wait-loop coverage
 #include <kernel/task/task.hpp>
 #include <kernel/cap/cap.hpp>
@@ -233,6 +234,10 @@ uint64_t Syscall::sys_irq_wait(uint64_t cap_handle, uint64_t timeout_ticks,
             return static_cast<uint64_t>(vector);
         }
         if (!r->armed) {
+            obj->release();
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        }
+        if (sched_context_forbids_blocking_wait(t)) {
             obj->release();
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         }

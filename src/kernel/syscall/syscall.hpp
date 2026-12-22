@@ -148,7 +148,10 @@ enum class SyscallNumber : uint8_t {
     MEM_PRESSURE_WATCH = 105, ///< R-MEM supervisor registration (issue #575): arg0..3 ignored; registers the caller as pressure supervisor, idempotent, fail-closed taken code
     MEM_PRESSURE_RECV = 106, ///< R-MEM record read (issue #575): arg0 = user pointer to 32-B record; never blocks, never clears the latch
     HEALTH_STATUS = 107, ///< health metrics snapshot (issue #712)
-    MAX_SYSCALL = 108,
+    SC_BIND = 108,       ///< N7 bind/configure a SchedContext to a TcbCap target (M13 #190)
+    SC_UNBIND = 109,     ///< N8 unbind a SchedContext from a passive TcbCap target (M13 #190)
+    SC_DONATE = 110,     ///< N9 explicit-loan a SchedContext to a passive TcbCap target (M13 #190)
+    MAX_SYSCALL = 111,
 };
 
 /// @brief Folds a list of FAST syscall numbers into a single bitmask
@@ -500,6 +503,13 @@ class Syscall {
     ///        tasks; FULL path (touches a caller buffer).
     static uint64_t sys_health_status(uint64_t, uint64_t, uint64_t,
                                       uint64_t, uint64_t *);
+    /// @brief M13 (#190) N7-N9 SchedContext syscalls.
+    static uint64_t sys_sc_bind(uint64_t, uint64_t, uint64_t, uint64_t,
+                                uint64_t *);
+    static uint64_t sys_sc_unbind(uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t *);
+    static uint64_t sys_sc_donate(uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t *);
     static uint64_t sys_clock_gettime(uint64_t, uint64_t, uint64_t, uint64_t,
                                       uint64_t *);
     static uint64_t sys_nanosleep(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -631,6 +641,9 @@ class Syscall {
             &Syscall::sys_mem_pressure_watch, // 105 MEM_PRESSURE_WATCH (R-MEM #575)
             &Syscall::sys_mem_pressure_recv, // 106 MEM_PRESSURE_RECV (R-MEM #575)
             &Syscall::sys_health_status, // 107 HEALTH_STATUS (issue #712)
+            &Syscall::sys_sc_bind,       // 108 SC_BIND (M13 #190)
+            &Syscall::sys_sc_unbind,     // 109 SC_UNBIND (M13 #190)
+            &Syscall::sys_sc_donate,     // 110 SC_DONATE (M13 #190)
     };
     static_assert(syscall_table_[105] == &Syscall::sys_mem_pressure_watch,
                   "slot 105 must serve MEM_PRESSURE_WATCH (issue #575)");
@@ -638,6 +651,12 @@ class Syscall {
                   "slot 106 must serve MEM_PRESSURE_RECV (issue #575)");
     static_assert(syscall_table_[107] == &Syscall::sys_health_status,
                   "slot 107 must serve HEALTH_STATUS (issue #712)");
+    static_assert(syscall_table_[108] == &Syscall::sys_sc_bind,
+                  "slot 108 must serve SC_BIND (M13 #190)");
+    static_assert(syscall_table_[109] == &Syscall::sys_sc_unbind,
+                  "slot 109 must serve SC_UNBIND (M13 #190)");
+    static_assert(syscall_table_[110] == &Syscall::sys_sc_donate,
+                  "slot 110 must serve SC_DONATE (M13 #190)");
 };
 
 } // namespace kernel

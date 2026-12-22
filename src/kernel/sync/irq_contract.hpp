@@ -111,6 +111,7 @@ class [[nodiscard]] DeclaredWaitScope {
 
   private:
     const char *row_;
+    uint64_t token_ = 0;
 };
 
 /// @brief Scope-slot primitives (used by DeclaredWaitScope only).

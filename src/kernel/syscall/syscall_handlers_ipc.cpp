@@ -30,6 +30,7 @@
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/irq_contract.hpp> // issue #546-A DeclaredWaitScope (W-2)
 #include <kernel/memory/checked_ptr.hpp>
@@ -51,6 +52,19 @@ inline bool shm_allows(uint32_t) {
     return true;
 }
 #endif
+
+/// @brief Park-and-wait after return_on_running_exit: the server has no
+///        SchedContext and must be switched out/reset before running again.
+void sc_exit_park_loop(TaskControlBlock &cur) noexcept {
+    while (Scheduler::current_task() == &cur &&
+           cur.state == TaskState::BLOCKED) {
+        Scheduler::reschedule();
+        arch::sti();
+        arch::hlt();
+        arch::cli();
+    }
+}
+
 } // namespace
 
 uint64_t Syscall::sys_send(uint64_t arg0, uint64_t arg1, uint64_t arg2,
@@ -118,6 +132,12 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
                 arch::cli();
                 continue;
             }
+            sched_context_service_pending();
+            if (sched_context_return_pending(cur) &&
+                sched_context_return_on_running_exit(*cur, false)) {
+                sc_exit_park_loop(*cur);
+                continue;
+            }
             if (cur->get_sporadic_server()) {
                 kernel::ScopedRef ss_ref{cur->get_sporadic_server()};
                 cur->get_sporadic_server()->on_completion(
@@ -158,6 +178,12 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
                     Scheduler::dequeue_ready(*cur);
                 }
             }
+            // R2: wheel-armed blocking publish guard closed; return the
+            // donated SC before parking.
+            if (!probe_hit && cur->state == TaskState::BLOCKED &&
+                cur->blocked_in_recv) {
+                (void)sched_context_return_on_receive_block(*cur);
+            }
             // wake_sender half runs AFTER the guard (it takes the queue
             // lock itself): mirrors IPC::recv's pop+wake pairing.
             if (probe_hit) {
@@ -189,6 +215,11 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
             // next wake instead.
             if (cur->state != TaskState::BLOCKED && IPC::recv(msg)) {
                 ok = true;
+                if (sched_context_return_pending(cur) &&
+                    sched_context_return_on_running_exit(*cur, true)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 break;
             }
             if (__atomic_load_n(&cur->recv_timed_out, __ATOMIC_ACQUIRE)) {
@@ -202,6 +233,12 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
                 // enabled; trap iret restores entry state regardless).
                 arch::sti();
                 cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
         }
@@ -220,8 +257,23 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
         }
         const uint64_t fallback_deadline =
             arch::Timer::ticks() + timeout_ticks;
-        while (!(ok = IPC::recv(msg))) {
+        for (;;) {
+            if (IPC::recv(msg)) {
+                if (sched_context_return_pending(cur) &&
+                    sched_context_return_on_running_exit(*cur, true)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
+                ok = true;
+                break;
+            }
             if (arch::Timer::ticks() >= fallback_deadline) {
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
             Scheduler::reschedule();
@@ -271,8 +323,15 @@ uint64_t Syscall::sys_send_sync(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     for (size_t i = 0; i < data_size; ++i)
         msg.data[i] = data.read(i);
     Message reply{};
-    if (!IPC::send_sync(dest_id, msg, reply))
+    const errors::IpcError sync_err = IPC::send_sync_err(dest_id, msg, reply);
+    if (sync_err != errors::IPC_ERR_OK) {
+        if (sync_err >= errors::IPC_ERR_NO_SCHED_CONTEXT &&
+            sync_err <= errors::IPC_ERR_DONATION_REFUSED) {
+            return static_cast<uint64_t>(-errors::from_ipc_error(
+                static_cast<uint64_t>(sync_err)));
+        }
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
     // Issue #317 option (b): the reply payload is written to the caller's
     // REPLY BUFFER (5th arg / free register), NOT over the request buffer.
     // reply_buf == 0 => the caller requested no reply payload.  The reply is
@@ -371,6 +430,12 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                 arch::cli();
                 continue;
             }
+            sched_context_service_pending();
+            if (sched_context_return_pending(cur) &&
+                sched_context_return_on_running_exit(*cur, false)) {
+                sc_exit_park_loop(*cur);
+                continue;
+            }
             // An oversized best match is NOT consumed (stays queued for a
             // full RECEIVE, INV-4) — disambiguate empty-vs-oversized with
             // is_empty().
@@ -387,6 +452,12 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                 // see sys_receive; idempotent, trap iret restores anyway).
                 arch::sti();
                 cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
             if (cur->get_sporadic_server()) {
@@ -428,7 +499,19 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                     Scheduler::dequeue_ready(*cur);
                 }
             }
+            // R3: wheel-armed blocking publish guard closed.
+            if (!probe_hit && !probe_oversized &&
+                cur->state == TaskState::BLOCKED && cur->blocked_in_recv) {
+                (void)sched_context_return_on_receive_block(*cur);
+            }
             if (probe_hit) {
+                if (sched_context_return_pending(cur) &&
+                    sched_context_return_on_running_exit(*cur, true)) {
+                    cur->blocked_in_recv = false;
+                    IPC::recv_wait_cancel(*cur);
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 ok = true;
                 // M3 (F3/Q2): record the delivered request for REPLY_RECV.
                 IPC::note_delivered_request(*cur, msg);
@@ -443,6 +526,12 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                 IPC::recv_wait_cancel(*cur);
                 arch::sti();
                 cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
             was_blocked = true;
@@ -462,6 +551,11 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
             if (cur->state != TaskState::BLOCKED &&
                 cur->msg_queue.pop_clamped(msg, clamp)) {
                 ok = true;
+                if (sched_context_return_pending(cur) &&
+                    sched_context_return_on_running_exit(*cur, true)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 // M3 (F3/Q2): record the delivered request for REPLY_RECV.
                 IPC::note_delivered_request(*cur, msg);
                 break;
@@ -472,6 +566,12 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                 // Wait is over: restore RUNNING (see sys_receive above).
                 arch::sti(); // wait-loop exit restores IF (see sys_receive).
                 cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
             if (__atomic_load_n(&cur->recv_timed_out, __ATOMIC_ACQUIRE)) {
@@ -480,6 +580,12 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                 // Wait is over: restore RUNNING (see sys_receive above).
                 arch::sti(); // wait-loop exit restores IF (see sys_receive).
                 cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
         }
@@ -503,11 +609,32 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
         }
         const uint64_t fallback_deadline =
             arch::Timer::ticks() + timeout_ticks;
-        while (!(ok = cur->msg_queue.pop_clamped(msg, clamp))) {
+        for (;;) {
+            if (cur->msg_queue.pop_clamped(msg, clamp)) {
+                if (sched_context_return_pending(cur) &&
+                    sched_context_return_on_running_exit(*cur, true)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
+                ok = true;
+                break;
+            }
             if (!cur->msg_queue.is_empty()) {
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
             if (arch::Timer::ticks() >= fallback_deadline) {
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
                 return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
             Scheduler::reschedule();
@@ -552,8 +679,16 @@ uint64_t Syscall::sys_send_sync_fast(uint64_t arg0, uint64_t arg1,
     (void)arg3; // payload word 0 rides in regs[4] (rsi) == arg3; gathered via regs[]
     fast_regs_to_msg(regs, data_size, m);
     Message reply{};
-    if (!IPC::send_sync(dest_id, m, reply, IPC_FAST_PAYLOAD_BYTES))
+    const errors::IpcError sync_err =
+        IPC::send_sync_err(dest_id, m, reply, IPC_FAST_PAYLOAD_BYTES);
+    if (sync_err != errors::IPC_ERR_OK) {
+        if (sync_err >= errors::IPC_ERR_NO_SCHED_CONTEXT &&
+            sync_err <= errors::IPC_ERR_DONATION_REFUSED) {
+            return static_cast<uint64_t>(-errors::from_ipc_error(
+                static_cast<uint64_t>(sync_err)));
+        }
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
     fast_msg_to_regs(reply, regs);
     return reply.type;
 }

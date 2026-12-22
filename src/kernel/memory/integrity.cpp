@@ -23,6 +23,7 @@
 #include <assert.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // M2 §6.2: idle resync checkpoint
 #include <kernel/task/task.hpp>
 #include <kernel/elf/elf.hpp>
@@ -186,6 +187,7 @@ void idle_task_main() {
     }
     for (;;) {
         Scheduler::cleanup_step();
+        sched_context_service_pending();
         check_section_markers();
         crc_process_chunk();
         auth_verify_poll();

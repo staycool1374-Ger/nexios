@@ -24,6 +24,7 @@
 #include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/time/posix_time.hpp>
 #include <kernel/time/timer_srv.hpp>
@@ -231,6 +232,9 @@ uint64_t Syscall::sys_nanosleep(uint64_t arg0, uint64_t arg1, uint64_t,
     auto *cur = syscall_task();
     if (cur == nullptr) {
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+    if (sched_context_forbids_blocking_wait(cur)) {
+        return kNeg(time::kPosixErrAgain);
     }
     const bool is_user = syscall_is_user_task();
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -573,6 +577,9 @@ uint64_t timerfd_read_entry(vfs::Vnode &node, uint8_t *buffer, uint64_t count,
     }
     if (count < 8) {
         return kNeg(time::kPosixErrInvalid);
+    }
+    if (!nonblock && sched_context_forbids_blocking_wait(cur)) {
+        return kNeg(time::kPosixErrAgain);
     }
     const uint64_t tag = timerfd_tag(&node);
     const uint32_t index = timerfd_tag_index(tag);

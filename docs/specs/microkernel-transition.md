@@ -362,11 +362,21 @@ message between servers SHALL fit 48 B (`BlockRpc` is `static_assert`ed
 - Donated: the caller's SchedContext (budget, period, priority).
 - Lifetime: lent on Call, returned exactly once on reply, on timeout fault,
   or on server death. A SchedContext SHALL NOT be held by two TCBs at once.
-- Chain depth bound: `TBD at API freeze`; a Call that would exceed it fails
-  with a typed error before blocking.
-- Overrun: budget exhaustion inside a passive server raises a timeout fault
-  to the server's fault endpoint; the handler resets the server to its
-  receive state and error-replies the client.
+- Chain depth bound: `kSchedContextMaxChainDepth = 4` (#190 M13); a Call
+  that would exceed it fails with typed `DEPTH_EXCEEDED` (IPC
+  DONATION_DEPTH) before blocking.
+- Overrun: budget exhaustion inside a passive server is handled
+  kernel-side (`reset_with_notify`): the chain unwinds, SC returns to
+  root exactly once, the server is parked/reset to receive with
+  `reset_pending`, root observes `IPC_ERR_BUDGET_OVERRUN` (614–620 block),
+  and a 48 B timeout fault record (`SchedContextFaultMsg`, type
+  0x53434654, sender_id=0 kernel-origin sentinel, consumed/budget ticks)
+  is delivered to the handler bound via `Endpoint::bind_receiver` (task
+  msg_queue; no endpoint syscall; handler is application-level recovery
+  only, kernel reset is authoritative). Explicit loans reset to UNBOUND
+  with deferred loan-pin release. Fault queue-full: attempts < 4
+  retained, attempt 4 dropped and counted; `service_pending` is invoked
+  only in task context at Syscall/receive/send_sync/idle sites.
 - Passive server initialisation: a passive server SHALL be started on a
   temporary SchedContext, reach its receive point, and then unbind (N8). The
   same sequence is mandatory after every restart (§9.3).
@@ -573,13 +583,29 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    (`ready_queue_manager.cpp`); REQUIRED: an exhausted server SHALL NOT be
    demoted to level 0 unless the SDF declares it background-only, or the
    breaker SHALL be able to serve it.
-3. **Protocol.** §5.5. Budget replenishment bounded by an `extra_refills`
-   style limit per SchedContext, value `TBD at API freeze`.
-4. **Failure.** Timeout fault → server fault endpoint; server death →
-   donation returned to the client with a typed error (§10 D1).
+3. **Protocol.** §5.5. `extra_refills = 0`; window advance
+   `remaining = budget_c`, `period_t >= budget_c >= 1`; tick scan charges
+   the running holder once (BOUND depth 0 / DONATED / LOANED) and skips
+   the legacy TCB `remaining_ticks` charge for SC-held tasks. Depth-0
+   owner overrun demotes to `kSchedContextExhaustedPriority = 1` until
+   the next window. N7–N9 syscalls 108–110 (`MAX_SYSCALL = 111`),
+   typed error block 1301–1320 and IPC block 614–620; implicit Call
+   donation only targets PASSIVE servers (NORMAL path byte-identical);
+   plain sends to PASSIVE require an explicit LOANED holder; explicit
+   loan nesting is refused (`DONATED`); return-on-reply fires at all
+   receive exits (publish guard close and RUNNING exits) with deferred
+   client wake flags.
+4. **Failure.** Timeout fault → kernel reset + 48 B fault record to the
+   bound handler (queue-full attempts ≤ 4, then counted drop); server
+   death → total chain unwind (dead intermediate/root included, direct
+   `(id,gen)` sidecar lookup, purge stale queued requests via
+   `probe_pop_from_sender`) and SC returned once with root
+   `abort_code = DONATION_UNWOUND` → IPC `DONATION_UNWOUND` (§10 D1).
 5. **Verification.** `cap_schedctx`: donate/return exactly once; overrun
    fault; three-hop chain keeps the client's priority at every hop; server
-   killed mid-call returns the donation; ResourceTracker delta 0.
+   killed mid-call returns the donation; return-on-reply all sites;
+   explicit-loan nesting refusal; purge drain; fault delivery/payload;
+   lock-free readers under held lock; ResourceTracker delta 0.
 
 ### 8.2 Memory manager and frame/region manager (#193)
 

@@ -22,6 +22,7 @@
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/sync/waiter_tag.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/park_lock.hpp> // issue #546-B outermost takes park
@@ -212,6 +213,9 @@ void Semaphore::wait() {
                 }
                 return;
             }
+            if (sched_context_forbids_blocking_wait(task)) {
+                return;
+            }
             inherit_priority(*task);
             added = add_waiter(*task);
             if (added) {
@@ -271,6 +275,9 @@ errors::SyncError Semaphore::wait_err() {
                 owner_ = task;
             }
             return errors::SYNC_ERR_OK;
+        }
+        if (sched_context_forbids_blocking_wait(task)) {
+            return errors::SYNC_ERR_INTERRUPTED;
         }
 
         if (waiter_count_ >= MAX_WAITERS) {

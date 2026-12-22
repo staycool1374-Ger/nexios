@@ -22,6 +22,7 @@
 #include <kernel/vfs/devfs.hpp>
 #include <kernel/random.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/tick_watchdog.hpp> // issue #546-C wait-loop coverage
 #include <kernel/task/task.hpp>
 #include <services/terminal/terminal.hpp>
@@ -303,6 +304,8 @@ static int64_t kbd_read(Vnode &self, uint8_t *buffer, uint64_t count,
         }
         auto *cur = kernel::Scheduler::current_task();
         if (!cur)
+            return VFS_INVALID;
+        if (kernel::sched_context_forbids_blocking_wait(cur))
             return VFS_INVALID;
         cur->state = TaskState::BLOCKED;
         kernel::Scheduler::note_block_transition("devfs_read_wait", cur);

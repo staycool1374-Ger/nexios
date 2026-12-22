@@ -21,6 +21,7 @@
 ///        (issue #323).  Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler_debug_internal.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/arch/timer.hpp>
@@ -110,6 +111,9 @@ void Scheduler::debugger_resume(TaskControlBlock &tgt) noexcept {
         return;
     // The park hook dequeued before blocking and enqueue_ready self-unlinks
     // the EDF case: READY, never RUNNING (the runq owns READY tasks only).
+    if (!sched_context_mark_ready_guarded(tgt)) {
+        return;
+    }
     tgt.state = TaskState::READY;
     enqueue_ready(tgt);
 }

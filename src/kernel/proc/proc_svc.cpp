@@ -36,6 +36,7 @@
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/memory/pmm.hpp>
@@ -328,6 +329,8 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
         // alloc/log/IPC and no reschedule/park in this scope.  The
         // #590 seam guard inside fire_wait_publish nests (depth 2)
         // and cannot emit a stray sti (irq_was_=false there).
+        if (sched_context_forbids_blocking_wait(cur))
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         const uint64_t child_id = child->id;
         {
             arch::IrqGuard publish_guard{};
@@ -515,6 +518,11 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     auto *exec_task = syscall_task();
     if (exec_task != nullptr && exec_task->is_thread())
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (exec_task != nullptr && sched_context_task_has_sc(exec_task)) {
+        return static_cast<uint64_t>(
+            -errors::from_sched_context_error(static_cast<uint64_t>(
+                task::SchedContextError::OPERATION_FORBIDDEN)));
+    }
     vfs::Vnode *vn = nullptr;
     char path_buf[SYSCALL_MAX_PATH];
 #if CONFIG_PROC_MGR

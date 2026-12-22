@@ -32,6 +32,11 @@
 #include <kernel/task/task.hpp>
 #include <kernel/task/tcb_control.hpp>
 #include <kernel/task/tcb_control_errors.hpp>
+#include <kernel/task/sched_context.hpp>
+#include <kernel/cap/cap.hpp>
+#include <kernel/cap/endpoint.hpp>
+#include <kernel/cap/carved_object.hpp>
+#include <constants.hpp>
 
 namespace kernel {
 
@@ -81,46 +86,187 @@ TaskControlBlock *tcb_prologue(uint64_t handle,
     return resolved.target;
 }
 
+uint64_t sc_error_return(task::SchedContextError err) noexcept {
+    if (err == task::SchedContextError::OK) {
+        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+    }
+    return static_cast<uint64_t>(
+        -errors::from_sched_context_error(static_cast<uint64_t>(err)));
+}
+
+bool tcb_mask_allowed(uint64_t mask) noexcept {
+    // Exactly {0},{1},{2},{3},{0,1},{0,3},{1,2},{2,3}.
+    return mask == 0x1ULL || mask == 0x2ULL || mask == 0x4ULL ||
+           mask == 0x8ULL || mask == 0x3ULL || mask == 0x9ULL ||
+           mask == 0x6ULL || mask == 0xCULL;
+}
+
 } // namespace
 
 uint64_t Syscall::sys_tcb_configure(uint64_t arg0, uint64_t arg1,
                                     uint64_t arg2, uint64_t arg3,
                                     uint64_t *) {
     const uint64_t mask = arg1;
-    // No silent ignore (S3-b face): empty mask or bits outside the
-    // four defined fields are INVALID_ARGS; the F4-reserved fields
-    // (schedctx bind, fault endpoint) are UNSUPPORTED, not ignored.
-    if (mask == 0 || (mask & ~kTcbCfgKnownMask) != 0) {
+    if (mask == 0 || (mask & ~kTcbCfgKnownMask) != 0 ||
+        !tcb_mask_allowed(mask)) {
         return tcb_ctl_return(errors::TCBCTL_ERR_INVALID_ARGS);
-    }
-    if ((mask & (kTcbCfgSchedCtx | kTcbCfgFaultEp)) != 0) {
-        return tcb_ctl_return(errors::TCBCTL_ERR_UNSUPPORTED);
     }
     errors::TcbCtlError auth = errors::TCBCTL_ERR_OK;
     TaskControlBlock *target = tcb_prologue(arg0, auth);
     if (target == nullptr) {
         return tcb_ctl_return(auth);
     }
-    if ((mask & kTcbCfgPriority) != 0) {
-        if (arg2 > CONFIG_PRIORITY_CEILING) {
-            return tcb_ctl_return(errors::TCBCTL_ERR_INVALID_ARGS);
+    auto *caller = syscall_task();
+    if ((mask & kTcbCfgPriority) != 0 &&
+        arg2 > CONFIG_PRIORITY_CEILING) {
+        return tcb_ctl_return(errors::TCBCTL_ERR_INVALID_ARGS);
+    }
+    // Two-phase validation: all handles/ops before any mutation.
+    KernelObject *sc_obj = nullptr;
+    if ((mask & kTcbCfgSchedCtx) != 0) {
+        if (caller == nullptr) {
+            return sc_error_return(task::SchedContextError::OPERATION_FORBIDDEN);
         }
-        // Outside the scheduler lock (INV-ADM-8: set_priority takes
-        // it itself).  A parked target stays configurable: the
-        // re-bucket is a no-op while dequeued and takes effect on
-        // resume (the target re-enqueues at the new priority).
+        caller->ensure_cspace();
+        cap::CNode *cs = caller->get_cspace();
+        if (cs == nullptr) {
+            return sc_error_return(task::SchedContextError::BAD_HANDLE);
+        }
+        sc_obj = cap::lookup(cs, arg2, cap::CapType::SchedContext,
+                             cap::CapRights::WRITE);
+        if (sc_obj == nullptr) {
+            return sc_error_return(task::SchedContextError::BAD_HANDLE);
+        }
+        auto *carved = static_cast<cap::CarvedObjectCap *>(sc_obj);
+        if (carved->tag != cap::CarvedObjectCap::kCarvedObjectTag ||
+            carved->kind != cap::CapType::SchedContext ||
+            carved->phys == 0 ||
+            !sched_context_page_valid(carved->phys)) {
+            const task::SchedContextError err =
+                carved->revoked() ? task::SchedContextError::SC_REVOKED
+                                  : task::SchedContextError::BAD_OBJECT;
+            sc_obj->release();
+            return sc_error_return(err);
+        }
+        if (carved->revoked()) {
+            sc_obj->release();
+            return sc_error_return(task::SchedContextError::SC_REVOKED);
+        }
+        // bit2 binds a preconfigured UNBOUND SchedContext.
+        const uint64_t state_phys = carved->phys;
+        const task::SchedContext *payload_sc =
+            reinterpret_cast<const task::SchedContext *>(
+                arch::HHDM_OFFSET + state_phys);
+        const uint8_t state = payload_sc->state;
+        task::SchedContextError pre = task::SchedContextError::OK;
+        if (state == static_cast<uint8_t>(
+                         task::SchedContextState::UNCONFIGURED)) {
+            pre = task::SchedContextError::SC_UNCONFIGURED;
+        } else if (state ==
+                   static_cast<uint8_t>(task::SchedContextState::BOUND)) {
+            pre = task::SchedContextError::ALREADY_BOUND;
+        } else if (state ==
+                       static_cast<uint8_t>(
+                           task::SchedContextState::DONATED) ||
+                   state == static_cast<uint8_t>(
+                                task::SchedContextState::LOANED)) {
+            pre = task::SchedContextError::DONATED;
+        } else if (state ==
+                   static_cast<uint8_t>(task::SchedContextState::DEAD)) {
+            pre = task::SchedContextError::SC_REVOKED;
+        } else if (state !=
+                   static_cast<uint8_t>(task::SchedContextState::UNBOUND)) {
+            pre = task::SchedContextError::SC_UNCONFIGURED;
+        }
+        if (pre != task::SchedContextError::OK) {
+            sc_obj->release();
+            return sc_error_return(pre);
+        }
+    }
+    KernelObject *ep_obj = nullptr;
+    cap::Endpoint *ep_ptr = nullptr;
+    if ((mask & kTcbCfgFaultEp) != 0 && arg3 != 0) {
+        if (caller == nullptr) {
+            if (sc_obj != nullptr) {
+                sc_obj->release();
+            }
+            return sc_error_return(task::SchedContextError::OPERATION_FORBIDDEN);
+        }
+        caller->ensure_cspace();
+        cap::CNode *cs = caller->get_cspace();
+        if (cs == nullptr) {
+            if (sc_obj != nullptr) {
+                sc_obj->release();
+            }
+            return sc_error_return(task::SchedContextError::ENDPOINT_INVALID);
+        }
+        ep_obj = cap::lookup(cs, arg3, cap::CapType::Endpoint,
+                             cap::CapRights::WRITE);
+        if (ep_obj == nullptr) {
+            if (sc_obj != nullptr) {
+                sc_obj->release();
+            }
+            return sc_error_return(task::SchedContextError::ENDPOINT_INVALID);
+        }
+        ep_ptr = static_cast<cap::Endpoint *>(ep_obj);
+        const task::SchedContextError ep_err =
+            sched_context_validate_fault_endpoint(ep_ptr);
+        if (ep_err != task::SchedContextError::OK) {
+            ep_obj->release();
+            if (sc_obj != nullptr) {
+                sc_obj->release();
+            }
+            return sc_error_return(ep_err);
+        }
+    }
+    if ((mask & kTcbCfgPriority) != 0) {
         Scheduler::set_priority(*target, arg2);
+        sched_context_update_priority(*target);
     }
     if ((mask & kTcbCfgAffinity) != 0) {
-        // Same lock discipline as priority.  Fallible denials map
-        // through the existing 800 block (admission/WCET), not the
-        // 1000-block — the denial is the scheduler's, not the gate's.
         const errors::SchedulerError adm =
             Scheduler::set_affinity_err(*target, arg3);
         if (adm != errors::SCHED_ERR_OK) {
+            if (ep_obj != nullptr) {
+                ep_obj->release();
+            }
+            if (sc_obj != nullptr) {
+                sc_obj->release();
+            }
             return static_cast<uint64_t>(-errors::from_sched_error(
                 static_cast<uint64_t>(adm)));
         }
+    }
+    if ((mask & kTcbCfgSchedCtx) != 0) {
+        auto *carved = static_cast<cap::CarvedObjectCap *>(sc_obj);
+        const task::SchedContextError err =
+            sched_context_bind_err(*target, carved, false, 0, 0);
+        if (err != task::SchedContextError::OK) {
+            if (ep_obj != nullptr) {
+                ep_obj->release();
+            }
+            sc_obj->release();
+            return sc_error_return(err);
+        }
+    }
+    if ((mask & kTcbCfgFaultEp) != 0) {
+        const task::SchedContextError err =
+            sched_context_attach_fault_endpoint(*target, ep_ptr);
+        if (err != task::SchedContextError::OK) {
+            if (ep_obj != nullptr) {
+                ep_obj->release();
+            }
+            if (sc_obj != nullptr) {
+                sc_obj->release();
+            }
+            return sc_error_return(err);
+        }
+    }
+    if (ep_obj != nullptr) {
+        ep_obj->release();
+    }
+    if (sc_obj != nullptr) {
+        sc_obj->release();
     }
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
 }

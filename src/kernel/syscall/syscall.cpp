@@ -27,6 +27,7 @@
 #include <kernel/sync/irq_contract.hpp>    // issue #546-A exit epilogue
 #include <kernel/core/global_state.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/vfs/vfs.hpp>
 #include <kernel/arch/msr.hpp>
@@ -140,10 +141,12 @@ int syscall_path_open(const char *path, uint64_t flags) {
 
 uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
                          uint64_t arg2, uint64_t arg3, uint64_t *regs) {
+    sched_context_service_pending();
     if (number >= static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL)) {
         kernel::tick_watchdog::checkpoint("syscall_entry:handle:bounds");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle:bounds_fail");
+        sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
 
@@ -175,7 +178,10 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
             "syscall_entry:handle:fast_pre_dispatch");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle:fast_post_dispatch");
-        return syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+        const uint64_t ret =
+            syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+        sched_context_service_pending();
+        return ret;
     }
 
     // FULL path: MP-3 canary verify of user segments (page-table reads, no
@@ -189,21 +195,26 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
         kernel::tick_watchdog::checkpoint("syscall_entry:handle:canary_fail");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle:canary_fail");
+        sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
 
     kernel::tick_watchdog::checkpoint("syscall_entry:handle:full_pre_dispatch");
     kernel::irq_contract::syscall_exit_epilogue(
         "syscall_exit:handle:full_post_dispatch");
-    return syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    const uint64_t ret = syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    sched_context_service_pending();
+    return ret;
 }
 
 uint64_t Syscall::handle_fast(uint64_t number, uint64_t arg0, uint64_t arg1,
                               uint64_t arg2, uint64_t arg3, uint64_t *regs) {
+    sched_context_service_pending();
     if (number >= static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL)) {
         kernel::tick_watchdog::checkpoint("syscall_entry:handle_fast:bounds");
         kernel::irq_contract::syscall_exit_epilogue(
             "syscall_exit:handle_fast:bounds_fail");
+        sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     // Issue #225: same U-trap proof as handle() (fast-path syscalls trap
@@ -216,7 +227,10 @@ uint64_t Syscall::handle_fast(uint64_t number, uint64_t arg0, uint64_t arg1,
     kernel::tick_watchdog::checkpoint("syscall_entry:handle_fast:pre_dispatch");
     kernel::irq_contract::syscall_exit_epilogue(
         "syscall_exit:handle_fast:post_dispatch");
-    return syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    const uint64_t ret =
+        syscall_table_[number](arg0, arg1, arg2, arg3, regs);
+    sched_context_service_pending();
+    return ret;
 }
 
 } // namespace kernel

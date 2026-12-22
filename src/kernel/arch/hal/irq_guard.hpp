@@ -238,8 +238,10 @@ class [[nodiscard]] IrqGuard {
 ///        Instantiated once per syscall_handler invocation (all arches).
 class [[nodiscard]] SyscallTrapScope {
   public:
-    SyscallTrapScope() noexcept : tag_(arch::syscall_trap_enter()) {}
-    ~SyscallTrapScope() noexcept { arch::syscall_trap_exit(tag_); }
+    /// @brief Out-of-line (global_state.cpp): enter the trap window and
+    ///        publish the per-CPU SchedContext trap-scope token.
+    SyscallTrapScope() noexcept;
+    ~SyscallTrapScope() noexcept;
 
     SyscallTrapScope(const SyscallTrapScope &) = delete;
     SyscallTrapScope &operator=(const SyscallTrapScope &) = delete;
@@ -248,6 +250,7 @@ class [[nodiscard]] SyscallTrapScope {
 
   private:
     uint64_t tag_ = 0;
+    uint64_t scope_token_ = 0;
 };
 
 } // namespace arch

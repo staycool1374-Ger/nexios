@@ -20,6 +20,7 @@
 /// @brief Background, preemptible, cancellable ELF loader implementation.
 
 #include <kernel/elf/elf_loader.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/elf/elf_shared.hpp>
 #include <crc32.hpp>
 #include <kernel/task/task.hpp>
@@ -795,7 +796,9 @@ TaskControlBlock *ElfLoader::try_rerun(const char **reason) {
     tcb->admin_wdog_expiry_tick = 0;
     tcb->magic = TaskControlBlock::TCB_MAGIC;
     tcb->id = Scheduler::alloc_id();
-    tcb->state = TaskState::READY;
+    if (sched_context_mark_ready_guarded(*tcb)) {
+        tcb->state = TaskState::READY;
+    }
     tcb->priority = 2;
     tcb->period_ticks = 0;
     tcb->base_priority = 2;

@@ -25,6 +25,7 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/test/resource_tracker.hpp>
 #include <assert.hpp>
 #include <constants.hpp>
@@ -68,6 +69,9 @@ CarvedObjectCap *CarvedObjectCap::create(CapType kind, uint64_t phys,
     // VSpace/PageTable consumer is a privilege-escalation primitive.
     __builtin_memset(reinterpret_cast<void *>(arch::HHDM_OFFSET + phys), 0,
                      num_bytes);
+    if (kind == CapType::SchedContext) {
+        sched_context_page_init(phys);
+    }
     return carved;
 }
 
@@ -81,7 +85,13 @@ void CarvedObjectCap::dispose() noexcept {
     // until teardown drain_task, so dispose() on an activated root is
     // unreachable.  The CONFIG_DEBUG ENSURE below is the backstop: if it
     // fires, a delete path bypassed the binding gate.
-    if (kind == CapType::PageTable)
+    if (kind == CapType::SchedContext) {
+        // M13 #190 fail-safe: refuse/free-defer while any owner/loan/fault
+        // pin or live holder references this page.
+        if (!sched_context_on_dispose(phys)) {
+            return;
+        }
+    } else if (kind == CapType::PageTable)
         VSpaceMap::invalidate_table(phys);
     else if (kind == CapType::VSpace) {
 #if defined(CONFIG_DEBUG)
@@ -104,7 +114,9 @@ void CarvedObjectCap::revoke() noexcept {
     // delete gate rather than silently zeroed — the binding pin holds
     // the last reference, so revoke() of a live holder only marks; the
     // mapping dies at teardown drain_task, never under a live task.
-    if (kind == CapType::PageTable)
+    if (kind == CapType::SchedContext) {
+        sched_context_on_revoke(phys);
+    } else if (kind == CapType::PageTable)
         VSpaceMap::invalidate_table(phys);
     else if (kind == CapType::VSpace)
         VSpaceMap::invalidate_vspace(phys);

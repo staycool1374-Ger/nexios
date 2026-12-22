@@ -27,6 +27,7 @@
 #include <kernel/arch/hal/sched_trigger.hpp>
 #include <kernel/cap/endpoint.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/debug/ipc_sched_trace.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
@@ -608,12 +609,47 @@ DeliverRule deliver_with_reply_rule(TaskControlBlock &dest,
     return DeliverRule::Pushed;
 }
 
+errors::IpcError map_sc_error(task::SchedContextError err) noexcept {
+    switch (err) {
+    case task::SchedContextError::NO_CONTEXT:
+        return errors::IPC_ERR_NO_SCHED_CONTEXT;
+    case task::SchedContextError::DEPTH_EXCEEDED:
+        return errors::IPC_ERR_DONATION_DEPTH;
+    case task::SchedContextError::TARGET_BUSY:
+        return errors::IPC_ERR_DONATION_TARGET_BUSY;
+    case task::SchedContextError::SC_REVOKED:
+        return errors::IPC_ERR_SCHED_CONTEXT_REVOKED;
+    case task::SchedContextError::DONATION_UNWOUND:
+        return errors::IPC_ERR_DONATION_UNWOUND;
+    default:
+        return errors::IPC_ERR_DONATION_REFUSED;
+    }
+}
+
+void ipc_clear_reply_wait_fields(TaskControlBlock &cur) noexcept {
+    __atomic_store_n(&cur.reply_wait, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&cur.reply_wait_dest_id, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cur.reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cur.reply_ticket, 0, __ATOMIC_RELEASE);
+}
+
 } // namespace
 
-bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
+static bool ipc_send_internal(uint64_t dest_id, const Message &msg,
+                              IpcFlags flags,
+                              TaskControlBlock *call_donor) noexcept {
     auto *tcb = Scheduler::find_task(dest_id);
     if (!tcb || tcb->state == TaskState::TERMINATED)
         return false;
+    if (sched_context_target_is_passive(tcb)) {
+        const bool allowed =
+            call_donor != nullptr
+                ? sched_context_call_send_passive_allowed(tcb, call_donor)
+                : sched_context_plain_send_passive_allowed(tcb);
+        if (!allowed) {
+            return false;
+        }
+    }
 
     // If the queue is already full, either return immediately (NONBLOCK)
     // or block the sender until space becomes available.
@@ -628,8 +664,11 @@ bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
         // Self-send to a full queue can never be drained — return immediately.
         if (dest_id == cur->id)
             return false;
+        if (sched_context_forbids_blocking_wait(cur))
+            return false;
 
-        block_sender(tcb->msg_queue, *cur);
+        if (!IPC::block_sender(tcb->msg_queue, *cur))
+            return false;
         Scheduler::reschedule();
 
         // reschedule() is deferred (INV-4) — the current task continues
@@ -676,8 +715,9 @@ bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
 
     // M3 (F3/Q2): reply-token rule + push atomically under the queue
     // lock.  A full queue fails as before.
+    DeliverRule rule = DeliverRule::Pushed;
     {
-        const DeliverRule rule = deliver_with_reply_rule(*tcb, m);
+        rule = deliver_with_reply_rule(*tcb, m);
         if (rule == DeliverRule::Full) {
             if (transferred) {
                 auto *cur = Scheduler::current_task();
@@ -688,6 +728,14 @@ bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
                     (void)BufferPool::transfer(msg.buf_handle, *tcb, *cur);
             }
             return false;
+        }
+    }
+    bool reply_deferred = false;
+    if (rule == DeliverRule::PushedReply) {
+        auto *server = Scheduler::current_task();
+        if (server != nullptr) {
+            reply_deferred =
+                sched_context_note_reply_delivered(*server, *tcb);
         }
     }
     const bool ok = true;
@@ -702,9 +750,11 @@ bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
     // in the queue and the sender would hang forever (only rescued by a
     // spurious re-dispatch).  This is the reply-delivery wakeup path.
     // M1/F7 (§11.6): ACQUIRE load pairs with the waiter's RELEASE publish.
-    if (__atomic_load_n(&tcb->reply_wait, __ATOMIC_ACQUIRE)) {
+    if (!reply_deferred &&
+        __atomic_load_n(&tcb->reply_wait, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&tcb->reply_wait, false, __ATOMIC_RELEASE);
-        if (tcb->state == TaskState::BLOCKED) {
+        if (tcb->state == TaskState::BLOCKED &&
+            sched_context_mark_ready_guarded(*tcb)) {
             IPC_SCHED_TRACE("[WAKE]", "dest=", dest_id,
                             "st=", static_cast<uint64_t>(tcb->state),
                             "inrq=", tcb->in_ready_queue_ ? 1u : 0u,
@@ -723,9 +773,10 @@ bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
     // (send_sync) is already handled above; queue-full senders
     // (blocked_on_queue) self-correct on the fullness re-check; receive
     // waiters (blocked_in_recv) consume the arrival.
-    if (tcb->state == TaskState::BLOCKED &&
+    if (!reply_deferred && tcb->state == TaskState::BLOCKED &&
         (__atomic_load_n(&tcb->reply_wait, __ATOMIC_ACQUIRE) ||
-         tcb->blocked_on_queue != nullptr || tcb->blocked_in_recv)) {
+         tcb->blocked_on_queue != nullptr || tcb->blocked_in_recv) &&
+        sched_context_mark_ready_guarded(*tcb)) {
         Scheduler::set_task_ready(*tcb);
         tcb->remaining_ticks = tcb->period_ticks;
     }
@@ -739,6 +790,11 @@ bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
     }
 #endif
     return ok;
+}
+
+
+bool IPC::send(uint64_t dest_id, const Message &msg, IpcFlags flags) noexcept {
+    return ipc_send_internal(dest_id, msg, flags, nullptr);
 }
 
 /// @brief Receive a message from the calling task's own queue.
@@ -787,8 +843,19 @@ bool IPC::send_via_cap(cap::Endpoint *ep, const Message &msg, IpcFlags flags) no
     // M-2 (audit-ipc-cap-syscalls-v0.4.2): a task sending to its OWN bound
     // endpoint would block forever on a full queue it can never drain.  The
     // task-ID self-send guard exists in send() but was missing here.
-    if (cur && ep->bound_receiver == cur)
+    TaskControlBlock *bound_check = nullptr;
+    {
+        sync::ParkLockGuard ep_guard(ep->lock_, "ep:bound_check");
+        bound_check = ep->bound_receiver;
+    }
+    if (cur && bound_check == cur)
         return false;
+    // M13 #190: plain-send PASSIVE rule applied directly before the
+    // full-queue block / push / wake on the bound receiver.
+    if (bound_check != nullptr &&
+        !sched_context_plain_send_passive_allowed(bound_check)) {
+        return false;
+    }
 
     // M2 follow-up (#545 FIRE, INV-L4): the is_full_locked probe parks on
     // a contended foreign-owned depth instead of spinning with IF=0, so
@@ -800,7 +867,10 @@ bool IPC::send_via_cap(cap::Endpoint *ep, const Message &msg, IpcFlags flags) no
             return false;
         if (!cur)
             return false;
-        block_sender(ep->q, *cur);
+        if (sched_context_forbids_blocking_wait(cur))
+            return false;
+        if (!block_sender(ep->q, *cur))
+            return false;
         Scheduler::reschedule();
         if (arch::interrupts_enabled()) {
             while (cur->state == TaskState::BLOCKED) {
@@ -831,14 +901,25 @@ bool IPC::send_via_cap(cap::Endpoint *ep, const Message &msg, IpcFlags flags) no
             rule_recv = ep->bound_receiver;
         }
         bool pushed = false;
+        bool deferred_reply = false;
         if (rule_recv != nullptr) {
             const DeliverRule rule = deliver_with_reply_rule(*rule_recv, m);
             pushed = (rule != DeliverRule::Full);
+            if (pushed && rule == DeliverRule::PushedReply &&
+                cur != nullptr) {
+                deferred_reply =
+                    sched_context_note_reply_delivered(*cur, *rule_recv);
+            }
         } else {
             pushed = ep->q.push(m);
         }
         if (!pushed)
             return false;
+        if (deferred_reply) {
+            // Return-on-reply: client stays BLOCKED; wake is deferred to
+            // the server's return-on-receive-block/exit path.
+            return true;
+        }
     }
 
     TaskControlBlock *receiver = nullptr;
@@ -854,7 +935,8 @@ bool IPC::send_via_cap(cap::Endpoint *ep, const Message &msg, IpcFlags flags) no
     if (receiver && receiver->state == TaskState::BLOCKED &&
         (__atomic_load_n(&receiver->reply_wait, __ATOMIC_ACQUIRE) ||
          receiver->blocked_on_queue != nullptr ||
-         receiver->blocked_in_recv)) {
+         receiver->blocked_in_recv) &&
+        sched_context_mark_ready_guarded(*receiver)) {
         Scheduler::set_task_ready(*receiver);
         receiver->remaining_ticks = receiver->period_ticks;
     }
@@ -890,6 +972,34 @@ bool IPC::recv_via_cap(cap::Endpoint *ep, Message &msg) noexcept {
 errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
                                      Message &reply,
                                      uint32_t reply_max_size) noexcept {
+    // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
+    // donate BEFORE token mint / tag arm / publish.  NORMAL targets keep
+    // the legacy path byte-identical (no SC required, NO_CONTEXT never).
+    bool passive_target = false;
+    auto *call_cur = Scheduler::current_task();
+    TaskControlBlock *pre_dest = Scheduler::find_task(dest_id);
+    if (pre_dest != nullptr && sched_context_target_is_passive(pre_dest)) {
+        if (call_cur == nullptr || call_cur->state != TaskState::RUNNING) {
+            return errors::IPC_ERR_DONATION_REFUSED;
+        }
+        sched_context_service_pending();
+        pre_dest = Scheduler::find_task(dest_id);
+        if (pre_dest == nullptr) {
+            return errors::IPC_ERR_NO_REPLY;
+        }
+        if (pre_dest->state == TaskState::TERMINATED ||
+            pre_dest->state == TaskState::REAPED) {
+            return errors::IPC_ERR_DONATION_REFUSED;
+        }
+        if (sched_context_target_is_passive(pre_dest)) {
+            const task::SchedContextError sc_err =
+                sched_context_donate_for_call_err(*call_cur, *pre_dest);
+            if (sc_err != task::SchedContextError::OK) {
+                return map_sc_error(sc_err);
+            }
+            passive_target = true;
+        }
+    }
     // M3 (F3/Q2): mint the one-shot reply token.  It is armed before the
     // request publish so a server dequeueing the request never observes
     // tag+flag with ticket==0 (transient STALE window); the early ticket
@@ -932,13 +1042,15 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
         }
     }
     // Send the request message
-    if (!send(dest_id, msg)) {
+    auto *send_cur = Scheduler::current_task();
+    if (!ipc_send_internal(dest_id, msg, IpcFlags::NONE, send_cur)) {
         auto *fail_cur = Scheduler::current_task();
         if (fail_cur) {
-            __atomic_store_n(&fail_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&fail_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&fail_cur->reply_wait, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&fail_cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            ipc_clear_reply_wait_fields(*fail_cur);
+            if (passive_target) {
+                (void)sched_context_abort_call(*fail_cur, nullptr);
+                (void)sched_context_take_abort_code(*fail_cur);
+            }
         }
         return errors::IPC_ERR_NO_REPLY;
     }
@@ -966,6 +1078,34 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             arch::cli();
             continue;
         }
+        sched_context_service_pending();
+        {
+            uint32_t latch_err = 0;
+            if (sched_context_take_peer_overrun(*cur)) {
+                latch_err = static_cast<uint32_t>(
+                    errors::IPC_ERR_BUDGET_OVERRUN);
+            } else if (sched_context_take_sc_revoked(*cur)) {
+                latch_err = static_cast<uint32_t>(
+                    errors::IPC_ERR_SCHED_CONTEXT_REVOKED);
+            } else if (sched_context_take_abort_code(*cur) ==
+                       static_cast<uint8_t>(
+                           task::SchedContextError::DONATION_UNWOUND)) {
+                latch_err = static_cast<uint32_t>(
+                    errors::IPC_ERR_DONATION_UNWOUND);
+            }
+            if (latch_err != 0) {
+                ipc_clear_reply_wait_fields(*cur);
+                if (was_blocked) {
+                    if (cur->in_ready_queue_) {
+                        Scheduler::dequeue_ready(*cur);
+                    }
+                    cur->state = TaskState::RUNNING;
+                    arch::sti();
+                }
+                sched_context_clear_client_wait(*cur);
+                return static_cast<errors::IpcError>(latch_err);
+            }
+        }
         // Matching reply already queued (covers the reply-arrived-first
         // and peer-died-after-reply cases): consume it without blocking.
         // M3 (F3/Q2): only the one-shot token match counts — other
@@ -986,6 +1126,7 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            sched_context_clear_client_wait(*cur);
             if (was_blocked) {
                 cur->remaining_ticks = cur->period_ticks;
                 // Issue #513: the wait loop below ends each sleep with
@@ -1010,6 +1151,11 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            if (passive_target) {
+                (void)sched_context_abort_call(*cur, nullptr);
+                (void)sched_context_take_abort_code(*cur);
+            }
+            sched_context_clear_client_wait(*cur);
             if (was_blocked) {
                 cur->remaining_ticks = cur->period_ticks;
                 arch::sti(); // Issue #513: restore IRQ-on (see above).
@@ -1058,6 +1204,11 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             if (was_blocked && cur->in_ready_queue_) {
                 Scheduler::dequeue_ready(*cur);
             }
+            if (passive_target) {
+                (void)sched_context_abort_call(*cur, nullptr);
+                (void)sched_context_take_abort_code(*cur);
+            }
+            sched_context_clear_client_wait(*cur);
             cur->state = TaskState::RUNNING;
             if (was_blocked) {
                 arch::sti(); // Issue #513: restore IRQ-on (see above).
@@ -1149,6 +1300,7 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            sched_context_clear_client_wait(*cur);
             cur->remaining_ticks = cur->period_ticks;
             arch::sti();
             cur->state = TaskState::RUNNING;
@@ -1161,6 +1313,11 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            if (passive_target) {
+                (void)sched_context_abort_call(*cur, nullptr);
+                (void)sched_context_take_abort_code(*cur);
+            }
+            sched_context_clear_client_wait(*cur);
             cur->remaining_ticks = cur->period_ticks;
             arch::sti();
             cur->state = TaskState::RUNNING;
@@ -1213,6 +1370,33 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                                             const Message &msg,
                                             Message &reply,
                                             uint64_t timeout_ticks) noexcept {
+    // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
+    // donate BEFORE token mint / tag arm / publish.
+    bool passive_target = false;
+    auto *call_cur = Scheduler::current_task();
+    TaskControlBlock *pre_dest = Scheduler::find_task(dest_id);
+    if (pre_dest != nullptr && sched_context_target_is_passive(pre_dest)) {
+        if (call_cur == nullptr || call_cur->state != TaskState::RUNNING) {
+            return errors::IPC_ERR_DONATION_REFUSED;
+        }
+        sched_context_service_pending();
+        pre_dest = Scheduler::find_task(dest_id);
+        if (pre_dest == nullptr) {
+            return errors::IPC_ERR_NO_REPLY;
+        }
+        if (pre_dest->state == TaskState::TERMINATED ||
+            pre_dest->state == TaskState::REAPED) {
+            return errors::IPC_ERR_DONATION_REFUSED;
+        }
+        if (sched_context_target_is_passive(pre_dest)) {
+            const task::SchedContextError sc_err =
+                sched_context_donate_for_call_err(*call_cur, *pre_dest);
+            if (sc_err != task::SchedContextError::OK) {
+                return map_sc_error(sc_err);
+            }
+            passive_target = true;
+        }
+    }
     // M3 (F3/Q2): mint the token here so the publish below always has
     // one, even when the send itself fails closed early.  The request
     // carries no token (the token lives only in tickets and stamps).
@@ -1242,13 +1426,15 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             __atomic_store_n(&early_cur->reply_ticket, token | kReplyTicketLive, __ATOMIC_RELEASE);
         }
     }
-    if (!send(dest_id, msg)) {
+    auto *send_cur = Scheduler::current_task();
+    if (!ipc_send_internal(dest_id, msg, IpcFlags::NONE, send_cur)) {
         auto *fail_cur = Scheduler::current_task();
         if (fail_cur) {
-            __atomic_store_n(&fail_cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&fail_cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&fail_cur->reply_wait, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&fail_cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            ipc_clear_reply_wait_fields(*fail_cur);
+            if (passive_target) {
+                (void)sched_context_abort_call(*fail_cur, nullptr);
+                (void)sched_context_take_abort_code(*fail_cur);
+            }
         }
         return errors::IPC_ERR_NO_REPLY;
     }
@@ -1258,10 +1444,12 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
     }
     if (timeout_ticks != 0) {
         if (!recv_wait_arm(*cur, timeout_ticks)) {
-            __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
-            __atomic_store_n(&cur->reply_wait, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            ipc_clear_reply_wait_fields(*cur);
+            if (passive_target) {
+                (void)sched_context_abort_call(*cur, nullptr);
+                (void)sched_context_take_abort_code(*cur);
+            }
+            sched_context_clear_client_wait(*cur);
             return errors::IPC_ERR_NO_REPLY; // fail-closed: no arm, no block
         }
     }
@@ -1281,6 +1469,37 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             arch::cli();
             continue;
         }
+        sched_context_service_pending();
+        {
+            uint32_t latch_err = 0;
+            if (sched_context_take_peer_overrun(*cur)) {
+                latch_err = static_cast<uint32_t>(
+                    errors::IPC_ERR_BUDGET_OVERRUN);
+            } else if (sched_context_take_sc_revoked(*cur)) {
+                latch_err = static_cast<uint32_t>(
+                    errors::IPC_ERR_SCHED_CONTEXT_REVOKED);
+            } else if (sched_context_take_abort_code(*cur) ==
+                       static_cast<uint8_t>(
+                           task::SchedContextError::DONATION_UNWOUND)) {
+                latch_err = static_cast<uint32_t>(
+                    errors::IPC_ERR_DONATION_UNWOUND);
+            }
+            if (latch_err != 0) {
+                ipc_clear_reply_wait_fields(*cur);
+                if (armed_here) {
+                    recv_wait_cancel(*cur);
+                }
+                if (was_blocked) {
+                    if (cur->in_ready_queue_) {
+                        Scheduler::dequeue_ready(*cur);
+                    }
+                    cur->state = TaskState::RUNNING;
+                    arch::sti();
+                }
+                sched_context_clear_client_wait(*cur);
+                return static_cast<errors::IpcError>(latch_err);
+            }
+        }
         // M3 sweep (same send-to-publish race as send_sync).
         (void)cur->msg_queue.stamp_from_try(dest_id, token);
         bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token);
@@ -1289,6 +1508,7 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            sched_context_clear_client_wait(*cur);
             if (armed_here) {
                 recv_wait_cancel(*cur);
             }
@@ -1312,6 +1532,11 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             if (was_blocked && cur->in_ready_queue_) {
                 Scheduler::dequeue_ready(*cur);
             }
+            if (passive_target) {
+                (void)sched_context_abort_call(*cur, nullptr);
+                (void)sched_context_take_abort_code(*cur);
+            }
+            sched_context_clear_client_wait(*cur);
             cur->state = TaskState::RUNNING;
             if (was_blocked) {
                 arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
@@ -1343,6 +1568,11 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             if (was_blocked && cur->in_ready_queue_) {
                 Scheduler::dequeue_ready(*cur);
             }
+            if (passive_target) {
+                (void)sched_context_abort_call(*cur, nullptr);
+                (void)sched_context_take_abort_code(*cur);
+            }
+            sched_context_clear_client_wait(*cur);
             cur->state = TaskState::RUNNING;
             if (was_blocked) {
                 arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
@@ -1399,6 +1629,7 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_gen, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
+            sched_context_clear_client_wait(*cur);
             if (armed_here) {
                 recv_wait_cancel(*cur);
             }
@@ -1477,26 +1708,31 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
     for (uint32_t i = 0; i < reply_len; ++i)
         out.data[i] = reply.data[i];
     out.sender_id = cur->id;
+    bool reply_deferred = false;
     {
         const uint32_t expected = __atomic_load_n(&caller->reply_ticket, __ATOMIC_ACQUIRE);
         const DeliverRule rule = deliver_with_reply_rule(*caller, out, expected);
         if (rule != DeliverRule::PushedReply)
             return errors::IPC_ERR_REPLY_STALE;
+        reply_deferred = sched_context_note_reply_delivered(*cur, *caller);
     }
     // Wake the caller exactly like a plain-send arrival (reply-wait flag
-    // + #208 channel rule).  deliver_with_reply_rule only queued; the
-    // wake gates live in send() — mirror them here (no buffer involved).
-    if (__atomic_load_n(&caller->reply_wait, __ATOMIC_ACQUIRE)) {
+    // + #208 channel rule).  Return-on-reply defers the wake to the
+    // server's return-on-receive-block/running-exit path.
+    if (!reply_deferred &&
+        __atomic_load_n(&caller->reply_wait, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&caller->reply_wait, false, __ATOMIC_RELEASE);
-        if (caller->state == TaskState::BLOCKED) {
+        if (caller->state == TaskState::BLOCKED &&
+            sched_context_mark_ready_guarded(*caller)) {
             Scheduler::set_task_ready(*caller);
             caller->remaining_ticks = caller->period_ticks;
         }
     }
-    if (caller->state == TaskState::BLOCKED &&
+    if (!reply_deferred && caller->state == TaskState::BLOCKED &&
         (__atomic_load_n(&caller->reply_wait, __ATOMIC_ACQUIRE) ||
          caller->blocked_on_queue != nullptr ||
-         caller->blocked_in_recv)) {
+         caller->blocked_in_recv) &&
+        sched_context_mark_ready_guarded(*caller)) {
         Scheduler::set_task_ready(*caller);
         caller->remaining_ticks = caller->period_ticks;
     }
@@ -1518,8 +1754,25 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
             arch::cli();
             continue;
         }
+        sched_context_service_pending();
+        if (sched_context_return_pending(cur) &&
+            sched_context_return_on_running_exit(*cur, false)) {
+            Scheduler::reschedule();
+            arch::sti();
+            arch::hlt();
+            arch::cli();
+            continue;
+        }
         {
             bool got = cur->msg_queue.pop(msg);
+            if (got && sched_context_return_pending(cur) &&
+                sched_context_return_on_running_exit(*cur, true)) {
+                Scheduler::reschedule();
+                arch::sti();
+                arch::hlt();
+                arch::cli();
+                continue;
+            }
             if (got) {
                 note_delivered_request(*cur, msg);
                 if (cur->msg_queue.blocked_senders_head)
@@ -1551,9 +1804,23 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
                 Scheduler::dequeue_ready(*cur);
             }
         }
+        // R1: the first next-request block publish closed above; return
+        // the donated SC before the server parks.
+        if (!probe_hit && cur->state == TaskState::BLOCKED &&
+            cur->blocked_in_recv) {
+            (void)sched_context_return_on_receive_block(*cur);
+        }
         // wake_sender half runs AFTER the guard (it takes the queue
         // lock itself): mirrors IPC::recv's pop+wake pairing.
         if (probe_hit) {
+            if (sched_context_return_pending(cur) &&
+                sched_context_return_on_running_exit(*cur, true)) {
+                Scheduler::reschedule();
+                arch::sti();
+                arch::hlt();
+                arch::cli();
+                continue;
+            }
             note_delivered_request(*cur, msg);
             if (cur->msg_queue.blocked_senders_head)
                 wake_sender(cur->msg_queue, *cur);
@@ -1587,6 +1854,14 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
         // Resume: recheck the inbox first, gated on non-BLOCKED (INV-4b).
         if (cur->state != TaskState::BLOCKED) {
             bool got2 = cur->msg_queue.pop(msg);
+            if (got2 && sched_context_return_pending(cur) &&
+                sched_context_return_on_running_exit(*cur, true)) {
+                Scheduler::reschedule();
+                arch::sti();
+                arch::hlt();
+                arch::cli();
+                continue;
+            }
             if (got2) {
                 note_delivered_request(*cur, msg);
                 if (cur->msg_queue.blocked_senders_head)
@@ -1676,6 +1951,9 @@ MessageQueue &IPC::queue(uint64_t task_id) {
 /// `state = BLOCKED` independently (e.g., `monitor_task_entry`,
 /// `Scheduler::terminate`) must also dequeue first.
 bool IPC::block_sender(MessageQueue &q, TaskControlBlock &task) {
+    if (sched_context_forbids_blocking_wait(&task)) {
+        return false;
+    }
     // INV-C2 (M2 follow-up #545 SILENT): queue lock first, then the
     // IRQ-atomic publish inside it.  Linking before the BLOCKED transition
     // closes the pop-vs-link lost-wakeup window: dequeue_ready is lock-free
@@ -1749,7 +2027,8 @@ void IPC::wake_sender(MessageQueue &q, TaskControlBlock &receiver) {
         task->blocked_on_queue = nullptr;
     }
 
-    if (task->state != TaskState::TERMINATED) {
+    if (task->state != TaskState::TERMINATED &&
+        sched_context_mark_ready_guarded(*task)) {
         Scheduler::set_task_ready(*task);
         task->remaining_ticks = task->period_ticks;
     }

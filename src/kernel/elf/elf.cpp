@@ -23,6 +23,7 @@
 #include <kernel/elf/elf.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/cap/mmio.hpp>
@@ -580,7 +581,9 @@ TaskControlBlock *finalize_loaded_task(const ELF64Header *hdr, uint64_t pml4,
     tcb->admin_wdog_expiry_tick = 0;
     tcb->magic = TaskControlBlock::TCB_MAGIC;
     tcb->id = kernel::Scheduler::alloc_id();
-    tcb->state = TaskState::READY;
+    if (sched_context_mark_ready_guarded(*tcb)) {
+        tcb->state = TaskState::READY;
+    }
     tcb->priority = 2;
     tcb->period_ticks = 0;
     tcb->base_priority = 2;
@@ -731,6 +734,8 @@ bool finalize_user_tcb_tail(TaskControlBlock *tcb, const ELF64Header *hdr,
 
     // v0.4.0 MP-3: arm segment-boundary canaries (TEXT/DATA/STACK/HEAP +
     // kernel-stack) after the address space is fully mapped.
+    sched_context_birth_note(*tcb, task::TaskBirthKind::USER_ELF,
+                             hdr->entry, 0, 0, user_rsp, true);
     install_segment_canaries(tcb, hdr, phdr_image, file_size);
 
     // Capture user-image segment sizes (text/data/bss) for the `tasks`
@@ -849,6 +854,10 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
 
     auto *tcb = Scheduler::current_task();
     if (!tcb)
+        return false;
+    // INV-SC-14: an in-flight SchedContext/exec interaction is refused
+    // internally (ProcSvc::exec also pre-gates typed).
+    if (sched_context_task_has_sc(tcb))
         return false;
 
     uint64_t new_pml4 = VMM::clone_kernel_pml4();
@@ -1029,6 +1038,8 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
         sched_verify::note_live_root_tag_mismatch("exec-tail");
     }
 
+    sched_context_birth_note(*tcb, task::TaskBirthKind::USER_ELF,
+                             hdr->entry, 0, 0, user_rsp, true);
     return true;
 }
 
