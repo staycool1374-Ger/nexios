@@ -1113,6 +1113,155 @@ JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// ---- User ABI surface record (issue #746) ----
+// Compile-time drift gate: every user-visible syscall number, in enum
+// order, folded into an FNV-1a checksum.  Adding, removing, reordering or
+// renumbering an entry changes the checksum and breaks the build with the
+// message below - the change must then bump NEXIOS_ABI_* in
+// src/libc/syscall.h (MAJOR for a break, MINOR for an addition) and update
+// k_recorded_abi_surface_checksum.
+// NOTE: src/libc/syscall.h is not includable from a kernel TU (no
+// -I src/libc, and it pulls libc types), so NEXIOS_ABI_MAJOR/MINOR are
+// mirrored here; the ABI_VERSION dispatch assertion below binds the
+// mirror to the real handler.
+namespace {
+
+using SN = SyscallNumber;
+
+constexpr uint64_t abi_num(SN number) { return static_cast<uint64_t>(number); }
+
+constexpr uint64_t k_abi_surface[] = {
+    abi_num(SN::YIELD), abi_num(SN::SEND), abi_num(SN::RECEIVE), abi_num(SN::SEND_SYNC),
+    abi_num(SN::PRINT), abi_num(SN::GET_TICKS), abi_num(SN::EXIT), abi_num(SN::CREATE_MAILBOX),
+    abi_num(SN::DESTROY_MAILBOX), abi_num(SN::OPEN), abi_num(SN::READ), abi_num(SN::CLOSE),
+    abi_num(SN::FSTAT), abi_num(SN::WRITE), abi_num(SN::LSEEK), abi_num(SN::IOCTL),
+    abi_num(SN::READDIR), abi_num(SN::STAT), abi_num(SN::DUP), abi_num(SN::CHDIR),
+    abi_num(SN::EXEC), abi_num(SN::FORK), abi_num(SN::WAITPID), abi_num(SN::GETPID),
+    abi_num(SN::KILL), abi_num(SN::PIPE), abi_num(SN::DUP2), abi_num(SN::NOTIFY),
+    abi_num(SN::NOTIFY_WAIT), abi_num(SN::EVENT_SET), abi_num(SN::EVENT_WAIT), abi_num(SN::SIGNAL),
+    abi_num(SN::SIGRETURN), abi_num(SN::ALARM), abi_num(SN::GETTOD), abi_num(SN::UNAME),
+    abi_num(SN::PAUSE), abi_num(SN::BUF_ALLOC), abi_num(SN::BUF_FREE), abi_num(SN::BUF_MAP),
+    abi_num(SN::BUF_UNMAP), abi_num(SN::MKDIR), abi_num(SN::UNLINK), abi_num(SN::RMDIR),
+    abi_num(SN::BRK), abi_num(SN::GETRLIMIT), abi_num(SN::SETRLIMIT), abi_num(SN::GETRANDOM),
+    abi_num(SN::KLOG), abi_num(SN::REBOOT), abi_num(SN::HALT), abi_num(SN::CAP_GRANT),
+    abi_num(SN::CAP_COPY), abi_num(SN::CAP_REVOKE), abi_num(SN::CAP_MINT), abi_num(SN::IOPORT_GRANT),
+    abi_num(SN::CAP_RETYPE), abi_num(SN::IRQ_REGISTER), abi_num(SN::IRQ_WAIT), abi_num(SN::IOMMU_MAP),
+    abi_num(SN::IOMMU_UNMAP), abi_num(SN::MMIO_MAP), abi_num(SN::MMIO_UNMAP), abi_num(SN::FRAME_CREATE),
+    abi_num(SN::FRAME_MAP), abi_num(SN::FRAME_UNMAP), abi_num(SN::DEATH_WATCH), abi_num(SN::DEATH_RECV),
+    abi_num(SN::DEATH_UNWATCH), abi_num(SN::PAGER_REGISTER), abi_num(SN::PAGER_RECV), abi_num(SN::PAGER_MAP),
+    abi_num(SN::PAGER_ABORT), abi_num(SN::PAGER_UNREGISTER), abi_num(SN::SEND_FAST), abi_num(SN::RECV_FAST),
+    abi_num(SN::SEND_SYNC_FAST), abi_num(SN::SET_AFFINITY), abi_num(SN::GET_AFFINITY), abi_num(SN::TIMES),
+    abi_num(SN::CLOCK_GETTIME), abi_num(SN::NANOSLEEP), abi_num(SN::TIMER_CREATE), abi_num(SN::TIMERFD_CREATE),
+    abi_num(SN::ABI_VERSION), abi_num(SN::TLS_SET), abi_num(SN::TASK_DEBUG_ATTACH), abi_num(SN::TASK_DEBUG_READ_REGS),
+    abi_num(SN::TASK_DEBUG_WRITE_REGS), abi_num(SN::TASK_DEBUG_READ_MEM), abi_num(SN::TASK_DEBUG_WRITE_MEM), abi_num(SN::WATCHDOG_CREATE),
+    abi_num(SN::WATCHDOG_KICK), abi_num(SN::THREAD_CREATE), abi_num(SN::THREAD_EXIT), abi_num(SN::THREAD_JOIN),
+    abi_num(SN::THREAD_WRAP), abi_num(SN::REPLY_RECV), abi_num(SN::CAP_DELETE), abi_num(SN::TCB_CONFIGURE),
+    abi_num(SN::TCB_SUSPEND), abi_num(SN::TCB_RESUME), abi_num(SN::VSPACE_MAP), abi_num(SN::VSPACE_FRAME_MAP),
+    abi_num(SN::VSPACE_ACTIVATE), abi_num(SN::MEM_PRESSURE_WATCH), abi_num(SN::MEM_PRESSURE_RECV), abi_num(SN::HEALTH_STATUS),
+    abi_num(SN::SC_BIND), abi_num(SN::SC_UNBIND), abi_num(SN::SC_DONATE), abi_num(SN::MAX_SYSCALL),
+};
+
+constexpr size_t k_abi_surface_count =
+    sizeof(k_abi_surface) / sizeof(k_abi_surface[0]);
+
+constexpr uint64_t abi_surface_checksum() {
+    uint64_t hash = 14695981039346656037ULL; // FNV-1a 64 offset basis
+    for (size_t idx = 0; idx < k_abi_surface_count; ++idx) {
+        const uint64_t value = k_abi_surface[idx];
+        for (size_t byte = 0; byte < 8; ++byte) {
+            hash ^= (value >> (byte * 8)) & 0xFFULL;
+            hash *= 1099511628211ULL; // FNV-1a 64 prime
+        }
+    }
+    return hash;
+}
+
+// Recorded 2026-12-23 with NEXIOS_ABI 1.0 (MAX_SYSCALL = 111).
+constexpr uint64_t k_recorded_abi_surface_checksum = 0x9e4a4e4b06727425ULL;
+
+static_assert(abi_surface_checksum() == k_recorded_abi_surface_checksum,
+              "user ABI surface changed: bump NEXIOS_ABI_* in "
+              "src/libc/syscall.h (MAJOR for a break, MINOR for an "
+              "addition), update k_recorded_abi_surface_checksum, and "
+              "record the change in the user ABI changelog (issue #746)");
+
+// Mirrors src/libc/syscall.h:431-432 (see note above).
+constexpr uint64_t k_abi_major_mirror = 1;
+constexpr uint64_t k_abi_minor_mirror = 0;
+constexpr uint64_t k_abi_version_mirror =
+    (k_abi_major_mirror << 16) | k_abi_minor_mirror;
+
+} // namespace
+
+// Runmode: kernel
+// Testidea: The ABI_VERSION query agrees with the version macros and with
+//           the recorded user-ABI surface (issue #746): handler value ==
+//           (NEXIOS_ABI_MAJOR << 16) | NEXIOS_ABI_MINOR == 0x10000, the
+//           syscall number matches the libc SYS_ABI_VERSION slot, the
+//           surface is contiguous 0..MAX_SYSCALL-1, and the query ignores
+//           its arguments (constant, allocation-free return).
+// Input: Dispatched task calls Syscall::handle(ABI_VERSION) with zero and
+//        with garbage args; compile-time surface checksum above.
+// Expect: Both calls return 0x10000 == macro mirror; every recorded
+//         surface entry equals its index; MAX_SYSCALL is the sentinel.
+// Depends: SyscallNumber, Syscall::sys_abi_version, issue #746 record.
+JARVIS_TEST(syscall_abi_version_macro_agreement, "PRE: none | POST: none") {
+    static uint64_t g_abi_zero = 0;
+    static uint64_t g_abi_garbage = 0;
+    g_abi_zero = g_abi_garbage = 0;
+    auto *t = run_syscall_task([]() {
+        g_abi_zero = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::ABI_VERSION), 0, 0, 0, 0,
+            nullptr);
+        g_abi_garbage = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::ABI_VERSION), 0xDEADBEEFULL,
+            0xFFFFFFFFULL, 1, 2, nullptr);
+    });
+    JARVIS_ASSERT(t != nullptr);
+    // Number slot agrees with the frozen libc SYS_ABI_VERSION (84).
+    JARVIS_ASSERT_EQ(84ULL,
+                     static_cast<uint64_t>(SyscallNumber::ABI_VERSION));
+    // Handler == macro mirror (src/libc/syscall.h NEXIOS_ABI_*).
+    JARVIS_ASSERT_EQ(k_abi_version_mirror, g_abi_zero);
+    // Documented v1.0 value; any bump updates the mirror + this pin.
+    JARVIS_ASSERT_EQ(0x10000ULL, g_abi_zero);
+    // Pure query: args/regs are ignored, same constant back.
+    JARVIS_ASSERT_EQ(g_abi_zero, g_abi_garbage);
+    // Surface record is the contiguous user band 0..MAX_SYSCALL-1 plus the
+    // MAX_SYSCALL sentinel last (retired slots keep their number).
+    for (size_t idx = 0; idx < k_abi_surface_count; ++idx) {
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(idx), k_abi_surface[idx]);
+    }
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL),
+                     k_abi_surface[k_abi_surface_count - 1]);
+    release_task(t);
+    Scheduler::drain_zombie_list();
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Kernel and libc cannot silently ship different ABI versions: an
+//           inconsistent NEXIOS_ABI_* override must fail the build/gate,
+//           never produce a binary whose crt0 contract check disagrees with
+//           the kernel handler.
+// Input: Build-level check: compile a libc consumer with an overridden
+//        NEXIOS_ABI_MINOR and compare against the kernel handler value.
+// Expect: The drift gate rejects the build with a clear message; the
+//         shipped build always has kernel handler == libc macros.
+// Depends: build-time ABI drift gate (issue #746, not in tree yet)
+JARVIS_TEST(syscall_abi_version_macro_override_rejected,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   kernel_version = ABI_VERSION();
+     *   libc_version   = (NEXIOS_ABI_MAJOR << 16) | NEXIOS_ABI_MINOR;
+     *   expect kernel_version == libc_version;
+     *   // negative leg (host-side build check):
+     *   build_with(-DNEXIOS_ABI_MINOR = kernel_minor + 1);
+     *   expect build FAILED with the drift-gate message;
+     */
+    JARVIS_TEST_PASS();
+}
+
 #if defined(CONFIG_ARCH_X86_64)
 
 // Runmode: kernel
@@ -1270,6 +1419,9 @@ void register_syscall_tests() {
     JARVIS_REGISTER_TEST(syscall_user_exec_hostile_argv);
     JARVIS_REGISTER_TEST(syscall_error_string_maps);
     JARVIS_REGISTER_TEST(syscall_abi_surface_mirror_and_version);
+    // User ABI versioning (issue #746): real drift assertions + negative stub.
+    JARVIS_REGISTER_TEST(syscall_abi_version_macro_agreement);
+    JARVIS_REGISTER_TEST(syscall_abi_version_macro_override_rejected);
 
 #if defined(CONFIG_ARCH_X86_64)
     JARVIS_REGISTER_TEST(syscall_abi_x86_bridge_conform);

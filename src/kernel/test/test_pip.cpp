@@ -109,6 +109,127 @@ JARVIS_TEST(pip_unlock_idempotent, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// ---- User mutex object with priority inheritance (issue #742) ----
+// The user-space mutex ABI (MUTEX_CREATE / MUTEX_LOCK / MUTEX_UNLOCK /
+// MUTEX_DESTROY) does not exist in the kernel yet: the PI machinery above
+// is kernel-internal only.  Stub-first TDI cases: they document the
+// acceptance contract and pass until the syscall object lands.
+
+// Runmode: kernel
+// Testidea: Only the owning task may unlock a user mutex; a non-owner
+//           unlock is rejected with the typed ownership error (never a
+//           silent release, never a panic).
+// Input: Owner task (prio 11) locks the user mutex; a second task
+//        (prio 20) calls MUTEX_UNLOCK on the same handle.
+// Expect: Non-owner unlock returns the typed EPERM-equivalent error and
+//         the owner stays the owner; the owner's unlock then succeeds.
+// Depends: user mutex object (issue #742, not in tree yet)
+JARVIS_TEST(user_mutex_owner_only_unlock, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = MUTEX_CREATE(0);
+     *   owner = spawn(entry: lock(handle); block; unlock(handle), prio 11);
+     *   intruder = spawn(entry: unlock(handle), prio 20);
+     *   wait until owner holds the mutex and intruder ran;
+     *   expect intruder_rc == -EPERM (typed ownership error);
+     *   expect owner_of(handle) == owner;
+     *   wake owner -> owner_rc == 0, owner_of(handle) == none;
+     *   expect MUTEX_DESTROY(handle) == 0;
+     *   expect ResourceTracker delta == 0.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: A recursive lock by the owner is detected and rejected with a
+//           typed error instead of deadlocking or silently nesting.
+// Input: Owner task locks the user mutex twice.
+// Expect: Second MUTEX_LOCK returns the typed recursive-lock error; one
+//         unlock releases; the mutex is reusable afterwards.
+// Depends: user mutex object (issue #742, not in tree yet)
+JARVIS_TEST(user_mutex_recursive_lock_rejected, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = MUTEX_CREATE(0);
+     *   task = spawn(entry: lock(handle); rc = lock(handle); unlock(handle));
+     *   wait for termination;
+     *   expect rc == -EDEADLK (typed recursive-lock error);
+     *   expect owner_of(handle) == none (one unlock released it);
+     *   expect lock(handle) from the harness succeeds -> unlock;
+     *   expect MUTEX_DESTROY(handle) == 0.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Blocking paths accept 0 (try), a finite timeout and
+//           WAIT_FOREVER; a timeout reports the typed timeout error and
+//           never hangs.
+// Input: Mutex held by a low-prio task; waiter calls MUTEX_LOCK with
+//        timeout 0, with a short finite timeout, and with WAIT_FOREVER.
+// Expect: 0 -> immediate would-block error; finite -> timeout error after
+//         the budget; WAIT_FOREVER -> blocks until the owner releases and
+//         then acquires.
+// Depends: user mutex object (issue #742, not in tree yet)
+JARVIS_TEST(user_mutex_timeout_and_wait_forever, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = MUTEX_CREATE(0);
+     *   owner = spawn(entry: lock(handle); block_on_gate; unlock(handle));
+     *   wait until held;
+     *   expect MUTEX_LOCK(handle, timeout = 0) == -EWOULDBLOCK;
+     *   t0 = CLOCK_MONOTONIC; expect MUTEX_LOCK(handle, timeout = 10ms)
+     *       == -ETIMEDOUT; expect elapsed >= 10ms;
+     *   start WAIT_FOREVER caller; post the gate; expect it acquires;
+     *   expect both tasks join, no ResourceTracker delta.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: PI boost is applied on contention and restored exactly on
+//           unlock (no priority leak across lock cycles).
+// Input: Low-prio owner (prio 11) holds the mutex; high-prio waiter
+//        (prio 20) blocks on it; read owner priority; owner unlocks.
+// Expect: Owner effective priority == 20 while the waiter contends;
+//         after unlock owner base priority == 11 again (delta 0), and the
+//         waiter owns the mutex at its own priority.
+// Depends: user mutex object (issue #742, not in tree yet)
+JARVIS_TEST(user_mutex_pi_boost_and_restore, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = MUTEX_CREATE(0);
+     *   owner = spawn(entry: lock(handle); block_on_gate; unlock(handle),
+     *                 prio 11);
+     *   waiter = spawn(entry: lock(handle); unlock(handle), prio 20);
+     *   wait until waiter is BLOCKED on the mutex;
+     *   expect priority_of(owner) == 20;   // inherited
+     *   post(gate); wait owner+waiter termination;
+     *   expect base_priority_of(owner) == 11;  // restored, holder cleared
+     *   expect MUTEX_DESTROY(handle) == 0; expect no leak.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Owner death hands the mutex to a waiter with a typed error
+//           (or a documented poisoned state) and leaks nothing.
+// Input: Owner holds the mutex and is terminated; waiter blocks on it.
+// Expect: Waiter wakes with the typed owner-death error; the mutex is
+//         either reusable or poisoned by contract, and destroy succeeds
+//         with zero ResourceTracker delta.
+// Depends: user mutex object (issue #742, not in tree yet)
+JARVIS_TEST(user_mutex_owner_death_cleanup, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = MUTEX_CREATE(0);
+     *   owner = spawn(entry: lock(handle); block forever, prio 11);
+     *   waiter = spawn(entry: lock(handle); latch(rc), prio 20);
+     *   wait until waiter is BLOCKED;
+     *   Scheduler::terminate(owner); drain_zombie_list();
+     *   expect waiter_rc == -EOWNERDEAD (typed error, no hang);
+     *   if contract says reusable: expect lock/unlock(handle) == 0
+     *   else expect lock(handle) == poisoned error;
+     *   expect MUTEX_DESTROY(handle) == 0; expect no leak.
+     */
+    JARVIS_TEST_PASS();
+}
+
 void register_pip_tests() {
     Logger::info("Registering PIP tests");
     JARVIS_REGISTER_TEST(pip_mutex_init_state);
@@ -118,4 +239,10 @@ void register_pip_tests() {
     JARVIS_REGISTER_TEST(pip_mutex_unlock_clean);
     JARVIS_REGISTER_TEST(pip_mutex_relock);
     JARVIS_REGISTER_TEST(pip_unlock_idempotent);
+    // User mutex object with PI (issue #742) - stub-first until the ABI lands.
+    JARVIS_REGISTER_TEST(user_mutex_owner_only_unlock);
+    JARVIS_REGISTER_TEST(user_mutex_recursive_lock_rejected);
+    JARVIS_REGISTER_TEST(user_mutex_timeout_and_wait_forever);
+    JARVIS_REGISTER_TEST(user_mutex_pi_boost_and_restore);
+    JARVIS_REGISTER_TEST(user_mutex_owner_death_cleanup);
 }

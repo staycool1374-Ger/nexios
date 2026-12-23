@@ -503,6 +503,85 @@ JARVIS_TEST(posix_stub_timerfd_create_enosys, "PRE: timer-srv live | POST: none"
 }
 #endif
 
+// ---- Drift-free periodic wait (issue #744) ----
+// The user ABI has only relative NANOSLEEP; an absolute-deadline periodic
+// wait (PERIODIC_WAIT / wait_period) does not exist yet.  Stub-first TDI
+// cases documenting the acceptance contract.
+
+// Runmode: kernel
+// Testidea: N periods of a fixed-length body hit absolute boundaries: total
+//           elapsed == N * period within one tick, with no cumulative drift
+//           (contrast: N * nanosleep(period) drifts by the body + wake
+//           latency per iteration).
+// Input: Spawned task runs a fixed 1 ms body and waits on the periodic
+//        primitive with period 10 ms for N = 20 iterations.
+// Expect: elapsed within [N * period, N * period + 1 tick]; the nanosleep
+//         control loop is measurably later (drift > 0).
+// Depends: periodic wait primitive (issue #744, not in tree yet)
+JARVIS_TEST(posix_periodic_wait_no_drift, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   start = CLOCK_MONOTONIC;
+     *   deadline = start;
+     *   for i in 0..N:
+     *     busy_body(1ms);
+     *     deadline += period;
+     *     rc = PERIODIC_WAIT(deadline);
+     *     expect rc == 0 && overruns == 0;
+     *   elapsed = CLOCK_MONOTONIC - start;
+     *   expect elapsed >= N*period && elapsed <= N*period + 1 tick;
+     *   // control: N * NANOSLEEP(period) ends later than N*period.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Overrun is counted and reported, never silently compressed: a
+//           body longer than the period returns immediately with the
+//           overrun count advanced, and the schedule does not hang.
+// Input: Body 15 ms, period 10 ms, N = 5.
+// Expect: Every wait returns immediately after the first; overrun counter
+//         >= 1 and monotonic; total elapsed bounded (no catch-up storm, no
+//         hang); policy matches the documented one.
+// Depends: periodic wait primitive (issue #744, not in tree yet)
+JARVIS_TEST(posix_periodic_wait_overrun_policy, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   deadline = CLOCK_MONOTONIC; overruns = 0;
+     *   for i in 0..N:
+     *     busy_body(15ms);
+     *     deadline += 10ms;
+     *     rc = PERIODIC_WAIT(deadline, &overruns);
+     *   expect rc == documented immediate-return code;
+     *   expect overruns >= 1 && overruns monotonic;
+     *   expect total elapsed bounded by N * body + slack.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: The periodic wait is driven by the same monotonic clock it
+//           reports: each wake happens at/after the requested absolute
+//           deadline, and CLOCK_GETTIME never rewinds across the run.
+// Input: Periodic waits at absolute deadlines D, D+P, D+2P; sample
+//        CLOCK_MONOTONIC before/after each wait.
+// Expect: after_i >= D + i*P; samples non-decreasing; the final sample
+//         equals the deadline plus bounded latency.
+// Depends: periodic wait primitive (issue #744, not in tree yet)
+JARVIS_TEST(posix_periodic_wait_clock_cross_check,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   base = CLOCK_MONOTONIC;
+     *   for i in 0..3:
+     *     before = CLOCK_MONOTONIC;
+     *     rc = PERIODIC_WAIT(base + i*P);
+     *     after = CLOCK_MONOTONIC;
+     *     expect rc == 0;
+     *     expect after >= base + i*P;
+     *     expect after >= before;             // monotonic
+     *     expect after - (base + i*P) < 1 tick; // bounded latency
+     */
+    JARVIS_TEST_PASS();
+}
+
 void register_posix_time_tests() {
     Logger::info("Registering POSIX time tests");
     JARVIS_REGISTER_TEST(posix_clock_monotonic_nondecreasing);
@@ -521,4 +600,8 @@ void register_posix_time_tests() {
     JARVIS_REGISTER_TEST(posix_timer_oneshot_and_periodic);
     JARVIS_REGISTER_TEST(posix_timer_table_full);
     JARVIS_REGISTER_TEST(posix_timerfd_read_semantics);
+    // Drift-free periodic wait (issue #744) - stub-first until the ABI lands.
+    JARVIS_REGISTER_TEST(posix_periodic_wait_no_drift);
+    JARVIS_REGISTER_TEST(posix_periodic_wait_overrun_policy);
+    JARVIS_REGISTER_TEST(posix_periodic_wait_clock_cross_check);
 }

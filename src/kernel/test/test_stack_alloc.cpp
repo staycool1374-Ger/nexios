@@ -433,6 +433,98 @@ JARVIS_TEST(stack_alloc_user_stack_size_in_config, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// ---- User-thread stack watermark query (issue #745) ----
+// THREAD_STACK_STATS(tid, {size, used_high_water, guard_hits}) does not
+// exist in the syscall table yet; the TCB keeps only stack base/size.  The
+// canary/kstack machinery below is the kernel-internal substrate.
+// Stub-first TDI cases documenting the acceptance contract.
+
+// Runmode: kernel
+// Testidea: A freshly created user thread reports ~0 high-water usage.
+// Input: create_user(entry = spin, 64_KiB stack); query stack stats before
+//        it runs.
+// Expect: size == 64_KiB, used_high_water small (entry frame only, well
+//         below the stack size), guard_hits == 0, typed success.
+// Depends: THREAD_STACK_STATS (issue #745, not in tree yet)
+JARVIS_TEST(stack_watermark_fresh_thread_near_zero,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   t = create_user([]{}, 5, 10, 64_KiB);
+     *   stats = THREAD_STACK_STATS(t->id);
+     *   expect stats.rc == 0;
+     *   expect stats.size == 64_KiB;
+     *   expect stats.used_high_water < 8_KiB;   // entry frame only
+     *   expect stats.guard_hits == 0;
+     *   cleanup(t);
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: After a known deep call chain the watermark is at least the
+//           measured depth and never exceeds the stack size.
+// Input: User thread recurses a calibrated function consuming ~D bytes;
+//        query stack stats after it returns.
+// Expect: D <= used_high_water <= size; watermark monotonic across a second
+//         deeper call; no false "full" report.
+// Depends: THREAD_STACK_STATS (issue #745, not in tree yet)
+JARVIS_TEST(stack_watermark_bounded_after_deep_chain,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   t = spawn_user(deep_chain(D));
+     *   join(t);
+     *   stats = THREAD_STACK_STATS(t->id);
+     *   expect D <= stats.used_high_water && stats.used_high_water <=
+     *          stats.size;
+     *   deeper = spawn_user(deep_chain(2D)); join(deeper);
+     *   expect stats2.used_high_water >= stats.used_high_water;
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: A deliberate overflow attempt is contained by the guard page:
+//           guard_hits increments, the neighbour task stays uncorrupted.
+// Input: Thread writes below its stack base into the guard page; the fault
+//        is contained (test hook); query stats; verify a neighbour task's
+//        canary.
+// Expect: guard_hits == 1 (or documented count); the faulting thread gets
+//         the typed overflow error/termination; neighbour canary intact.
+// Depends: THREAD_STACK_STATS (issue #745, not in tree yet)
+JARVIS_TEST(stack_watermark_guard_hit_counter, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   neighbour = create_user(...); canary_before = canary(neighbour);
+     *   victim = spawn_user(write_below_stack_base);
+     *   join(victim);
+     *   stats = THREAD_STACK_STATS(victim->id);
+     *   expect stats.guard_hits >= 1;
+     *   expect canary(neighbour) == canary_before;
+     *   expect victim terminated by the contained fault, no panic.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Query is safe for a dead thread (typed error) and for a foreign
+//           thread under the capability rules (typed permission error).
+// Input: Exit a thread, then query its id (stale/recycled); query another
+//        task's thread without the Task-cap.
+// Expect: Typed errors, no kernel fault, no stale data from a recycled TCB
+//         (generation check).
+// Depends: THREAD_STACK_STATS (issue #745, not in tree yet)
+JARVIS_TEST(stack_watermark_dead_and_foreign_thread,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   t = spawn_user([]{}); join(t);
+     *   expect THREAD_STACK_STATS(t->id) == -ESRCH;   // typed, not a fault
+     *   other = spawn_user([]{}); 
+     *   expect THREAD_STACK_STATS(other->id) == -EPERM; // no Task-cap
+     *   cap = THREAD_WRAP(other->id);
+     *   expect THREAD_STACK_STATS(other->id, cap).rc == 0;
+     */
+    JARVIS_TEST_PASS();
+}
+
 void register_stack_alloc_tests() {
     Logger::info("Registering stack allocation tests");
     JARVIS_REGISTER_TEST(stack_alloc_default_size_correct);
@@ -448,4 +540,9 @@ void register_stack_alloc_tests() {
     JARVIS_REGISTER_TEST(kstack_slot_snapshot_restore_safe);
     JARVIS_REGISTER_TEST(kstack_snapshot_null_page_slot_roundtrip);
     JARVIS_REGISTER_TEST(kstack_overflow_invokes_hook);
+    // User-thread stack watermark (issue #745) - stub-first until ABI land.
+    JARVIS_REGISTER_TEST(stack_watermark_fresh_thread_near_zero);
+    JARVIS_REGISTER_TEST(stack_watermark_bounded_after_deep_chain);
+    JARVIS_REGISTER_TEST(stack_watermark_guard_hit_counter);
+    JARVIS_REGISTER_TEST(stack_watermark_dead_and_foreign_thread);
 }

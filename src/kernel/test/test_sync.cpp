@@ -639,6 +639,100 @@ JARVIS_TEST(sync_notify_latch_no_rescue, "PRE: none | POST: none") {
 // Expect: All semaphore, mutex, and queue tests are registered via
 // JARVIS_REGISTER_TEST
 // Depends: kernel test framework
+// ---- User semaphore object (issue #743) ----
+// The semaphore syscall object (SEM_CREATE / SEM_WAIT / SEM_POST /
+// SEM_DESTROY) does not exist in the user ABI yet; kernel::sync::Semaphore
+// above is kernel-internal only.  Stub-first TDI cases documenting the
+// acceptance contract.
+
+// Runmode: kernel
+// Testidea: Count accounting: wait decrements, post increments, and a post
+//           beyond the configured maximum follows the documented policy
+//           (typed error or saturation - decided in the plan), never a
+//           silent wrap.
+// Input: SEM_CREATE(initial = 1, max = 2); post to max; one extra post;
+//        two waits; one extra wait.
+// Expect: value walks 1 -> 2; extra post -> typed error (or stays 2 and
+//         reports saturation); waits 2 -> 1 -> 0; wait at 0 with timeout 0
+//         -> would-block error.
+// Depends: user semaphore object (issue #743, not in tree yet)
+JARVIS_TEST(user_semaphore_count_accounting, "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = SEM_CREATE(1, 2);
+     *   expect SEM_POST(handle) == 0;            // 2
+     *   expect SEM_POST(handle) == -EOVERFLOW;   // or documented saturation
+     *   expect SEM_WAIT(handle, 0) == 0;         // 1
+     *   expect SEM_WAIT(handle, 0) == 0;         // 0
+     *   expect SEM_WAIT(handle, 0) == -EWOULDBLOCK;
+     *   expect SEM_DESTROY(handle) == 0; expect no ResourceTracker delta.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Timeout and WAIT_FOREVER paths plus the documented waiter order
+//           for N waiters.
+// Input: Count 0; N waiters (prio/FIFO order per contract) block with
+//        WAIT_FOREVER; one waiter with a short finite timeout; post one at
+//        a time.
+// Expect: The finite waiter times out with the typed timeout error; N
+//         posts wake the N waiters in the documented order (recorded wake
+//         sequence), no lost wakeup over repeated rounds.
+// Depends: user semaphore object (issue #743, not in tree yet)
+JARVIS_TEST(user_semaphore_wait_timeout_and_order,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = SEM_CREATE(0, N);
+     *   for round in 0..R:
+     *     spawn N waiters recording wake order, plus one timeout waiter;
+     *     expect timeout waiter rc == -ETIMEDOUT;
+     *     for i in 0..N: SEM_POST(handle); expect wake_order[i] == documented;
+     *   expect no lost wakeup across R rounds; destroy; no leak.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: A post from the notify/IRQ path never blocks.
+// Input: SEM_POST from an IRQ-notify context (or while IRQs are masked) on
+//        a semaphore with waiters and on a full semaphore.
+// Expect: Returns the documented code immediately, never blocks, never
+//         panics; a waiter is woken for the non-full case.
+// Depends: user semaphore object (issue #743, not in tree yet)
+JARVIS_TEST(user_semaphore_post_from_notify_nonblocking,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = SEM_CREATE(0, 1);
+     *   waiter = spawn(entry: SEM_WAIT(handle, WAIT_FOREVER));
+     *   in a simulated notify/IRQ context: rc = SEM_POST(handle);
+     *   expect rc == 0 and elapsed bounded (no block);
+     *   expect waiter woken; fill count to max; post again in IRQ context:
+     *   expect immediate documented code (error/saturation), no block.
+     */
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: Destroy with waiters fails with a typed error and leaks
+//           nothing; destroy after draining succeeds.
+// Input: SEM_DESTROY while a waiter is blocked; then wake/drain and
+//        destroy again.
+// Expect: First destroy -> typed EBUSY-style error (waiters intact);
+//         second destroy after the waiter exits -> 0, zero delta.
+// Depends: user semaphore object (issue #743, not in tree yet)
+JARVIS_TEST(user_semaphore_destroy_with_waiters,
+            "PRE: none | POST: none") {
+    /* Pseudocode:
+     *   handle = SEM_CREATE(0, 1);
+     *   waiter = spawn(entry: SEM_WAIT(handle, WAIT_FOREVER));
+     *   wait until blocked;
+     *   expect SEM_DESTROY(handle) == -EBUSY (typed);
+     *   SEM_POST(handle); join waiter;
+     *   expect SEM_DESTROY(handle) == 0; expect no ResourceTracker delta.
+     */
+    JARVIS_TEST_PASS();
+}
+
 void register_sync_tests() {
     Logger::info("Registering sync tests");
     JARVIS_REGISTER_TEST(semaphore_wait_post);
@@ -655,6 +749,11 @@ void register_sync_tests() {
     JARVIS_REGISTER_TEST(sync_queue_receive_blocks_when_empty);
     JARVIS_REGISTER_TEST(sync_queue_wake_sender_on_receive);
     JARVIS_REGISTER_TEST(sync_notify_latch_no_rescue); // issue #249
+    // User semaphore object (issue #743) - stub-first until the ABI lands.
+    JARVIS_REGISTER_TEST(user_semaphore_count_accounting);
+    JARVIS_REGISTER_TEST(user_semaphore_wait_timeout_and_order);
+    JARVIS_REGISTER_TEST(user_semaphore_post_from_notify_nonblocking);
+    JARVIS_REGISTER_TEST(user_semaphore_destroy_with_waiters);
 }
 #ifndef __clang__
 #pragma GCC diagnostic pop

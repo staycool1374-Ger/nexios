@@ -40,12 +40,12 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // synchronization
     {"synchronization_spinlock", 10, 0,      0      },  // spinlock + stress
-    {"synchronization_sync", 21,    0,       0      },  // semaphore, mutex, queue, event group, block pattern, latch + #565 remove_waiter
+    {"synchronization_sync", 25,    0,       0      },  // semaphore, mutex, queue, event group, block pattern, latch + #565 remove_waiter + #743 user-sem stubs
     {"synchronization_locking", 19, 0,       0      },  // locking + stress
     {"synchronization_lock_order",  16, 0,    0      },  // nested spinlock acquisition order + M2 park x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
     {"synchronization_lock_validator",  6, 0, 0      },  // lock validator
     {"synchronization_irq_guard",  7, 0,      0      },  // irq guard + audit + #644 trap-scope x3
-    {"synchronization_pip",  10,    0,       0      },  // pip + queue_pip
+    {"synchronization_pip",  15,    0,       0      },  // pip + queue_pip + #742 user-mutex stubs
     {"synchronization_pcp",   8,    0,       0      },  // pcp + mutex_pcp
     {"synchronization_pi_donation",  5, 0,   0      },  // PI donation mutex + semaphore
 
@@ -76,7 +76,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"fpu_invariants",        5,    0,       0      },  // FPU/SIMD context invariants
 
     // syscall
-    {"syscall_core",         33,    30,      30     },  // syscall interface, user-task probes, affinity, error strings, ABI
+    {"syscall_core",         35,    32,      32     },  // syscall interface, user-task probes, affinity, error strings, ABI + #746 version/surface record
     {"syscall_fuzz",          4,    0,       0      },  // syscall fuzzing
     {"syscall_fastpath",      5,    0,       0      },  // tiered FAST/FULL dispatch
     {"debug_syscall",         29,   29,      29     },  // debugger syscalls: attach/codec/park/mem/grants/launch/traps
@@ -196,7 +196,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"memory_determinism",    4,    0,       0      },  // PMM exhaustion, no-dynamic-alloc cycles
     {"memory_checked_ptr",    4,    0,       0      },  // CheckedPtr + signal frames
     {"memory_resource_exhaustion", 5, 0,      0      },  // fd, task, buffer, pool exhaustion
-    {"memory_stack_alloc",   12,    0,       0      },  // stack alloc, guard pages, overflow hook
+    {"memory_stack_alloc",   16,    0,       0      },  // stack alloc, guard pages, overflow hook + #745 watermark stubs
     {"memory_stack_profiler", 6,    0,       0      },  // stack depth profiling
 #if CONFIG_STATIC_POOLS_ONLY
     {"memory_static_pools",   9,    0,       0      },  // static pools + reserve + F21 page-table deny + #638 unlink/rollback
@@ -227,7 +227,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // timing
     {"timing_core",          19,    0,       0      },  // tick accounting, alarm, RMS, deadline list
-    {"posix_time",           10,    0,       0      },  // clock/nanosleep/timer over HRT wheel
+    {"posix_time",           13,    0,       0      },  // clock/nanosleep/timer over HRT wheel + #744 periodic-wait stubs
 
     // hal
     {"hal_core",             14,    0,       0      },  // HAL page tables, context, interrupts, timers, IO, CPUID
@@ -322,11 +322,11 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     // core_* — split of the former `core` aggregate. Values filled from
     // measured `dump-counts` output; 0 disables validation.
     {"core_basic",          98,   0,       0      },  // basic + data_structures + stack_cookie + pointer_isolation
-    {"core_sync",           112,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3 + #565 remove_waiter
+    {"core_sync",           121,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3 + #565 remove_waiter + #742/#743 user-object stubs
     {"core_sched",          164, 163,     163      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 + #556 F4 direct_seam_waiver_requires_marked + #649 x3 + #568 sched_policy_srv x13 + #722 contract x7 (x86_64 only for sched_tss_rsp0_contract) (x86 = 164; off-x86 = 163)
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
-    {"core_memory",         159,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain (measured)
-    {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
+    {"core_memory",         163,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain + #745 stack-watermark stubs (measured)
+    {"core_syscall",        91,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection) + #746 ABI record
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
     {"ipc",                114,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
     {"capability",          212,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured; #665 cap_death x3 added)
@@ -345,7 +345,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"smp",                 83,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
     {"smp_multicpu",        23,   4,       4      },  // smp_bringup + smp_sched (x86) + census + tlb_shootdown E2E (2-CPU)
     {"tlb_shootdown",          3,   3,       3      },  // cross-CPU shootdown E2E (skips single-CPU)
-    {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time
+    {"deadline",            151,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time (+ #744 periodic-wait stubs)
     {"ui",                  87,   87,      87     },  // shell_* + framebuffer + debug_dump + sampler
     {"logging_debug",       49,   49,      49      },  // dmesg + klog + debug + gcov + #569 log_srv x12 (measured dump-counts)
     {"random",              28,   0,       0      },  // random_* + #566 entropy_srv x11
