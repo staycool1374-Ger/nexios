@@ -333,7 +333,7 @@ default stays 0 pending QE) and retires `CONFIG_DRIVER_PD_BLOCK` (directs to
 retired); S5 removes `CONFIG_TERM_SRV` and lands final release defaults
 (`CONFIG_VFS_SRV=1`, `CONFIG_BLOCK_SRV=1`, `CONFIG_DRIVER_PD_SERIAL/RTC/FB/NET=1`,
 `CONFIG_DRIVER_PD_KBD=1` x86-only/0 off-x86, `CONFIG_SERIAL_TX_SHM=1`;
-`CONFIG_DRIVER_PD_BLOCK` removed/error; `CONFIG_DRIVER_PD_MAX_CAPS=8`, frame
+`CONFIG_DRIVER_PD_BLOCK` removed/error; `CONFIG_DRIVER_PD_MAX_CAPS=16`, frame
 maps 64, SHM rings 64, VFS channels 16, initrd max 6 MiB). Each flip lands with
 its test migration and 2×3 + style/sched-lock gates.
 

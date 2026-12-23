@@ -36,10 +36,10 @@ BASELINE_FILES = 573
 BASELINE_LINES = 168480
 DELETED_FILES = 73
 DELETED_LINES = 22749
-POST_DELETION_FILES = 500
+POST_DELETION_FILES = 501
 POST_DELETION_LINES = 145731
-ALLOWANCE_LINES = 9000
-TOTAL_CEILING = 154731
+ALLOWANCE_LINES = 9350
+TOTAL_CEILING = 155081
 CANONICAL_CPP = 155
 EXPECTED_DELTAS = {
     "src/kernel/ipc/ipc.cpp": 5800,
@@ -48,6 +48,7 @@ EXPECTED_DELTAS = {
     "src/kernel/proc/proc_svc.cpp": 1150,
     "src/kernel/task/boot_sdf.cpp": 300,
     "src/kernel/log/console_tx.cpp": 200,
+    "src/kernel/arch/boot_discovery.cpp": 350,
 }
 OTHER_POOL_CEILING = 650
 
@@ -68,8 +69,26 @@ RETAINED_SYMBOLS = re.compile(
     r"|\bprocfs_lookup\b|\bprocfs_readdir\b|\bfd_[A-Za-z0-9_]+\b)"
 )
 
+# Retained boot discovery home (#476 S5-A r6/r7): read-only fw_cfg probe
+# names are allowed only in the discovery TU and its declarations header.
+RETAINED_DISCOVERY_FILES = {
+    "src/kernel/arch/boot_discovery.cpp",
+    "src/kernel/arch/hal/fw_cfg.hpp",
+}
+RETAINED_DISCOVERY_SYMBOLS = {
+    "fw_cfg_probe",
+    "fw_cfg_find_file",
+    "fw_cfg_virt",
+    "fw_cfg_be16",
+    "fw_cfg_be32",
+    "fw_cfg_be64",
+}
+FW_CFG_TOKEN = re.compile(r"\bfw_cfg_[A-Za-z0-9_]*\b")
+
 # Forbidden legacy identities (renamed variants included).
 LEGACY_IDENTITIES = [
+    (re.compile(r"\bfw_cfg_dma_"), "fw_cfg_dma_"),
+    (re.compile(r"\bvirtio_map_mmio\b"), "virtio_map_mmio"),
     (re.compile(r"\bVnodeOps\b"), "VnodeOps"),
     (re.compile(r"\bVnode::"), "Vnode::"),
     (re.compile(r"\bstruct\s+Vnode\b"), "struct Vnode"),
@@ -332,6 +351,13 @@ def check_tree(
         for lineno, line in enumerate(code.splitlines(), 1):
             for pattern, label in LEGACY_IDENTITIES:
                 if pattern.search(line):
+                    # Retained discovery home: only the exact five
+                    # read-only fw_cfg probe symbols are allowed.
+                    if label == "fw_cfg_" and rel in RETAINED_DISCOVERY_FILES:
+                        toks = FW_CFG_TOKEN.findall(line)
+                        if toks and all(t in RETAINED_DISCOVERY_SYMBOLS
+                                        for t in toks):
+                            continue
                     # Allowed retained homes may still expose allowed client
                     # symbols; the legacy identity itself is only tolerated
                     # when the line also consists of an allowlisted client

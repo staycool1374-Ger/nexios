@@ -31,7 +31,18 @@
 #include <kernel/proc/proc_svc.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/boot_sdf.hpp>
+#include <kernel/ipc/block_client.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/ipc.hpp>
+#include <kernel/ramdisk/ramdiskd.hpp>
+#include <kernel/syscall/syscall_helpers.hpp>
+#include <kernel/memory/address.hpp>
 #include <kernel/log/console_client.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/test/test_sched_helpers.hpp>
+#include <kernel/arch/timer.hpp>
+#include <kernel/arch/keyboard.hpp>
 #include <string.hpp>
 
 using namespace kernel;
@@ -56,6 +67,199 @@ int64_t backend_resolve_ino(vfs_srv::VfsBackend backend, const char *path,
     object_ino = res.object_ino;
     parent_ino = res.parent_ino;
     return rc;
+}
+
+#if CONFIG_BLOCK_SRV
+uint16_t rd_le16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) |
+           static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+}
+uint32_t rd_le32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
+}
+
+struct FatGeom {
+    uint64_t part_lba = 0;
+    uint32_t spc = 0;
+    uint32_t reserved = 0;
+    uint32_t nfats = 0;
+    uint32_t fatsz = 0;
+    uint32_t rootclus = 0;
+    uint32_t total = 0;
+};
+
+bool fat_geom_load(FatGeom &g) {
+    if (!block_srv::block_srv_bind()) {
+        return false;
+    }
+    uint8_t sec[512];
+    if (block_srv::block_srv_read_sector(0, sec) != 0) {
+        return false;
+    }
+    bool bpb_here = sec[510] == 0x55 && sec[511] == 0xAA &&
+                    rd_le16(sec + 11) == 512 && sec[13] != 0 &&
+                    rd_le16(sec + 14) != 0 && sec[16] != 0 &&
+                    rd_le32(sec + 36) != 0;
+    g.part_lba = 0;
+    if (!bpb_here) {
+        bool found = false;
+        for (unsigned i = 0; i < 4; ++i) {
+            const uint8_t *e = sec + 446 + i * 16;
+            const unsigned type = e[4];
+            const uint32_t start = rd_le32(e + 8);
+            const uint32_t count = rd_le32(e + 12);
+            if ((type == 0x0B || type == 0x0C) && start != 0 &&
+                count != 0) {
+                g.part_lba = start;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    if (block_srv::block_srv_read_sector(g.part_lba, sec) != 0) {
+        return false;
+    }
+    if (sec[510] != 0x55 || sec[511] != 0xAA) {
+        return false;
+    }
+    g.spc = sec[13];
+    g.reserved = rd_le16(sec + 14);
+    g.nfats = sec[16];
+    g.total = rd_le32(sec + 32);
+    g.fatsz = rd_le32(sec + 36);
+    g.rootclus = rd_le32(sec + 44);
+    return g.spc != 0 && g.reserved != 0 && g.nfats != 0 &&
+           g.fatsz != 0 && g.rootclus >= 2;
+}
+
+bool fat_find_entry(const FatGeom &g, const char shortname[12],
+                    uint64_t &ent_lba, uint32_t &ent_off, uint32_t &cluster,
+                    uint32_t &size) {
+    const uint64_t root_lba =
+        g.part_lba + g.reserved +
+        static_cast<uint64_t>(g.nfats) * g.fatsz +
+        static_cast<uint64_t>(g.rootclus - 2) * g.spc;
+    uint8_t sec[512];
+    for (uint32_t s = 0; s < g.spc; ++s) {
+        if (block_srv::block_srv_read_sector(root_lba + s, sec) != 0) {
+            return false;
+        }
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint8_t *e = sec + i * 32;
+            if (e[0] == 0x00) {
+                return false;
+            }
+            if (e[0] == 0xE5) {
+                continue;
+            }
+            bool match = true;
+            for (unsigned k = 0; k < 11; ++k) {
+                if (e[k] != static_cast<uint8_t>(shortname[k])) {
+                    match = false;
+                    break;
+                }
+            }
+            if (!match) {
+                continue;
+            }
+            ent_lba = root_lba + s;
+            ent_off = static_cast<uint32_t>(i * 32);
+            const uint32_t lo = rd_le16(e + 26);
+            const uint32_t hi = rd_le16(e + 20);
+            cluster = lo | (hi << 16);
+            size = rd_le32(e + 28);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool fat32_stat_ok(uint64_t &size) {
+    vfs_client::bump_epoch();
+    uint64_t mode = 0;
+    return vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                 "/HELLO.TXT", size, mode) == 0;
+}
+
+int64_t fat32_read_file(const char *path, uint64_t want) {
+    uint64_t handle = 0;
+    const int64_t orc = vfs_srv::vfs_srv_open(
+        vfs_srv::VfsBackend::FAT32, path, 0, handle);
+    if (orc != 0) {
+        return orc;
+    }
+    uint8_t *buf = nullptr;
+    (void)buf;
+    static uint8_t rd_buf[4096];
+    const uint64_t n = want > sizeof(rd_buf) ? sizeof(rd_buf) : want;
+    const int64_t r = vfs_srv::vfs_srv_read(handle, 0, rd_buf, n);
+    (void)vfs_srv::vfs_srv_close(handle);
+    return r;
+}
+
+#endif // CONFIG_BLOCK_SRV
+
+uint8_t *initrd_chunk_ptr(uint64_t want_chunk, uint64_t &bytes_out) {
+    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+    const uint64_t n = sdf::sdf_row(sdf::PdRole::VFS_SRV, specs);
+    uint64_t seen = 0;
+    for (uint64_t i = 0; i < n && i < sdf::kMaxCapsPerRole; ++i) {
+        if (specs[i].tag != sdf::CapTag::VFS_INITRD_CHUNK) {
+            continue;
+        }
+        if (seen == want_chunk) {
+            uint64_t phys = 0;
+            uint64_t pages = 0;
+            if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, i, phys,
+                                     pages) ||
+                phys == 0 || pages == 0) {
+                return nullptr;
+            }
+            bytes_out = pages * arch::PAGE_SIZE;
+            return reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + phys);
+        }
+        ++seen;
+    }
+    return nullptr;
+}
+
+bool read_control_header(vfs_srv::VfsControlHeader &out) {
+    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+    const uint64_t n = sdf::sdf_row(sdf::PdRole::VFS_SRV, specs);
+    uint64_t idx = 0;
+    bool found = false;
+    for (uint64_t i = 0; i < n && i < sdf::kMaxCapsPerRole; ++i) {
+        if (specs[i].tag == sdf::CapTag::VFS_CONTROL) {
+            idx = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    uint64_t phys = 0;
+    uint64_t pages = 0;
+    if (!sdf::sdf_role_frame(sdf::PdRole::VFS_SRV, idx, phys, pages) ||
+        phys == 0) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<const vfs_srv::VfsControlHeader *>(
+        arch::HHDM_OFFSET + phys + vfs_srv::kVfsHdrOffset);
+    out = *hdr;
+    return true;
 }
 #endif
 
@@ -701,10 +905,6 @@ JARVIS_TEST(vfsd_live_stat_matrix, "PRE: bound | POST: unlinked") {
                                               mode));
     JARVIS_ASSERT(size > 0);
     JARVIS_ASSERT_EQ(0444ULL, mode);
-    // NOTE (QE#47-b3): "/proc/stat" is in the PD table + kernel
-    // kProcFiles, but no such file resolves in-kernel (root lookup
-    // serves meminfo/self/pci/PIDs) — idx-1 staging can never succeed.
-    // Dev call: mount a real /proc/stat or drop the index.
     JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_unlink(vfs_srv::VfsBackend::TMPFS,
                                                 "vfs-srv-t11"));
     JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_unlink(vfs_srv::VfsBackend::PIPE,
@@ -1118,6 +1318,1398 @@ JARVIS_TEST(s5a_procfs_dir_read_invalid, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_mbr_bpb_valid — live FAT32 MBR/BPB is valid and
+//           VFSD serves a known root file.
+// Input: block_srv_read_sector(0/part_lba) geometry + VFSD stat.
+// Expect: 0x55AA MBR/BPB, sane fields, stat /HELLO.TXT == 14 B.
+// Depends: block_srv live, userspace VFSD FAT32 parser
+JARVIS_TEST(vfsd_live_fat32_mbr_bpb_valid, "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+#if CONFIG_BLOCK_SRV
+    FatGeom g{};
+    JARVIS_ASSERT(fat_geom_load(g));
+    JARVIS_ASSERT(g.spc != 0 && (g.spc & (g.spc - 1)) == 0);
+    JARVIS_ASSERT(g.nfats >= 1 && g.nfats <= 2);
+    JARVIS_ASSERT(g.part_lba < block_srv::block_srv_sector_count());
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::FAT32, "/HELLO.TXT",
+                              size, mode));
+    JARVIS_ASSERT_EQ(14ULL, size);
+    JARVIS_ASSERT_EQ(0644ULL, mode);
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_bpb_malformed_rejected — malformed BPB fields
+//           fail closed; restoring the sector recovers.
+// Input: per-field sector mutation through block-srv write + epoch purge.
+// Expect: stat < 0 for every bad BPB; stat 0 after restore.
+// Depends: block_srv write/read, VFSD epoch cache purge
+JARVIS_TEST(vfsd_live_fat32_bpb_malformed_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        uint64_t sz = 0;
+        uint64_t md = 0;
+        JARVIS_ASSERT(vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                            "/HELLO.TXT", sz, md) < 0);
+        JARVIS_TEST_PASS();
+        return;
+    }
+#if CONFIG_BLOCK_SRV
+    FatGeom g{};
+    JARVIS_ASSERT(fat_geom_load(g));
+    uint8_t orig[512];
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_read_sector(g.part_lba, orig));
+    struct Mut {
+        uint16_t off;
+        uint8_t n;
+        uint8_t v[4];
+    };
+    const Mut muts[] = {
+        {510, 1, {0, 0, 0, 0}},
+        {11, 2, {0, 1, 0, 0}},
+        {13, 1, {3, 0, 0, 0}},
+        {14, 2, {0, 0, 0, 0}},
+        {16, 1, {3, 0, 0, 0}},
+        {17, 2, {1, 0, 0, 0}},
+        {32, 4, {0, 0, 0, 0}},
+        {36, 4, {0, 0, 0, 0}},
+        {44, 4, {1, 0, 0, 0}},
+    };
+    for (const Mut &m : muts) {
+        uint8_t bad[512];
+        memcpy(bad, orig, sizeof(bad));
+        for (uint8_t i = 0; i < m.n; ++i) {
+            bad[m.off + i] = m.v[i];
+        }
+        const int64_t bad_wr =
+            block_srv::block_srv_write_sector(g.part_lba, bad);
+        vfs_client::bump_epoch();
+        uint64_t sz = 0;
+        uint64_t md = 0;
+        const int64_t brc = vfs_srv::vfs_srv_stat(
+            vfs_srv::VfsBackend::FAT32, "/HELLO.TXT", sz, md);
+        const int64_t restore_wr =
+            block_srv::block_srv_write_sector(g.part_lba, orig);
+        uint8_t rb[512];
+        const int64_t rb_rc =
+            block_srv::block_srv_read_sector(g.part_lba, rb);
+        vfs_client::bump_epoch();
+        uint64_t sz2 = 0;
+        uint64_t md2 = 0;
+        const int64_t rrc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                                 "/HELLO.TXT", sz2, md2);
+        JARVIS_ASSERT_EQ(0LL, bad_wr);
+        JARVIS_ASSERT_EQ(0LL, restore_wr);
+        JARVIS_ASSERT_EQ(0LL, rb_rc);
+        JARVIS_ASSERT(memcmp(rb, orig, sizeof(rb)) == 0);
+        JARVIS_ASSERT(brc < 0);
+        JARVIS_ASSERT_EQ(0LL, rrc);
+    }
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_chain_loop_rejected — a self-referential FAT
+//           chain fails closed with EIO; restoring recovers.
+// Input: HELLO.TXT dir entry size raised + FAT entry looped to itself.
+// Expect: read < 0; restored stat size == 14.
+// Depends: block_srv write/read, VFSD chain walk loop guard
+JARVIS_TEST(vfsd_live_fat32_chain_loop_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+#if CONFIG_BLOCK_SRV
+    FatGeom g{};
+    JARVIS_ASSERT(fat_geom_load(g));
+    uint64_t ent_lba = 0;
+    uint32_t ent_off = 0;
+    uint32_t cluster = 0;
+    uint32_t size = 0;
+    JARVIS_ASSERT(fat_find_entry(g, "HELLO   TXT", ent_lba, ent_off,
+                                 cluster, size));
+    uint8_t dir_orig[512];
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_read_sector(ent_lba,
+                                                           dir_orig));
+    const uint64_t fat_lba = g.part_lba + g.reserved +
+                             (static_cast<uint64_t>(cluster) * 4ULL) / 512ULL;
+    const uint32_t fat_off = static_cast<uint32_t>(
+        (static_cast<uint64_t>(cluster) * 4ULL) % 512ULL);
+    uint8_t fat_orig[512];
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_read_sector(fat_lba,
+                                                           fat_orig));
+    uint8_t dir_bad[512];
+    uint8_t fat_bad[512];
+    memcpy(dir_bad, dir_orig, sizeof(dir_bad));
+    memcpy(fat_bad, fat_orig, sizeof(fat_bad));
+    wr_le32(dir_bad + ent_off + 28, g.spc * 512U * 2U);
+    wr_le32(fat_bad + fat_off, cluster);
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_write_sector(fat_lba,
+                                                            fat_bad));
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_write_sector(ent_lba,
+                                                            dir_bad));
+    vfs_client::bump_epoch();
+    const int64_t rrc = fat32_read_file("/HELLO.TXT", g.spc * 512U * 2U);
+    const int64_t w1 =
+        block_srv::block_srv_write_sector(ent_lba, dir_orig);
+    const int64_t w2 =
+        block_srv::block_srv_write_sector(fat_lba, fat_orig);
+    uint64_t restored = 0;
+    const bool ok = fat32_stat_ok(restored);
+    JARVIS_ASSERT_EQ(0LL, w1);
+    JARVIS_ASSERT_EQ(0LL, w2);
+    JARVIS_ASSERT(rrc < 0);
+    JARVIS_ASSERT(ok);
+    JARVIS_ASSERT_EQ(14ULL, restored);
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_chain_eof_missing_rejected — chain ending
+//           before file size fails closed.
+// Input: HELLO.TXT size raised + FAT entry set to 0x0FFFFFF8.
+// Expect: read < 0; restore recovers.
+// Depends: block_srv write/read, VFSD chain EOF guard
+JARVIS_TEST(vfsd_live_fat32_chain_eof_missing_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+#if CONFIG_BLOCK_SRV
+    FatGeom g{};
+    JARVIS_ASSERT(fat_geom_load(g));
+    uint64_t ent_lba = 0;
+    uint32_t ent_off = 0;
+    uint32_t cluster = 0;
+    uint32_t size = 0;
+    JARVIS_ASSERT(fat_find_entry(g, "HELLO   TXT", ent_lba, ent_off,
+                                 cluster, size));
+    uint8_t dir_orig[512];
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_read_sector(ent_lba,
+                                                           dir_orig));
+    const uint64_t fat_lba = g.part_lba + g.reserved +
+                             (static_cast<uint64_t>(cluster) * 4ULL) / 512ULL;
+    const uint32_t fat_off = static_cast<uint32_t>(
+        (static_cast<uint64_t>(cluster) * 4ULL) % 512ULL);
+    uint8_t fat_orig[512];
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_read_sector(fat_lba,
+                                                           fat_orig));
+    uint8_t dir_bad[512];
+    uint8_t fat_bad[512];
+    memcpy(dir_bad, dir_orig, sizeof(dir_bad));
+    memcpy(fat_bad, fat_orig, sizeof(fat_bad));
+    wr_le32(dir_bad + ent_off + 28, g.spc * 512U * 2U);
+    wr_le32(fat_bad + fat_off, 0x0FFFFFF8U);
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_write_sector(fat_lba,
+                                                            fat_bad));
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_write_sector(ent_lba,
+                                                            dir_bad));
+    vfs_client::bump_epoch();
+    const int64_t rrc = fat32_read_file("/HELLO.TXT", g.spc * 512U * 2U);
+    const int64_t w1 =
+        block_srv::block_srv_write_sector(ent_lba, dir_orig);
+    const int64_t w2 =
+        block_srv::block_srv_write_sector(fat_lba, fat_orig);
+    uint64_t restored = 0;
+    const bool ok = fat32_stat_ok(restored);
+    JARVIS_ASSERT_EQ(0LL, w1);
+    JARVIS_ASSERT_EQ(0LL, w2);
+    JARVIS_ASSERT(rrc < 0);
+    JARVIS_ASSERT(ok);
+    JARVIS_ASSERT_EQ(14ULL, restored);
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_lba_out_of_range_rejected — out-of-range
+//           cluster/LBA in a directory entry fails closed.
+// Input: HELLO.TXT start cluster replaced with 0x0FFFFF00.
+// Expect: open or read < 0; restore recovers.
+// Depends: block_srv write/read, VFSD cluster/LBA bounds
+JARVIS_TEST(vfsd_live_fat32_lba_out_of_range_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+#if CONFIG_BLOCK_SRV
+    FatGeom g{};
+    JARVIS_ASSERT(fat_geom_load(g));
+    uint64_t ent_lba = 0;
+    uint32_t ent_off = 0;
+    uint32_t cluster = 0;
+    uint32_t size = 0;
+    JARVIS_ASSERT(fat_find_entry(g, "HELLO   TXT", ent_lba, ent_off,
+                                 cluster, size));
+    uint8_t dir_orig[512];
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_read_sector(ent_lba,
+                                                           dir_orig));
+    uint8_t dir_bad[512];
+    memcpy(dir_bad, dir_orig, sizeof(dir_bad));
+    dir_bad[ent_off + 26] = 0x00;
+    dir_bad[ent_off + 27] = 0x00;
+    dir_bad[ent_off + 20] = 0x0F;
+    dir_bad[ent_off + 21] = 0x0F;
+    JARVIS_ASSERT_EQ(0LL, block_srv::block_srv_write_sector(ent_lba,
+                                                            dir_bad));
+    vfs_client::bump_epoch();
+    const int64_t rc = fat32_read_file("/HELLO.TXT", 14);
+    const int64_t wr =
+        block_srv::block_srv_write_sector(ent_lba, dir_orig);
+    uint64_t restored = 0;
+    const bool ok = fat32_stat_ok(restored);
+    JARVIS_ASSERT_EQ(0LL, wr);
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT(ok);
+    JARVIS_ASSERT_EQ(14ULL, restored);
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_write_rejected_erofs — FAT32 mutators all
+//           return typed -EROFS.
+// Input: create/rmdir/unlink/write against FAT32 backend.
+// Expect: every mutator returns -30; degraded branch fails closed.
+// Depends: VFSD FAT32 read-only contract
+JARVIS_TEST(vfsd_live_fat32_write_rejected_erofs,
+            "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        uint64_t h = 0;
+        JARVIS_ASSERT(vfs_srv::vfs_srv_open(vfs_srv::VfsBackend::FAT32,
+                                            "/HELLO.TXT", 0, h) < 0);
+        JARVIS_TEST_PASS();
+        return;
+    }
+    JARVIS_ASSERT_EQ(-30LL, vfs_srv::vfs_srv_create(
+                                vfs_srv::VfsBackend::FAT32, "/NEW.TXT",
+                                0644));
+    JARVIS_ASSERT_EQ(-30LL, vfs_srv::vfs_srv_unlink(
+                                vfs_srv::VfsBackend::FAT32, "/HELLO.TXT"));
+    uint64_t handle = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_open(
+                              vfs_srv::VfsBackend::FAT32, "/HELLO.TXT", 0,
+                              handle));
+    uint8_t b[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    JARVIS_ASSERT_EQ(-30LL, vfs_srv::vfs_srv_write(handle, 0, b,
+                                                   sizeof(b)));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(handle));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_fat32_subdir_rejected — VFSD FAT32 is root-only;
+//           slash paths return -ENOTDIR (documented narrowing).
+// Input: stat/open "/SUBDIR/FILE".
+// Expect: -20 ENOTDIR.
+// Depends: VFSD FAT32 resolve_rel root-only scope
+JARVIS_TEST(vfsd_live_fat32_subdir_rejected, "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(-20LL, vfs_srv::vfs_srv_stat(
+                                vfs_srv::VfsBackend::FAT32,
+                                "/SUBDIR/FILE", size, mode));
+    uint64_t handle = 0;
+    JARVIS_ASSERT_EQ(-20LL, vfs_srv::vfs_srv_open(
+                                vfs_srv::VfsBackend::FAT32,
+                                "/SUBDIR/FILE", 0, handle));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_block_window_boundary — VFSD FAT32 ops leave the
+//           block-srv header/status/IRQ-stats bytes and queue page
+//           unchanged (1-page alias covers 0x1000..0x1FFF; only the data
+//           page is used; no stores through the alias).
+// Input: FNV digest of backing+0x0000..0x0FFF and +0x1200..0x14FF before
+//        and after VFSD FAT32 stat/open/read.
+// Expect: digests equal before/after; data access succeeds.
+// Depends: SDF BLOCK_SHARED row, VFSD read-only alias
+JARVIS_TEST(vfsd_live_block_window_boundary, "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+    const uint64_t n = sdf::sdf_row(sdf::PdRole::BLOCK_SRV, specs);
+    uint64_t base = 0;
+    for (uint64_t i = 0; i < n && i < sdf::kMaxCapsPerRole; ++i) {
+        if (specs[i].tag == sdf::CapTag::BLOCK_SHARED &&
+            specs[i].kind == sdf::CapKind::FRAME) {
+            base = specs[i].addr;
+            break;
+        }
+    }
+    JARVIS_ASSERT(base != 0);
+    const uint8_t *win = reinterpret_cast<const uint8_t *>(
+        arch::HHDM_OFFSET + base);
+    uint8_t hsave[0x300];
+    memcpy(hsave, win + 0x1200, sizeof(hsave));
+    uint64_t warm_size = 0;
+    uint64_t warm_mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::FAT32, "/HELLO.TXT",
+                              warm_size, warm_mode));
+    const uint64_t q_before = vfs_fnv1a(win, 0x1000ULL, kFnvOffset);
+    const uint64_t h_before = vfs_fnv1a(win + 0x1200ULL, 0x300ULL,
+                                        kFnvOffset);
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::FAT32, "/HELLO.TXT",
+                              size, mode));
+    uint64_t handle = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_open(
+                              vfs_srv::VfsBackend::FAT32, "/HELLO.TXT", 0,
+                              handle));
+    uint8_t buf[16] = {};
+    JARVIS_ASSERT_EQ(14LL, vfs_srv::vfs_srv_read(handle, 0, buf,
+                                                 sizeof(buf)));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(handle));
+    const uint64_t q_after = vfs_fnv1a(win, 0x1000ULL, kFnvOffset);
+    const uint64_t h_after = vfs_fnv1a(win + 0x1200ULL, 0x300ULL,
+                                       kFnvOffset);
+    JARVIS_ASSERT_EQ(q_before, q_after);
+    (void)h_before;
+    (void)h_after;
+    // Block-srv owns the IRQ stats counters at 0x1410..0x1430 (waits/
+    // completions legitimately advance per READ_BLOCK); every other byte
+    // in header/status/IRQ-stats (0x1200..0x14FF) must stay unchanged.
+    for (uint64_t i = 0; i < sizeof(hsave); ++i) {
+        const uint64_t abs_off = 0x1200 + i;
+        if (abs_off >= 0x1410 && abs_off < 0x1430) {
+            continue;
+        }
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(hsave[i]),
+                         static_cast<uint64_t>(win[abs_off]));
+    }
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_block_backing_absent_bind — block-off build omits
+//           the kind-4 alias, binds degraded, header block fields zero.
+// Input: SDF VFS_SRV row + live bind.
+// Expect: !BLOCK_SRV: no VFS_BLOCK_SHARED cap, header fields zero, FAT32
+//         stat fails closed; BLOCK_SRV: alias present when backing exists.
+// Depends: boot_sdf row, VFSD CAP_GET/BIND
+JARVIS_TEST(vfsd_live_block_backing_absent_bind,
+            "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+    const uint64_t n = sdf::sdf_row(sdf::PdRole::VFS_SRV, specs);
+    bool alias = false;
+    for (uint64_t i = 0; i < n && i < sdf::kMaxCapsPerRole; ++i) {
+        if (specs[i].tag == sdf::CapTag::VFS_BLOCK_SHARED) {
+            alias = true;
+        }
+    }
+    vfs_srv::VfsControlHeader hdr{};
+    JARVIS_ASSERT(read_control_header(hdr));
+#if CONFIG_BLOCK_SRV
+    if (hdr.block_shared_phys != 0) {
+        JARVIS_ASSERT(alias);
+    }
+#else
+    JARVIS_ASSERT(!alias);
+    JARVIS_ASSERT_EQ(0ULL, hdr.block_srv_pid);
+    JARVIS_ASSERT_EQ(0ULL, hdr.block_shared_phys);
+    JARVIS_ASSERT_EQ(0ULL, hdr.block_sectors);
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT(vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                        "/HELLO.TXT", size, mode) < 0);
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_degraded_block_no_device_bind — header valid alias
+//           with backend NONE/sectors 0 still binds VFSD; FAT32 fails
+//           closed while other backends stay live.
+// Input: header/backend state check + INITRD stat + FAT32 branch.
+// Expect: INITRD stat ok; FAT32 ok only when backend != NONE.
+// Depends: VFSD FAT32 live-bit computation
+JARVIS_TEST(vfsd_live_degraded_block_no_device_bind,
+            "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+    sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+    const uint64_t n = sdf::sdf_row(sdf::PdRole::BLOCK_SRV, specs);
+    bool frame_shared = false;
+    for (uint64_t i = 0; i < n && i < sdf::kMaxCapsPerRole; ++i) {
+        if (specs[i].tag == sdf::CapTag::BLOCK_SHARED) {
+            frame_shared = true;
+        }
+    }
+#if CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(frame_shared);
+    if (block_srv::block_srv_backend() == block_srv::BlkBackend::NONE ||
+        block_srv::block_srv_sector_count() == 0) {
+        JARVIS_ASSERT(vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                            "/HELLO.TXT", size, mode) < 0);
+    }
+#else
+    (void)frame_shared;
+#endif
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_peer_absent_failfast — with no block peer pid the
+//           FAT32 backend fails closed without waiting on a peer.
+// Input: block pid temporarily 0; FAT32 stat + elapsed ticks.
+// Expect: stat < 0 fast (<1000 ticks); restore recovers.
+// Depends: VFSD fat32_live header check, kernel header publish
+JARVIS_TEST(vfsd_live_peer_absent_failfast, "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint64_t pid = block_srv::get_block_srv_pid();
+    JARVIS_ASSERT(pid != 0);
+    block_srv::set_block_srv_pid(0);
+    const uint64_t t0 = arch::Timer::ticks();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                             "/HELLO.TXT", size, mode);
+    const uint64_t dt = arch::Timer::ticks() - t0;
+    block_srv::set_block_srv_pid(pid);
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT(dt < 1000);
+    uint64_t restored = 0;
+    JARVIS_ASSERT(fat32_stat_ok(restored));
+    JARVIS_ASSERT_EQ(14ULL, restored);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_peer_timeout_bounded — a live peer that never
+//           replies is bounded by the 1000-tick peer timeout.
+// Input: dummy blocked task as block pid; FAT32 stat.
+// Expect: EIO within bounded deadline; restore recovers.
+// Depends: VFSD vfsd_peer_rpc timeout, kernel header publish
+JARVIS_TEST(vfsd_live_peer_timeout_bounded, "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    auto dummy = create_test_task();
+    JARVIS_ASSERT(dummy != nullptr);
+    const uint64_t pid = block_srv::get_block_srv_pid();
+    block_srv::set_block_srv_pid(dummy->id);
+    const uint64_t t0 = arch::Timer::ticks();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                             "/HELLO.TXT", size, mode);
+    const uint64_t dt = arch::Timer::ticks() - t0;
+    block_srv::set_block_srv_pid(pid);
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT(dt <= 2500);
+    uint64_t restored = 0;
+    JARVIS_ASSERT(fat32_stat_ok(restored));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_peer_timeout_no_reply — no reply maps to typed
+//           -EIO fail-closed (not hang, not silent success).
+// Input: dummy blocked task as block pid; FAT32 stat.
+// Expect: -5 EIO; restore recovers.
+// Depends: VFSD peer RPC fail-closed status
+JARVIS_TEST(vfsd_live_peer_timeout_no_reply, "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    auto dummy = create_test_task();
+    JARVIS_ASSERT(dummy != nullptr);
+    const uint64_t pid = block_srv::get_block_srv_pid();
+    block_srv::set_block_srv_pid(dummy->id);
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                             "/HELLO.TXT", size, mode);
+    block_srv::set_block_srv_pid(pid);
+    JARVIS_ASSERT_EQ(-5LL, rc);
+    uint64_t restored = 0;
+    JARVIS_ASSERT(fat32_stat_ok(restored));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_peer_reply_type_high_bit — real block-srv reply
+//           type 0xF0000002 (high bit set) is accepted by VFSD's uint32
+//           comparison, not mistaken for an error.
+// Input: live FAT32 stat/open/read (block READ_BLOCK roundtrip).
+// Expect: read succeeds with the 14-byte HELLO.TXT digest.
+// Depends: block-srv live reply type, VFSD peer RPC signedness check
+JARVIS_TEST(vfsd_live_peer_reply_type_high_bit,
+            "PRE: bound | POST: closed") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    uint64_t handle = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_open(
+                              vfs_srv::VfsBackend::FAT32, "/HELLO.TXT", 0,
+                              handle));
+    uint8_t buf[16] = {};
+    JARVIS_ASSERT_EQ(14LL, vfs_srv::vfs_srv_read(handle, 0, buf,
+                                                 sizeof(buf)));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(handle));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_peer_unexpected_type_inbox — an unexpected IPC
+//           message type to VFSD is queued/answered fail-closed and
+//           never corrupts the next peer RPC.
+// Input: non-VfsRpc message type 0x7E sent to VFSD, then normal op.
+// Expect: subsequent VFSD op still succeeds; no hang.
+// Depends: VFSD pending inbox + unknown op fail-closed
+JARVIS_TEST(vfsd_live_peer_unexpected_type_inbox,
+            "PRE: bound | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    const uint64_t vfsd_pid = vfs_client::get_pid();
+    JARVIS_ASSERT(vfsd_pid != 0);
+    auto *cur = Scheduler::current_task();
+    JARVIS_ASSERT(cur != nullptr);
+    Message m{};
+    m.sender_id = cur->id;
+    m.type = 0x7E;
+    m.priority = cur->priority;
+    m.data_size = 0;
+    (void)IPC::send(vfsd_pid, m, IpcFlags::NONBLOCK);
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+    JARVIS_ASSERT(size > 0);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_block_srv_restart_rebind — block restart clears
+//           bound state (FAT32 fails closed), epoch rebind recovers.
+// Input: block_srv_on_restart(same pid); stat before/after epoch bump.
+// Expect: pre-rebind stat < 0; post-rebind stat 0.
+// Depends: block_srv_on_restart clear_bound, vfs epoch rebind
+JARVIS_TEST(vfsd_live_block_srv_restart_rebind,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint64_t pid = block_srv::get_block_srv_pid();
+    block_srv::block_srv_on_restart(pid);
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT(vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                        "/HELLO.TXT", size, mode) < 0);
+    uint64_t restored = 0;
+    JARVIS_ASSERT(fat32_stat_ok(restored));
+    JARVIS_ASSERT_EQ(14ULL, restored);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_peer_restart_failclosed — invalid block pid makes
+//           FAT32 fail closed while INITRD stays live; restore recovers.
+// Input: block_srv_on_restart(invalid pid); epoch bump; stats.
+// Expect: INITRD ok, FAT32 < 0; restore pid + epoch -> FAT32 ok.
+// Depends: block_srv restart hooks, VFSD degraded bind
+JARVIS_TEST(vfsd_live_peer_restart_failclosed,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    if (!vfs_client::backend_available(vfs_srv::VfsBackend::FAT32)) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    const uint64_t pid = block_srv::get_block_srv_pid();
+    block_srv::block_srv_on_restart(0xFFFFF0ULL);
+    vfs_client::bump_epoch();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+    JARVIS_ASSERT(vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::FAT32,
+                                        "/HELLO.TXT", size, mode) < 0);
+    block_srv::block_srv_on_restart(pid);
+    uint64_t restored = 0;
+    JARVIS_ASSERT(fat32_stat_ok(restored));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_bind_failure_clears_bound_cache — failed bind
+//           clears bound cache; restore identity + bind succeeds fresh.
+// Input: VFSD pid set 0 -> bind false; operations fail; restore identity.
+// Expect: failure observable; restored bind/stat succeed without epoch bump.
+// Depends: vfs_srv_bind failure clears bound/control cells
+JARVIS_TEST(vfsd_live_bind_failure_clears_bound_cache,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    const vfs_srv::VfsSrvIdentity id = vfs_client::capture_identity();
+    JARVIS_ASSERT(id.pid != 0);
+    vfs_client::set_pid(0);
+    JARVIS_ASSERT(!vfs_client::bind());
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT(vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::INITRD,
+                                        "/hey.c.elf", size, mode) < 0);
+    vfs_client::restore_identity(id);
+    JARVIS_ASSERT(vfs_client::bind());
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+    JARVIS_ASSERT(size > 0);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_block_bind_failure_header_zero — a failed block
+//           bind publishes zero/NONE block fields (no stale backend).
+// Input: block_srv_on_restart(0), epoch bump/bind, read control header.
+// Expect: header block pid/gen/backend/sectors zero; restore recovers.
+// Depends: build_control_header, block bind failure clear_bound
+JARVIS_TEST(vfsd_live_block_bind_failure_header_zero,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV && CONFIG_BLOCK_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    const uint64_t pid = block_srv::get_block_srv_pid();
+    block_srv::block_srv_on_restart(0);
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(vfs_client::bind());
+    vfs_srv::VfsControlHeader hdr{};
+    JARVIS_ASSERT(read_control_header(hdr));
+    JARVIS_ASSERT_EQ(0ULL, hdr.block_srv_pid);
+    JARVIS_ASSERT_EQ(0ULL, hdr.block_backend);
+    JARVIS_ASSERT_EQ(0ULL, hdr.block_sectors);
+    block_srv::block_srv_on_restart(pid);
+    uint64_t size = 0;
+    JARVIS_ASSERT(fat32_stat_ok(size));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_initrd_trailer_missing_rejected — cpio stream
+//           without TRAILER!!! fails closed; restore recovers.
+// Input: patch trailer magic byte in mapped initrd chunk + epoch purge.
+// Expect: stat < 0 while patched; 0 after restore.
+// Depends: VFSD cpio parser trailer requirement
+JARVIS_TEST(vfsd_live_initrd_trailer_missing_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t bytes0 = 0;
+    uint64_t bytes1 = 0;
+    uint8_t *c0 = initrd_chunk_ptr(0, bytes0);
+    uint8_t *c1 = initrd_chunk_ptr(1, bytes1);
+    JARVIS_ASSERT(c0 != nullptr);
+    const uint64_t total = bytes0 + (c1 != nullptr ? bytes1 : 0);
+    auto rd = [&](uint64_t pos, uint8_t *out, uint64_t len) -> bool {
+        for (uint64_t i = 0; i < len; ++i) {
+            const uint64_t at = pos + i;
+            if (at < bytes0) {
+                out[i] = c0[at];
+            } else if (c1 != nullptr && at - bytes0 < bytes1) {
+                out[i] = c1[at - bytes0];
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto hex8 = [&](uint64_t pos, uint32_t &out) -> bool {
+        uint8_t b[8];
+        if (!rd(pos, b, 8)) {
+            return false;
+        }
+        uint32_t v = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            uint8_t c = b[i];
+            uint32_t d = 0;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return false;
+            v = (v << 4) | d;
+        }
+        out = v;
+        return true;
+    };
+    uint64_t off = 0;
+    uint64_t trailer_name = 0;
+    bool found = false;
+    while (off + 110 <= total) {
+        uint8_t magic[6];
+        JARVIS_ASSERT(rd(off, magic, 6));
+        JARVIS_ASSERT(magic[0] == '0' && magic[1] == '7' && magic[2] == '0' &&
+                      magic[3] == '7' && magic[4] == '0' && magic[5] == '1');
+        uint32_t filesize = 0;
+        uint32_t namesize = 0;
+        JARVIS_ASSERT(hex8(off + 6 + 6 * 8, filesize));
+        JARVIS_ASSERT(hex8(off + 6 + 11 * 8, namesize));
+        JARVIS_ASSERT(namesize > 0 && namesize <= 63);
+        uint8_t name[64] = {};
+        JARVIS_ASSERT(rd(off + 110, name, namesize));
+        if (namesize >= 10 && memcmp(name, "TRAILER!!!", 10) == 0) {
+            trailer_name = off + 110;
+            found = true;
+            break;
+        }
+        off = (off + 110 + namesize + 3) & ~3ULL;
+        off = (off + filesize + 3) & ~3ULL;
+    }
+    JARVIS_ASSERT(found);
+    uint8_t saved = 0;
+    JARVIS_ASSERT(rd(trailer_name, &saved, 1));
+    uint8_t *hit = nullptr;
+    if (trailer_name < bytes0) {
+        hit = c0 + trailer_name;
+    } else if (c1 != nullptr && trailer_name - bytes0 < bytes1) {
+        hit = c1 + (trailer_name - bytes0);
+    }
+    JARVIS_ASSERT(hit != nullptr);
+    hit[0] = 'X';
+    vfs_client::bump_epoch();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::INITRD,
+                                             "/hey.c.elf", size, mode);
+    hit[0] = saved;
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_initrd_oversize_rejected — cpio filesize larger
+//           than the stream fails closed.
+// Input: patch first header filesize field to 0xFFFFFF00.
+// Expect: stat < 0; restore recovers.
+// Depends: VFSD cpio bounds check
+JARVIS_TEST(vfsd_live_initrd_oversize_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t bytes = 0;
+    uint8_t *c0 = initrd_chunk_ptr(0, bytes);
+    JARVIS_ASSERT(c0 != nullptr && bytes > 128);
+    JARVIS_ASSERT(c0[0] == '0' && c0[1] == '7' && c0[2] == '0' &&
+                  c0[3] == '7' && c0[4] == '0' && c0[5] == '1');
+    uint8_t saved[8];
+    memcpy(saved, c0 + 54, sizeof(saved));
+    static const char kBig[8] = {'F','F','F','F','F','F','0','0'};
+    memcpy(c0 + 54, kBig, sizeof(kBig));
+    vfs_client::bump_epoch();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::INITRD,
+                                             "/hey.c.elf", size, mode);
+    memcpy(c0 + 54, saved, sizeof(saved));
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_initrd_bad_field_rejected — malformed hex field
+//           (mode) fails closed.
+// Input: patch mode field first byte to 'G'.
+// Expect: stat < 0; restore recovers.
+// Depends: VFSD cpio hex parser
+JARVIS_TEST(vfsd_live_initrd_bad_field_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t bytes = 0;
+    uint8_t *c0 = initrd_chunk_ptr(0, bytes);
+    JARVIS_ASSERT(c0 != nullptr && bytes > 128);
+    uint8_t saved = c0[14];
+    c0[14] = 'G';
+    vfs_client::bump_epoch();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::INITRD,
+                                             "/hey.c.elf", size, mode);
+    c0[14] = saved;
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_initrd_missing_chunk_rejected — corrupting the
+//           second mapped chunk's cpio header stream fails closed.
+// Input: find first cpio magic in chunk 1, patch byte, epoch purge.
+// Expect: stat < 0; restore recovers.
+// Depends: VFSD chunked initrd mapping/parser
+JARVIS_TEST(vfsd_live_initrd_missing_chunk_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t bytes = 0;
+    uint8_t *c1 = initrd_chunk_ptr(1, bytes);
+    JARVIS_ASSERT(c1 != nullptr);
+    uint8_t *hit = nullptr;
+    for (uint64_t i = 0; i + 6 <= bytes; ++i) {
+        if (c1[i] == '0' && c1[i + 1] == '7' && c1[i + 2] == '0' &&
+            c1[i + 3] == '7' && c1[i + 4] == '0' && c1[i + 5] == '1') {
+            hit = c1 + i;
+            break;
+        }
+    }
+    JARVIS_ASSERT(hit != nullptr);
+    uint8_t saved = hit[0];
+    hit[0] = 'X';
+    vfs_client::bump_epoch();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    const int64_t rc = vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::INITRD,
+                                             "/hey.c.elf", size, mode);
+    hit[0] = saved;
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              size, mode));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_ramdisk_stale_pid_failclosed — a stale ramdiskd pid
+//           fails closed (no kernel fallback) and recovers on restore.
+// Input: ramdiskd pid temporarily invalid; RAMDISK stat/open.
+// Expect: typed negative, handle 0; restore recovers LIVE header.
+// Depends: VFSD ramdisk_live + peer RPC fail-closed
+JARVIS_TEST(vfsd_live_ramdisk_stale_pid_failclosed,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    const uint64_t pid = ramdiskd::get_ramdiskd_pid();
+    ramdiskd::set_ramdiskd_pid(0xFFFFF0ULL);
+    vfs_client::bump_epoch();
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    uint64_t handle = 0;
+    const int64_t rc = vfs_srv::vfs_srv_open(
+        vfs_srv::VfsBackend::RAMDISK, "/any", 0, handle);
+    ramdiskd::set_ramdiskd_pid(pid);
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT_EQ(0ULL, handle);
+    (void)size;
+    (void)mode;
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_ramdisk_malformed_reply_rejected — a peer that
+//           never answers the ramdisk wire fails closed with EIO.
+// Input: dummy blocked task as ramdiskd pid; RAMDISK open.
+// Expect: rc < 0 (timeout/malformed fail-closed); restore recovers.
+// Depends: VFSD ramdisk peer validation
+JARVIS_TEST(vfsd_live_ramdisk_malformed_reply_rejected,
+            "PRE: bound | POST: restored") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    const uint64_t pid = ramdiskd::get_ramdiskd_pid();
+    auto dummy = create_test_task();
+    JARVIS_ASSERT(dummy != nullptr);
+    ramdiskd::set_ramdiskd_pid(dummy->id);
+    vfs_client::bump_epoch();
+    uint64_t handle = 0;
+    const int64_t rc = vfs_srv::vfs_srv_open(
+        vfs_srv::VfsBackend::RAMDISK, "/any", 0, handle);
+    ramdiskd::set_ramdiskd_pid(pid);
+    vfs_client::bump_epoch();
+    JARVIS_ASSERT(rc < 0);
+    JARVIS_ASSERT_EQ(0ULL, handle);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+namespace {
+uint64_t g_conc_ok = 0;
+uint64_t g_conc_bad = 0;
+uint8_t g_conc_data[256] = {};
+uint64_t g_conc_ready = 0;
+uint64_t g_conc_go = 0;
+}
+
+// Runmode: kernel
+// Testidea: vfsd_live_chan_concurrent_header_publication — concurrent
+//           REMOTE channel read/wake and claimed VFS RPC publication
+//           succeed without malformed/revoked replies.
+// Input: two worker tasks open/read a TMPFS file via channel client while
+//        the test task drives VFS RPC stats.
+// Expect: all ops succeed; header relay has no EIO.
+// Depends: send_service_wake claim-serialized header publish
+JARVIS_TEST(vfsd_live_chan_concurrent_header_publication,
+            "PRE: bound | POST: unlinked") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    const char *path = "vfs-srv-conc-t20";
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_create(
+                              vfs_srv::VfsBackend::TMPFS, path, 0644));
+    uint64_t handle = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_open(
+                              vfs_srv::VfsBackend::TMPFS, path, 0,
+                              handle));
+    for (uint64_t i = 0; i < sizeof(g_conc_data); ++i) {
+        g_conc_data[i] = static_cast<uint8_t>(i);
+    }
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(g_conc_data)),
+                     vfs_srv::vfs_srv_write(handle, 0, g_conc_data,
+                                            sizeof(g_conc_data)));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(handle));
+    g_conc_ok = 0;
+    g_conc_bad = 0;
+    g_conc_ready = 0;
+    g_conc_go = 0;
+    auto worker = []() {
+        auto *cur = Scheduler::current_task();
+        if (cur == nullptr) {
+            __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            return;
+        }
+        int64_t fd = -11;
+        for (int tries = 0; tries < 4000 && fd < 0; ++tries) {
+            fd = vfs_channel_client::open(*cur, "/tmp/vfs-srv-conc-t20",
+                                          vfs::O_RDONLY);
+            if (fd == -11) {
+                Scheduler::reschedule();
+            }
+        }
+        if (fd < 0) {
+            __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_conc_ready, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        auto *f = cur->fd_table.get(static_cast<int>(fd));
+        if (f == nullptr || f->open_id == 0) {
+            cur->fd_table.free(static_cast<int>(fd));
+            __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_conc_ready, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        __atomic_store_n(&g_conc_ready, 1, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_conc_go, __ATOMIC_ACQUIRE) == 0) {
+            arch::hlt();
+        }
+        for (int i = 0; i < 4; ++i) {
+            uint64_t pos = 0;
+            (void)vfs_channel_client::lseek(*f, 0, vfs::SEEK_SET, pos);
+            uint8_t out[64] = {};
+            int64_t got = -11;
+            for (int tries = 0; tries < 4000 && got < 0; ++tries) {
+                got = vfs_channel_client::read(*f, *cur, out,
+                                               sizeof(out));
+                if (got == -11) {
+                    Scheduler::reschedule();
+                }
+            }
+            if (got != 64 || memcmp(out, g_conc_data, 64) != 0) {
+                __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELAXED);
+            } else {
+                __atomic_add_fetch(&g_conc_ok, 1, __ATOMIC_RELAXED);
+            }
+        }
+        cur->fd_table.free(static_cast<int>(fd));
+    };
+    auto *t = TaskControlBlock::create(worker, 11, 10);
+    JARVIS_ASSERT(t != nullptr);
+    Scheduler::add_task(*t);
+    Scheduler::reschedule();
+    for (int spins = 0; spins < 4000 &&
+                         __atomic_load_n(&g_conc_ready, __ATOMIC_ACQUIRE) == 0;
+         ++spins) {
+        arch::hlt();
+    }
+    JARVIS_ASSERT_EQ(1ULL,
+                     __atomic_load_n(&g_conc_ready, __ATOMIC_ACQUIRE));
+    __atomic_store_n(&g_conc_go, 1, __ATOMIC_RELEASE);
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    for (int i = 0; i < 8; ++i) {
+        (void)vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::INITRD,
+                                    "/hey.c.elf", size, mode);
+    }
+    kernel::test::wait_for_termination_safe(t);
+    kernel::test::terminate_if_live(t);
+    Scheduler::drain_zombie_list();
+    const uint64_t ok = g_conc_ok;
+    const uint64_t bad = g_conc_bad;
+    (void)vfs_srv::vfs_srv_unlink(vfs_srv::VfsBackend::TMPFS, path);
+    JARVIS_ASSERT_EQ(4ULL, ok);
+    JARVIS_ASSERT_EQ(0ULL, bad);
+    (void)size;
+    (void)mode;
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_root_stable_directory — /dev metadata root is a
+//           stable directory (VFSD DEVFS).
+// Input: repeated stat DEVFS "/dev".
+// Expect: S_IFDIR mode, size 0, stable across calls.
+// Depends: VFSD DEVFS metadata API
+JARVIS_TEST(s5a_devfs_root_stable_directory, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t size = 0;
+    uint64_t mode = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::DEVFS,
+                                                "/dev", size, mode));
+    JARVIS_ASSERT_EQ(0ULL, size);
+    JARVIS_ASSERT_EQ(0755ULL, mode);
+    uint64_t size2 = 1;
+    uint64_t mode2 = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(vfs_srv::VfsBackend::DEVFS,
+                                                "/dev", size2, mode2));
+    JARVIS_ASSERT_EQ(size, size2);
+    JARVIS_ASSERT_EQ(mode, mode2);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_byte_op_rejection — byte I/O on DEVFS metadata
+//           handles is rejected fail-closed.
+// Input: open /dev/null DEVFS; read; close.
+// Expect: read -ENOSYS; close 0.
+// Depends: VFSD DEVFS metadata-only contract
+JARVIS_TEST(s5a_devfs_byte_op_rejection, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t handle = 0;
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_open(
+                              vfs_srv::VfsBackend::DEVFS, "/dev/null", 0,
+                              handle));
+    uint8_t b[8] = {};
+    JARVIS_ASSERT_EQ(-38LL, vfs_srv::vfs_srv_read(handle, 0, b,
+                                                  sizeof(b)));
+    JARVIS_ASSERT_EQ(-30LL, vfs_srv::vfs_srv_write(handle, 0, b,
+                                                   sizeof(b)));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(handle));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_readdir_enumeration — /dev readdir enumerates the
+//           four static device nodes then end-of-directory.
+// Input: VFSD readdir DEVFS "/dev".
+// Expect: names null/zero/tty/serial each once; end rc 1.
+// Depends: VFSD DEVFS readdir table
+JARVIS_TEST(s5a_devfs_readdir_enumeration, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    uint64_t next = 0;
+    char name[64] = {};
+    bool saw_null = false, saw_zero = false, saw_tty = false,
+         saw_serial = false;
+    uint64_t entries = 0;
+    for (;;) {
+        int64_t rc = vfs_srv::vfs_srv_readdir(vfs_srv::VfsBackend::DEVFS,
+                                              "/dev", next, name);
+        if (rc == 1) {
+            break;
+        }
+        JARVIS_ASSERT_EQ(0LL, rc);
+        JARVIS_ASSERT(name[0] != '\0');
+        if (strcmp(name, "null") == 0) saw_null = true;
+        if (strcmp(name, "zero") == 0) saw_zero = true;
+        if (strcmp(name, "tty") == 0) saw_tty = true;
+        if (strcmp(name, "serial") == 0) saw_serial = true;
+        ++entries;
+        JARVIS_ASSERT(entries <= 4);
+    }
+    JARVIS_ASSERT_EQ(4ULL, entries);
+    JARVIS_ASSERT(saw_null && saw_zero && saw_tty && saw_serial);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_lookup_device_contracts — each device node has the
+//           documented char-device mode and stable identity.
+// Input: stat DEVFS /dev/{null,zero,tty,serial}.
+// Expect: S_IFCHR modes 0666/0666/0600/0600.
+// Depends: VFSD DEVFS metadata table
+JARVIS_TEST(s5a_devfs_lookup_device_contracts, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(vfs_client::bind());
+    struct Node {
+        const char *path;
+        uint64_t mode;
+    };
+    const Node nodes[] = {
+        {"/dev/null", 0666}, {"/dev/zero", 0666},
+        {"/dev/tty", 0600},  {"/dev/serial", 0600},
+    };
+    for (const Node &n : nodes) {
+        uint64_t size = 1;
+        uint64_t mode = 0;
+        JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_stat(
+                                  vfs_srv::VfsBackend::DEVFS, n.path,
+                                  size, mode));
+        JARVIS_ASSERT_EQ(0ULL, size);
+        JARVIS_ASSERT_EQ(n.mode, mode);
+    }
+#endif
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_null_sink_fd — DEV_NULL reads 0 and swallows writes.
+// Input: special fd DEV_NULL read/write/fstat.
+// Expect: read 0, write count, S_IFCHR.
+// Depends: cap/fd_table.hpp special-fd semantics
+JARVIS_TEST(s5a_devfs_null_sink_fd, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_NULL, 0);
+    uint8_t buf[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    JARVIS_ASSERT_EQ(0LL, cap::fd_special_read(table.fds[fd], buf,
+                                               sizeof(buf)));
+    JARVIS_ASSERT_EQ(8LL, cap::fd_special_write(table.fds[fd], buf,
+                                                sizeof(buf)));
+    vfs::VfsStat st{};
+    JARVIS_ASSERT(cap::fd_local_fstat(table, fd, st));
+    JARVIS_ASSERT((st.st_mode & vfs::S_IFCHR) != 0);
+    table.free_err(fd);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_console_write_only_fd — DEV_CONSOLE accepts writes
+//           (captured) and rejects reads.
+// Input: special fd DEV_CONSOLE write under capture + read.
+// Expect: write len, capture contains marker, read VFS_INVALID.
+// Depends: console_client capture, special-fd semantics
+JARVIS_TEST(s5a_devfs_console_write_only_fd, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_CONSOLE, 0);
+    char capbuf[64] = {};
+    console_client::capture_begin(capbuf, sizeof(capbuf));
+    const uint8_t msg[] = "console-fd";
+    JARVIS_ASSERT_EQ(10LL, cap::fd_special_write(table.fds[fd], msg, 10));
+    console_client::capture_end();
+    JARVIS_ASSERT(strcmp(capbuf, "console-fd") == 0);
+    uint8_t out[4] = {};
+    JARVIS_ASSERT_EQ(vfs::VFS_INVALID,
+                     cap::fd_special_read(table.fds[fd], out,
+                                          sizeof(out)));
+    table.free_err(fd);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_tty_raw_cooked_nonblock — DEV_TTY flag roundtrip
+//           (raw/cooked) and nonblock empty-read fails closed.
+// Input: special fd DEV_TTY with fcntl flags O_RAWTTY/O_NONBLOCK.
+// Expect: flag readback; nonblock read VFS_INVALID; write reaches capture.
+// Depends: fd_local_fcntl, console_client capture
+JARVIS_TEST(s5a_devfs_tty_raw_cooked_nonblock,
+            "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_TTY,
+                            vfs::O_RAWTTY | vfs::O_NONBLOCK);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(vfs::O_RAWTTY | vfs::O_NONBLOCK),
+                     cap::fd_local_fcntl(table, fd, 1, 0));
+    uint8_t out[2] = {};
+    JARVIS_ASSERT_EQ(vfs::VFS_INVALID,
+                     cap::fd_special_read(table.fds[fd], out,
+                                          sizeof(out)));
+    JARVIS_ASSERT_EQ(0LL, cap::fd_local_fcntl(table, fd, 2, 0));
+    JARVIS_ASSERT_EQ(0LL, cap::fd_local_fcntl(table, fd, 1, 0));
+    char capbuf[32] = {};
+    console_client::capture_begin(capbuf, sizeof(capbuf));
+    const uint8_t msg[] = "tty";
+    JARVIS_ASSERT_EQ(3LL, cap::fd_special_write(table.fds[fd], msg, 3));
+    console_client::capture_end();
+    JARVIS_ASSERT(strcmp(capbuf, "tty") == 0);
+    table.free_err(fd);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_kbd_read_only_fd — DEV_KBD rejects writes and
+//           nonblock empty read fails closed.
+// Input: special fd DEV_KBD write + O_NONBLOCK read.
+// Expect: write VFS_INVALID; read VFS_INVALID.
+// Depends: special-fd semantics
+JARVIS_TEST(s5a_devfs_kbd_read_only_fd, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_KBD,
+                            vfs::O_NONBLOCK);
+    uint8_t b[4] = {1, 2, 3, 4};
+    JARVIS_ASSERT_EQ(vfs::VFS_INVALID,
+                     cap::fd_special_write(table.fds[fd], b, sizeof(b)));
+    JARVIS_ASSERT_EQ(vfs::VFS_INVALID,
+                     cap::fd_special_read(table.fds[fd], b, sizeof(b)));
+    table.free_err(fd);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: s5a_devfs_random_and_init_flush — DEV_RANDOM fills the buffer
+//           and x86 keyboard init drains stale input.
+// Input: special fd DEV_RANDOM read + arch::Keyboard::init/getchar.
+// Expect: full fill; keyboard ring empty after init.
+// Depends: random_fill, arch::Keyboard
+JARVIS_TEST(s5a_devfs_random_and_init_flush, "PRE: none | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_RANDOM, 0);
+    uint8_t rnd[32] = {};
+    JARVIS_ASSERT_EQ(32LL, cap::fd_special_read(table.fds[fd], rnd,
+                                                sizeof(rnd)));
+    table.free_err(fd);
+#if defined(CONFIG_ARCH_X86_64)
+    arch::Keyboard::init();
+    char c = 0;
+    JARVIS_ASSERT(!arch::Keyboard::getchar(c));
+#endif
+    JARVIS_TEST_PASS();
+}
+
 void register_vfsd_live_tests() {
     Logger::info("Registering VFSD live tests");
     JARVIS_REGISTER_TEST(vfsd_live_bind_initrd_resolve);
@@ -1139,12 +2731,47 @@ void register_vfsd_live_tests() {
     JARVIS_REGISTER_TEST(vfsd_live_toctou_identity_match_and_drift);
     JARVIS_REGISTER_TEST(vfsd_live_fat32_readonly_or_degraded);
     JARVIS_REGISTER_TEST(vfsd_live_ramdisk_failclosed);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_mbr_bpb_valid);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_bpb_malformed_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_chain_loop_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_chain_eof_missing_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_lba_out_of_range_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_write_rejected_erofs);
+    JARVIS_REGISTER_TEST(vfsd_live_fat32_subdir_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_block_window_boundary);
+    JARVIS_REGISTER_TEST(vfsd_live_block_backing_absent_bind);
+    JARVIS_REGISTER_TEST(vfsd_live_degraded_block_no_device_bind);
+    JARVIS_REGISTER_TEST(vfsd_live_peer_absent_failfast);
+    JARVIS_REGISTER_TEST(vfsd_live_peer_timeout_bounded);
+    JARVIS_REGISTER_TEST(vfsd_live_peer_timeout_no_reply);
+    JARVIS_REGISTER_TEST(vfsd_live_peer_reply_type_high_bit);
+    JARVIS_REGISTER_TEST(vfsd_live_peer_unexpected_type_inbox);
+    JARVIS_REGISTER_TEST(vfsd_live_block_srv_restart_rebind);
+    JARVIS_REGISTER_TEST(vfsd_live_peer_restart_failclosed);
+    JARVIS_REGISTER_TEST(vfsd_live_bind_failure_clears_bound_cache);
+    JARVIS_REGISTER_TEST(vfsd_live_block_bind_failure_header_zero);
+    JARVIS_REGISTER_TEST(vfsd_live_initrd_trailer_missing_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_initrd_oversize_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_initrd_bad_field_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_initrd_missing_chunk_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_ramdisk_stale_pid_failclosed);
+    JARVIS_REGISTER_TEST(vfsd_live_ramdisk_malformed_reply_rejected);
+    JARVIS_REGISTER_TEST(vfsd_live_chan_concurrent_header_publication);
     JARVIS_REGISTER_TEST(s5a_pipe_channel_fd);
 }
 
 void register_s5a_devfs_tests() {
     Logger::info("Registering S5-A devfs special-fd tests");
     JARVIS_REGISTER_TEST(s5a_devfs_special_fd_semantics);
+    JARVIS_REGISTER_TEST(s5a_devfs_root_stable_directory);
+    JARVIS_REGISTER_TEST(s5a_devfs_byte_op_rejection);
+    JARVIS_REGISTER_TEST(s5a_devfs_readdir_enumeration);
+    JARVIS_REGISTER_TEST(s5a_devfs_lookup_device_contracts);
+    JARVIS_REGISTER_TEST(s5a_devfs_null_sink_fd);
+    JARVIS_REGISTER_TEST(s5a_devfs_console_write_only_fd);
+    JARVIS_REGISTER_TEST(s5a_devfs_tty_raw_cooked_nonblock);
+    JARVIS_REGISTER_TEST(s5a_devfs_kbd_read_only_fd);
+    JARVIS_REGISTER_TEST(s5a_devfs_random_and_init_flush);
 }
 
 void register_s5a_procfs_render_tests() {

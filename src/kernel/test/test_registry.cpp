@@ -419,7 +419,6 @@ static void run_task_lifecycle_group() { register_task_lifecycle_tests(); }
 static void run_task_init_group() { register_init_tests(); }
 static void run_initrd_parser_group() { register_initrd_parser_tests(); }
 static void run_ramdisk_group() { register_ramdisk_tests(); }
-static void run_ramdisk_fs_group() { register_vfsd_live_tests(); }
 static void run_fpu_invariants_group() { register_fpu_inv_tests(); }
 static void run_syscall_core_group() { register_syscall_tests(); }
 static void run_syscall_fuzz_group() { register_syscall_fuzz_tests(); }
@@ -482,16 +481,9 @@ static void run_ipc_extended_group() { register_ipc_extended_tests(); }
 static void run_ipc_lock_free_group() { register_ipc_lock_free_tests(); }
 static void run_ipc_robustness_group() { register_ipc_robustness_tests(); }
 static void run_ipc_pipe_group() { register_pipe_tests(); }
-static void run_vfs_core_group() { register_vfsd_live_tests(); }
-static void run_vfs_tmpfs_group() { register_vfsd_live_tests(); }
 static void run_vfs_fstab_group() { register_fstab_tests(); }
-static void run_vfs_fat32_group() { register_vfsd_live_tests(); }
-static void run_vfs_fat32_integration_group() { register_vfsd_live_tests(); }
 static void run_vfs_procfs_group() { register_s5a_procfs_render_tests(); }
-static void run_vfs_tmpfs_corrupt_group() { register_vfsd_live_tests(); }
 static void run_vfs_devfs_group() { register_s5a_devfs_tests(); }
-static void run_vfs_procfs_ops_group() { register_s5a_procfs_render_tests(); }
-static void run_vfs_initrd_fs_group() { register_vfsd_live_tests(); }
 static void run_vfs_errors_group() { register_vfs_errors_tests(); }
 static void run_servers_vfsd_group() { register_vfsd_tests(); }
 static void run_servers_vfsd_auth_group() {
@@ -608,16 +600,9 @@ static void run_pml4_sync_group() { register_pml4_sync_tests(); }
 static void run_tlb_shootdown_group() { register_tlb_shootdown_tests(); }
 static void run_smp_census_group() { register_smp_census_tests(); }
 static void run_drivers_core_group() { register_driver_tests(); }
-static void run_drivers_block_group() { register_block_srv_tests(); }
 static void run_block_srv_live_group() { register_block_srv_tests(); }
 static void run_vfs_srv_live_group() { register_vfsd_live_tests(); }
 static void run_drivers_pci_group() { register_pci_tests(); }
-static void run_drivers_virtio_group() { register_block_srv_tests(); register_net_tests(); }
-static void run_drivers_dma_group() { register_block_srv_tests(); register_net_tests(); }
-static void run_drivers_virtio_blk_req_group() { register_block_srv_tests(); }
-#if defined(CONFIG_ARCH_X86_64)
-static void run_drivers_ahci_deep_group() { register_block_srv_tests(); }
-#endif
 static void run_network_core_group() { register_net_tests(); }
 static void run_shell_interaction_group() {
     register_shell_interaction_tests();
@@ -907,28 +892,17 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"s582_park", []() { run_s582_park_group(); }},
     {"lockpark_tripwire", []() { run_lockpark_tripwire_group(); }},
 
-    // -- vfs: filesystem core and backends --
-    {"vfs_core", []() { run_vfs_core_group(); }},
-    {"vfs_tmpfs", []() { run_vfs_tmpfs_group(); }},
+    // -- vfs: surviving distinct filesystem classes (retired aliases removed in S5-A) --
     {"vfs_fstab", []() { run_vfs_fstab_group(); }},
-    {"vfs_fat32", []() { run_vfs_fat32_group(); }},
-    {"vfs_fat32_integration",
-     []() { run_vfs_fat32_integration_group(); }},
 
     // -- vfs_procfs: /proc filesystem nodes (issue #109) --
     {"vfs_procfs", []() { run_vfs_procfs_group(); }},
 
-    // -- vfs_tmpfs_corrupt: tmpfs corruption/timeout analogue (issue #114) --
-    {"vfs_tmpfs_corrupt", []() { run_vfs_tmpfs_corrupt_group(); }},
 
     // -- vfs_devfs: /dev device-node operations (issue #124) --
     {"vfs_devfs", []() { run_vfs_devfs_group(); }},
 
-    // -- vfs_procfs_ops: procfs per-node op contracts (issue #124) --
-    {"vfs_procfs_ops", []() { run_vfs_procfs_ops_group(); }},
 
-    // -- vfs_initrd_fs: initrd filesystem vnodes (issue #124) --
-    {"vfs_initrd_fs", []() { run_vfs_initrd_fs_group(); }},
 
     // -- vfs_errors: VfsError *_err API + error-code mapping (issue #124) --
     {"vfs_errors", []() { run_vfs_errors_group(); }},
@@ -1041,7 +1015,6 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
 
     // -- drivers: device driver framework and controllers --
     {"drivers_core", []() { run_drivers_core_group(); }},
-    {"drivers_block", []() { run_drivers_block_group(); }},
 
     // -- block_srv_live: block-srv PD live path (issue #47 step-b1) --
     //    NOT part of any aggregate — requires the CONFIG_BLOCK_SRV=1
@@ -1055,16 +1028,9 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     //    Scripted runs use a dedicated -Dconfig_defs builddir.
     {"vfsd_live", []() { run_vfs_srv_live_group(); }},
     {"drivers_pci", []() { run_drivers_pci_group(); }},
-    {"drivers_virtio", []() { run_drivers_virtio_group(); }},
-    {"drivers_dma", []() { run_drivers_dma_group(); }},
 
-    // -- drivers_virtio_blk_req: virtio-blk request path (issue #117) --
-    {"drivers_virtio_blk_req",
-     []() { run_drivers_virtio_blk_req_group(); }},
 
 #if defined(CONFIG_ARCH_X86_64)
-    // -- drivers_ahci_deep: AHCI protocol contracts (issue #108) --
-    {"drivers_ahci_deep", []() { run_drivers_ahci_deep_group(); }},
 
     // -- ahci_live: real AHCI command path on the q35+ICH9 variant --
     //    NOT part of any aggregate — requires the q35+OVMF+ide-hd QEMU
@@ -1314,20 +1280,13 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
      }},
     {"storage",
      []() {
-         run_vfs_core_group();
-         run_vfs_tmpfs_group();
          run_vfs_fstab_group();
-         run_vfs_fat32_group();
-         run_vfs_fat32_integration_group();
          run_vfs_procfs_group();
-         run_vfs_tmpfs_corrupt_group();
          run_vfs_devfs_group();
-         run_vfs_procfs_ops_group();
-         run_vfs_initrd_fs_group();
          run_vfs_errors_group();
          run_initrd_parser_group();
-         run_ramdisk_fs_group();
          run_ramdisk_group();
+         run_vfs_srv_live_group();
      }},
     {"servers",
      []() {
@@ -1342,14 +1301,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"drivers",
      []() {
          run_drivers_core_group();
-         run_drivers_block_group();
          run_drivers_pci_group();
-         run_drivers_virtio_group();
-         run_drivers_dma_group();
-         run_drivers_virtio_blk_req_group();
-#if defined(CONFIG_ARCH_X86_64)
-         run_drivers_ahci_deep_group();
-#endif
          run_network_core_group();
      }},
     {"hal",

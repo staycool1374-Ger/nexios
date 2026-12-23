@@ -120,6 +120,12 @@ def load_config_defs(builddir):
     return set()
 
 
+def extra_flags(actual_set, expected_set, config_defs):
+    """Extra flags allowed only when declared in builddir config_defs."""
+    return sorted(f for f in actual_set - expected_set
+                  if f not in config_defs)
+
+
 def main():
     """Compare real per-TU flags against the frozen manifests."""
     if len(sys.argv) != 3:
@@ -128,6 +134,12 @@ def main():
     builddir = Path(sys.argv[1])
     arch = sys.argv[2]
     config_defs = load_config_defs(builddir)
+    # Self-check teeth: declared CONFIG tokens pass, undeclared CONFIG and
+    # non-CONFIG extras still fail.
+    assert extra_flags({"-DCONFIG_X=1", "-DCONFIG_Y=2", "-DSOME_EXTRA"},
+                       set(), {"-DCONFIG_X=1"}) == [
+                           "-DCONFIG_Y=2", "-DSOME_EXTRA"]
+    print("  PASS config_defs-scoped extra-flag teeth")
     failures = 0
     checked = {"cpp": 0, "cc": 0}
     for lang, tokens, path in compile_units(str(builddir)):
@@ -146,8 +158,7 @@ def main():
         missing = sorted(expected_set - actual_set)
         # ON-override builddirs add exactly the -DCONFIG_* tokens declared
         # in their config_defs; any other CONFIG drift still fails.
-        extra = sorted(f for f in actual_set - expected_set
-                       if f not in config_defs)
+        extra = extra_flags(actual_set, expected_set, config_defs)
         if missing or extra:
             failures += 1
             print("flag drift in: %s" % " ".join(tokens[-3:]))

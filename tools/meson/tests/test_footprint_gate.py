@@ -142,6 +142,36 @@ def test_synthetic() -> None:
         )
         expect("total ceiling", errs, "total production lines")
 
+    # retained discovery allowlist: fw_cfg probe names rejected elsewhere,
+    # dma/programming identities rejected even inside the discovery home.
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        man = make_tree(root, {"src/kernel/a.cpp": "int fw_cfg_probe();\n"})
+        errs, _ = run_check(root, man, expected_files=1,
+                            total_ceiling=10, canonical_cpp=1)
+        expect("fw_cfg outside discovery", errs, "legacy identity")
+    for bad in ("int fw_cfg_dma_write();\n", "int virtio_map_mmio();\n"):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            man = make_tree(
+                root,
+                {"src/kernel/arch/boot_discovery.cpp": bad},
+            )
+            errs, _ = run_check(root, man, expected_files=1,
+                                total_ceiling=10, canonical_cpp=0)
+            expect("discovery programming ban", errs, "legacy identity")
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        man = make_tree(
+            root,
+            {"src/kernel/arch/boot_discovery.cpp":
+             "int fw_cfg_probe();\nint fw_cfg_find_file();\n"},
+        )
+        errs, _ = run_check(root, man, expected_files=1,
+                            total_ceiling=10, canonical_cpp=0)
+        assert not errs, errs
+        print("  PASS discovery allowlist accepts read-only probe names")
+
     # renamed-symbol re-home/absorbed legacy identity rejected
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -172,9 +202,9 @@ def test_relocation_budget() -> None:
     assert moved == 5439, moved
     assert moved + 300 <= 5800
     assert 1022 <= 1150
-    assert sum(CF.EXPECTED_DELTAS.values()) == 8350
-    assert 8350 + CF.OTHER_POOL_CEILING == CF.ALLOWANCE_LINES == 9000
-    assert 145731 + 9000 == CF.TOTAL_CEILING == 154731
+    assert sum(CF.EXPECTED_DELTAS.values()) == 8700
+    assert 8700 + CF.OTHER_POOL_CEILING == CF.ALLOWANCE_LINES == 9350
+    assert 145731 + 9350 == CF.TOTAL_CEILING == 155081
     # Manifest pins: every non-pinned file delta pool <= 650 and arithmetic
     # already validated by check_manifest_pins.
     entries, errs = CF.load_manifest(REPO / "tools/meson/footprint-manifest.txt")

@@ -390,9 +390,12 @@ reads (root-only, bounded BPB/chain, `-EROFS` writes, `-ENOTDIR` subdirs),
 RAMDISK over chunked ramdiskd IPC with bounded `vfsd_peer_rpc` (1000-tick
 timeout + 8x64 B pending inbox), PROCFS header/prefix validation against the
 kernel renderer, TMPFS/PIPE/DEVFS metadata unchanged.  The kernel stages only
-names/bytes in the VFS control window and calls `publish_control_header()`
-before every send under claim; the 64 B `VfsControlHeader` is validated after
-every receive (acquire fence).  `VfsBackend::FAT32` is read-only and
+names/bytes in the VFS control window and serializes header publication:
+every direct VFS send site (including `send_service_wake` in the remote
+channel wake path, which acquires the VFS claim around
+`publish_control_header()` + `IPC::send(NONBLOCK)` and fails closed when the
+claim is busy) publishes the 64 B `VfsControlHeader` under the claim before
+send; the header is validated after every receive (acquire fence).  `VfsBackend::FAT32` is read-only and
 root-only in S5-A (documented feature narrowing); block-srv/ramdiskd peer
 absence, stale epoch, malformed reply and header mismatch fail closed with
 typed errors.  Client probe wrappers live in `ipc/vfs_client.hpp`; legacy

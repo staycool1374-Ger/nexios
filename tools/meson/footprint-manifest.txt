@@ -2,7 +2,7 @@
 # Format: <path> <baseline_lines> <approved_delta> <absolute_ceiling>
 # Scope: src/kernel/** (excluding src/kernel/test/**), src/services/**, src/programs/**
 # Generated baseline: 573 files / 168480 lines; deleted: 73 files / 22749 lines;
-# post-deletion baseline: 500 files / 145731 lines; allowance: 9000; ceiling: 154731 lines.
+# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9350; ceiling: 155081 lines.
 src/kernel/arch/aarch64/ap_entry.S 146 0 146
 src/kernel/arch/aarch64/boot.S 356 0 356
 src/kernel/arch/aarch64/early_init.cpp 111 0 111
@@ -35,6 +35,7 @@ src/kernel/arch/aarch64/virt_dtb.S 19 0 19
 src/kernel/arch/apic.hpp 2 0 2
 src/kernel/arch/apply_gate_vectors.cpp 40 0 40
 src/kernel/arch/apply_gate_vectors.hpp 168 0 168
+src/kernel/arch/boot_discovery.cpp 0 350 350
 src/kernel/arch/context.hpp 2 0 2
 src/kernel/arch/cpu_context.hpp 158 0 158
 src/kernel/arch/cpuid.hpp 2 0 2

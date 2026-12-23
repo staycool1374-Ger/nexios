@@ -39,9 +39,6 @@
 #include <kernel/ipc/vfs_types.hpp>
 #include <kernel/ipc/vfs_client.hpp>
 #include <kernel/ipc/vfs_channel_client.hpp>
-#include <kernel/ipc/vfs_types.hpp>
-#include <kernel/ipc/vfs_types.hpp>
-#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/core/global_state.hpp>
 #include <kernel/ipc/block_client.hpp>
 #include <kernel/memory/mempool.hpp>
@@ -527,7 +524,7 @@ JARVIS_TEST(vfsd_mkdir_unlink_roundtrip, "PRE: vfsd, iocd | POST: none") {
                          ? 1ULL
                          : 0ULL;
             g_unlink = Syscall::handle(
-                static_cast<uint64_t>(SyscallNumber::UNLINK),
+                static_cast<uint64_t>(SyscallNumber::RMDIR),
                 reinterpret_cast<uint64_t>(dir), 0, 0, 0, nullptr);
             g_gone = (cur != nullptr &&
                       vfs_channel_client::stat_path(*cur, dir, st) != 0)

@@ -126,9 +126,11 @@ JARVIS_TEST(config_sporadic_budget_le_period, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: Legacy kernel VFS/driver/terminal headers are gone (issue #476
 //           S5-A closure); retained config macros stay structurally valid in
-//           both default-OFF and ON-override builds.
+//           both default-OFF and ON-override builds.  Compile-time probes
+//           cover the 8 named deleted header categories; the host
+//           test_footprint_gate proves zero legacy dirs/manifest closure.
 // Input: Compile-time __has_include probes + config macro bounds.
-// Expect: Deleted-header categories absent; retired CONFIG_TERM_SRV gone.
+// Expect: Deleted-header categories absent; retired CONFIG_TERM_SRV errors.
 // Depends: include tree, kernel/nexios_config.h
 JARVIS_TEST(kernel_footprint_no_vfs_driver_terminal,
              "PRE: none | POST: none") {

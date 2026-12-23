@@ -360,10 +360,6 @@ bool virtio_find_device(uint16_t device_id, VirtioTransport &transport);
 /// @return true on success.
 bool virtio_init_transport(VirtioTransport &transport);
 
-/// Map a BAR-based MMIO region for a Virtio capability.
-bool virtio_map_mmio(uint8_t bar, uint32_t offset, uint32_t length,
-                     VirtioMmio &mmio_out, PciBdf bdf);
-
 /// Read a 32-bit register from the Virtio common config.
 inline uint32_t virtio_read_common(const VirtioTransport &t, uint16_t reg) {
 #if defined(CONFIG_ARCH_X86_64)

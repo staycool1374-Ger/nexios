@@ -21,8 +21,8 @@ struct ExpectedCounts {
 
 static constexpr ExpectedCounts k_expected_counts[] = {
     // Class name           x86_64  aarch64  riscv64
-    {"safe",                165,    0,       0      },  // curated debug/release smoke subset (lag fixed to dump-counts: +8 shared waitpid group)
-    {"selftest",            165,    0,       0      },  // same as safe
+    {"safe",                151,    0,       0      },  // curated debug/release smoke subset (lag fixed to dump-counts: +8 shared waitpid group)
+    {"selftest",            151,    0,       0      },  // same as safe
     {"testrunner",           16,    0,       0      },  // harness, freelist, infra, expected-panic
 
     // basic
@@ -118,11 +118,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_broker_live",       17,  17,      17     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, unreachable deny/no-RPC/hot-cache/VFS-advisory/self-call (#656), PD-restart fallback
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
-    {"vfs_procfs",            10,   0,       0      },  // procfs renderer nodes
-    {"vfs_tmpfs_corrupt",     20,   0,       0      },  // VFSD live replacement matrix
-    {"vfs_devfs",              1,   0,       0      },  // S5-A devfs special-fd semantics
-    {"vfs_procfs_ops",        10,   0,       0      },  // procfs renderer contracts
-    {"vfs_initrd_fs",         20,   0,       0      },  // VFSD live replacement matrix
+    {"vfs_procfs",            10,   0,       0      },  // procfs renderer nodes  // VFSD live replacement matrix
+    {"vfs_devfs",             10,   0,       0      },  // S5-A devfs special-fd semantics  // procfs renderer contracts  // VFSD live replacement matrix
     {"vfs_errors",             6,   0,       0      },  // VfsError API codes
     {"hal_rtc_datetime",       6,    5,       5      },  // RTC date arithmetic (no BCD off-x86)
     {"hal_keyboard_decode",   10,   12,     13      },  // keyboard decode tables/modifiers + serial facade off-x86
@@ -148,12 +145,10 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"lazy_tlb",             4,    0,       0      },  // lazy shootdown policy
     {"ipi_batching",         4,    0,       0      },  // IPI batching
     {"tlb_latency",          4,    0,       0      },  // TLB latency profiling
-    {"pml4_sync",            5,    0,       0      },  // PML4 sync (part stubs)
-    {"drivers_virtio_blk_req", 13,   0,       0      },  // virtio-blk request path + completion/ISR contracts
-    {"drivers_ahci_deep",      10,   0,       0      },  // AHCI protocol + completion/ISR contracts
-    {"ahci_live",              5,    0,       0      },  // real AHCI path on q35 variant (not in all)
+    {"pml4_sync",            5,    0,       0      },  // PML4 sync (part stubs)  // virtio-blk request path + completion/ISR contracts  // AHCI protocol + completion/ISR contracts
+    {"ahci_live",              3,    0,       0      },  // real AHCI path on q35 variant (not in all)
     {"block_srv_live",         8,    8,       8      },  // block-srv PD live path, CONFIG_BLOCK_SRV=1 (issue #47 step-b1; +4 IRQ b2)
-    {"vfsd_live",              20,   20,      20     },  // VFSD live path, CONFIG_VFS_SRV=1 (S5-A)
+    {"vfsd_live",              46,   46,      46     },  // VFSD live path, CONFIG_VFS_SRV=1 (S5-A)
     {"initrd_parser",          9,    0,       0      },  // cpio parser
 
     // ipc
@@ -165,12 +160,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"ipc_robustness",        11,   0,       0      },  // malformed, wraparound, concurrent, cleanup, matching
     {"ipc_pipe",              10,   0,       0      },  // kernel pipe object (9 + O_NONBLOCK canary, issue #474)
 
-    // vfs
-    {"vfs_core",             20,   0,       0      },  // VFSD live replacement matrix
-    {"vfs_tmpfs",            20,   0,       0      },  // VFSD live replacement matrix
-    {"vfs_fstab",             5,   0,       0      },  // fstab parsing
-    {"vfs_fat32",            20,   0,       0      },  // VFSD live replacement matrix
-    {"vfs_fat32_integration", 20,   0,       0      },  // VFSD live replacement matrix
+    // vfs  // VFSD live replacement matrix  // VFSD live replacement matrix
+    {"vfs_fstab",             5,   0,       0      },  // fstab parsing  // VFSD live replacement matrix  // VFSD live replacement matrix
 
     // servers
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
@@ -237,11 +228,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"hal_rtc",               2,    0,       0      },  // RTC read/BCD
 
     // drivers
-    {"drivers_core",          8,    0,       0      },  // driver registry, keyboard/serial, MMIO caps, bounded waits
-    {"drivers_block",        12,    0,       0      },  // block device, ATA_PIO, AHCI
-    {"drivers_pci",          16,    4,       4      },  // PCI enumeration, MSI, BARs + off-x86 ECAM regression
-    {"drivers_virtio",       11,    0,       0      },  // VirtIO probe, features, queues
-    {"drivers_dma",          19,    0,       0      },  // DMA buffer/SG/PRD + engine locking
+    {"drivers_core",          8,    0,       0      },  // driver registry, keyboard/serial, MMIO caps, bounded waits  // block device, ATA_PIO, AHCI
+    {"drivers_pci",          16,    4,       4      },  // PCI enumeration, MSI, BARs + off-x86 ECAM regression  // VirtIO probe, features, queues  // DMA buffer/SG/PRD + engine locking
 
     // network
     {"network_core",          18,   0,       0      },  // MAC/IPv4/ARP/checksum, mock-NIC RX, ICMP/UDP, malformed rejection
@@ -334,15 +322,15 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"libc_thread",           4,    0,       0      },  // atomics + errno cell (x86_64 only)
     {"libc_syscall",          4,    0,       0      },  // image size, getpid, write-cross, no-corruption
     {"cross_boundary",        3,    0,       0      },  // ring3 vfsd/iocd chains + keyboard delivery (x86_64 only)
-    {"storage",             167,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
+    {"storage",              93,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
     {"servers",             92,   88,      88     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 + #573 F21 failure-budget x5 + #707 restore-reconcile x4 (x86-only class) (measured)
-    {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
+    {"drivers",              43,   31,      31     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 135,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 83,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
     {"smp_multicpu",        23,   4,       4      },  // smp_bringup + smp_sched (x86) + census + tlb_shootdown E2E (2-CPU)
     {"tlb_shootdown",          3,   3,       3      },  // cross-CPU shootdown E2E (skips single-CPU)
     {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time
-    {"ui",                  87,   87,      87     },  // shell_* + framebuffer + debug_dump + sampler
+    {"ui",                  83,   83,      83     },  // shell_* + framebuffer + debug_dump + sampler
     {"logging_debug",       49,   49,      49      },  // dmesg + klog + debug + gcov + #569 log_srv x12 (measured dump-counts)
     {"random",              28,   0,       0      },  // random_* + #566 entropy_srv x11
     {"bench",               39,   0,       0      },  // bench_* (TF_BENCH) incl. 4 mk_baseline M0 F17

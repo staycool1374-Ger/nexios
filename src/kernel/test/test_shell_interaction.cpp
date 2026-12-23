@@ -29,6 +29,9 @@
 #include <kernel/ipc/iocd_client.hpp>
 #include <kernel/input/serial_input.hpp>
 #include <kernel/log/console_client.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/ipc/shm_ring.hpp>
+#include <kernel/memory/address.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_ring.hpp>
@@ -37,16 +40,70 @@
 #include <kernel/arch/cpuid.hpp>
 #include <constants.hpp>
 
-static bool is_kvm() {
-    // KVM hypervisor leaves "KVMKVMKVM" at 0x40000000, TCG leaves
-    // "TCGTCGTCG" or empty. This discriminates KVM file-backend
-    // (qe-station -cpu host) from TCG (qe-station-tcg) for the
-    // loopback tests that wedge on KVM file chardev (issue #612).
-    auto leaf = arch::cpuid(0x40000000);
-    return leaf.ebx == 0x4b4d564b; // 'KVMK'
+using namespace kernel;
+
+static bool serial_contains(const char *buf, const char *needle);
+
+static bool tx_ring_contains(const char *needle) {
+    const uint64_t phys = kernel::serial_client::tx_test_phys();
+    if (phys == 0) {
+        return false;
+    }
+    auto *hdr = reinterpret_cast<kernel::shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + phys);
+    if (!kernel::shm::shm_ring_valid(hdr)) {
+        return false;
+    }
+    uint8_t *data = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + phys + arch::PAGE_SIZE);
+    const uint64_t esz = __atomic_load_n(&hdr->element_size,
+                                         __ATOMIC_ACQUIRE);
+    if (esz == 0 || esz > 16) {
+        return false;
+    }
+    const uint64_t tail = __atomic_load_n(&hdr->tail, __ATOMIC_RELAXED);
+    const uint64_t head = __atomic_load_n(&hdr->head, __ATOMIC_ACQUIRE);
+    char text[4096];
+    size_t n = 0;
+    for (uint64_t pos = tail; pos != head && n + 8 < sizeof(text);
+         pos += esz) {
+        const uint8_t *e =
+            kernel::shm::shm_ring_elem(hdr, data, pos / esz);
+        uint8_t len = e[0];
+        if (len > esz - 1) {
+            len = static_cast<uint8_t>(esz - 1);
+        }
+        for (uint8_t i = 0; i < len; ++i) {
+            text[n++] = static_cast<char>(e[1 + i]);
+        }
+    }
+    text[n] = '\0';
+    return serial_contains(text, needle);
 }
 
-using namespace kernel;
+struct TxGuard {
+    uint64_t seq0 = 0;
+    bool held = false;
+    TxGuard() : seq0(kernel::serial_client::tx_sequence()) {
+        held = kernel::serial_client::tx_test_hold(true);
+    }
+    void check(const char *marker) {
+        const uint64_t delta =
+            kernel::serial_client::tx_sequence() - seq0;
+        const bool ring_ok = held ? tx_ring_contains(marker) : true;
+        if (held) {
+            (void)kernel::serial_client::tx_test_hold(false);
+            held = false;
+        }
+        JARVIS_ASSERT(delta > 0);
+        JARVIS_ASSERT(ring_ok);
+    }
+    ~TxGuard() {
+        if (held) {
+            (void)kernel::serial_client::tx_test_hold(false);
+        }
+    }
+};
 
 static void serial_flush_rx() {
     // #612: bounded drain — an unbounded while(LSR & DR) here wedged the
@@ -76,18 +133,6 @@ static void serial_flush_rx() {
         }
         arch::pause();
     }
-}
-
-static bool serial_read_all(char *buf, size_t max, int iterations) {
-    size_t pos = 0;
-    for (int i = 0; i < iterations && pos < max - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf[pos] = '\0';
-    return pos > 0;
 }
 
 static bool serial_contains(const char *buf, const char *needle) {
@@ -142,79 +187,65 @@ static size_t count_occurrences(const char *buf, const char *needle) {
 }
 
 JARVIS_TEST(shell_loopback_manual_string, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, mcr | 0x10);
-    serial_flush_rx();
-
-    const char *test_str = "HelloWorld";
-    for (const char *p = test_str; *p; ++p) {
-        bool ready = false;
-        for (int w = 0; w < arch::kSerialTxWaitIters; ++w) {
-            if ((arch::inb(arch::COM1_LSR) & 0x20) != 0) {
-                ready = true;
-                break;
-            }
-            arch::pause();
-        }
-        if (!ready) {
-            JARVIS_ASSERT_FMT(false, "THRE stuck LSR=0x%x", arch::inb(arch::COM1_LSR));
-            break;
-        }
-        arch::outb(arch::COM1, *p);
-    }
-
-    char buf[64];
-    bool ok = serial_read_all(buf, sizeof(buf), 100000);
-    arch::outb(arch::COM1 + 4, mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf, "HelloWorld"));
+    char cap[64] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    TxGuard tx;
+    kernel::console_client::write("HelloWorld");
+    kernel::console_client::capture_end();
+    tx.check("HelloWorld");
+    JARVIS_ASSERT(serial_contains(cap, "HelloWorld"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_terminal_write, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
 kernel::console_client::write("TESTMARKER");
     kernel::console_client::capture_end();
+    tx.check("TESTMARKER");
     JARVIS_ASSERT(serial_contains(cap, "TESTMARKER"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_simple_write, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
 kernel::console_client::write("SIMPLE_TEST");
     kernel::console_client::capture_end();
+    tx.check("SIMPLE_TEST");
     JARVIS_ASSERT(serial_contains(cap, "SIMPLE_TEST"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_write_with_newline, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
 kernel::console_client::write("LINE1\nLINE2\n");
     kernel::console_client::capture_end();
+    tx.check("LINE2");
     JARVIS_ASSERT(serial_contains(cap, "LINE1"));
     JARVIS_ASSERT(serial_contains(cap, "LINE2"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_echo_and_write, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
 kernel::console_client::write("ALPHA");
     kernel::console_client::write("BETA");
     kernel::console_client::capture_end();
+    tx.check("ALPHA");
     JARVIS_ASSERT(serial_contains(cap, "ALPHA"));
     JARVIS_ASSERT(serial_contains(cap, "BETA"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_heap_delete, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
 kernel::console_client::write("BEFORE");
@@ -222,18 +253,21 @@ kernel::console_client::write("BEFORE");
     delete[] tmp;
     kernel::console_client::write("END");
     kernel::console_client::capture_end();
+    tx.check("END");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "END"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_execute_serial, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("garbing");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("Unknown");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Unknown"));
@@ -241,6 +275,7 @@ JARVIS_TEST(shell_execute_serial, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_help_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     // #476 S5: help lists the full command table (> 512 B), so the capture
     // buffer must hold it or the post-command "AFTER" marker is truncated.
     char cap[4096] = {};
@@ -249,6 +284,7 @@ JARVIS_TEST(shell_help_command, "PRE: vfsd, iocd | POST: none") {
     service::Shell::execute("help");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("Availab");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Availab"));
@@ -256,12 +292,14 @@ JARVIS_TEST(shell_help_command, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_echo_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("echo Hello World");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("Hello");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Hello"));
@@ -269,12 +307,14 @@ JARVIS_TEST(shell_echo_command, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_uptime_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("uptime");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("Uptime");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Uptime"));
@@ -288,11 +328,13 @@ JARVIS_TEST(shell_uptime_command, "PRE: vfsd, iocd | POST: none") {
 // Expect: Captured output contains the new memory columns
 // Depends: service::Shell, service::Terminal, kernel::TaskControlBlock
 JARVIS_TEST(shell_tasks_memory_columns, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     // Capture must hold MAX_TASKS rows (~108 B each) + headers.
     char cap[CONFIG_MAX_TASKS * 128u + 512u];
     kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("tasks");
     kernel::console_client::capture_end();
+    tx.check("/STACK");
 
     // New memory columns present in the header.
     JARVIS_ASSERT(serial_contains(cap, "/STACK"));
@@ -305,12 +347,14 @@ JARVIS_TEST(shell_tasks_memory_columns, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_pwd_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("pwd");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("BEFORE");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "/"));
@@ -318,12 +362,14 @@ JARVIS_TEST(shell_pwd_command, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_which_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("locate help");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("help");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, " ("));
@@ -332,12 +378,14 @@ JARVIS_TEST(shell_which_command, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_help_shows_which, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("locate locate");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("locate");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, " ("));
@@ -346,12 +394,14 @@ JARVIS_TEST(shell_help_shows_which, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_which_notfound, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("locate xyzzy");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("xyzzy");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, ": not"));
@@ -360,36 +410,42 @@ JARVIS_TEST(shell_which_notfound, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_env_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("env");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("AFTER");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_export_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("export FOO=bar");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("AFTER");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[512] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     kernel::console_client::write("BEFORE");
     service::Shell::execute("sleep 0");
     kernel::console_client::write("AFTER");
     kernel::console_client::capture_end();
+    tx.check("AFTER");
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_TEST_PASS();
@@ -406,6 +462,7 @@ JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
 // terminal still writes afterwards.
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
+    TxGuard tx;
     char cap[64] = {};
     kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("clear");
@@ -416,6 +473,7 @@ JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
     kernel::console_client::capture_begin(after, sizeof(after));
     kernel::console_client::write("AFTER_CLEAR");
     kernel::console_client::capture_end();
+    tx.check("AFTER_CLEAR");
     JARVIS_ASSERT(serial_contains(after, "AFTER_CLEAR"));
     JARVIS_TEST_PASS();
 }

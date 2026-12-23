@@ -2298,31 +2298,13 @@ static int legacy_dir_path(const char *p) {
     return 0;
 }
 
-static int legacy_bare_tmp_leaf(const char *p) {
-    if (p == 0 || p[0] != '/' || p[1] != 't' || p[2] != 'm' ||
-        p[3] != 'p' || p[4] != '/' || p[5] == '\0' || p[5] == '.')
-        return 0;
-    for (int i = 6; p[i] != '\0'; ++i) {
-        if (p[i] == '/')
-            return 0;
-    }
-    return 1;
-}
-
 static void vfsd_legacy_dispatch(const struct VfsdMsg *msg,
                                  struct VfsdReply *reply) {
     reply->result = -1;
     switch (msg->type) {
     case VFS_LEGACY_OPEN:
-        /* Authorization-only: /dev nodes are kernel-local special fds; an
-         * existing bare /tmp leaf is authorizable (same scratch policy as
-         * OPEN_CREATE below) for Ring-3 reopen of its own files. */
-        if (legacy_known_dev(msg->path))
-            reply->result = 3;
-        else if (legacy_bare_tmp_leaf(msg->path))
-            reply->result = 0;
-        else
-            reply->result = -1;
+        /* Authorization-only: /dev nodes are kernel-local special fds. */
+        reply->result = legacy_known_dev(msg->path) ? 3 : -1;
         break;
     case VFS_LEGACY_OPEN_CREATE: {
         /* Issue #341 scratch policy: bare leaf directly under /tmp/. */
@@ -2353,10 +2335,6 @@ static void vfsd_legacy_dispatch(const struct VfsdMsg *msg,
             reply->result = 0;
             reply->data0 = 0;
             reply->data1 = legacy_dir_path(msg->path) ? S_IFDIR : S_IFCHR;
-        } else if (legacy_bare_tmp_leaf(msg->path)) {
-            reply->result = 0;
-            reply->data0 = 0;
-            reply->data1 = S_IFREG;
         } else {
             reply->result = -1;
         }
@@ -2818,13 +2796,7 @@ static void vfsd_handle_message(int rc, unsigned char *rbuf) {
                                sizeof(g_tmpfs[r.slot]));
                     }
                 } else if (r.is_dir) {
-                    if (tmpfs_has_children(rel)) {
-                        rr = -VFS_EISDIR;
-                    } else {
-                        g_tmpfs[r.slot].used = 0;
-                        memset(&g_tmpfs[r.slot], 0,
-                               sizeof(g_tmpfs[r.slot]));
-                    }
+                    rr = -VFS_EISDIR;
                 } else if (b == VFS_BACKEND_TMPFS) {
                     g_tmpfs[r.slot].used = 0;
                     memset(&g_tmpfs[r.slot], 0, sizeof(g_tmpfs[r.slot]));
@@ -2853,10 +2825,14 @@ static void vfsd_handle_message(int rc, unsigned char *rbuf) {
                                    &fino);
             (void)fsize;
             (void)fino;
-            (void)is_dir;
             int fr = fault_gate(b > 6 ? 7 : b);
             if (fr != 0) {
                 reply_error(&rep, fr);
+                rep.ino = req.ino;
+                break;
+            }
+            if (is_dir) {
+                reply_error(&rep, -VFS_EISDIR);
                 rep.ino = req.ino;
                 break;
             }

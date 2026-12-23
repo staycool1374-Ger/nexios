@@ -3308,6 +3308,12 @@ void snapshot_restore(const char *test_name) {
                 if (!arch::iopb_claim(*task)) {
                     break;
                 }
+                // Record the baseline grant in the ledger so the port
+                // range tracks the baseline non-revocable role grant
+                // (nullptr cap marker: no single cap owns it).
+                (void)arch::iopb_ledger_add(
+                    *task, nullptr, static_cast<uint16_t>(specs[ci].addr),
+                    static_cast<uint32_t>(specs[ci].size));
                 (void)arch::iopb_grant_range(
                     *task, static_cast<uint16_t>(specs[ci].addr),
                     static_cast<uint32_t>(specs[ci].size));
