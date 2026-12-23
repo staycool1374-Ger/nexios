@@ -2,7 +2,7 @@
 name: planner
 description: Architectural & execution planning agent for NexIOS kernel changes
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash
+model: openrouter/deepseek/deepseek-v4.1-flash-1214
 reasoning_effort: high
 temperature: 0.2
 permission:
