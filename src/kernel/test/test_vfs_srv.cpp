@@ -37,7 +37,11 @@ using namespace kernel;
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/arch/irq_guard.hpp>
+#include <kernel/arch/io.hpp>
+#include <kernel/arch/timer.hpp>
 #include <kernel/memory/address.hpp>
+#include <kernel/memory/pmm.hpp>
+#include <kernel/memory/vmm.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
 #include <string.hpp>
@@ -862,6 +866,299 @@ WaitRevokeProbe probe_revoke_while_waiting(int fd, bool kill_peer) {
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #739: user-task authorize fixture.
+//
+// A real Ring-3 task issues path syscalls, so `vfsd_authorize` takes the USER
+// path (`block_calls` = one `IPC::send_sync` per op) instead of the kernel
+// bypass.  The vfsd replies through the authorization-only legacy dispatch,
+// so a request costs exactly one authorize entry and no nested VFS syscall.
+//
+// Code runs from the auto-installed yield-stub page (kUserYieldStubVa,
+// R+X on every arch, content replaced exactly like test_syscall.cpp); the
+// private data page holds the path strings, the VfsStat output buffer, the
+// per-op return slots and the done marker.  Stub machine code per arch:
+//   repeat routed_ops: STAT("/tmp", &stat)
+//   repeat dev_ops:    STAT("/dev/null", &stat)
+//   record every return; done = magic; EXIT(0)
+// Teardown joins the stub, queues it once if it reached EXIT, then drains
+// (no live task left for snapshot restore).
+// ---------------------------------------------------------------------------
+constexpr uint64_t kAuthProbeDataVa = 0x50000000ULL;
+constexpr uint64_t kAuthProbeStatOff = 0x40;
+constexpr uint64_t kAuthProbePathOff = 0x100;
+constexpr uint64_t kAuthProbeDevPathOff = 0x140;
+constexpr uint64_t kAuthProbeRetOff = 0x200;
+constexpr uint64_t kAuthProbeMaxOps = 8;
+constexpr uint64_t kAuthProbeDoneMagic = 0x5EDULL;
+constexpr uint64_t kAuthProbePrio = 20;
+constexpr size_t kAuthProbeStackBytes = 32 * 1024;
+constexpr uint64_t kAuthProbeJoinTicks = 400;
+constexpr uint64_t kAuthProbeRoutedOps = 3;
+constexpr uint64_t kAuthProbeDevOps = 2;
+
+#if defined(CONFIG_ARCH_X86_64)
+// int $0x80 ABI: rax=number, rbx/rcx/rdx/rsi=arg0..3.
+constexpr uint8_t kX86MovEbxImm32 = 0xBB;
+constexpr uint8_t kX86MovEcxImm32 = 0xB9;
+constexpr uint8_t kX86MovEdxImm32 = 0xBA;
+constexpr uint8_t kX86MovEaxImm32 = 0xB8;
+constexpr uint32_t kX86StatNumber = 17;
+constexpr uint32_t kX86ExitNumber = 6;
+
+uint8_t *emit_x86_imm32(uint8_t *code, uint8_t opcode, uint32_t imm) {
+    *code++ = opcode;
+    for (uint32_t byte = 0; byte < 4; ++byte) {
+        *code++ = static_cast<uint8_t>((imm >> (byte * 8)) & 0xFFU);
+    }
+    return code;
+}
+
+size_t emit_auth_probe(uint8_t *code, uint32_t data_va, uint32_t stat_va,
+                       uint32_t path_va, uint32_t dev_va, uint64_t routed_ops,
+                       uint64_t dev_ops) {
+    uint8_t *ptr = code;
+    for (uint64_t op = 0; op < routed_ops + dev_ops; ++op) {
+        const uint32_t arg0 =
+            op < routed_ops ? path_va : dev_va;
+        ptr = emit_x86_imm32(ptr, kX86MovEbxImm32, arg0);
+        ptr = emit_x86_imm32(ptr, kX86MovEcxImm32, stat_va);
+        ptr = emit_x86_imm32(ptr, kX86MovEaxImm32, kX86StatNumber);
+        *ptr++ = 0xCD; // int $0x80
+        *ptr++ = 0x80;
+        // Record the return value at ret[op] for the kernel-side asserts.
+        ptr = emit_x86_imm32(ptr, kX86MovEdxImm32, data_va);
+        *ptr++ = 0x48; // mov [rdx+disp32], rax
+        *ptr++ = 0x89;
+        *ptr++ = 0x82;
+        const uint32_t disp =
+            static_cast<uint32_t>(kAuthProbeRetOff + op * sizeof(uint64_t));
+        for (uint32_t byte = 0; byte < 4; ++byte) {
+            *ptr++ = static_cast<uint8_t>((disp >> (byte * 8)) & 0xFFU);
+        }
+    }
+    ptr = emit_x86_imm32(ptr, kX86MovEdxImm32, data_va);
+    *ptr++ = 0x48; // mov qword [rdx], imm32 (done marker)
+    *ptr++ = 0xC7;
+    *ptr++ = 0x02;
+    for (uint32_t byte = 0; byte < 4; ++byte) {
+        *ptr++ = static_cast<uint8_t>((kAuthProbeDoneMagic >> (byte * 8)) & 0xFFU);
+    }
+    ptr = emit_x86_imm32(ptr, kX86MovEaxImm32, kX86ExitNumber);
+    *ptr++ = 0x31; // xor ebx, ebx (exit code 0)
+    *ptr++ = 0xDB;
+    *ptr++ = 0xCD; // int $0x80
+    *ptr++ = 0x80;
+    *ptr++ = 0xEB; // jmp self (unreachable safety net)
+    *ptr++ = 0xFE;
+    return static_cast<size_t>(ptr - code);
+}
+#elif defined(CONFIG_ARCH_AARCH64)
+// svc #0 ABI: x8=number, x0..x3=arg0..3.
+constexpr uint32_t a64_movz(uint32_t rd, uint32_t imm16) {
+    return 0xD2800000U | ((imm16 & 0xFFFFU) << 5) | (rd & 0x1FU);
+}
+constexpr uint32_t a64_movk16(uint32_t rd, uint32_t imm16) {
+    return 0xF2A00000U | ((imm16 & 0xFFFFU) << 5) | (rd & 0x1FU);
+}
+constexpr uint32_t A64_STR_X3_X2 = 0xF9000043U; // str x3,[x2]
+constexpr uint32_t A64_SVC = 0xD4000001U;        // svc #0
+constexpr uint32_t A64_B_SELF = 0x14000000U;     // b .
+constexpr uint32_t kA64StatNumber = 17;
+constexpr uint32_t kA64ExitNumber = 6;
+
+uint32_t *emit_a64_addr(uint32_t *code, uint32_t rd, uint32_t addr) {
+    *code++ = a64_movz(rd, addr & 0xFFFFU);
+    *code++ = a64_movk16(rd, (addr >> 16) & 0xFFFFU);
+    return code;
+}
+
+size_t emit_auth_probe(uint8_t *code, uint32_t data_va, uint32_t stat_va,
+                       uint32_t path_va, uint32_t dev_va, uint64_t routed_ops,
+                       uint64_t dev_ops) {
+    uint32_t *start = reinterpret_cast<uint32_t *>(code);
+    uint32_t *ptr = start;
+    for (uint64_t op = 0; op < routed_ops + dev_ops; ++op) {
+        const uint32_t arg0 = op < routed_ops ? path_va : dev_va;
+        ptr = emit_a64_addr(ptr, 0, arg0);
+        ptr = emit_a64_addr(ptr, 1, stat_va);
+        *ptr++ = a64_movz(8, kA64StatNumber);
+        *ptr++ = A64_SVC;
+        // Record the return value (x0) at ret[op] for the kernel asserts.
+        ptr = emit_a64_addr(ptr, 2, data_va);
+        const uint32_t disp =
+            static_cast<uint32_t>(kAuthProbeRetOff + op * sizeof(uint64_t));
+        *ptr++ = 0xF9000000U | ((disp >> 3) << 10) | (2U << 5); // str x0,[x2]
+    }
+    ptr = emit_a64_addr(ptr, 2, data_va);
+    *ptr++ = a64_movz(3, static_cast<uint32_t>(kAuthProbeDoneMagic));
+    *ptr++ = A64_STR_X3_X2;
+    *ptr++ = a64_movz(8, kA64ExitNumber);
+    *ptr++ = A64_SVC;
+    *ptr++ = A64_B_SELF;
+    return static_cast<size_t>(ptr - start) * sizeof(uint32_t);
+}
+#elif defined(CONFIG_ARCH_RISCV64)
+// ecall ABI: a7=number, a0..a3=arg0..3.
+constexpr uint32_t rv_lui(uint32_t rd, uint32_t imm20) {
+    return ((imm20 & 0xFFFFFU) << 12) | ((rd & 0x1FU) << 7) | 0x37U;
+}
+constexpr uint32_t rv_addi(uint32_t rd, uint32_t rs1, int32_t imm12) {
+    return ((static_cast<uint32_t>(imm12) & 0xFFFU) << 20) |
+           ((rs1 & 0x1FU) << 15) | ((rd & 0x1FU) << 7) | 0x13U;
+}
+constexpr uint32_t rv_sd(uint32_t rs1, uint32_t rs2, uint32_t off) {
+    return (((off >> 5) & 0x7FU) << 25) | ((rs2 & 0x1FU) << 20) |
+           ((rs1 & 0x1FU) << 15) | (3U << 12) | ((off & 0x1FU) << 7) | 0x23U;
+}
+constexpr uint32_t RV_ECALL = 0x00000073U;
+constexpr uint32_t RV_J_SELF = 0x0000006FU;
+constexpr uint32_t kRvA0 = 10;
+constexpr uint32_t kRvA1 = 11;
+constexpr uint32_t kRvA2 = 12;
+constexpr uint32_t kRvT0 = 5;
+constexpr uint32_t kRvA7 = 17;
+constexpr int32_t kRvStatNumber = 17;
+constexpr int32_t kRvExitNumber = 6;
+
+uint32_t *emit_rv_addr(uint32_t *code, uint32_t rd, uint32_t addr) {
+    const uint32_t hi = (addr + 0x800U) >> 12;
+    const int32_t lo = static_cast<int32_t>(addr) -
+                       static_cast<int32_t>(hi << 12);
+    *code++ = rv_lui(rd, hi);
+    *code++ = rv_addi(rd, rd, lo);
+    return code;
+}
+
+size_t emit_auth_probe(uint8_t *code, uint32_t data_va, uint32_t stat_va,
+                       uint32_t path_va, uint32_t dev_va, uint64_t routed_ops,
+                       uint64_t dev_ops) {
+    uint32_t *start = reinterpret_cast<uint32_t *>(code);
+    uint32_t *ptr = start;
+    for (uint64_t op = 0; op < routed_ops + dev_ops; ++op) {
+        const uint32_t arg0 = op < routed_ops ? path_va : dev_va;
+        ptr = emit_rv_addr(ptr, kRvA0, arg0);
+        ptr = emit_rv_addr(ptr, kRvA1, stat_va);
+        *ptr++ = rv_addi(kRvA7, 0, kRvStatNumber);
+        *ptr++ = RV_ECALL;
+        // Record the return value (a0) at ret[op] for the kernel asserts.
+        ptr = emit_rv_addr(ptr, kRvA2, data_va);
+        *ptr++ = rv_sd(
+            kRvA2, kRvA0,
+            static_cast<uint32_t>(kAuthProbeRetOff + op * sizeof(uint64_t)));
+    }
+    ptr = emit_rv_addr(ptr, kRvA2, data_va);
+    *ptr++ = rv_addi(kRvT0, 0, static_cast<int32_t>(kAuthProbeDoneMagic));
+    *ptr++ = rv_sd(kRvA2, kRvT0, 0);
+    *ptr++ = rv_addi(kRvA7, 0, kRvExitNumber);
+    *ptr++ = RV_ECALL;
+    *ptr++ = RV_J_SELF;
+    return static_cast<size_t>(ptr - start) * sizeof(uint32_t);
+}
+#endif
+
+struct AuthProbe {
+    TaskControlBlock *tcb;
+    uint64_t data_phys;
+};
+
+struct AuthProbeResult {
+    bool terminated;
+    uint64_t exit_code;
+    uint64_t done_magic;
+    uint64_t op_ret[kAuthProbeMaxOps];
+};
+
+void probe_copy_string(uint8_t *dst, const char *src) {
+    uint64_t idx = 0;
+    while (src[idx] != '\0') {
+        dst[idx] = static_cast<uint8_t>(src[idx]);
+        ++idx;
+    }
+    dst[idx] = 0;
+}
+
+bool auth_probe_spawn(AuthProbe &probe, uint64_t routed_ops, uint64_t dev_ops) {
+    probe.tcb = TaskControlBlock::create_user(kernel::test::forever_entry,
+                                              kAuthProbePrio, 10,
+                                              kAuthProbeStackBytes);
+    probe.data_phys = 0;
+    if (probe.tcb == nullptr) {
+        return false;
+    }
+    probe.data_phys = PMM::alloc_user_page();
+    if (probe.data_phys == 0) {
+        probe.tcb->cleanup();
+        delete probe.tcb;
+        probe.tcb = nullptr;
+        return false;
+    }
+    VMM::map_page_in_pml4(kAuthProbeDataVa, probe.data_phys, true, false,
+                          probe.tcb->get_page_table());
+    const uint64_t code_phys = VMM::virt_to_phys_in_pml4(
+        task::kUserYieldStubVa, probe.tcb->get_page_table());
+    const uint64_t data_check = VMM::virt_to_phys_in_pml4(
+        kAuthProbeDataVa, probe.tcb->get_page_table());
+    if (code_phys == 0 || data_check != probe.data_phys) {
+        probe.tcb->cleanup();
+        delete probe.tcb;
+        probe.tcb = nullptr;
+        return false;
+    }
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *code = reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + code_phys);
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *data = reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET +
+                                             probe.data_phys);
+    for (uint64_t idx = 0; idx < 4096; ++idx) {
+        code[idx] = 0;
+        data[idx] = 0;
+    }
+    probe_copy_string(data + kAuthProbePathOff, "/tmp");
+    probe_copy_string(data + kAuthProbeDevPathOff, "/dev/null");
+    (void)emit_auth_probe(
+        code, static_cast<uint32_t>(kAuthProbeDataVa),
+        static_cast<uint32_t>(kAuthProbeDataVa + kAuthProbeStatOff),
+        static_cast<uint32_t>(kAuthProbeDataVa + kAuthProbePathOff),
+        static_cast<uint32_t>(kAuthProbeDataVa + kAuthProbeDevPathOff),
+        routed_ops, dev_ops);
+    if (!Scheduler::set_sched_policy(*probe.tcb, SchedPolicy::FIXED)) {
+        probe.tcb->cleanup();
+        delete probe.tcb;
+        probe.tcb = nullptr;
+        return false;
+    }
+    {
+        arch::IrqGuard guard;
+        Scheduler::add_task(*probe.tcb);
+    }
+    return true;
+}
+
+AuthProbeResult auth_probe_join(AuthProbe &probe) {
+    AuthProbeResult out{};
+    out.terminated = kernel::test::wait_for_termination_bounded(
+        probe.tcb, kAuthProbeJoinTicks, "vfs-route-auth-user");
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *data = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                              probe.data_phys);
+    out.exit_code = probe.tcb->exit_code;
+    out.done_magic = data[0];
+    for (uint64_t op = 0; op < kAuthProbeMaxOps; ++op) {
+        out.op_ret[op] = data[kAuthProbeRetOff / sizeof(uint64_t) + op];
+    }
+    // A stub that reached EXIT is TERMINATED but not queued as a zombie:
+    // terminate once to queue it, then reap (same discriminator as the FPU
+    // user fixture; terminate() has no idempotency guard).
+    const bool reached_exit = out.done_magic == kAuthProbeDoneMagic;
+    if (probe.tcb->state != TaskState::TERMINATED || reached_exit) {
+        (void)Scheduler::terminate_err(*probe.tcb, probe.tcb->exit_code);
+    }
+    Scheduler::drain_zombie_list();
+    probe.tcb = nullptr;
+    return out;
+}
+
 } // namespace
 #endif
 
@@ -1451,12 +1748,19 @@ JARVIS_TEST(vfs_route_mkdir_unlink_rmdir_backend_matrix,
 
 // Runmode: kernel
 // Testidea: /dev stays kernel-local on every route entry point; kernel
-//           tasks bypass vfsd authorization (documented auth contract).
-// Input: open/stat/mkdir/unlink on /dev paths from the kernel test task.
-// Expect: kRouteKernelLocal everywhere; auth_calls unchanged (bypass).
-// Depends: is_dev_path early return, vfsd_authorize kernel-task bypass
-// BLOCKED (user-path half): auth_calls==ops is only observable from a user
-// task; a kernel test is trusted by design and never enters the vfsd IPC.
+//           tasks bypass vfsd authorization, while a REAL Ring-3 task takes
+//           the user authorize path exactly once per path op (issue #739).
+// Input: (a) open/stat/mkdir/unlink on /dev from the kernel test task;
+//        (b) a user stub task issuing 3 routed STAT(/tmp) and 2
+//        STAT(/dev/null) syscalls, then EXIT.
+// Expect: (a) kRouteKernelLocal everywhere, auth_calls unchanged;
+//         (b) every op returns 0, block_calls +5 (one authorize IPC per
+//         path op, /dev included via the kernel fallback), auth_calls +5
+//         (one user authorize entry per op), vfs_rpcs +6 and route stats
+//         +3 (routed ops only: /dev does zero PD RPC).
+// Depends: is_dev_path early return, vfsd_authorize user/kernel split,
+//          vfsd legacy authorization-only dispatch, create_user + auto
+//          yield-stub page, vfs_srv_rpc counters
 JARVIS_TEST(vfs_route_auth_nested_vfsd_and_devfs_kernel_local,
             "PRE: vfs-srv PD live | POST: none") {
 #if CONFIG_VFS_SRV
@@ -1477,6 +1781,52 @@ JARVIS_TEST(vfs_route_auth_nested_vfsd_and_devfs_kernel_local,
     const vfs_srv::VfsRouteStats stats_after =
         vfs_srv::vfs_srv_route_stats();
     JARVIS_ASSERT_EQ(stats_before.auth_calls, stats_after.auth_calls);
+
+    // ---- user-path half (#739): a real Ring-3 caller issues the ops ----
+    const vfs_srv::VfsRouteStats user_before =
+        vfs_srv::vfs_srv_route_stats();
+    AuthProbe probe{};
+    JARVIS_ASSERT(auth_probe_spawn(probe, kAuthProbeRoutedOps,
+                                  kAuthProbeDevOps));
+    Scheduler::reschedule();
+    const AuthProbeResult joined = auth_probe_join(probe);
+    const vfs_srv::VfsRouteStats user_after =
+        vfs_srv::vfs_srv_route_stats();
+    JARVIS_ASSERT(joined.terminated);
+    JARVIS_ASSERT_EQ(0ULL, joined.exit_code);
+    JARVIS_ASSERT_EQ(kAuthProbeDoneMagic, joined.done_magic);
+    const uint64_t user_ops = kAuthProbeRoutedOps + kAuthProbeDevOps;
+    // Every stub syscall succeeded (routed mount-root stat and /dev stat).
+    for (uint64_t op = 0; op < user_ops && op < kAuthProbeMaxOps; ++op) {
+        JARVIS_ASSERT_FMT(joined.op_ret[op] == 0ULL, "path op %lu ret=%lu",
+                          op, joined.op_ret[op]);
+    }
+    Logger::info("S VFS auth user: ops=%lu block=%lu auth=%lu rpc=%lu "
+                 "stats=%lu",
+                 user_ops, user_after.block_calls - user_before.block_calls,
+                 user_after.auth_calls - user_before.auth_calls,
+                 user_after.vfs_rpcs - user_before.vfs_rpcs,
+                 user_after.stats - user_before.stats);
+    // Exactly one user-path authorize IPC per path op.  This is the #739
+    // half the kernel-context test could never observe.  /dev is included:
+    // the /dev route is kernel-local, but the generic kernel fallback still
+    // asks vfsd for a user caller (the block call is counted before the
+    // reply is judged).
+    JARVIS_ASSERT_EQ(user_before.block_calls + user_ops,
+                     user_after.block_calls);
+    // auth_calls counts every user-task authorize entry: one per op here.
+    // vfsd's legacy dispatch is authorization-only (it never issues VFS
+    // syscalls of its own), so no nested authorize is charged.
+    JARVIS_ASSERT_EQ(user_before.auth_calls + user_ops,
+                     user_after.auth_calls);
+    // Routed ops perform exactly the RESOLVE + STAT RPC pair (2 each); the
+    // route per-op counter proves all three stages completed per op.  /dev
+    // contributes ZERO RPC: the route returned kRouteKernelLocal before any
+    // PD RPC, so a /dev RPC would show up as a surplus here.
+    JARVIS_ASSERT_EQ(user_before.vfs_rpcs + 2 * kAuthProbeRoutedOps,
+                     user_after.vfs_rpcs);
+    JARVIS_ASSERT_EQ(user_before.stats + kAuthProbeRoutedOps,
+                     user_after.stats);
     JARVIS_TEST_PASS();
 #else
     JARVIS_TEST_PASS();
