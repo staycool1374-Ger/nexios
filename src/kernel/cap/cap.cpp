@@ -1508,6 +1508,7 @@ int64_t fd_special_read(const FileDescription &desc, uint8_t *buf,
         }
         const bool raw = (desc.flags & vfs::O_RAWTTY) != 0;
         char character = 0;
+        (void)character;
 #if CONFIG_DRIVER_PD_SERIAL
         if (serial_client::rx_poll_byte(character)) {
             buf[0] = static_cast<uint8_t>(

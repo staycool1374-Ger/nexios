@@ -502,8 +502,8 @@ JARVIS_TEST(vfsd_dup2_occupied_target, "PRE: vfsd, iocd | POST: none") {
 // Runmode: kernel
 // Testidea: mkdir+unlink roundtrip through dispatched syscalls on tmpfs:
 // create, resolve-visible, remove, resolve-gone. Closes sys_mkdir/unlink.
-// Input: Dispatched task mkdirs /tmp/AUDIT_D1, resolves, unlinks, resolves.
-// Expect: mkdir 0, visible, unlink 0, gone.
+// Input: Dispatched task mkdirs /tmp/AUDIT_D1, resolves, rmdirs, resolves.
+// Expect: mkdir 0, visible, rmdir 0, gone.
 // Depends: kernel::Syscall, tmpfs /tmp
 JARVIS_TEST(vfsd_mkdir_unlink_roundtrip, "PRE: vfsd, iocd | POST: none") {
     static uint64_t g_mkdir = 0;
@@ -587,9 +587,9 @@ JARVIS_TEST(vfsd_mkdir_rejected, "PRE: vfsd, iocd | POST: none") {
 // Runmode: kernel
 // Testidea: rmdir enforces directory semantics via dispatch — non-empty
 // rmdir fails, and empty rmdir succeeds after draining the child.
-// Input: Dispatched task mkdirs P + P/C, rmdirs P (fail), unlinks C,
+// Input: Dispatched task mkdirs P + P/C, rmdirs P (fail), rmdirs C,
 // rmdirs P (ok).
-// Expect: rmdir-nonempty != 0; unlink 0; rmdir-empty 0.
+// Expect: rmdir-nonempty != 0; child rmdir 0; rmdir-empty 0.
 // Depends: kernel::Syscall, tmpfs unlink
 JARVIS_TEST(vfsd_rmdir_nonempty, "PRE: vfsd, iocd | POST: none") {
     static uint64_t g_rmdir_full = 0;
@@ -614,7 +614,7 @@ JARVIS_TEST(vfsd_rmdir_nonempty, "PRE: vfsd, iocd | POST: none") {
             if (g_rmdir_full == 0)
                 return;
             g_unlink = Syscall::handle(
-                static_cast<uint64_t>(SyscallNumber::UNLINK),
+                static_cast<uint64_t>(SyscallNumber::RMDIR),
                 reinterpret_cast<uint64_t>(child), 0, 0, 0, nullptr);
             g_rmdir_empty = Syscall::handle(
                 static_cast<uint64_t>(SyscallNumber::RMDIR),

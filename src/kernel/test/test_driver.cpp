@@ -45,8 +45,6 @@
 
 using namespace kernel;
 
-namespace {
-
 // Runmode: kernel
 // Testidea: FLAW-08 — Serial::puts/putchar return promptly on a live COM1
 //           (the bounded THRE polls must not hang and must emit).
@@ -86,8 +84,6 @@ JARVIS_TEST(keyboard_init_bounded_drain, "PRE: iocd | POST: none") {
     JARVIS_ASSERT(!arch::Keyboard::is_alt());
     JARVIS_TEST_PASS();
 }
-
-} // namespace
 
 // Runmode: kernel
 // Testidea: SHM TX ring protocol on real frames (issue #51 step-c-prime):
