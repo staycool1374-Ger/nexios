@@ -29,6 +29,7 @@
 ///        Tests that create VFS objects or change cwd always undo it.
 
 #include <test.hpp>
+#include <kernel/log/dmesg.hpp>
 #include <logger.hpp>
 #include <services/shell.hpp>
 #include <kernel/log/console_client.hpp>
@@ -847,6 +848,7 @@ JARVIS_TEST(shell_driver_and_loader_commands,
 //         human form is non-empty; the malformed inject prints its usage.
 // Depends: service::Shell, kernel::log::DmesgService
 JARVIS_TEST(shell_dmesg_inject_and_render, "PRE: vfsd, iocd | POST: none") {
+    kernel::log::DmesgService::instance().clear();
     char injected[k_capture_size];
     run_shell("dmesg -i 1 2 zz-dmesg-marker", injected, sizeof(injected));
 

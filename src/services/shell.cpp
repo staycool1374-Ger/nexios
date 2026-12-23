@@ -3667,7 +3667,8 @@ void Shell::cmd_mkdir(int argc, const char** argv) {
 #if CONFIG_VFS_SRV
     const int64_t r = kernel::vfs_channel_client::mkdir(*task, argv[1], 0);
     if (r != 0 && r != kernel::vfs_channel_client::kRouteKernelLocal) {
-        shell_error_path("mkdir", argv[1], "failed");
+        shell_error_path("mkdir", argv[1],
+                         "Path or vnode not found");
     }
 #else
     shell_error_path("mkdir", argv[1], "failed");
@@ -4759,7 +4760,6 @@ void Shell::cmd_touch(int argc, const char** argv) {
     shell_error_path("touch", argv[1], "failed");
 #endif
 }
-
 void Shell::cmd_dmesg(int argc, const char** argv) {
     bool human = false;
     if (argc >= 2) {
@@ -4803,7 +4803,6 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         char buf[256];
         char* p = buf;
         char* end = buf + sizeof(buf) - 1;
-
         if (human) {
             // Human-readable: "YYYY-MM-DD hh:mm:ss:mmm task  ERR_NAME  msg"
             // Convert ticks to wall-clock nanoseconds (assumes 1 tick = 1 ms = 1e6 ns)
@@ -4814,7 +4813,6 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
             const char* dp = dt;
             while (*dp && p < end) *p++ = *dp++;
             *p++ = ' ';
-
             // Task name start position for padding
             char* name_start = p;
             auto* tcb = kernel::Scheduler::find_task(e.task_id);
@@ -4832,7 +4830,6 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
             }
             // Left-pad name column to 14 chars minimum
             while (p - name_start < 14 && p < end) *p++ = ' ';
-
             // Error name
             const char* sub = kernel::log::subsystem_name(e.subsystem);
             while (*sub && p < end) *p++ = *sub++;

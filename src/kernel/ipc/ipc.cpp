@@ -54,6 +54,7 @@
 #include <kernel/sync/park_lock.hpp>
 #include <assert.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/test/test_isolate.hpp>
 
 namespace kernel {
 
@@ -5365,6 +5366,7 @@ void vfs_route_task_died(TaskControlBlock &task, uint64_t task_id,
 
 int64_t vfs_route_open(TaskControlBlock &task, const char *path,
                        uint64_t flags) {
+    kernel::test::mark_vfs_touched();
     char canon[64];
     const int cr = canonicalize(task, path, canon);
     if (cr < 0) {
@@ -5504,6 +5506,7 @@ int64_t vfs_route_open(TaskControlBlock &task, const char *path,
 
 int64_t vfs_route_stat(TaskControlBlock &task, const char *path,
                        vfs::VfsStat &out) {
+    kernel::test::mark_vfs_touched();
     char canon[64];
     const int cr = canonicalize(task, path, canon);
     if (cr < 0) {
@@ -5540,6 +5543,7 @@ int64_t vfs_route_stat(TaskControlBlock &task, const char *path,
 
 int64_t vfs_route_readdir(TaskControlBlock &task, int fd, uint64_t &pos,
                           vfs::Dirent &dent) {
+    kernel::test::mark_vfs_touched();
     auto *f = task.fd_table.get(fd);
     if (!f) {
         return -static_cast<int64_t>(vfs_srv::kVfsErrnoENOENT);
@@ -5575,6 +5579,7 @@ int64_t vfs_route_readdir(TaskControlBlock &task, int fd, uint64_t &pos,
 
 int64_t vfs_route_mkdir(TaskControlBlock &task, const char *path,
                         uint16_t mode) {
+    kernel::test::mark_vfs_touched();
     char canon[64];
     const int cr = canonicalize(task, path, canon);
     if (cr < 0) {
@@ -5612,6 +5617,7 @@ int64_t vfs_route_mkdir(TaskControlBlock &task, const char *path,
 
 int64_t vfs_route_unlink(TaskControlBlock &task, const char *path,
                          bool rmdir) {
+    kernel::test::mark_vfs_touched();
     char canon[64];
     const int cr = canonicalize(task, path, canon);
     if (cr < 0) {
@@ -5663,6 +5669,7 @@ bool vfs_route_is_pd_fd(const cap::FileDescription &f) {
 
 int64_t vfs_route_read(cap::FileDescription &f, TaskControlBlock &task,
                        uint8_t *out, uint64_t count) {
+    kernel::test::mark_vfs_touched();
     if (!vfs_route_is_pd_fd(f)) {
         return vfs_channel_client::kRouteKernelLocal;
     }
@@ -5834,6 +5841,7 @@ exit: {
 
 int64_t vfs_route_write(cap::FileDescription &f, TaskControlBlock &task,
                         const uint8_t *in, uint64_t count) {
+    kernel::test::mark_vfs_touched();
     if (!vfs_route_is_pd_fd(f)) {
         return vfs_channel_client::kRouteKernelLocal;
     }

@@ -2,12 +2,10 @@
 2026-08-12 20:24:44 servers_vfsd PASSED: 18 FAILED: 0 TIME: 467ms
 2026-08-14 20:44:52 servers_vfsd PASSED: 18 FAILED: 0 TIME: 2464ms (Phase5)
 2026-09-15 18:11:14 servers_vfsd PASSED: 18 FAILED: 0 TIME: 19s
-2026-10-18 16:21:40 servers_iocd PASSED: 7 FAILED: 0 TIME: 510ms
 2026-10-18 17:26:13 servers_iocd PASSED: 7 FAILED: 0 TIME: 517ms
 2026-10-21 21:04:24 servers_iocd PASSED: 7 FAILED: 0 TIME: 531ms STATUS: #303-x86_64-mmio-not-stubs
 2026-10-22 20:20:00 servers_iocd PASSED: 7 FAILED: 0 TIME: 241ms STATUS: #303-aarch64-MMIO-live-verify
 2026-10-22 20:20:00 servers_iocd PASSED: 7 FAILED: 0 TIME: 244ms STATUS: #303-riscv64-MMIO-live-verify
-2026-12-15 09:57:40 servers_daemon_restart PASSED: 20 FAILED: 0 TIME: 1750ms
 2026-12-15 09:58:44 servers_daemon_restart PASSED: 20 FAILED: 0 TIME: 473ms
 2026-12-15 15:48:29 servers_health PASSED: 5 FAILED: 0 TIME: 400ms
 2026-12-16 00:57:26 servers_daemon_restart PASSED: 20 FAILED: 0 TIME: 1783ms
@@ -25,3 +23,5 @@
 2026-12-23 12:46:17 servers_vfsd_auth PASSED: 25 FAILED: 2 TIME: 4602ms
 2026-12-23 12:47:05 servers_vfsd_auth PASSED: 25 FAILED: 2 TIME: 4730ms
 2026-12-23 12:48:19 servers_vfsd_auth PASSED: 27 FAILED: 0 TIME: 5036ms
+2026-12-23 13:07:34 servers_iocd PASSED: 7 FAILED: 0 TIME: 2687ms
+2026-12-23 13:09:38 servers_daemon_restart PASSED: 20 FAILED: 1 TIME: 166687ms

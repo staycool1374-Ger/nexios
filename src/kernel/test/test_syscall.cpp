@@ -1087,7 +1087,10 @@ JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
                      static_cast<uint64_t>(SyscallNumber::MEM_PRESSURE_RECV));
     JARVIS_ASSERT_EQ(107ULL,
                      static_cast<uint64_t>(SyscallNumber::HEALTH_STATUS));
-    JARVIS_ASSERT_EQ(108ULL, static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
+    JARVIS_ASSERT_EQ(108ULL, static_cast<uint64_t>(SyscallNumber::SC_BIND));
+    JARVIS_ASSERT_EQ(109ULL, static_cast<uint64_t>(SyscallNumber::SC_UNBIND));
+    JARVIS_ASSERT_EQ(110ULL, static_cast<uint64_t>(SyscallNumber::SC_DONATE));
+    JARVIS_ASSERT_EQ(111ULL, static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_ASSERT(static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL) > 79ULL);
     auto *t = run_syscall_task([]() {
         g_ver = Syscall::handle(

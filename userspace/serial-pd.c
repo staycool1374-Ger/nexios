@@ -268,6 +268,11 @@ static int map_rx_ring(unsigned long handle, unsigned long size) {
 static void rx_poll(void) {
     if (!g_rx_mapped)
         return;
+#if defined(__x86_64__)
+    if ((uart_inb((unsigned long)(g_uart_phys + UART_MCR_OFF)) &
+         UART_MCR_LOOP) != 0)
+        return;
+#endif
     for (int i = 0; i < 32; i++) {
         unsigned char ch = 0;
         unsigned char elem[SERIAL_TX_RING_ESZ];
