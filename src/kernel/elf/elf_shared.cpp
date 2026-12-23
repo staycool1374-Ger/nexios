@@ -19,7 +19,6 @@
 /// @file elf_shared.cpp
 /// @brief Shared-object / dynamic linking implementation (issue #95).
 ///        DT_NEEDED resolution, GOT/PLT fixups, relocation handling.
-
 #include <kernel/elf/elf_shared.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/elf/elf.hpp>
@@ -32,13 +31,12 @@
 #include <kernel/memory/vmm_errors.hpp> // issue #366 Q2b: checked unmaps
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 #include <constants.hpp>
 #include <logger.hpp>
 #include <string.hpp>
-
 namespace kernel {
 namespace elf {
-
 LoadedLibrary *SharedLibCache::find(const char *soname) {
     if (!soname) {
         return nullptr;
@@ -52,7 +50,6 @@ LoadedLibrary *SharedLibCache::find(const char *soname) {
     }
     return nullptr;
 }
-
 LoadedLibrary *SharedLibCache::register_lib(const char *soname,
                                             uint64_t load_base,
                                             uint64_t load_size) {
@@ -73,7 +70,6 @@ LoadedLibrary *SharedLibCache::register_lib(const char *soname,
     }
     return nullptr;
 }
-
 void SharedLibCache::acquire(const char *soname) {
     if (!soname) {
         return;
@@ -87,7 +83,6 @@ void SharedLibCache::acquire(const char *soname) {
         }
     }
 }
-
 void SharedLibCache::release(const char *soname) {
     if (!soname) {
         return;
@@ -133,7 +128,6 @@ void SharedLibCache::release(const char *soname) {
         }
     }
 }
-
 void SharedLibCache::clear_in_progress(const char *soname) {
     if (!soname) {
         return;
@@ -147,10 +141,8 @@ void SharedLibCache::clear_in_progress(const char *soname) {
         }
     }
 }
-
 // ---- Stage B/C pipeline (issue #95) ----
 namespace {
-
 // Bounded string length (the global strlen is unbounded — never use it
 // on untrusted image bytes).
 uint64_t strnlen_capped(const char *s, uint64_t max) {
@@ -160,7 +152,6 @@ uint64_t strnlen_capped(const char *s, uint64_t max) {
     }
     return n;
 }
-
 // Fail-closed overlap: overflow on either end counts as overlap.
 bool ranges_overlap(uint64_t a_base, uint64_t a_size, uint64_t b_base,
                     uint64_t b_size) {
@@ -174,7 +165,6 @@ bool ranges_overlap(uint64_t a_base, uint64_t a_size, uint64_t b_base,
     }
     return a_base < b_end && b_base < a_end;
 }
-
 // Append "->soname" to the fail chain (bounded, always NUL-terminated).
 void chain_append(DepResolveContext *ctx, const char *soname) {
     uint64_t len = strnlen_capped(ctx->fail_chain,
@@ -194,7 +184,6 @@ void chain_append(DepResolveContext *ctx, const char *soname) {
     }
     ctx->fail_chain[len] = '\0';
 }
-
 // Count DT_NEEDED entries (get_needed caps silently; over-cap must fail).
 uint64_t count_needed(const DynView *view) {
     uint64_t n = 0;
@@ -205,7 +194,6 @@ uint64_t count_needed(const DynView *view) {
     }
     return n;
 }
-
 // Write 8 bytes to a user VA mapped in a foreign pml4: validate the VA
 // range, walk the target tables (unmapped = fail), then write through
 // the HHDM alias.  CheckedPtr itself only covers the current address
@@ -226,14 +214,12 @@ bool target_write_u64(uint64_t pml4, uint64_t va, uint64_t value) {
     *reinterpret_cast<uint64_t *>(alias) = value;
     return true;
 }
-
 // Free a PMM page run allocated for a file image buffer.
 void free_image_pages(uint64_t phys, uint64_t npages) {
     for (uint64_t i = 0; i < npages; ++i) {
         PMM::free_page(phys + i * arch::PAGE_SIZE);
     }
 }
-
 // Release one request's retained image (cache slot bookkeeping is the
 // caller's job: clear_in_progress + release on failure paths).
 void drop_image(DepResolveContext *ctx, uint64_t idx) {
@@ -245,9 +231,7 @@ void drop_image(DepResolveContext *ctx, uint64_t idx) {
     ctx->images[idx] = nullptr;
     ctx->image_sizes[idx] = 0;
 }
-
 } // namespace
-
 void free_resolve_images(DepResolveContext *ctx) {
     if (!ctx) {
         return;
@@ -257,7 +241,6 @@ void free_resolve_images(DepResolveContext *ctx) {
     }
     ctx->image_count = 0;
 }
-
 void unmap_acquired_ro(uint64_t pml4, const DepResolveContext *ctx,
                        uint64_t idx) {
     if (!ctx || idx >= ctx->acquired_count) {
@@ -282,7 +265,6 @@ void unmap_acquired_ro(uint64_t pml4, const DepResolveContext *ctx,
         }
     }
 }
-
 void release_task_libs(TaskControlBlock *tcb) {    if (!tcb || tcb->needed_lib_count == 0) {
         return;
     }
@@ -312,7 +294,6 @@ void release_task_libs(TaskControlBlock *tcb) {    if (!tcb || tcb->needed_lib_c
     }
     tcb->needed_lib_count = 0;
 }
-
 LoadedLibrary *SharedLibCache::reserve(const char *soname,
                                        bool *out_created) {
     if (!soname || !out_created) {
@@ -341,7 +322,6 @@ LoadedLibrary *SharedLibCache::reserve(const char *soname,
     }
     return nullptr;
 }
-
 // Forward declarations for the mutually recursive Stage-B core.
 static ElfError load_one(const char *soname, DepResolveContext *ctx,
                          uint64_t depth, uint64_t *out_base);
@@ -356,9 +336,7 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
 static bool page_file_bytes(const ELF64Header *hdr, const uint8_t *image,
                             uint64_t size, uint64_t va, uint64_t *out_off,
                             uint64_t *out_len, uint64_t *out_dst);
-
 namespace {
-
 // Overflow-safe range check: [off, off+len) must lie within [0, size).
 bool in_image(uint64_t off, uint64_t len, uint64_t size) {
     if (len > size) {
@@ -369,7 +347,6 @@ bool in_image(uint64_t off, uint64_t len, uint64_t size) {
     }
     return true;
 }
-
 // First program header of a type (phdr table itself bounds-checked).
 const ELF64ProgramHeader *find_phdr(const ELF64Header *hdr,
                                     const uint8_t *image, uint64_t size,
@@ -393,19 +370,72 @@ const ELF64ProgramHeader *find_phdr(const ELF64Header *hdr,
     }
     return nullptr;
 }
-
 } // namespace
-
 // (va_to_offset and the dynamic-section readers follow the pipeline
 // bodies below; they only use in_image/find_phdr via internal calls.)
 static bool apply_view(const DynView *view, const uint8_t *image,
                        uint64_t size, uint64_t load_base,
                        DepResolveContext *ctx, const char *soname,
                        const ELF64Header *hdr);
-
-// Read a whole vnode into a contiguous PMM run (size pre-bounded by the
+// #476 S5-A: shared-image reads via the VFSD channel client (no LocalNode).
+static int64_t read_shared_fd(cap::FileDescription *fd,
+                              TaskControlBlock &task, uint8_t *dst,
+                              uint64_t len, uint64_t off) {
+#if CONFIG_VFS_SRV
+    if (fd == nullptr || fd->open_id == 0) {
+        return -1;
+    }
+#else
+    (void)fd;
+    (void)task;
+    (void)dst;
+    (void)len;
+    (void)off;
+    return -1;
+#endif
+    uint64_t pos = 0;
+    if (vfs_channel_client::lseek(*fd, static_cast<int64_t>(off),
+                                  vfs::SEEK_SET, pos) < 0) {
+        return -1;
+    }
+    return vfs_channel_client::read(*fd, task, dst, len);
+}
+static bool open_shared_path(const char *path, TaskControlBlock *&task,
+                             int &fd_out, uint64_t &size_out) {
+    task = Scheduler::current_task();
+    if (task == nullptr) {
+        return false;
+    }
+    const int64_t fd = vfs_channel_client::open(
+        *task, path, static_cast<uint64_t>(vfs::O_RDONLY));
+    if (fd < 0) {
+        return false;
+    }
+    auto *desc = task->fd_table.get(static_cast<int>(fd));
+    vfs::VfsStat st{};
+#if CONFIG_VFS_SRV
+    const bool desc_open = desc != nullptr && desc->open_id != 0;
+#else
+    const bool desc_open = false;
+    (void)desc;
+#endif
+    if (!desc_open || !vfs_channel_client::fstat(*desc, st)) {
+        task->fd_table.free(static_cast<int>(fd));
+        return false;
+    }
+    fd_out = static_cast<int>(fd);
+    size_out = st.st_size;
+    return true;
+}
+static void close_shared_path(TaskControlBlock *task, int fd) {
+    if (task != nullptr && fd >= 0) {
+        task->fd_table.free(fd);
+    }
+}
+// Read a whole file into a contiguous PMM run (size pre-bounded by the
 // caller).  Returns base phys, 0 on failure (OOM/read/cancel).
-static uint64_t read_image_pages(vfs_client::LocalNode *vn, uint64_t size,
+static uint64_t read_image_pages(cap::FileDescription *fd,
+                                 TaskControlBlock &task, uint64_t size,
                                  uint64_t *out_npages,
                                  DepResolveContext *ctx) {
     uint64_t npages = (size + arch::PAGE_SIZE - 1) / arch::PAGE_SIZE;
@@ -424,8 +454,8 @@ static uint64_t read_image_pages(vfs_client::LocalNode *vn, uint64_t size,
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         auto *dst = reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + base +
                                                 i * arch::PAGE_SIZE);
-        int64_t r = vfs_client::local_read(vn, dst, want,
-                                           i * arch::PAGE_SIZE);
+        int64_t r = read_shared_fd(fd, task, dst, want,
+                                   i * arch::PAGE_SIZE);
         if (r != static_cast<int64_t>(want)) {
             free_image_pages(base, npages);
             return 0;
@@ -439,7 +469,6 @@ static uint64_t read_image_pages(vfs_client::LocalNode *vn, uint64_t size,
     *out_npages = npages;
     return base;
 }
-
 // Final executable flag of the PT_LOAD covering va (for hit-path maps).
 static bool page_executable(const ELF64Header *hdr, const uint8_t *image,
                             uint64_t size, uint64_t va, bool *out_exec) {
@@ -466,7 +495,6 @@ static bool page_executable(const ELF64Header *hdr, const uint8_t *image,
     }
     return false;
 }
-
 // Cache-hit path: overlap + budget checks, map shared RO pages and
 // fresh RW copies (content re-read from the file), acquire, record.
 static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
@@ -507,17 +535,19 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
         __builtin_memcpy(path + d, name, n + 1);
     }
     path[sizeof(path) - 1] = '\0';
-    vfs_client::LocalNode *vn = vfs_client::local_resolve(path);
-    const uint64_t vn_size = vn ? vfs_client::local_size(vn) : 0;
-    if (!vn || !vfs_client::local_has_read(vn) ||
+    TaskControlBlock *ftask = nullptr;
+    int ffd = -1;
+    uint64_t vn_size = 0;
+    if (!open_shared_path(path, ftask, ffd, vn_size) ||
         vn_size != slot->file_size) {
-        vfs_client::local_release(vn); // issue #268 (null-safe)
+        close_shared_path(ftask, ffd);
         return ElfError::NOT_FOUND; // Missing or changed under us.
     }
+    auto *fdesc = ftask->fd_table.get(ffd);
     uint64_t npages = 0;
-    uint64_t buf = read_image_pages(vn, vn_size, &npages, ctx);
+    uint64_t buf = read_image_pages(fdesc, *ftask, vn_size, &npages, ctx);
+    close_shared_path(ftask, ffd); // image buffered; channel unneeded below
     if (buf == 0) {
-        vfs_client::local_release(vn); // issue #268
         return ElfError::NOMEM;
     }
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -529,7 +559,6 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
     uint64_t npg = slot->num_phys_pages;
     if (npg > MAX_LIB_PHYS_PAGES) {
         free_image_pages(buf, npages);
-        vfs_client::local_release(vn); // issue #268: owned on every exit
         return ElfError::INVALID_ELF; // Corrupt slot: fail closed.
     }
     for (uint64_t i = 0; i < npg; ++i) {
@@ -587,7 +616,6 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
     }
     if (err != ElfError::OK) {
         free_image_pages(buf, npages);
-        vfs_client::local_release(vn); // issue #268
         return err;
     }
     // Relocate the fresh RW copies for this task (same values: fixed
@@ -601,7 +629,6 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
         ctx->image_count >= MAX_DEP_DEPTH + 1) {
         free_image_pages(buf, npages);
         SharedLibCache::instance().release(name);
-        vfs_client::local_release(vn); // issue #268
         return ElfError::NOMEM;
     }
     SharedLibCache::instance().acquire(name);
@@ -624,15 +651,12 @@ static ElfError map_hit(LoadedLibrary *slot, DepResolveContext *ctx,
         --ctx->acquired_count;
         free_image_pages(buf, npages);
         SharedLibCache::instance().release(name);
-        vfs_client::local_release(vn); // issue #268
         return ElfError::INVALID_ELF;
     }
     ctx->mapped_bytes += slot->load_size;
     *out_base = slot->load_base;
-    vfs_client::local_release(vn); // issue #268: image retained in ctx, vnode done
     return ElfError::OK;
 }
-
 // File coverage of one VA page: overlap of [va, va+4K) with the
 // file-backed prefix of the PT_LOAD covering va.  validate_segment (run
 // by the caller beforehand) proved the segment arithmetic overflow-free
@@ -674,7 +698,6 @@ static bool page_file_bytes(const ELF64Header *hdr, const uint8_t *image,
     }
     return false;
 }
-
 // Compute the fixed load range of an image (min PT_LOAD vaddr, total).
 // Returns false on overflow or empty range.
 static bool image_range(const ELF64Header *hdr, const uint8_t *image,
@@ -720,7 +743,6 @@ static bool image_range(const ELF64Header *hdr, const uint8_t *image,
     *out_total = hi - lo;
     return true;
 }
-
 // Map one image page (fresh phys) with final flags; file_len bytes go
 // at dst_off, the rest is zeroed (bss / unaligned head).
 static ElfError map_one_page(DepResolveContext *ctx, uint64_t va,
@@ -745,13 +767,11 @@ static ElfError map_one_page(DepResolveContext *ctx, uint64_t va,
     *out_phys = phys;
     return ElfError::OK;
 }
-
 struct MapOut {
     uint64_t phys[MAX_LIB_PHYS_PAGES];
     uint64_t writable;
     uint64_t count;
 };
-
 // Map all PT_LOADs of an image in VA order (= cache file-page order).
 static ElfError map_image(const ELF64Header *hdr, const uint8_t *image,
                           uint64_t size, DepResolveContext *ctx,
@@ -806,7 +826,6 @@ static ElfError map_image(const ELF64Header *hdr, const uint8_t *image,
     }
     return ElfError::OK;
 }
-
 bool load_shared_object(const char *soname, DepResolveContext *ctx,
                         uint64_t depth, uint64_t *out_load_base) {
     if (!soname || soname[0] == '\0' || !ctx || !out_load_base) {
@@ -848,7 +867,6 @@ bool load_shared_object(const char *soname, DepResolveContext *ctx,
     }
     return true;
 }
-
 // Fresh load of a reserved slot: discover, buffer, validate, overlap +
 // budget checks, map, fill slot, recurse into its own deps.
 static ElfError load_fresh(const char *name, LoadedLibrary *slot,
@@ -868,19 +886,21 @@ static ElfError load_fresh(const char *name, LoadedLibrary *slot,
         __builtin_memcpy(path + d, name, n + 1);
     }
     path[sizeof(path) - 1] = '\0';
-    vfs_client::LocalNode *vn = vfs_client::local_resolve(path);
-    if (!vn || !vfs_client::local_has_read(vn)) {
-        vfs_client::local_release(vn); // issue #268 (null-safe)
+    TaskControlBlock *ftask = nullptr;
+    int ffd = -1;
+    uint64_t size = 0;
+    if (!open_shared_path(path, ftask, ffd, size)) {
+        close_shared_path(ftask, ffd);
         return ElfError::NOT_FOUND;
     }
-    uint64_t size = vfs_client::local_size(vn);
     if (size == 0 || size > MAX_SO_FILE_SIZE) {
-        vfs_client::local_release(vn); // issue #268
+        close_shared_path(ftask, ffd);
         return ElfError::NOMEM;
     }
+    auto *fdesc = ftask->fd_table.get(ffd);
     uint64_t npages = 0;
-    uint64_t buf = read_image_pages(vn, size, &npages, ctx);
-    vfs_client::local_release(vn); // issue #268: image buffered, vnode unneeded below
+    uint64_t buf = read_image_pages(fdesc, *ftask, size, &npages, ctx);
+    close_shared_path(ftask, ffd); // image buffered; channel unneeded below
     if (buf == 0) {
         return ElfError::NOMEM;
     }
@@ -968,7 +988,6 @@ static ElfError load_fresh(const char *name, LoadedLibrary *slot,
     }
     return err;
 }
-
 // Single-soname driver shared by the public entry and the recursion.
 static ElfError load_one(const char *soname, DepResolveContext *ctx,
                          uint64_t depth, uint64_t *out_base) {
@@ -1002,7 +1021,6 @@ static ElfError load_one(const char *soname, DepResolveContext *ctx,
     }
     return err;
 }
-
 static ElfError resolve_image(const ELF64Header *hdr, const uint8_t *image,
                               uint64_t size, DepResolveContext *ctx,
                               uint64_t depth, uint64_t load_base) {
@@ -1040,7 +1058,6 @@ static ElfError resolve_image(const ELF64Header *hdr, const uint8_t *image,
     (void)load_base;
     return ElfError::OK;
 }
-
 bool resolve_dependencies(const ELF64Header *hdr, const uint8_t *file_data,
                           uint64_t file_size, DepResolveContext *ctx,
                           uint64_t depth, uint64_t load_base) {
@@ -1080,7 +1097,6 @@ bool resolve_dependencies(const ELF64Header *hdr, const uint8_t *file_data,
     }
     return true;
 }
-
 bool relocate_closure(DepResolveContext *ctx) {
     if (!ctx) {
         return false;
@@ -1096,7 +1112,6 @@ bool relocate_closure(DepResolveContext *ctx) {
     }
     return true;
 }
-
 // Look up one image's table for a GLOBAL/WEAK definition.
 // Returns 1 = defined (value set), 0 = not here, -1 = corrupt entry.
 static int64_t lookup_one(DepResolveContext *ctx, uint64_t idx,
@@ -1154,7 +1169,6 @@ static int64_t lookup_one(DepResolveContext *ctx, uint64_t idx,
     }
     return 0;
 }
-
 // Look up a symbol closure-wide: own image first, then closure order.
 // Returns false when undefined everywhere (caller fails closed), except
 // WEAK-undefined which resolves to 0.
@@ -1177,7 +1191,6 @@ static bool lookup_symbol(DepResolveContext *ctx, uint64_t self_idx,
     }
     return false;
 }
-
 // Apply one RELA table (DT_RELA or DT_JMPREL, both RELA-form).
 // Fixed-address model (§2.2): images link at their load VAs, so the
 // load bias (mapped base − link base) is normally 0; base-0 (PIE-style)
@@ -1241,7 +1254,6 @@ static bool apply_rela_table(const ELF64Rela *table, uint64_t count,
     }
     return true;
 }
-
 static bool apply_view(const DynView *view, const uint8_t *image,
                        uint64_t size, uint64_t load_base,
                        DepResolveContext *ctx, const char *soname,
@@ -1322,7 +1334,6 @@ static bool apply_view(const DynView *view, const uint8_t *image,
     }
     return true;
 }
-
 bool apply_relocations(const ELF64Header *hdr, const uint8_t *file_data,
                        uint64_t file_size, uint64_t load_base,
                        DepResolveContext *ctx, const char *soname) {
@@ -1337,12 +1348,9 @@ bool apply_relocations(const ELF64Header *hdr, const uint8_t *file_data,
     return apply_view(&view, file_data, file_size, load_base, ctx, soname,
                       hdr);
 }
-
 namespace {
-
 // (in_image/find_phdr live in the pipeline block above and are reused
 // here; strnlen via strnlen_capped.)
-
 // Translate a runtime VA to a file offset via PT_LOAD segments (only the
 // file-backed prefix filesz, never bss tail).
 bool va_to_offset(const ELF64Header *hdr, const uint8_t *image,
@@ -1379,7 +1387,6 @@ bool va_to_offset(const ELF64Header *hdr, const uint8_t *image,
     }
     return false;
 }
-
 // A dynstr offset is usable only if it starts a NUL-terminated string
 // fully inside [strtab, strtab+strsz).
 bool dynstr_ok(const char *strtab, uint64_t strsz, uint64_t off) {
@@ -1388,9 +1395,7 @@ bool dynstr_ok(const char *strtab, uint64_t strsz, uint64_t off) {
     }
     return strnlen_capped(strtab + off, strsz - off) < strsz - off;
 }
-
 } // namespace
-
 const char *get_soname(const DynView *view) {
     if (!view || !view->dyn) {
         return nullptr;
@@ -1406,7 +1411,6 @@ const char *get_soname(const DynView *view) {
     }
     return nullptr;
 }
-
 size_t get_needed(const DynView *view, const char **needed) {
     if (!view || !view->dyn || !needed) {
         return 0;
@@ -1427,7 +1431,6 @@ size_t get_needed(const DynView *view, const char **needed) {
     }
     return n;
 }
-
 bool read_dynamic_section(const ELF64Header *hdr, const uint8_t *file_data,
                           uint64_t file_size, DynView *out_view) {
     if (!hdr || !file_data || !out_view) {
@@ -1453,7 +1456,6 @@ bool read_dynamic_section(const ELF64Header *hdr, const uint8_t *file_data,
         file_data + dyn_phdr->offset);
     out_view->dyn = dyn;
     out_view->dyn_count = count;
-
     // First pass: locate the string/symbol tables.
     uint64_t strtab_va = 0;
     uint64_t symtab_va = 0;
@@ -1505,7 +1507,6 @@ bool read_dynamic_section(const ELF64Header *hdr, const uint8_t *file_data,
             reinterpret_cast<const ELF64Symbol *>(file_data + sym_off);
         out_view->sym_count = (file_size - sym_off) / out_view->syment;
     }
-
     // Second pass: relocation tables (strict subset: RELA with 24-byte
     // entries; REL and odd sizes fail closed).
     for (uint64_t i = 0; i < count; ++i) {
@@ -1572,6 +1573,5 @@ bool read_dynamic_section(const ELF64Header *hdr, const uint8_t *file_data,
     }
     return true;
 }
-
 } // namespace elf
 } // namespace kernel

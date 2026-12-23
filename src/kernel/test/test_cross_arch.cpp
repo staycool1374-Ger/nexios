@@ -46,7 +46,8 @@
 #include <initrd/initrd.hpp>
 #include "test_sched_helpers.hpp"
 #include <kernel/nexios_config.h>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 
 using namespace kernel;
 
@@ -549,24 +550,39 @@ JARVIS_TEST(cross_ipc_queue_full_behavior, "PRE: none | POST: none") {
 //
 // Runmode: kernel
 // Testidea: Resolve "/" and verify it is a directory
-// Input: vfs::resolve("/")
-// Expect: Non-null vnode with S_IFDIR
+// Input: vfs_channel_client::stat_path("/")
+// Expect: stat succeeds with S_IFDIR
 // Depends: kernel::vfs::resolve
 JARVIS_TEST(cross_vfs_resolve_root, "PRE: vfsd, iocd | POST: none") {
-    vfs::Vnode *vn = vfs::resolve("/");
-    JARVIS_ASSERT(vn != nullptr);
-    JARVIS_ASSERT(vn->mode & vfs::S_IFDIR);
+    auto *task = Scheduler::current_task();
+    JARVIS_ASSERT(task != nullptr);
+    vfs::VfsStat st{};
+    const int64_t rc = vfs_channel_client::stat_path(*task, "/", st);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT_EQ(0LL, rc);
+    JARVIS_ASSERT((st.st_mode & vfs::S_IFDIR) != 0);
+#else
+    JARVIS_ASSERT_EQ(vfs_channel_client::kRouteKernelLocal, rc);
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
 // Testidea: Resolve a nonexistent path returns nullptr
-// Input: vfs::resolve("/nonexistent_path_cross_arch_test_xyz")
-// Expect: nullptr
+// Input: vfs_channel_client::stat_path nonexistent
+// Expect: typed negative failure (ON) / kernel-local sentinel (OFF)
 // Depends: kernel::vfs::resolve
 JARVIS_TEST(cross_vfs_resolve_nonexistent, "PRE: vfsd, iocd | POST: none") {
-    vfs::Vnode *vn = vfs::resolve("/nonexistent_path_cross_arch_test_xyz");
-    JARVIS_ASSERT(vn == nullptr);
+    auto *task = Scheduler::current_task();
+    JARVIS_ASSERT(task != nullptr);
+    vfs::VfsStat st{};
+    const int64_t rc = vfs_channel_client::stat_path(
+        *task, "/nonexistent_path_cross_arch_test_xyz", st);
+#if CONFIG_VFS_SRV
+    JARVIS_ASSERT(rc < 0);
+#else
+    JARVIS_ASSERT_EQ(vfs_channel_client::kRouteKernelLocal, rc);
+#endif
     JARVIS_TEST_PASS();
 }
 

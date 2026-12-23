@@ -23,13 +23,15 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <services/shell.hpp>
-#include <services/terminal/terminal.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/keyboard.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/input/serial_input.hpp>
-#include <kernel/console/urc.hpp>
+#include <kernel/log/console_client.hpp>
+#include <kernel/task/boot_sdf.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/shm_ring.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/arch/qemu_debugcon.hpp>
 #include <kernel/arch/cpuid.hpp>
@@ -174,243 +176,109 @@ JARVIS_TEST(shell_loopback_manual_string, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_terminal_write, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("TESTMARKER");
-
-    char buf[256];
-    bool ok = serial_read_all(buf, sizeof(buf), 200000);
-    arch::outb(arch::COM1 + 4, mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf, "TESTMARKER"));
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+kernel::console_client::write("TESTMARKER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "TESTMARKER"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_simple_write, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("SIMPLE_TEST");
-
-    char buf[64];
-    bool ok = serial_read_all(buf, sizeof(buf), 200000);
-    arch::outb(arch::COM1 + 4, mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf, "SIMPLE_TEST"));
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+kernel::console_client::write("SIMPLE_TEST");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "SIMPLE_TEST"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_write_with_newline, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("LINE1\nLINE2\n");
-
-    char buf[512];
-    bool ok = serial_read_all(buf, sizeof(buf), 500000);
-    arch::outb(arch::COM1 + 4, mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf, "LINE1"));
-    JARVIS_ASSERT(serial_contains(buf, "LINE2"));
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+kernel::console_client::write("LINE1\nLINE2\n");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "LINE1"));
+    JARVIS_ASSERT(serial_contains(cap, "LINE2"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_echo_and_write, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("ALPHA");
-    service::Terminal::write("BETA");
-
-    char buf[512];
-    bool ok = serial_read_all(buf, sizeof(buf), 500000);
-    arch::outb(arch::COM1 + 4, mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf, "ALPHA"));
-    JARVIS_ASSERT(serial_contains(buf, "BETA"));
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+kernel::console_client::write("ALPHA");
+    kernel::console_client::write("BETA");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "ALPHA"));
+    JARVIS_ASSERT(serial_contains(cap, "BETA"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_heap_delete, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+kernel::console_client::write("BEFORE");
     char *tmp = new char[8];
     delete[] tmp;
-    service::Terminal::write("END");
-
-    char buf[512];
-    bool ok = serial_read_all(buf, sizeof(buf), 500000);
-    arch::outb(arch::COM1 + 4, mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf, "END"));
+    kernel::console_client::write("END");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "END"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_execute_serial, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("garbing");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 100000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, "Unknown"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, "Unknown"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_help_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    // #476 S5: help lists the full command table (> 512 B), so the capture
+    // buffer must hold it or the post-command "AFTER" marker is truncated.
+    char cap[4096] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("help");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    // Loopback FIFO window: buf1 holds BEFORE(6) + CRLF(2) + the first
-    // 8 header chars only — assert that prefix (as "Verfueg" did).
-    JARVIS_ASSERT(serial_contains(buf1, "Availab"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, "Availab"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_echo_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("echo Hello World");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, "Hello"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, "Hello"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_uptime_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("uptime");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, "Uptime"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, "Uptime"));
+    JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel (release)
@@ -422,9 +290,9 @@ JARVIS_TEST(shell_uptime_command, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(shell_tasks_memory_columns, "PRE: vfsd, iocd | POST: none") {
     // Capture must hold MAX_TASKS rows (~108 B each) + headers.
     char cap[CONFIG_MAX_TASKS * 128u + 512u];
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("tasks");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
 
     // New memory columns present in the header.
     JARVIS_ASSERT(serial_contains(cap, "/STACK"));
@@ -437,245 +305,94 @@ JARVIS_TEST(shell_tasks_memory_columns, "PRE: vfsd, iocd | POST: none") {
 }
 
 JARVIS_TEST(shell_pwd_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("pwd");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, "/"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, "/"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_which_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("locate help");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, " ("));
-    JARVIS_ASSERT(serial_contains(buf1, "help"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, " ("));
+    JARVIS_ASSERT(serial_contains(cap, "help"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_help_shows_which, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    // Verify "locate" is registered and would appear in help output.
-    // Can't capture full help via serial loopback (16-byte RX FIFO limit),
-    // so instead: run "locate locate" — dispatch proves registration,
-    // and cmd_which finding itself proves it's in the command list.
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("locate locate");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, " ("));
-    JARVIS_ASSERT(serial_contains(buf1, "locate"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, " ("));
+    JARVIS_ASSERT(serial_contains(cap, "locate"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_which_notfound, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("locate xyzzy");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
-    JARVIS_ASSERT(serial_contains(buf1, ": not"));
-    JARVIS_ASSERT(serial_contains(buf1, "xyzzy"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_ASSERT(serial_contains(cap, ": not"));
+    JARVIS_ASSERT(serial_contains(cap, "xyzzy"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_env_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("env");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_export_command, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("export FOO=bar");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_TEST_PASS();
 }
 
 JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
-    if (is_kvm()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    uint8_t orig_mcr = arch::inb(arch::COM1 + 4);
-    arch::outb(arch::COM1 + 4, orig_mcr | 0x10);
-    serial_flush_rx();
-
-    service::Terminal::write("BEFORE");
+    char cap[512] = {};
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("sleep 0");
-
-    char buf1[128];
-    size_t pos = 0;
-    for (int i = 0; i < 200000 && pos < sizeof(buf1) - 1; ++i) {
-        if (arch::inb(arch::COM1_LSR) & 1) {
-            buf1[pos++] = arch::inb(arch::COM1);
-        }
-        arch::pause();
-    }
-    buf1[pos] = '\0';
-
-    service::Terminal::write("AFTER");
-
-    char buf2[128];
-    bool ok = serial_read_all(buf2, sizeof(buf2), 500000);
-    arch::outb(arch::COM1 + 4, orig_mcr);
-
-    JARVIS_ASSERT(ok);
-    JARVIS_ASSERT(serial_contains(buf1, "BEFORE"));
-    JARVIS_ASSERT(serial_contains(buf2, "AFTER"));
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
+    JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
+    JARVIS_ASSERT(serial_contains(cap, "AFTER"));
+    JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
@@ -690,15 +407,15 @@ JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
     char cap[64] = {};
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("clear");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(cap[0] == '\0');
-    JARVIS_ASSERT(service::Terminal::at_line_start());
+    JARVIS_ASSERT(kernel::console_client::at_line_start());
     char after[64] = {};
-    service::Terminal::capture_begin(after, sizeof(after));
-    service::Terminal::write("AFTER_CLEAR");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(after, sizeof(after));
+    kernel::console_client::write("AFTER_CLEAR");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(after, "AFTER_CLEAR"));
     JARVIS_TEST_PASS();
 }
@@ -715,6 +432,37 @@ JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
 //         kernel hardware ring empty (no double delivery).
 // Depends: shell_try_get_key seam + iocd decode/queue + ownership routing.
 JARVIS_TEST(shell_key_delivery_via_seam, "PRE: vfsd, iocd | POST: none") {
+#if CONFIG_DRIVER_PD_KBD
+    // #476 S5: kbd-pd owns the PS/2 hardware; the kernel never touches
+    // the controller ports under KBD PD ownership.  Deliver one byte
+    // through the PD's KBD_INPUT SHM ring (the canonical input-client
+    // path) and verify the shell seam consumes it exactly once.
+    uint64_t cap_idx = 0;
+    kernel::pd_registry::CapRecord rec{};
+    JARVIS_ASSERT(kernel::pd_registry::find_role_cap_by_tag(
+        sdf::PdRole::KBD, sdf::CapTag::KBD_INPUT, cap_idx, rec));
+    JARVIS_ASSERT(rec.addr != 0 && rec.pages != 0);
+    auto *hdr = reinterpret_cast<kernel::shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + rec.addr);
+    auto *data_base = reinterpret_cast<uint8_t *>(
+        arch::HHDM_OFFSET + rec.addr + arch::PAGE_SIZE);
+    uint8_t elem[kernel::sdf::kSerialTxRingElemSize] = {};
+    elem[0] = 1;
+    elem[1] = 'a';
+    // Drain any stale bytes from an earlier test before injecting.
+    uint8_t stale[kernel::sdf::kSerialTxRingElemSize];
+    while (kernel::shm::shm_ring_pop(hdr, data_base, stale)) {
+    }
+    JARVIS_ASSERT(kernel::shm::shm_ring_push(hdr, data_base, elem));
+    char got = 0;
+    bool delivered = service::shell_try_get_key(got);
+    char second = 0;
+    const bool second_empty = !service::shell_try_get_key(second);
+    JARVIS_ASSERT_FMT(delivered, "seam saw no byte from kbd-pd input ring");
+    JARVIS_ASSERT_FMT(got == 'a', "seam byte 0x%x != 'a'", got);
+    JARVIS_ASSERT_FMT(second_empty, "seam delivered twice");
+    JARVIS_TEST_PASS();
+#else
     uint64_t iocd_pid = kernel::iocd::get_iocd_pid();
     JARVIS_ASSERT_FMT(iocd_pid != 0, "iocd not running");
     serial_flush_rx();
@@ -748,6 +496,7 @@ JARVIS_TEST(shell_key_delivery_via_seam, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT_FMT(second_empty, "seam delivered twice");
     JARVIS_ASSERT_FMT(ring_empty, "byte duplicated into kernel ring");
     JARVIS_TEST_PASS();
+#endif
 }
 
 // Runmode: kernel
@@ -821,24 +570,24 @@ JARVIS_TEST(shell_slice_normalized_newline, "PRE: vfsd, iocd | POST: none") {
 //         all counters zero, queue not pending.
 // Depends: console::urc emit/pop (issue #407)
 JARVIS_TEST(urc_emit_pop_fifo, "PRE: none | POST: none") {
-    console::urc::reset();
-    bool queued_elf = console::urc::emit(console::urc::Tag::Elf, "a");
-    bool queued_kill = console::urc::emit(console::urc::Tag::Kill, "b");
-    bool queued_test = console::urc::emit(console::urc::Tag::Test, "c");
+    console_client::async_reset_for_test();
+    bool queued_elf = console_client::async_emit(console_client::AsyncTag::Elf, "a");
+    bool queued_kill = console_client::async_emit(console_client::AsyncTag::Kill, "b");
+    bool queued_test = console_client::async_emit(console_client::AsyncTag::Test, "c");
     bool order_ok = queued_elf && queued_kill && queued_test;
-    char line_buf[console::urc::kLineMax] = {};
-    order_ok = order_ok && console::urc::pop(line_buf, sizeof(line_buf));
+    char line_buf[console_client::kLineMax] = {};
+    order_ok = order_ok && console_client::async_pop(line_buf, sizeof(line_buf));
     order_ok = order_ok && memcmp(line_buf, "[ELF] a", 8) == 0;
-    order_ok = order_ok && console::urc::pop(line_buf, sizeof(line_buf));
+    order_ok = order_ok && console_client::async_pop(line_buf, sizeof(line_buf));
     order_ok = order_ok && memcmp(line_buf, "[KILL] b", 9) == 0;
-    order_ok = order_ok && console::urc::pop(line_buf, sizeof(line_buf));
+    order_ok = order_ok && console_client::async_pop(line_buf, sizeof(line_buf));
     order_ok = order_ok && memcmp(line_buf, "[TST] c", 8) == 0;
-    bool drained = !console::urc::pop(line_buf, sizeof(line_buf));
-    bool counters_clean = console::urc::dropped_count() == 0 &&
-                          console::urc::truncated_count() == 0 &&
-                          console::urc::rejected_count() == 0;
-    bool queue_idle = !console::urc::pending();
-    console::urc::reset();
+    bool drained = !console_client::async_pop(line_buf, sizeof(line_buf));
+    bool counters_clean = console_client::async_dropped_count() == 0 &&
+                          console_client::async_truncated_count() == 0 &&
+                          console_client::async_rejected_count() == 0;
+    bool queue_idle = !console_client::async_pending();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(order_ok);
     JARVIS_ASSERT(drained);
     JARVIS_ASSERT(counters_clean);
@@ -853,23 +602,23 @@ JARVIS_TEST(urc_emit_pop_fifo, "PRE: none | POST: none") {
 //         truncated_count 1.
 // Depends: console::urc emit/pop (issue #407)
 JARVIS_TEST(urc_payload_truncation_counted, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     char long_payload[200] = {};
     for (size_t fill = 0; fill < sizeof(long_payload) - 1; ++fill)
         long_payload[fill] = 'x';
-    bool queued = console::urc::emit(console::urc::Tag::Elf, long_payload);
-    char line_buf[console::urc::kLineMax] = {};
-    bool popped = console::urc::pop(line_buf, sizeof(line_buf));
+    bool queued = console_client::async_emit(console_client::AsyncTag::Elf, long_payload);
+    char line_buf[console_client::kLineMax] = {};
+    bool popped = console_client::async_pop(line_buf, sizeof(line_buf));
     size_t line_len = 0;
     while (line_buf[line_len] != '\0' && line_len < sizeof(line_buf))
         ++line_len;
     bool head_ok = memcmp(line_buf, "[ELF] ", 6) == 0;
-    bool tail_ok = line_len == console::urc::kLineMax - 1 &&
+    bool tail_ok = line_len == console_client::kLineMax - 1 &&
                    line_buf[line_len - 1] == '.' &&
                    line_buf[line_len - 2] == '.' &&
                    line_buf[line_len - 3] == '.';
-    bool counted_once = console::urc::truncated_count() == 1;
-    console::urc::reset();
+    bool counted_once = console_client::async_truncated_count() == 1;
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(queued);
     JARVIS_ASSERT(popped);
     JARVIS_ASSERT(head_ok);
@@ -885,24 +634,24 @@ JARVIS_TEST(urc_payload_truncation_counted, "PRE: none | POST: none") {
 //         17th pop false.
 // Depends: console::urc emit/pop (issue #407)
 JARVIS_TEST(urc_overflow_drop_newest_keeps_order, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     for (size_t emit_idx = 0;
-         emit_idx < console::urc::kQueueDepth + 3; ++emit_idx) {
+         emit_idx < console_client::kQueueDepth + 3; ++emit_idx) {
         char payload[2] = {static_cast<char>('A' + emit_idx), '\0'};
-        (void)console::urc::emit(console::urc::Tag::Test, payload);
+        (void)console_client::async_emit(console_client::AsyncTag::Test, payload);
     }
-    bool drops_counted = console::urc::dropped_count() == 3;
+    bool drops_counted = console_client::async_dropped_count() == 3;
     bool order_kept = true;
-    char line_buf[console::urc::kLineMax] = {};
-    for (size_t pop_idx = 0; pop_idx < console::urc::kQueueDepth; ++pop_idx) {
+    char line_buf[console_client::kLineMax] = {};
+    for (size_t pop_idx = 0; pop_idx < console_client::kQueueDepth; ++pop_idx) {
         char want[8] = {'[', 'T', 'S', 'T', ']', ' ', '?', '\0'};
         want[6] = static_cast<char>('A' + pop_idx);
-        if (!console::urc::pop(line_buf, sizeof(line_buf)) ||
+        if (!console_client::async_pop(line_buf, sizeof(line_buf)) ||
             memcmp(line_buf, want, sizeof(want)) != 0)
             order_kept = false;
     }
-    bool drained = !console::urc::pop(line_buf, sizeof(line_buf));
-    console::urc::reset();
+    bool drained = !console_client::async_pop(line_buf, sizeof(line_buf));
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(drops_counted);
     JARVIS_ASSERT(order_kept);
     JARVIS_ASSERT(drained);
@@ -917,21 +666,21 @@ JARVIS_TEST(urc_overflow_drop_newest_keeps_order, "PRE: none | POST: none") {
 //         rejected_count 2 (late register + unknown id).
 // Depends: console::urc seal/register/emit (issue #407)
 JARVIS_TEST(urc_seal_rejects_new_prefix, "PRE: none | POST: none") {
-    console::urc::reset();
-    console::urc::seal();
-    bool was_sealed = console::urc::sealed();
-    uint8_t late_id = console::urc::register_prefix("NEW");
-    bool late_rejected = late_id == console::urc::kNoPrefix;
-    bool known_queues = console::urc::emit(console::urc::Tag::Elf, "ok");
+    console_client::async_reset_for_test();
+    console_client::async_seal();
+    bool was_sealed = console_client::async_sealed();
+    uint8_t late_id = console_client::async_register_prefix("NEW");
+    bool late_rejected = late_id == console_client::kNoPrefix;
+    bool known_queues = console_client::async_emit(console_client::AsyncTag::Elf, "ok");
     bool unknown_rejected =
-        !console::urc::emit(static_cast<console::urc::Tag>(0xFE), "bad");
-    bool rejects_counted = console::urc::rejected_count() == 2;
-    char line_buf[console::urc::kLineMax] = {};
-    bool known_pops = console::urc::pop(line_buf, sizeof(line_buf)) &&
+        !console_client::async_emit(static_cast<console_client::AsyncTag>(0xFE), "bad");
+    bool rejects_counted = console_client::async_rejected_count() == 2;
+    char line_buf[console_client::kLineMax] = {};
+    bool known_pops = console_client::async_pop(line_buf, sizeof(line_buf)) &&
                       memcmp(line_buf, "[ELF] ok", 9) == 0;
-    bool drained = !console::urc::pop(line_buf, sizeof(line_buf));
-    console::urc::reset();
-    bool seal_cleared = !console::urc::sealed();
+    bool drained = !console_client::async_pop(line_buf, sizeof(line_buf));
+    console_client::async_reset_for_test();
+    bool seal_cleared = !console_client::async_sealed();
     JARVIS_ASSERT(was_sealed);
     JARVIS_ASSERT(late_rejected);
     JARVIS_ASSERT(known_queues);
@@ -953,16 +702,16 @@ JARVIS_TEST(urc_seal_rejects_new_prefix, "PRE: none | POST: none") {
 //         before the first payload line.
 // Depends: shell_flush_urcs_for_test + console::urc (issue #407)
 JARVIS_TEST(urc_flush_frames_and_bounds, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     char capture[1024] = {};
-    service::Terminal::capture_begin(capture, sizeof(capture));
+    kernel::console_client::capture_begin(capture, sizeof(capture));
     for (size_t line_idx = 0; line_idx < 10; ++line_idx) {
         char payload[8] = {'l', 'i', 'n', 'e', '?', '\0', '\0', '\0'};
         payload[4] = static_cast<char>('0' + line_idx);
-        (void)console::urc::emit(console::urc::Tag::Test, payload);
+        (void)console_client::async_emit(console_client::AsyncTag::Test, payload);
     }
     bool flushed = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     bool bound_ok = flushed;
     size_t prev_pos = 0;
     for (size_t want_idx = 0; want_idx < 8 && bound_ok; ++want_idx) {
@@ -974,31 +723,31 @@ JARVIS_TEST(urc_flush_frames_and_bounds, "PRE: none | POST: none") {
     }
     bound_ok = bound_ok && !serial_contains(capture, "line8");
     bound_ok = bound_ok && !serial_contains(capture, "line9");
-    bool still_pending = console::urc::pending();
+    bool still_pending = console_client::async_pending();
     char capture_second[512] = {};
-    service::Terminal::capture_begin(capture_second, sizeof(capture_second));
+    kernel::console_client::capture_begin(capture_second, sizeof(capture_second));
     bool flushed_rest = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
-    bool rest_ok = flushed_rest && !console::urc::pending() &&
+    kernel::console_client::capture_end();
+    bool rest_ok = flushed_rest && !console_client::async_pending() &&
                    serial_contains(capture_second, "line8") &&
                    serial_contains(capture_second, "line9");
-    console::urc::reset();
-    for (size_t emit_idx = 0; emit_idx < console::urc::kQueueDepth + 1;
+    console_client::async_reset_for_test();
+    for (size_t emit_idx = 0; emit_idx < console_client::kQueueDepth + 1;
          ++emit_idx) {
         char payload[8] = {'o', 'v', 'f', '?', '\0', '\0', '\0', '\0'};
         payload[3] = static_cast<char>('a' + emit_idx);
-        (void)console::urc::emit(console::urc::Tag::Elf, payload);
+        (void)console_client::async_emit(console_client::AsyncTag::Elf, payload);
     }
     char capture_over[1024] = {};
-    service::Terminal::capture_begin(capture_over, sizeof(capture_over));
+    kernel::console_client::capture_begin(capture_over, sizeof(capture_over));
     bool flushed_over = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     size_t notice_at = substr_index(capture_over, "[URC] 1 dropped");
     size_t first_line_at = substr_index(capture_over, "ovfa");
     bool notice_ok = flushed_over && notice_at != kSubstrNotFound &&
                      first_line_at != kSubstrNotFound &&
                      notice_at < first_line_at;
-    console::urc::reset();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(bound_ok);
     JARVIS_ASSERT(still_pending);
     JARVIS_ASSERT(rest_ok);
@@ -1014,12 +763,12 @@ JARVIS_TEST(urc_flush_frames_and_bounds, "PRE: none | POST: none") {
 // Expect: flush false, capture empty.
 // Depends: shell_flush_urcs_for_test (issue #407)
 JARVIS_TEST(urc_empty_flush_prints_nothing, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     char capture[256] = {};
-    service::Terminal::capture_begin(capture, sizeof(capture));
+    kernel::console_client::capture_begin(capture, sizeof(capture));
     bool flushed = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
-    console::urc::reset();
+    kernel::console_client::capture_end();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(!flushed);
     JARVIS_ASSERT(capture[0] == '\0');
     JARVIS_TEST_PASS();
@@ -1033,13 +782,13 @@ JARVIS_TEST(urc_empty_flush_prints_nothing, "PRE: none | POST: none") {
 //         exactly one "abc".
 // Depends: shell_flush/redraw_for_test seams (issue #407)
 JARVIS_TEST(urc_redraw_keeps_typed_buffer, "PRE: none | POST: none") {
-    console::urc::reset();
-    (void)console::urc::emit(console::urc::Tag::Kill, "reaped");
+    console_client::async_reset_for_test();
+    (void)console_client::async_emit(console_client::AsyncTag::Kill, "reaped");
     char capture[1024] = {};
-    service::Terminal::capture_begin(capture, sizeof(capture));
+    kernel::console_client::capture_begin(capture, sizeof(capture));
     bool flushed = service::shell_flush_urcs_for_test();
     service::shell_redraw_for_test("abc", 3, 0);
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     size_t scan = 0;
     size_t last_nl = kSubstrNotFound;
     while (capture[scan] != '\0') {
@@ -1056,7 +805,7 @@ JARVIS_TEST(urc_redraw_keeps_typed_buffer, "PRE: none | POST: none") {
     bool order_ok = prompt_at != kSubstrNotFound &&
                     buffer_at != kSubstrNotFound && prompt_at < buffer_at;
     bool buffer_once = count_occurrences(tail, "abc") == 1;
-    console::urc::reset();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(flushed);
     JARVIS_ASSERT(has_block);
     JARVIS_ASSERT(urc_above);
@@ -1101,11 +850,10 @@ void register_shell_interaction_tests() {
 #include <test.hpp>
 #include <logger.hpp>
 #include <services/shell.hpp>
-#include <services/terminal/terminal.hpp>
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/arch/serial.hpp>
 #include <kernel/input/serial_input.hpp>
-#include <kernel/console/urc.hpp>
+#include <kernel/log/console_client.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/timer.hpp>
 #include <string.hpp>
@@ -1174,9 +922,9 @@ static size_t count_occurrences(const char *buf, const char *needle) {
 // Depends: service::Terminal
 JARVIS_TEST(shell_loopback_manual_string, "PRE: vfsd, iocd | POST: none") {
     char cap[64];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("HelloWorld");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("HelloWorld");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "HelloWorld"));
     JARVIS_TEST_PASS();
 }
@@ -1189,9 +937,9 @@ JARVIS_TEST(shell_loopback_manual_string, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Terminal
 JARVIS_TEST(shell_terminal_write, "PRE: vfsd, iocd | POST: none") {
     char cap[256];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("TESTMARKER");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("TESTMARKER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "TESTMARKER"));
     JARVIS_TEST_PASS();
 }
@@ -1203,9 +951,9 @@ JARVIS_TEST(shell_terminal_write, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Terminal
 JARVIS_TEST(shell_simple_write, "PRE: vfsd, iocd | POST: none") {
     char cap[64];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("SIMPLE_TEST");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("SIMPLE_TEST");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "SIMPLE_TEST"));
     JARVIS_TEST_PASS();
 }
@@ -1218,9 +966,9 @@ JARVIS_TEST(shell_simple_write, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Terminal
 JARVIS_TEST(shell_write_with_newline, "PRE: vfsd, iocd | POST: none") {
     char cap[512];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("LINE1\nLINE2\n");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("LINE1\nLINE2\n");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "LINE1"));
     JARVIS_ASSERT(serial_contains(cap, "LINE2"));
     JARVIS_TEST_PASS();
@@ -1233,10 +981,10 @@ JARVIS_TEST(shell_write_with_newline, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Terminal
 JARVIS_TEST(shell_echo_and_write, "PRE: vfsd, iocd | POST: none") {
     char cap[512];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("ALPHA");
-    service::Terminal::write("BETA");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("ALPHA");
+    kernel::console_client::write("BETA");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "ALPHA"));
     JARVIS_ASSERT(serial_contains(cap, "BETA"));
     JARVIS_TEST_PASS();
@@ -1251,12 +999,12 @@ JARVIS_TEST(shell_echo_and_write, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Terminal
 JARVIS_TEST(shell_heap_delete, "PRE: vfsd, iocd | POST: none") {
     char cap[512];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     char *tmp = new char[8];
     delete[] tmp;
-    service::Terminal::write("END");
-    service::Terminal::capture_end();
+    kernel::console_client::write("END");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "END"));
     JARVIS_TEST_PASS();
@@ -1271,11 +1019,11 @@ JARVIS_TEST(shell_heap_delete, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_execute_serial, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("garbing");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Unknown"));
@@ -1292,11 +1040,11 @@ JARVIS_TEST(shell_execute_serial, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_help_command, "PRE: vfsd, iocd | POST: none") {
     char cap[4096];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("help");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Available commands"));
@@ -1311,11 +1059,11 @@ JARVIS_TEST(shell_help_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_echo_command, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("echo Hello World");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Hello"));
@@ -1330,11 +1078,11 @@ JARVIS_TEST(shell_echo_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_uptime_command, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("uptime");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "Uptime"));
@@ -1349,11 +1097,11 @@ JARVIS_TEST(shell_uptime_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_pwd_command, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("pwd");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, "/"));
@@ -1369,11 +1117,11 @@ JARVIS_TEST(shell_pwd_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_help_shows_which, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("locate locate");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, " ("));
@@ -1389,11 +1137,11 @@ JARVIS_TEST(shell_help_shows_which, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_which_command, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("locate help");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, " ("));
@@ -1409,11 +1157,11 @@ JARVIS_TEST(shell_which_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_which_notfound, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("locate xyzzy");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_ASSERT(serial_contains(cap, ": not"));
@@ -1429,11 +1177,11 @@ JARVIS_TEST(shell_which_notfound, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_env_command, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("env");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_TEST_PASS();
@@ -1447,11 +1195,11 @@ JARVIS_TEST(shell_env_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_export_command, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("export FOO=bar");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_TEST_PASS();
@@ -1465,11 +1213,11 @@ JARVIS_TEST(shell_export_command, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
     char cap[1024];
-    service::Terminal::capture_begin(cap, sizeof(cap));
-    service::Terminal::write("BEFORE");
+    kernel::console_client::capture_begin(cap, sizeof(cap));
+    kernel::console_client::write("BEFORE");
     service::Shell::execute("sleep 0");
-    service::Terminal::write("AFTER");
-    service::Terminal::capture_end();
+    kernel::console_client::write("AFTER");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(cap, "BEFORE"));
     JARVIS_ASSERT(serial_contains(cap, "AFTER"));
     JARVIS_TEST_PASS();
@@ -1486,15 +1234,15 @@ JARVIS_TEST(shell_sleep_zero, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
     char cap[64] = {};
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("clear");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(cap[0] == '\0');
-    JARVIS_ASSERT(service::Terminal::at_line_start());
+    JARVIS_ASSERT(kernel::console_client::at_line_start());
     char after[64] = {};
-    service::Terminal::capture_begin(after, sizeof(after));
-    service::Terminal::write("AFTER_CLEAR");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(after, sizeof(after));
+    kernel::console_client::write("AFTER_CLEAR");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(serial_contains(after, "AFTER_CLEAR"));
     JARVIS_TEST_PASS();
 }
@@ -1509,9 +1257,9 @@ JARVIS_TEST(shell_clear_command, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(shell_tasks_memory_columns, "PRE: vfsd, iocd | POST: none") {
     // Capture must hold MAX_TASKS rows (~108 B each) + headers.
     char cap[CONFIG_MAX_TASKS * 128u + 512u];
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("tasks");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
 
     // New memory columns present in the header.
     JARVIS_ASSERT(serial_contains(cap, "/STACK"));
@@ -1650,24 +1398,24 @@ JARVIS_TEST(shell_slice_normalized_newline, "PRE: vfsd, iocd | POST: none") {
 //         all counters zero, queue not pending.
 // Depends: console::urc emit/pop (issue #407)
 JARVIS_TEST(urc_emit_pop_fifo, "PRE: none | POST: none") {
-    console::urc::reset();
-    bool queued_elf = console::urc::emit(console::urc::Tag::Elf, "a");
-    bool queued_kill = console::urc::emit(console::urc::Tag::Kill, "b");
-    bool queued_test = console::urc::emit(console::urc::Tag::Test, "c");
+    console_client::async_reset_for_test();
+    bool queued_elf = console_client::async_emit(console_client::AsyncTag::Elf, "a");
+    bool queued_kill = console_client::async_emit(console_client::AsyncTag::Kill, "b");
+    bool queued_test = console_client::async_emit(console_client::AsyncTag::Test, "c");
     bool order_ok = queued_elf && queued_kill && queued_test;
-    char line_buf[console::urc::kLineMax] = {};
-    order_ok = order_ok && console::urc::pop(line_buf, sizeof(line_buf));
+    char line_buf[console_client::kLineMax] = {};
+    order_ok = order_ok && console_client::async_pop(line_buf, sizeof(line_buf));
     order_ok = order_ok && memcmp(line_buf, "[ELF] a", 8) == 0;
-    order_ok = order_ok && console::urc::pop(line_buf, sizeof(line_buf));
+    order_ok = order_ok && console_client::async_pop(line_buf, sizeof(line_buf));
     order_ok = order_ok && memcmp(line_buf, "[KILL] b", 9) == 0;
-    order_ok = order_ok && console::urc::pop(line_buf, sizeof(line_buf));
+    order_ok = order_ok && console_client::async_pop(line_buf, sizeof(line_buf));
     order_ok = order_ok && memcmp(line_buf, "[TST] c", 8) == 0;
-    bool drained = !console::urc::pop(line_buf, sizeof(line_buf));
-    bool counters_clean = console::urc::dropped_count() == 0 &&
-                          console::urc::truncated_count() == 0 &&
-                          console::urc::rejected_count() == 0;
-    bool queue_idle = !console::urc::pending();
-    console::urc::reset();
+    bool drained = !console_client::async_pop(line_buf, sizeof(line_buf));
+    bool counters_clean = console_client::async_dropped_count() == 0 &&
+                          console_client::async_truncated_count() == 0 &&
+                          console_client::async_rejected_count() == 0;
+    bool queue_idle = !console_client::async_pending();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(order_ok);
     JARVIS_ASSERT(drained);
     JARVIS_ASSERT(counters_clean);
@@ -1682,23 +1430,23 @@ JARVIS_TEST(urc_emit_pop_fifo, "PRE: none | POST: none") {
 //         truncated_count 1.
 // Depends: console::urc emit/pop (issue #407)
 JARVIS_TEST(urc_payload_truncation_counted, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     char long_payload[200] = {};
     for (size_t fill = 0; fill < sizeof(long_payload) - 1; ++fill)
         long_payload[fill] = 'x';
-    bool queued = console::urc::emit(console::urc::Tag::Elf, long_payload);
-    char line_buf[console::urc::kLineMax] = {};
-    bool popped = console::urc::pop(line_buf, sizeof(line_buf));
+    bool queued = console_client::async_emit(console_client::AsyncTag::Elf, long_payload);
+    char line_buf[console_client::kLineMax] = {};
+    bool popped = console_client::async_pop(line_buf, sizeof(line_buf));
     size_t line_len = 0;
     while (line_buf[line_len] != '\0' && line_len < sizeof(line_buf))
         ++line_len;
     bool head_ok = memcmp(line_buf, "[ELF] ", 6) == 0;
-    bool tail_ok = line_len == console::urc::kLineMax - 1 &&
+    bool tail_ok = line_len == console_client::kLineMax - 1 &&
                    line_buf[line_len - 1] == '.' &&
                    line_buf[line_len - 2] == '.' &&
                    line_buf[line_len - 3] == '.';
-    bool counted_once = console::urc::truncated_count() == 1;
-    console::urc::reset();
+    bool counted_once = console_client::async_truncated_count() == 1;
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(queued);
     JARVIS_ASSERT(popped);
     JARVIS_ASSERT(head_ok);
@@ -1714,24 +1462,24 @@ JARVIS_TEST(urc_payload_truncation_counted, "PRE: none | POST: none") {
 //         17th pop false.
 // Depends: console::urc emit/pop (issue #407)
 JARVIS_TEST(urc_overflow_drop_newest_keeps_order, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     for (size_t emit_idx = 0;
-         emit_idx < console::urc::kQueueDepth + 3; ++emit_idx) {
+         emit_idx < console_client::kQueueDepth + 3; ++emit_idx) {
         char payload[2] = {static_cast<char>('A' + emit_idx), '\0'};
-        (void)console::urc::emit(console::urc::Tag::Test, payload);
+        (void)console_client::async_emit(console_client::AsyncTag::Test, payload);
     }
-    bool drops_counted = console::urc::dropped_count() == 3;
+    bool drops_counted = console_client::async_dropped_count() == 3;
     bool order_kept = true;
-    char line_buf[console::urc::kLineMax] = {};
-    for (size_t pop_idx = 0; pop_idx < console::urc::kQueueDepth; ++pop_idx) {
+    char line_buf[console_client::kLineMax] = {};
+    for (size_t pop_idx = 0; pop_idx < console_client::kQueueDepth; ++pop_idx) {
         char want[8] = {'[', 'T', 'S', 'T', ']', ' ', '?', '\0'};
         want[6] = static_cast<char>('A' + pop_idx);
-        if (!console::urc::pop(line_buf, sizeof(line_buf)) ||
+        if (!console_client::async_pop(line_buf, sizeof(line_buf)) ||
             memcmp(line_buf, want, sizeof(want)) != 0)
             order_kept = false;
     }
-    bool drained = !console::urc::pop(line_buf, sizeof(line_buf));
-    console::urc::reset();
+    bool drained = !console_client::async_pop(line_buf, sizeof(line_buf));
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(drops_counted);
     JARVIS_ASSERT(order_kept);
     JARVIS_ASSERT(drained);
@@ -1746,21 +1494,21 @@ JARVIS_TEST(urc_overflow_drop_newest_keeps_order, "PRE: none | POST: none") {
 //         rejected_count 2 (late register + unknown id).
 // Depends: console::urc seal/register/emit (issue #407)
 JARVIS_TEST(urc_seal_rejects_new_prefix, "PRE: none | POST: none") {
-    console::urc::reset();
-    console::urc::seal();
-    bool was_sealed = console::urc::sealed();
-    uint8_t late_id = console::urc::register_prefix("NEW");
-    bool late_rejected = late_id == console::urc::kNoPrefix;
-    bool known_queues = console::urc::emit(console::urc::Tag::Elf, "ok");
+    console_client::async_reset_for_test();
+    console_client::async_seal();
+    bool was_sealed = console_client::async_sealed();
+    uint8_t late_id = console_client::async_register_prefix("NEW");
+    bool late_rejected = late_id == console_client::kNoPrefix;
+    bool known_queues = console_client::async_emit(console_client::AsyncTag::Elf, "ok");
     bool unknown_rejected =
-        !console::urc::emit(static_cast<console::urc::Tag>(0xFE), "bad");
-    bool rejects_counted = console::urc::rejected_count() == 2;
-    char line_buf[console::urc::kLineMax] = {};
-    bool known_pops = console::urc::pop(line_buf, sizeof(line_buf)) &&
+        !console_client::async_emit(static_cast<console_client::AsyncTag>(0xFE), "bad");
+    bool rejects_counted = console_client::async_rejected_count() == 2;
+    char line_buf[console_client::kLineMax] = {};
+    bool known_pops = console_client::async_pop(line_buf, sizeof(line_buf)) &&
                       memcmp(line_buf, "[ELF] ok", 9) == 0;
-    bool drained = !console::urc::pop(line_buf, sizeof(line_buf));
-    console::urc::reset();
-    bool seal_cleared = !console::urc::sealed();
+    bool drained = !console_client::async_pop(line_buf, sizeof(line_buf));
+    console_client::async_reset_for_test();
+    bool seal_cleared = !console_client::async_sealed();
     JARVIS_ASSERT(was_sealed);
     JARVIS_ASSERT(late_rejected);
     JARVIS_ASSERT(known_queues);
@@ -1782,16 +1530,16 @@ JARVIS_TEST(urc_seal_rejects_new_prefix, "PRE: none | POST: none") {
 //         before the first payload line.
 // Depends: shell_flush_urcs_for_test + console::urc (issue #407)
 JARVIS_TEST(urc_flush_frames_and_bounds, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     char capture[1024] = {};
-    service::Terminal::capture_begin(capture, sizeof(capture));
+    kernel::console_client::capture_begin(capture, sizeof(capture));
     for (size_t line_idx = 0; line_idx < 10; ++line_idx) {
         char payload[8] = {'l', 'i', 'n', 'e', '?', '\0', '\0', '\0'};
         payload[4] = static_cast<char>('0' + line_idx);
-        (void)console::urc::emit(console::urc::Tag::Test, payload);
+        (void)console_client::async_emit(console_client::AsyncTag::Test, payload);
     }
     bool flushed = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     bool bound_ok = flushed;
     size_t prev_pos = 0;
     for (size_t want_idx = 0; want_idx < 8 && bound_ok; ++want_idx) {
@@ -1803,31 +1551,31 @@ JARVIS_TEST(urc_flush_frames_and_bounds, "PRE: none | POST: none") {
     }
     bound_ok = bound_ok && !serial_contains(capture, "line8");
     bound_ok = bound_ok && !serial_contains(capture, "line9");
-    bool still_pending = console::urc::pending();
+    bool still_pending = console_client::async_pending();
     char capture_second[512] = {};
-    service::Terminal::capture_begin(capture_second, sizeof(capture_second));
+    kernel::console_client::capture_begin(capture_second, sizeof(capture_second));
     bool flushed_rest = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
-    bool rest_ok = flushed_rest && !console::urc::pending() &&
+    kernel::console_client::capture_end();
+    bool rest_ok = flushed_rest && !console_client::async_pending() &&
                    serial_contains(capture_second, "line8") &&
                    serial_contains(capture_second, "line9");
-    console::urc::reset();
-    for (size_t emit_idx = 0; emit_idx < console::urc::kQueueDepth + 1;
+    console_client::async_reset_for_test();
+    for (size_t emit_idx = 0; emit_idx < console_client::kQueueDepth + 1;
          ++emit_idx) {
         char payload[8] = {'o', 'v', 'f', '?', '\0', '\0', '\0', '\0'};
         payload[3] = static_cast<char>('a' + emit_idx);
-        (void)console::urc::emit(console::urc::Tag::Elf, payload);
+        (void)console_client::async_emit(console_client::AsyncTag::Elf, payload);
     }
     char capture_over[1024] = {};
-    service::Terminal::capture_begin(capture_over, sizeof(capture_over));
+    kernel::console_client::capture_begin(capture_over, sizeof(capture_over));
     bool flushed_over = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     size_t notice_at = substr_index(capture_over, "[URC] 1 dropped");
     size_t first_line_at = substr_index(capture_over, "ovfa");
     bool notice_ok = flushed_over && notice_at != kSubstrNotFound &&
                      first_line_at != kSubstrNotFound &&
                      notice_at < first_line_at;
-    console::urc::reset();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(bound_ok);
     JARVIS_ASSERT(still_pending);
     JARVIS_ASSERT(rest_ok);
@@ -1843,12 +1591,12 @@ JARVIS_TEST(urc_flush_frames_and_bounds, "PRE: none | POST: none") {
 // Expect: flush false, capture empty.
 // Depends: shell_flush_urcs_for_test (issue #407)
 JARVIS_TEST(urc_empty_flush_prints_nothing, "PRE: none | POST: none") {
-    console::urc::reset();
+    console_client::async_reset_for_test();
     char capture[256] = {};
-    service::Terminal::capture_begin(capture, sizeof(capture));
+    kernel::console_client::capture_begin(capture, sizeof(capture));
     bool flushed = service::shell_flush_urcs_for_test();
-    service::Terminal::capture_end();
-    console::urc::reset();
+    kernel::console_client::capture_end();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(!flushed);
     JARVIS_ASSERT(capture[0] == '\0');
     JARVIS_TEST_PASS();
@@ -1862,13 +1610,13 @@ JARVIS_TEST(urc_empty_flush_prints_nothing, "PRE: none | POST: none") {
 //         exactly one "abc".
 // Depends: shell_flush/redraw_for_test seams (issue #407)
 JARVIS_TEST(urc_redraw_keeps_typed_buffer, "PRE: none | POST: none") {
-    console::urc::reset();
-    (void)console::urc::emit(console::urc::Tag::Kill, "reaped");
+    console_client::async_reset_for_test();
+    (void)console_client::async_emit(console_client::AsyncTag::Kill, "reaped");
     char capture[1024] = {};
-    service::Terminal::capture_begin(capture, sizeof(capture));
+    kernel::console_client::capture_begin(capture, sizeof(capture));
     bool flushed = service::shell_flush_urcs_for_test();
     service::shell_redraw_for_test("abc", 3, 0);
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     size_t scan = 0;
     size_t last_nl = kSubstrNotFound;
     while (capture[scan] != '\0') {
@@ -1885,7 +1633,7 @@ JARVIS_TEST(urc_redraw_keeps_typed_buffer, "PRE: none | POST: none") {
     bool order_ok = prompt_at != kSubstrNotFound &&
                     buffer_at != kSubstrNotFound && prompt_at < buffer_at;
     bool buffer_once = count_occurrences(tail, "abc") == 1;
-    console::urc::reset();
+    console_client::async_reset_for_test();
     JARVIS_ASSERT(flushed);
     JARVIS_ASSERT(has_block);
     JARVIS_ASSERT(urc_above);

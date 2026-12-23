@@ -23,10 +23,15 @@
 #include <logger.hpp>
 #include <string.hpp>
 #include <services/shell.hpp>
-#include <services/terminal/terminal.hpp>
-#include <kernel/vfs/vfs.hpp>
-#include <kernel/vfs/tmpfs.hpp>
+#include <kernel/log/console_client.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/input/serial_input.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
+#include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <types.hpp>
 
@@ -50,15 +55,50 @@ constexpr const char *kPathFresh = "/tmp/qe_textutils_fresh.txt";
 constexpr const char *kPathQuit = "/tmp/qe_textutils_quit200.txt";
 constexpr const char *kPathFull = "/tmp/qe_textutils_full200.txt";
 
-/// @brief Ensure the standard mounts (notably /tmp) are present.
+/// @brief Ensure the standard mounts (notably /tmp) are present (#476 S5-A:
+///        the VFSD owns /tmp; nothing to remount here).
 void ensure_tmp_mounted() {
     kernel::test::mark_vfs_touched();
-    kernel::vfs::Vnode *tmp = kernel::vfs::resolve("/tmp");
-    if (tmp == nullptr) {
-        kernel::vfs::reset_and_remount();
-    } else {
-        kernel::vfs::release(tmp);
-    }
+}
+
+/// @brief Remove a fixture path through the VFSD route.
+bool tmp_unlink(const char *path) {
+    kernel::test::mark_vfs_touched();
+    auto *task = kernel::Scheduler::current_task();
+    if (!task) return false;
+#if CONFIG_VFS_SRV
+    return kernel::vfs_channel_client::unlink(*task, path, false) == 0;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+bool tmp_exists(const char *path) {
+    auto *task = kernel::Scheduler::current_task();
+    if (!task) return false;
+    kernel::vfs::VfsStat st{};
+#if CONFIG_VFS_SRV
+    return kernel::vfs_channel_client::stat_path(*task, path, st) == 0;
+#else
+    (void)path; (void)st;
+    return false;
+#endif
+}
+
+bool tmp_touch(const char *path) {
+    auto *task = kernel::Scheduler::current_task();
+    if (!task) return false;
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(
+        path, kernel::vfs::O_WRONLY | kernel::vfs::O_CREAT);
+    if (fd < 0) return false;
+    task->fd_table.free(fd);
+    return true;
+#else
+    (void)path;
+    return false;
+#endif
 }
 
 /// @brief First occurrence of needle in haystack, or nullptr.
@@ -136,50 +176,58 @@ size_t build_fixture(char *out, size_t cap, size_t line_count,
     return pos;
 }
 
-/// @brief Create/replace a tmpfs file with the given bytes.
+/// @brief Create/replace a tmpfs file with the given bytes (VFSD route).
 size_t write_fixture(const char *path, const char *data, size_t size) {
     kernel::test::mark_vfs_touched();
-    (void)kernel::vfs::unlink(path);
-    if (kernel::vfs::create(path, 0) != 0) {
+    (void)tmp_unlink(path);
+    auto *task = kernel::Scheduler::current_task();
+    if (!task) return 0;
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(
+        path, kernel::vfs::O_WRONLY | kernel::vfs::O_CREAT);
+    if (fd < 0) return 0;
+    auto *f = task->fd_table.get(fd);
+    if (!f || f->open_id == 0) {
+        task->fd_table.free(fd);
         return 0;
     }
-    kernel::vfs::Vnode *file = kernel::vfs::resolve(path);
-    if (!file || !file->ops || !file->ops->write) {
-        kernel::vfs::release(file);
-        return 0;
-    }
-    int64_t written = file->ops->write(
-        *file, reinterpret_cast<const uint8_t *>(data), size, 0);
-    kernel::vfs::release(file);
-    if (written <= 0) {
-        return 0;
-    }
-    return static_cast<size_t>(written);
+    const int64_t written = kernel::vfs_channel_client::write(
+        *f, *task, reinterpret_cast<const uint8_t *>(data), size);
+    task->fd_table.free(fd);
+    return written > 0 ? static_cast<size_t>(written) : 0;
+#else
+    (void)path; (void)data; (void)size;
+    return 0;
+#endif
 }
 
 /// @brief Read a tmpfs file into out (NUL-terminated); return bytes read.
 size_t read_fixture(const char *path, char *out, size_t cap) {
-    if (cap == 0) {
-        return 0;
-    }
+    if (cap == 0) return 0;
     out[0] = '\0';
-    kernel::vfs::Vnode *file = kernel::vfs::resolve(path);
-    if (!file || !file->ops || !file->ops->read) {
-        kernel::vfs::release(file);
-        return 0;
-    }
+    auto *task = kernel::Scheduler::current_task();
+    if (!task) return 0;
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(path, kernel::vfs::O_RDONLY);
+    if (fd < 0) return 0;
+    auto *f = task->fd_table.get(fd);
     size_t pos = 0;
-    while (pos + 1 < cap) {
-        int64_t got = file->ops->read(
-            *file, reinterpret_cast<uint8_t *>(out + pos), cap - 1 - pos, pos);
-        if (got <= 0) {
-            break;
+    if (f && f->open_id != 0) {
+        while (pos + 1 < cap) {
+            const int64_t got = kernel::vfs_channel_client::read(
+                *f, *task, reinterpret_cast<uint8_t *>(out + pos),
+                cap - 1 - pos);
+            if (got <= 0) break;
+            pos += static_cast<size_t>(got);
         }
-        pos += static_cast<size_t>(got);
     }
+    task->fd_table.free(fd);
     out[pos] = '\0';
-    kernel::vfs::release(file);
     return pos;
+#else
+    (void)path; (void)cap;
+    return 0;
+#endif
 }
 
 /// @brief Run `verb <path>` through the shell with captured output.
@@ -197,21 +245,19 @@ void run_path_command(const char *verb, const char *path, char *capture,
         command[pos++] = path[idx];
     }
     command[pos] = '\0';
-    service::Terminal::capture_begin(capture, cap);
+    kernel::console_client::capture_begin(capture, cap);
     service::Shell::execute(command);
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
 }
 
-/// @brief Run `less <path>` with the captured Terminal output.
 void run_less(const char *path, char *capture, size_t cap) {
     run_path_command("less", path, capture, cap);
 }
 
-/// @brief Run a shell command with the captured Terminal output.
 void run_command(const char *command, char *capture, size_t cap) {
-    service::Terminal::capture_begin(capture, cap);
+    kernel::console_client::capture_begin(capture, cap);
     service::Shell::execute(command);
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
 }
 
 /// @brief Remove every fixture and drain the input ring (no residue).
@@ -222,7 +268,7 @@ void cleanup_fixtures() {
                            kPathFull};
     kernel::test::mark_vfs_touched();
     for (size_t idx = 0; idx < sizeof(paths) / sizeof(paths[0]); ++idx) {
-        (void)kernel::vfs::unlink(paths[idx]);
+        (void)tmp_unlink(paths[idx]);
     }
     input::serial::reset();
 }
@@ -309,7 +355,7 @@ void textutils_less_cleanup_check() {
     JARVIS_ASSERT(find_text(marker_capture, "CLEAN_TTY_OK") != nullptr);
 
     kernel::test::mark_vfs_touched();
-    JARVIS_ASSERT(kernel::vfs::unlink(kPathCleanup) == 0);
+    JARVIS_ASSERT(tmp_unlink(kPathCleanup));
 }
 
 /// @brief ed-style editing cycle: write/append/read-back/unlink.
@@ -317,22 +363,28 @@ void textutils_ed_editing_check() {
     ensure_tmp_mounted();
 
     kernel::test::mark_vfs_touched();
-    (void)kernel::vfs::unlink(kPathEd);
-    JARVIS_ASSERT(kernel::vfs::create(kPathEd, 0) == 0);
-
-    kernel::vfs::Vnode *file = kernel::vfs::resolve(kPathEd);
-    JARVIS_ASSERT(file != nullptr);
-    const char *hello = "hello\n";
-    const char *world = "world\n";
+    (void)tmp_unlink(kPathEd);
+    JARVIS_ASSERT(tmp_touch(kPathEd));
+    auto *task = kernel::Scheduler::current_task();
+    JARVIS_ASSERT(task != nullptr);
     int64_t first = -1;
     int64_t second = -1;
-    if (file->ops && file->ops->write) {
-        first = file->ops->write(
-            *file, reinterpret_cast<const uint8_t *>(hello), 6, 0);
-        second = file->ops->write(
-            *file, reinterpret_cast<const uint8_t *>(world), 6, 6);
+#if CONFIG_VFS_SRV
+    {
+        const int fd = kernel::syscall_path_open(
+            kPathEd, kernel::vfs::O_WRONLY | kernel::vfs::O_CREAT);
+        JARVIS_ASSERT(fd >= 0);
+        auto *file = task->fd_table.get(fd);
+        JARVIS_ASSERT(file != nullptr && file->open_id != 0);
+        const char *hello = "hello\n";
+        const char *world = "world\n";
+        first = kernel::vfs_channel_client::write(
+            *file, *task, reinterpret_cast<const uint8_t *>(hello), 6);
+        second = kernel::vfs_channel_client::write(
+            *file, *task, reinterpret_cast<const uint8_t *>(world), 6);
+        task->fd_table.free(fd);
     }
-    kernel::vfs::release(file);
+#endif
     JARVIS_ASSERT(first == 6);
     JARVIS_ASSERT(second == 6);
 
@@ -341,8 +393,8 @@ void textutils_ed_editing_check() {
     JARVIS_ASSERT(memcmp(content, "hello\nworld\n", 12) == 0);
 
     kernel::test::mark_vfs_touched();
-    JARVIS_ASSERT(kernel::vfs::unlink(kPathEd) == 0);
-    JARVIS_ASSERT(kernel::vfs::resolve(kPathEd) == nullptr);
+    JARVIS_ASSERT(tmp_unlink(kPathEd));
+    JARVIS_ASSERT(!tmp_exists(kPathEd));
 }
 
 /// @brief Prompt return: quit leaves a balanced capture and a usable TTY.
@@ -375,8 +427,8 @@ void textutils_edge_cases_check() {
     ensure_tmp_mounted();
 
     kernel::test::mark_vfs_touched();
-    (void)kernel::vfs::unlink(kPathEmpty);
-    JARVIS_ASSERT(kernel::vfs::create(kPathEmpty, 0) == 0);
+    (void)tmp_unlink(kPathEmpty);
+    JARVIS_ASSERT(tmp_touch(kPathEmpty));
     input::serial::reset();
     JARVIS_ASSERT(input::serial::inject("q", 1) == 1);
     char empty_capture[256];
@@ -396,15 +448,15 @@ void textutils_edge_cases_check() {
     JARVIS_ASSERT(count_text(one_capture, "--More--") == 0);
 
     kernel::test::mark_vfs_touched();
-    (void)kernel::vfs::unlink(kPathFresh);
-    JARVIS_ASSERT(kernel::vfs::resolve(kPathFresh) == nullptr);
+    (void)tmp_unlink(kPathFresh);
+    JARVIS_ASSERT(!tmp_exists(kPathFresh));
     const char *payload = "created\n";
     JARVIS_ASSERT(write_fixture(kPathFresh, payload, 8) == 8);
     char fresh[32];
     JARVIS_ASSERT(read_fixture(kPathFresh, fresh, sizeof(fresh)) == 8);
     JARVIS_ASSERT(memcmp(fresh, "created\n", 8) == 0);
     kernel::test::mark_vfs_touched();
-    JARVIS_ASSERT(kernel::vfs::unlink(kPathFresh) == 0);
+    JARVIS_ASSERT(tmp_unlink(kPathFresh));
     input::serial::reset();
 }
 

@@ -41,11 +41,6 @@
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#if !CONFIG_DRIVER_PD_FB
-#include <kernel/console/urc.hpp>
-#include <services/terminal/framebuffer.hpp>
-#include <services/terminal/terminal.hpp>
-#endif
 #include <string.hpp>
 
 namespace kernel::log {
@@ -681,7 +676,6 @@ namespace kernel::console_client {
 
 namespace {
 
-#if CONFIG_DRIVER_PD_FB
 char *s_capture_buf = nullptr;
 size_t s_capture_size = 0;
 size_t s_capture_pos = 0;
@@ -993,26 +987,21 @@ void serial_wire_write(const char *data, uint64_t len) noexcept {
 uint32_t color_byte(uint32_t color, unsigned shift) noexcept {
     return (color >> shift) & 0xFFU;
 }
-#endif // CONFIG_DRIVER_PD_FB
 
 } // namespace
 
 void init() noexcept {
-#if CONFIG_DRIVER_PD_FB
     (void)display_topology::capture();
-#else
-    service::Framebuffer::init();
-    service::Terminal::init();
-    if (service::Terminal::instance()) {
-        service::Terminal::show_splash();
-    }
-#endif
 }
 
 bool available() noexcept { return true; }
 
 bool display_available() noexcept {
-#if CONFIG_DRIVER_PD_FB
+#if !CONFIG_DRIVER_PD_FB
+    // #476 S5-A: with the console PD off there is no kernel display sink;
+    // the serial wire/capture/async paths stay fully functional.
+    return false;
+#else
     const auto &topo = display_topology::get();
     if (topo.backend == display_topology::Backend::None) {
         return false;
@@ -1022,17 +1011,14 @@ bool display_available() noexcept {
 #else
     return topo.ram_backed && display_topology::dma_allowed();
 #endif
-#else
-    return service::Framebuffer::available() &&
-           service::Terminal::instance() != nullptr;
 #endif
 }
 
 const char *backend_name() noexcept {
-#if CONFIG_DRIVER_PD_FB
-    return display_topology::get().name;
+#if !CONFIG_DRIVER_PD_FB
+    return "none";
 #else
-    return service::Framebuffer::backend_name();
+    return display_topology::get().name;
 #endif
 }
 
@@ -1040,7 +1026,6 @@ uint64_t write(const char *data, uint64_t len) noexcept {
     if (data == nullptr || len == 0) {
         return 0;
     }
-#if CONFIG_DRIVER_PD_FB
     capture_append(data, len);
     serial_wire_write(data, len);
     if (s_fb_enabled) {
@@ -1048,11 +1033,6 @@ uint64_t write(const char *data, uint64_t len) noexcept {
         (void)push_text(data, len);
     }
     return len;
-#else
-    // Legacy Terminal owns serial + capture + framebuffer rendering.
-    service::Terminal::write(data, static_cast<size_t>(len));
-    return len;
-#endif
 }
 
 uint64_t write(const char *data) noexcept {
@@ -1077,23 +1057,16 @@ void puts(const char *s) noexcept {
 }
 
 uint64_t ring_write(const char *data, uint64_t len) noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (data == nullptr || len == 0) {
         return 0;
     }
     return push_text(data, len);
-#else
-    (void)data;
-    (void)len;
-    return 0;
-#endif
 }
 
 void write_fb(const char *s) noexcept {
     if (s == nullptr) {
         return;
     }
-#if CONFIG_DRIVER_PD_FB
     if (!s_fb_enabled) {
         return;
     }
@@ -1103,37 +1076,25 @@ void write_fb(const char *s) noexcept {
     }
     track_text(s, len);
     (void)push_text(s, len);
-#else
-    service::Terminal::write_fb(s);
-#endif
 }
 
 void set_fg(uint32_t color) noexcept {
-#if CONFIG_DRIVER_PD_FB
     s_fg = color;
     (void)push_control(kCmdSetFg,
                        static_cast<uint8_t>(color_byte(color, 16)),
                        static_cast<uint8_t>(color_byte(color, 8)),
                        static_cast<uint8_t>(color_byte(color, 0)));
-#else
-    service::Terminal::set_fg(color);
-#endif
 }
 
 void set_bg(uint32_t color) noexcept {
-#if CONFIG_DRIVER_PD_FB
     s_bg = color;
     (void)push_control(kCmdSetBg,
                        static_cast<uint8_t>(color_byte(color, 16)),
                        static_cast<uint8_t>(color_byte(color, 8)),
                        static_cast<uint8_t>(color_byte(color, 0)));
-#else
-    service::Terminal::set_bg(color);
-#endif
 }
 
 void clear() noexcept {
-#if CONFIG_DRIVER_PD_FB
     static constexpr char kAnsiClear[] = {'\033', '[', '2', 'J', '\033',
                                           '[', 'H'};
     serial_wire_write(kAnsiClear, sizeof(kAnsiClear));
@@ -1142,46 +1103,27 @@ void clear() noexcept {
     if (s_fb_enabled) {
         (void)push_control(kCmdClear);
     }
-#else
-    service::Terminal::clear();
-#endif
 }
 
 void scroll() noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!s_fb_enabled) {
         return;
     }
     (void)push_control(kCmdScroll);
-#else
-    service::Terminal::scroll();
-#endif
 }
 
 void set_fb_enabled(bool enabled) noexcept {
-#if CONFIG_DRIVER_PD_FB
     s_fb_enabled = enabled;
     (void)push_control(kCmdFbEnabled, enabled ? 1 : 0);
-#else
-    service::Terminal::set_fb_enabled(enabled);
-#endif
 }
 
 void set_cursor_visible(bool visible) noexcept {
-#if CONFIG_DRIVER_PD_FB
     s_cursor_visible = visible;
     (void)push_control(kCmdCursorVisible, visible ? 1 : 0);
-#else
-    service::Terminal::set_cursor_visible(visible);
-#endif
 }
 
 bool at_line_start() noexcept {
-#if CONFIG_DRIVER_PD_FB
     return s_at_line_start;
-#else
-    return service::Terminal::at_line_start();
-#endif
 }
 
 uint32_t cols() noexcept {
@@ -1201,7 +1143,6 @@ uint32_t rows() noexcept {
 }
 
 void draw_status_bar(const char *left, const char *right) noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!s_fb_enabled) {
         return;
     }
@@ -1242,39 +1183,23 @@ void draw_status_bar(const char *left, const char *right) noexcept {
         }
     }
     (void)push_control(kCmdStatusDraw);
-#else
-    service::Terminal::draw_status_bar(left, right);
-#endif
 }
 
 void show_splash() noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!display_available()) {
         return;
     }
     (void)push_control(kCmdSplash);
-#else
-    service::Terminal::show_splash();
-#endif
 }
 
 void panic_line(const char *msg) noexcept {
     if (msg == nullptr) {
         return;
     }
-#if CONFIG_DRIVER_PD_FB
     // PD-owned display: panic output already went out through the raw
     // emergency wire (Logger::fatal after begin_emergency); never call
     // IPC/bind from the panic path.
     (void)msg;
-#else
-    if (service::Terminal::instance()) {
-        service::Terminal::set_fg(0xFF0000);
-        service::Terminal::write("\nKERNEL PANIC: ");
-        service::Terminal::write(msg);
-        service::Terminal::set_fg(0xC0C0C0);
-    }
-#endif
 }
 
 void wire_write(const char *data, uint64_t len) noexcept {
@@ -1363,27 +1288,17 @@ bool status(Status &out) noexcept {
         __atomic_load_n(&st->ring_mapped, __ATOMIC_ACQUIRE) != 0;
     out.dropped_bytes += __atomic_load_n(&s_dropped, __ATOMIC_RELAXED);
 #else
-    out.live = serial_client::tx_live() ||
-               service::Terminal::instance() != nullptr;
-    if (service::Framebuffer::available()) {
-        const auto &info = service::Framebuffer::info();
-        out.mode_w = info.width;
-        out.mode_h = info.height;
-        out.pitch = info.pitch;
-        out.bpp = info.bpp;
-        out.scanout_mapped = true;
-    }
-    out.cols = service::Terminal::cols();
-    out.rows = service::Terminal::rows();
-    out.ring_mapped = out.live;
-    out.status_mapped = true;
+    // #476 S5-A: no kernel display sink when the console PD is off; the
+    // wire/capture/async counters above remain the observable status.
+    out.live = serial_client::tx_live();
+    out.ring_mapped = false;
+    out.status_mapped = false;
 #endif
     return true;
 }
 
 bool geometry(Geometry &out) noexcept {
     out = Geometry{};
-#if CONFIG_DRIVER_PD_FB
     Status st{};
     if (status(st) && st.cols != 0 && st.rows != 0) {
         out.width = static_cast<uint32_t>(st.mode_w);
@@ -1406,25 +1321,9 @@ bool geometry(Geometry &out) noexcept {
     const uint32_t rows = topo.height / 16U;
     out.rows = rows > STATUS_BAR_ROWS ? rows - STATUS_BAR_ROWS : rows;
     return out.cols != 0 && out.rows != 0;
-#else
-    if (service::Terminal::instance() == nullptr) {
-        return false;
-    }
-    out.cols = service::Terminal::cols();
-    out.rows = service::Terminal::rows();
-    if (service::Framebuffer::available()) {
-        const auto &info = service::Framebuffer::info();
-        out.width = info.width;
-        out.height = info.height;
-        out.pitch = info.pitch;
-        out.bpp = info.bpp;
-    }
-    return out.cols != 0 && out.rows != 0;
-#endif
 }
 
 bool ensure_bound() noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!sdf::pd_owns_device(sdf::PdRole::FB)) {
         return false;
     }
@@ -1433,46 +1332,28 @@ bool ensure_bound() noexcept {
         return false;
     }
     return resolve_console();
-#else
-    return false;
-#endif
 }
 
 uint64_t shm_epoch_rejects() noexcept {
-#if CONFIG_DRIVER_PD_FB
     return __atomic_load_n(&s_epoch_rejects, __ATOMIC_RELAXED);
-#else
-    return 0;
-#endif
 }
 
 void capture_begin(char *buf, size_t size) noexcept {
-#if CONFIG_DRIVER_PD_FB
     s_capture_buf = buf;
     s_capture_size = size;
     s_capture_pos = 0;
     if (buf != nullptr && size != 0) {
         buf[0] = '\0';
     }
-#else
-    (void)buf;
-    (void)size;
-    service::Terminal::capture_begin(buf, size);
-#endif
 }
 
 void capture_end() noexcept {
-#if CONFIG_DRIVER_PD_FB
     s_capture_buf = nullptr;
     s_capture_size = 0;
     s_capture_pos = 0;
-#else
-    service::Terminal::capture_end();
-#endif
 }
 
 bool test_hold(bool hold) noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!resolve_console() || s_ring_phys == 0) {
         return false;
     }
@@ -1484,25 +1365,16 @@ bool test_hold(bool hold) noexcept {
     __atomic_store_n(&hdr->drain_hold, hold ? 1ULL : 0ULL,
                      __ATOMIC_RELEASE);
     return true;
-#else
-    (void)hold;
-    return false;
-#endif
 }
 
 uint64_t test_ring_phys() noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!resolve_console()) {
         return 0;
     }
     return s_ring_phys;
-#else
-    return 0;
-#endif
 }
 
 bool test_pump() noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (!resolve_console()) {
         return false;
     }
@@ -1522,12 +1394,8 @@ bool test_pump() noexcept {
     driver_client::DriverRpc reply{};
     return driver_client::pd_rpc(sdf::PdRole::FB, req, reply) &&
            reply.status == 0 && reply.arg0 == 1;
-#else
-    return false;
-#endif
 }
 
-#if CONFIG_DRIVER_PD_FB
 namespace {
 
 sync::SpinLock s_async_lock{};
@@ -1562,10 +1430,8 @@ void async_seed_prefixes() noexcept {
 }
 
 } // namespace
-#endif
 
 bool async_emit(AsyncTag tag, const char *line) noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     if (!s_async_prefix_used[0]) {
         async_seed_prefixes();
@@ -1616,15 +1482,9 @@ bool async_emit(AsyncTag tag, const char *line) noexcept {
     s_async_tail = (s_async_tail + 1) % kQueueDepth;
     ++s_async_count;
     return true;
-#else
-    return kernel::console::urc::emit(
-        static_cast<kernel::console::urc::Tag>(static_cast<uint8_t>(tag)),
-        line);
-#endif
 }
 
 bool async_pop(char *out, size_t cap) noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (out == nullptr || cap == 0) {
         return false;
     }
@@ -1645,60 +1505,36 @@ bool async_pop(char *out, size_t cap) noexcept {
     s_async_head = (s_async_head + 1) % kQueueDepth;
     --s_async_count;
     return true;
-#else
-    return kernel::console::urc::pop(out, cap);
-#endif
 }
 
 bool async_pending() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     return s_async_count != 0;
-#else
-    return kernel::console::urc::pending();
-#endif
 }
 
 size_t async_take_dropped() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     const size_t delta = s_async_dropped - s_async_dropped_seen;
     s_async_dropped_seen = s_async_dropped;
     return delta;
-#else
-    return kernel::console::urc::take_dropped();
-#endif
 }
 
 size_t async_dropped_count() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     return s_async_dropped;
-#else
-    return kernel::console::urc::dropped_count();
-#endif
 }
 
 size_t async_truncated_count() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     return s_async_truncated;
-#else
-    return kernel::console::urc::truncated_count();
-#endif
 }
 
 size_t async_rejected_count() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     return s_async_rejected;
-#else
-    return kernel::console::urc::rejected_count();
-#endif
 }
 
 uint8_t async_register_prefix(const char *prefix) noexcept {
-#if CONFIG_DRIVER_PD_FB
     if (prefix == nullptr) {
         return kNoPrefix;
     }
@@ -1724,31 +1560,19 @@ uint8_t async_register_prefix(const char *prefix) noexcept {
     }
     ++s_async_rejected;
     return kNoPrefix;
-#else
-    return kernel::console::urc::register_prefix(prefix);
-#endif
 }
 
 void async_seal() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     s_async_sealed = true;
-#else
-    kernel::console::urc::seal();
-#endif
 }
 
 bool async_sealed() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     return s_async_sealed;
-#else
-    return kernel::console::urc::sealed();
-#endif
 }
 
 void async_reset_for_test() noexcept {
-#if CONFIG_DRIVER_PD_FB
     sync::IrqSpinLockGuard guard(s_async_lock);
     s_async_head = 0;
     s_async_tail = 0;
@@ -1765,9 +1589,6 @@ void async_reset_for_test() noexcept {
     s_async_dropped_seen = 0;
     s_async_truncated = 0;
     s_async_rejected = 0;
-#else
-    kernel::console::urc::reset();
-#endif
 }
 
 } // namespace kernel::console_client

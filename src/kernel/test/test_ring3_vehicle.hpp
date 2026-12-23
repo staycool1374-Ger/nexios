@@ -34,7 +34,10 @@
 #include <kernel/memory/vmm.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/test/test_isolate.hpp>
@@ -64,34 +67,65 @@ struct Outcome {
 
 inline void unlink_path(const char *path) {
     kernel::test::mark_vfs_touched();
-    vfs::unlink(path);
+    auto *task = kernel::Scheduler::current_task();
+#if CONFIG_VFS_SRV
+    if (task != nullptr)
+        (void)kernel::vfs_channel_client::unlink(*task, path, false);
+#else
+    (void)task; (void)path;
+#endif
+}
+
+inline bool create_empty_file(const char *path) {
+    kernel::test::mark_vfs_touched();
+    auto *task = kernel::Scheduler::current_task();
+    if (task == nullptr) return false;
+    unlink_path(path);
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(
+        path, kernel::vfs::O_WRONLY | kernel::vfs::O_CREAT);
+    if (fd < 0) return false;
+    task->fd_table.free(fd);
+    return true;
+#else
+    (void)path;
+    return false;
+#endif
 }
 
 inline uint64_t write_data_file(const char *path, const uint8_t *data,
                                 size_t len) {
     kernel::test::mark_vfs_touched();
-    if (vfs::create(path, 0) != 0)
-        return 0;
-    vfs::Vnode *file = vfs::resolve(path);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->write == nullptr) {
-        unlink_path(path);
+    auto *task = kernel::Scheduler::current_task();
+    if (task == nullptr) return 0;
+    unlink_path(path);
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(
+        path, kernel::vfs::O_WRONLY | kernel::vfs::O_CREAT);
+    if (fd < 0) return 0;
+    auto *file = task->fd_table.get(fd);
+    if (file == nullptr || file->open_id == 0) {
+        task->fd_table.free(fd);
         return 0;
     }
     size_t off = 0;
     while (off < len) {
         size_t chunk = len - off;
-        if (chunk > 4096)
-            chunk = 4096;
-        int64_t written =
-            file->ops->write(*file, data + off, chunk, off);
+        if (chunk > 4096) chunk = 4096;
+        const int64_t written = kernel::vfs_channel_client::write(
+            *file, *task, data + off, chunk);
         if (written <= 0) {
-            unlink_path(path);
+            task->fd_table.free(fd);
             return 0;
         }
         off += static_cast<size_t>(written);
     }
+    task->fd_table.free(fd);
     return (off == len) ? len : 0ULL;
+#else
+    (void)path; (void)data; (void)len;
+    return 0;
+#endif
 }
 
 inline uint64_t write_image_file() {
@@ -164,7 +198,7 @@ inline Outcome run(void (*stage_extra)() = nullptr,
         return out;
     }
     kernel::test::mark_vfs_touched();
-    if (vfs::create(kStdoutPath, 0) != 0) {
+    if (!create_empty_file(kStdoutPath)) {
         unlink_path(kImagePath);
         unlink_path(kStdinPath);
         return out;
@@ -218,8 +252,13 @@ inline Outcome run(void (*stage_extra)() = nullptr,
             cleanup_extra();
         return out;
     }
-    vfs::Vnode *stdin_vnode = vfs::resolve(kStdinPath);
-    if (stdin_vnode == nullptr) {
+    t->fd_table.free(0);
+    int stdin_fd = -1;
+#if CONFIG_VFS_SRV
+    stdin_fd = static_cast<int>(kernel::vfs_channel_client::open(
+        *t, kStdinPath, static_cast<uint64_t>(vfs::O_RDONLY)));
+#endif
+    if (stdin_fd != 0) {
         elf::ElfLoader::destroy_completed_tcb(t);
         unlink_path(kImagePath);
         unlink_path(kStdinPath);
@@ -228,9 +267,6 @@ inline Outcome run(void (*stage_extra)() = nullptr,
             cleanup_extra();
         return out;
     }
-    t->fd_table.fds[0].vnode = stdin_vnode;
-    t->fd_table.fds[0].offset = 0;
-    t->fd_table.fds[0].flags = 0;
 
     // Repoint stdout at the tmpfs capture file (same discipline).
     if (!t->fd_table.fds[1].used) {
@@ -242,8 +278,13 @@ inline Outcome run(void (*stage_extra)() = nullptr,
             cleanup_extra();
         return out;
     }
-    vfs::Vnode *stdout_vnode = vfs::resolve(kStdoutPath);
-    if (stdout_vnode == nullptr) {
+    t->fd_table.free(1);
+    int stdout_fd = -1;
+#if CONFIG_VFS_SRV
+    stdout_fd = static_cast<int>(kernel::vfs_channel_client::open(
+        *t, kStdoutPath, static_cast<uint64_t>(vfs::O_WRONLY)));
+#endif
+    if (stdout_fd != 1) {
         elf::ElfLoader::destroy_completed_tcb(t);
         unlink_path(kImagePath);
         unlink_path(kStdinPath);
@@ -252,9 +293,6 @@ inline Outcome run(void (*stage_extra)() = nullptr,
             cleanup_extra();
         return out;
     }
-    t->fd_table.fds[1].vnode = stdout_vnode;
-    t->fd_table.fds[1].offset = 0;
-    t->fd_table.fds[1].flags = 0;
 
     // Prio 11: the harness (prio 10) would starve a lower-priority waitee
     // after the first dispatch demotes it to READY. Set before add_task.
@@ -273,20 +311,32 @@ inline Outcome run(void (*stage_extra)() = nullptr,
     out.program_break = t->program_break;
     // Read back the capture BEFORE assert (allocation-free teardown rule).
     if (capture != nullptr && capture_size > 1) {
-        vfs::Vnode *cap = vfs::resolve(kStdoutPath);
-        size_t pos = 0;
-        if (cap != nullptr && cap->ops != nullptr &&
-            cap->ops->read != nullptr) {
-            while (pos < capture_size - 1) {
-                int64_t rd = cap->ops->read(
-                    *cap, reinterpret_cast<uint8_t *>(capture + pos), 1,
-                    pos);
-                if (rd <= 0)
-                    break;
-                pos += static_cast<size_t>(rd);
+        capture[0] = '\0';
+        auto *harness = kernel::Scheduler::current_task();
+        if (harness != nullptr) {
+#if CONFIG_VFS_SRV
+            const int cfd = kernel::syscall_path_open(
+                kStdoutPath, static_cast<uint64_t>(vfs::O_RDONLY));
+            size_t pos = 0;
+            if (cfd >= 0) {
+                auto *cap = harness->fd_table.get(cfd);
+                if (cap != nullptr && cap->open_id != 0) {
+                    while (pos < capture_size - 1) {
+                        const int64_t rd = kernel::vfs_channel_client::read(
+                            *cap, *harness,
+                            reinterpret_cast<uint8_t *>(capture + pos),
+                            capture_size - 1 - pos);
+                        if (rd <= 0) break;
+                        pos += static_cast<size_t>(rd);
+                    }
+                }
+                harness->fd_table.free(cfd);
             }
+            capture[pos] = '\0';
+#else
+            (void)harness;
+#endif
         }
-        capture[pos] = '\0';
     }
     if (TaskControlBlock::is_valid(t) &&
         (t->state != TaskState::TERMINATED || t->exit_code == 0))
@@ -310,24 +360,32 @@ namespace kernel::test::ring3 {
 // Read a whole tmpfs file into buf (up to size-1 bytes, NUL-terminated).
 // Returns bytes read, or -1 on any failure. Marks VFS touched.
 inline int64_t read_file(const char *path, char *buf, size_t size) {
-    if (size == 0)
-        return -1;
+    if (size == 0) return -1;
     kernel::test::mark_vfs_touched();
-    vfs::Vnode *file = vfs::resolve(path);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->read == nullptr)
-        return -1;
+    auto *task = kernel::Scheduler::current_task();
+    if (task == nullptr) return -1;
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(
+        path, static_cast<uint64_t>(vfs::O_RDONLY));
+    if (fd < 0) return -1;
+    auto *file = task->fd_table.get(fd);
     size_t pos = 0;
-    while (pos < size - 1) {
-        int64_t rd =
-            file->ops->read(*file, reinterpret_cast<uint8_t *>(buf + pos),
-                            size - 1 - pos, pos);
-        if (rd <= 0)
-            break;
-        pos += static_cast<size_t>(rd);
+    if (file != nullptr && file->open_id != 0) {
+        while (pos < size - 1) {
+            const int64_t rd = kernel::vfs_channel_client::read(
+                *file, *task, reinterpret_cast<uint8_t *>(buf + pos),
+                size - 1 - pos);
+            if (rd <= 0) break;
+            pos += static_cast<size_t>(rd);
+        }
     }
+    task->fd_table.free(fd);
     buf[pos] = '\0';
     return static_cast<int64_t>(pos);
+#else
+    (void)path; (void)buf; (void)size;
+    return -1;
+#endif
 }
 
 } // namespace kernel::test::ring3

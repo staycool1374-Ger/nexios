@@ -31,6 +31,7 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/cap/fd_table.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/cap/cwd.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/sync/spinlock_guard.hpp>
@@ -129,6 +130,32 @@ void ElfLoader::ensure_task() {
     loader_tcb_ = t;
 }
 
+namespace {
+#if CONFIG_VFS_SRV
+bool fd_is_vfs_open(const cap::FileDescription *fd) {
+    return fd != nullptr && fd->open_id != 0;
+}
+#else
+bool fd_is_vfs_open(const cap::FileDescription *fd) {
+    (void)fd;
+    return false;
+}
+#endif
+
+int64_t read_loader_fd(cap::FileDescription *fd, TaskControlBlock &task,
+                       uint8_t *buf, uint64_t len, uint64_t off) {
+    if (!fd_is_vfs_open(fd)) {
+        return -1;
+    }
+    uint64_t pos = 0;
+    if (vfs_channel_client::lseek(*fd, static_cast<int64_t>(off),
+                                  vfs::SEEK_SET, pos) < 0) {
+        return -1;
+    }
+    return vfs_channel_client::read(*fd, task, buf, len);
+}
+} // namespace
+
 LoadResult ElfLoader::request_load(const char *path) {
     if (!path)
         return LoadResult::FILE_NOT_FOUND;
@@ -148,14 +175,14 @@ LoadResult ElfLoader::request_load(const char *path) {
         auto *cur = Scheduler::current_task();
         auto *fd =
             (cur != nullptr) ? cur->fd_table.get(probe) : nullptr;
-        auto *node = reinterpret_cast<vfs_client::LocalNode *>(
-            fd != nullptr ? cap::fd_local_node(*fd) : nullptr);
-        if (fd == nullptr || node == nullptr) {
+        vfs::VfsStat st{};
+        if (!fd_is_vfs_open(fd) ||
+            !vfs_channel_client::fstat(*fd, st)) {
             if (cur != nullptr)
                 cur->fd_table.free(probe);
             return LoadResult::FILE_NOT_FOUND;
         }
-        fsize = vfs_client::local_size(node);
+        fsize = st.st_size;
         cur->fd_table.free(probe);
     }
 
@@ -1380,7 +1407,6 @@ void ElfLoader::post_event(uint64_t code, const char *verb, uint64_t ticks,
         kernel::console_client::write_fb("\n");
     }
 }
-
 void ElfLoader::cleanup_and_idle() {
     // Issue #95: dep-request teardown (no-op for static loads: the
     // context is zeroed).  Unmap shared RO from the dying pml4 FIRST
@@ -1411,11 +1437,9 @@ void ElfLoader::cleanup_and_idle() {
     cancel_requested_ = false;
     state_ = LoadState::IDLE;
 }
-
 // ---------------------------------------------------------------------------
 // run_load: the full chunked load cycle
 // ---------------------------------------------------------------------------
-
 void ElfLoader::run_load() {
     uint64_t gen = load_generation_;
     fd_ = -1;
@@ -1428,11 +1452,9 @@ void ElfLoader::run_load() {
     // which would reduce the whole scheme to theater.  Idempotent.
     CRC32::init();
     load_crc_ = CRC32::INITIAL; // issue #46: incremental RO baseline reset
-
     // Note the load start in dmesg (0xDB01 "ELF load started").  Posted from
     // the loader task so the entry is attributed to it.
     post_event(0xDB01, " started", 0, PostKind::STARTED);
-
     // ---- VALIDATING ----
     fd_ = open_owned_file(path_);
     if (fd_ < 0) {
@@ -1441,17 +1463,14 @@ void ElfLoader::run_load() {
         return;
     }
     auto *fd_entry = loader_tcb_->fd_table.get(fd_);
-    auto *vn = reinterpret_cast<vfs_client::LocalNode *>(
-        fd_entry != nullptr ? cap::fd_local_node(*fd_entry) : nullptr);
-    if (fd_entry == nullptr || vn == nullptr ||
-        !vfs_client::local_has_read(vn)) {
+    if (!fd_is_vfs_open(fd_entry)) {
         post_event(0xDB07, " failed: read error", 0, PostKind::OTHER);
         cleanup_and_idle();
         return;
     }
-
-    int64_t n = vfs_client::local_read(
-        vn, reinterpret_cast<uint8_t *>(&hdr_), sizeof(ELF64Header), 0);
+    int64_t n = read_loader_fd(
+        fd_entry, *loader_tcb_, reinterpret_cast<uint8_t *>(&hdr_),
+        sizeof(ELF64Header), 0);
     if (n != static_cast<int64_t>(sizeof(ELF64Header))) {
         post_event(0xDB07, " failed: read error", 0, PostKind::OTHER);
         cleanup_and_idle();
@@ -1481,14 +1500,14 @@ void ElfLoader::run_load() {
         return;
     }
     __builtin_memcpy(phdr_image_, &hdr_, sizeof(ELF64Header));
-    n = vfs_client::local_read(vn, phdr_image_ + sizeof(ELF64Header),
-                               phnum_sz, hdr_.phoff);
+    n = read_loader_fd(fd_entry, *loader_tcb_,
+                       phdr_image_ + sizeof(ELF64Header), phnum_sz,
+                       hdr_.phoff);
     if (n != static_cast<int64_t>(phnum_sz)) {
         post_event(0xDB07, " failed: read error", 0, PostKind::OTHER);
         cleanup_and_idle();
         return;
     }
-
     for (uint16_t i = 0; i < hdr_.phnum; ++i) {
         auto *phdr = reinterpret_cast<const ELF64ProgramHeader *>(
             phdr_image_ + sizeof(ELF64Header) +
@@ -1504,7 +1523,6 @@ void ElfLoader::run_load() {
         cleanup_and_idle();
         return;
     }
-
     // Issue #46: locate the TEXT before-canary slot (0 = none) so both
     // the incremental CRC and the baseline scan exclude the 8 bytes the
     // canary subsystem owns and checks itself.
@@ -1514,7 +1532,6 @@ void ElfLoader::run_load() {
     // image places its phdrs elsewhere; validate_header permits that).
     (void)text_canary_slot(phdr_image_, sizeof(ELF64Header), hdr_.phnum,
                            hdr_.phentsize, file_size_, &canary_slot);
-
     pml4_ = VMM::clone_kernel_pml4();
     if (!pml4_) {
         post_event(0xDB05, " failed: not enough memory", 0, PostKind::OTHER);
@@ -1526,7 +1543,6 @@ void ElfLoader::run_load() {
     state_ = LoadState::COPYING_SEGMENTS;
     exec_base_ = 0;
     exec_size_ = 0;
-
     // ---- COPYING_SEGMENTS ----
     while (seg_idx_ < hdr_.phnum) {
         auto *phdr = reinterpret_cast<const ELF64ProgramHeader *>(
@@ -1583,8 +1599,9 @@ void ElfLoader::run_load() {
                     copy_len = room;
             }
             if (copy_len > 0) {
-                int64_t r = vfs_client::local_read(
-                    vn, chunk_buf_, copy_len, phdr->offset + src_off);
+                int64_t r = read_loader_fd(
+                    fd_entry, *loader_tcb_, chunk_buf_, copy_len,
+                    phdr->offset + src_off);
                 if (r != static_cast<int64_t>(copy_len)) {
                     post_event(0xDB07, " failed: read error", 0, PostKind::OTHER);
                     cleanup_and_idle();
@@ -1643,7 +1660,6 @@ void ElfLoader::run_load() {
                 VMM::map_page_ro_in_pml4(vaddr, phys,
                                          (phdr->flags & PF_X) != 0, pml4_);
             }
-
             ++page_in_seg_;
             if (cancel_pending(gen)) {
                 post_event(0xDB03, " canceled", 0, PostKind::OTHER);
@@ -1657,7 +1673,6 @@ void ElfLoader::run_load() {
         ++seg_idx_;
         page_in_seg_ = 0;
     }
-
     // ---- LOADING_DEPS / LOADING_RELOC (issue #95) ----
     // Static execs (no PT_DYNAMIC) skip both stages trivially.
     {
@@ -1694,8 +1709,8 @@ void ElfLoader::run_load() {
                 if (i + 1 == npages) {
                     want = file_size_ - i * arch::PAGE_SIZE;
                 }
-                int64_t r = vfs_client::local_read(
-                    vn,
+                int64_t r = read_loader_fd(
+                    fd_entry, *loader_tcb_,
                     reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + exec_buf +
                                                 i * arch::PAGE_SIZE),
                     want, i * arch::PAGE_SIZE);
@@ -1793,7 +1808,6 @@ void ElfLoader::run_load() {
         } // end if (has_dynamic): static execs skip deps/reloc entirely.
     } // end Stage B/C block.
     state_ = LoadState::MAPPING;
-
     // ---- MAPPING (bounded: stack + heap + TCB) ----
     if (cancel_pending(gen)) {
         post_event(0xDB03, " canceled", 0, PostKind::OTHER);
@@ -1889,7 +1903,6 @@ void ElfLoader::run_load() {
         cleanup_and_idle();
         return;
     }
-
     completed_tcb_ = tcb;
     // Issue #231: latch the entry VA with the retained completion so a
     // later load cannot move it under the TCB the shell is about to take.
@@ -1910,33 +1923,25 @@ void ElfLoader::run_load() {
     state_ = LoadState::DONE;
     uint64_t elapsed = arch::Timer::ticks() - start_ticks_;
     post_event(0xDB02, " completed successfully", elapsed, PostKind::COMPLETED);
-
     if (fd_ >= 0 && loader_tcb_) {
         loader_tcb_->fd_table.free(fd_);
         fd_ = -1;
     }
     state_ = LoadState::IDLE;
 }
-
 } // namespace elf
-
 // ---------------------------------------------------------------------------
 // Boot-image access (issue #476 S4): uniform linker symbols
 // `_binary_initrd_cpio_start/_end` (src/meson.build objcopy, no arch hooks).
 // ---------------------------------------------------------------------------
 extern "C" uint8_t _binary_initrd_cpio_start[];
 extern "C" uint8_t _binary_initrd_cpio_end[];
-
 namespace boot_image {
-
 namespace {
 constexpr uint64_t kChunkBytes = CONFIG_USER_SHM_REGION_SIZE;
 } // namespace
-
 const uint8_t *initrd_start() noexcept { return _binary_initrd_cpio_start; }
-
 const uint8_t *initrd_end() noexcept { return _binary_initrd_cpio_end; }
-
 uint64_t initrd_size() noexcept {
     const uint8_t *start = _binary_initrd_cpio_start;
     const uint8_t *end = _binary_initrd_cpio_end;
@@ -1945,11 +1950,9 @@ uint64_t initrd_size() noexcept {
     }
     return static_cast<uint64_t>(end - start);
 }
-
 bool initrd_oversize() noexcept {
     return initrd_size() > CONFIG_VFS_INITRD_MAX_BYTES;
 }
-
 uint64_t initrd_chunk_count() noexcept {
     const uint64_t size = initrd_size();
     if (size == 0 || initrd_oversize() || kChunkBytes == 0) {
@@ -1961,7 +1964,6 @@ uint64_t initrd_chunk_count() noexcept {
     }
     return chunks;
 }
-
 uint64_t initrd_chunk_size(uint64_t index) noexcept {
     const uint64_t size = initrd_size();
     const uint64_t count = initrd_chunk_count();
@@ -1975,7 +1977,6 @@ uint64_t initrd_chunk_size(uint64_t index) noexcept {
     const uint64_t remain = size - off;
     return remain > kChunkBytes ? kChunkBytes : remain;
 }
-
 bool copy_initrd(uint64_t offset, uint8_t *dst, uint64_t len) noexcept {
     const uint64_t size = initrd_size();
     if (initrd_oversize() || dst == nullptr || offset > size ||
@@ -1988,6 +1989,5 @@ bool copy_initrd(uint64_t offset, uint8_t *dst, uint64_t len) noexcept {
     }
     return true;
 }
-
 } // namespace boot_image
 } // namespace kernel

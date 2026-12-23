@@ -36,11 +36,11 @@ TaskControlBlock *syscall_task();
 /// @brief Check if the current task is a user-space task.
 /// @return true if user task (has user page table).
 bool syscall_is_user_task();
-/// @brief Open a vnode as a file descriptor in the current task's fd table.
-/// @return The fd index, or VFS_INVALID on failure.
-int syscall_task_open(void *vn, uint64_t flags);
-/// @brief Resolve a path and open it as a file descriptor.
-/// @return The fd index, or VFS_INVALID on failure.
+/// @brief Install a /dev special descriptor (DEV_*/PIPE) in the current
+///        task's fd table.  Fail-closed on unknown paths/full table.
+int syscall_open_special(const char *path, uint64_t flags);
+/// @brief Resolve a path and open it as a file descriptor (VFSD route or
+///        kernel-local special fd).  Default-OFF fails closed.
 int syscall_path_open(const char *path, uint64_t flags);
 /// @brief True when a descriptor is a POSIX timerfd (FdKind::TIMERFD;
 /// defined in syscall_handlers_posix_time.cpp).

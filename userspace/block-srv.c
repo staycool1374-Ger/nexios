@@ -12,7 +12,8 @@
  * (PD probes with every cap present, answers backend + geometry).
  * Shared 4-page window layout mirrors kBlock*Offset (data 0x1000,
  * header 0x1200, status 0x1300, IRQ stats 0x1400; page 0 is the virtio
- * queue area).
+ * queue area).  #476 S5-A: the window cap is a FRAME cap (4) pinned to
+ * the boot-lifetime backing; legacy DMA_REGION (6) stays accepted.
  * Replies go to req.owner_id (send_sync_bounded waits on the
  * requester's own queue; PID 1 is a dead letter).
  */
@@ -180,7 +181,8 @@ static void blk_unmap_all(void) {
         if (!g_caps[i].mapped)
             continue;
         if (g_caps[i].kind == BLK_CAP_MMIO ||
-            g_caps[i].kind == BLK_CAP_DMA_REGION) {
+            g_caps[i].kind == BLK_CAP_DMA_REGION ||
+            g_caps[i].kind == BLK_CAP_FRAME) {
             if (g_caps[i].va != 0) {
                 unsigned long unmap = (g_caps[i].kind == BLK_CAP_MMIO)
                                           ? SYS_MMIO_UNMAP
@@ -343,7 +345,8 @@ static int blk_map_cap(unsigned idx, uint8_t kind, unsigned long handle,
             g_caps[idx].phys == phys && g_caps[idx].size == size)
             return 0;
         if (g_caps[idx].kind == BLK_CAP_MMIO ||
-            g_caps[idx].kind == BLK_CAP_DMA_REGION) {
+            g_caps[idx].kind == BLK_CAP_DMA_REGION ||
+            g_caps[idx].kind == BLK_CAP_FRAME) {
             if (g_caps[idx].va != 0) {
                 unsigned long unmap = (g_caps[idx].kind == BLK_CAP_MMIO)
                                           ? SYS_MMIO_UNMAP
@@ -403,7 +406,7 @@ static int blk_map_cap(unsigned idx, uint8_t kind, unsigned long handle,
         g_mapped_count++;
         return 0;
     }
-    if (kind == BLK_CAP_DMA_REGION) {
+    if (kind == BLK_CAP_DMA_REGION || kind == BLK_CAP_FRAME) {
         long va = __syscall5(SYS_FRAME_MAP, (long)handle, 0, 0, 0);
         if (va <= 0)
             return -BLK_EIO;
@@ -1038,7 +1041,8 @@ static void blk_probe(void) {
                 g_virtio_qsize = BLK_QSIZE;
                 for (unsigned j = 0; j < BLK_MAX_CAPS; ++j) {
                     if (g_caps[j].mapped &&
-                        g_caps[j].kind == BLK_CAP_DMA_REGION &&
+                        (g_caps[j].kind == BLK_CAP_DMA_REGION ||
+                         g_caps[j].kind == BLK_CAP_FRAME) &&
                         g_caps[j].va != 0) {
                         g_frame_va = g_caps[j].va;
                         g_frame_phys = g_caps[j].phys;
@@ -1151,7 +1155,8 @@ int main(void) {
              * g_frame_va/_phys. Fresh frames drop queue readiness.
              * (Re)publishing the IRQ stats header rides the window. */
             if (r == 0 && idx < BLK_MAX_CAPS &&
-                g_caps[idx].kind == BLK_CAP_DMA_REGION) {
+                (g_caps[idx].kind == BLK_CAP_DMA_REGION ||
+                 g_caps[idx].kind == BLK_CAP_FRAME)) {
                 g_frame_va = g_caps[idx].va;
                 g_frame_phys = g_caps[idx].phys;
                 g_virtio_ready = 0;

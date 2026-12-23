@@ -3,9 +3,8 @@
  * Copyright (C) 2026 Arnold Hasshold
  *
  * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * it under the terms of the GNU General Public License, version 3, as
+ * published by the Free Software Foundation.
  *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -17,44 +16,50 @@
  */
 
 /// @file test_random_vfs_write.cpp
-/// @brief Random VFS write operation tests.
+/// @brief /dev/random special-fd write tests (#476 S5-A: DEV_RANDOM
+///        FdKind replaces the retired devfs Vnode; write is a no-op that
+///        echoes the requested count).
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 
 using namespace kernel;
 using namespace kernel::vfs;
 
 // Runmode: kernel
-// Testidea: Writing to /dev/random via vnode ops returns the byte count
-// Input: vnode->ops->write on /dev/random vnode with 128-byte buffer
-// Expect: Returns 128 (write is a no-op that echoes count)
-// Depends: kernel::vfs::resolve, VnodeOps::write
-JARVIS_TEST(dev_random_write, "PRE: vfsd, iocd | POST: none") {
-    Vnode *vn = vfs::resolve("/dev/random");
-    JARVIS_ASSERT(vn != nullptr);
-    JARVIS_ASSERT(vn->ops != nullptr);
-    JARVIS_ASSERT(vn->ops->write != nullptr);
-
+// Testidea: Writing to a DEV_RANDOM special fd returns the byte count.
+// Input: fd_special_write on DEV_RANDOM descriptor with 128-byte buffer.
+// Expect: Returns 128 (write is a no-op that echoes count).
+// Depends: cap::fd_install_special(DEV_RANDOM), fd_special_write
+JARVIS_TEST(dev_random_write, "PRE: none | POST: none") {
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_RANDOM,
+                            O_WRONLY);
     uint8_t buf[128] = {42};
-    int64_t written = vn->ops->write(*vn, buf, sizeof(buf), 0);
+    int64_t written =
+        cap::fd_special_write(table.fds[fd], buf, sizeof(buf));
+    table.free_err(fd);
     JARVIS_ASSERT_EQ(static_cast<int64_t>(sizeof(buf)), written);
-
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: Writing zero bytes to /dev/random returns zero
-// Input: vnode->ops->write on /dev/random with count=0
-// Expect: Returns 0
-JARVIS_TEST(dev_random_write_zero, "PRE: vfsd, iocd | POST: none") {
-    Vnode *vn = vfs::resolve("/dev/random");
-    JARVIS_ASSERT(vn != nullptr);
-
-    int64_t written = vn->ops->write(*vn, nullptr, 0, 0);
+// Testidea: Writing zero bytes to DEV_RANDOM returns zero.
+// Input: fd_special_write on DEV_RANDOM with count=0.
+// Expect: Returns 0.
+JARVIS_TEST(dev_random_write_zero, "PRE: none | POST: none") {
+    cap::FdTable table;
+    const int fd = table.alloc();
+    JARVIS_ASSERT(fd >= 0);
+    cap::fd_install_special(table.fds[fd], cap::FdKind::DEV_RANDOM,
+                            O_WRONLY);
+    int64_t written = cap::fd_special_write(table.fds[fd], nullptr, 0);
+    table.free_err(fd);
     JARVIS_ASSERT_EQ(0LL, written);
-
     JARVIS_TEST_PASS();
 }
 

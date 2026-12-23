@@ -19,7 +19,6 @@
 /// @file syscall.cpp
 /// @brief System call dispatcher — init (MSR setup), handle (table dispatch),
 /// helpers.
-
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
@@ -30,13 +29,13 @@
 #include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/cap/fd_table.hpp>
 #include <kernel/arch/msr.hpp>
 #include <kernel/arch/io.hpp>
+#include <string.hpp>
 #include <constants.hpp>
-
 namespace kernel {
-
 /// @brief Initialise the syscall interface (syscall-table built at compile
 /// time).
 void Syscall::init() {
@@ -52,12 +51,10 @@ void Syscall::init() {
     // No MSR-based syscall setup needed.
 #endif
 }
-
 /// @brief Get the currently running task from the scheduler.
 TaskControlBlock *syscall_task() {
     return Scheduler::current_task();
 }
-
 /// @brief MP-3 canary verification for the FULL syscall path (issue #92).
 ///        Checks the current user task's segment canaries; a mismatch latches
 ///        g_canary_trip in test mode (returns false → the caller returns the
@@ -96,7 +93,6 @@ bool canary_check_on_full_path(uint64_t *regs) {
 #endif
     return true;
 }
-
 /// @brief Check if the current task is a user-space task (is_user_ flag —
 ///        MP-1: page_table_ != 0 no longer discriminates, every task owns a
 ///        private kernel-half PML4).
@@ -104,45 +100,60 @@ bool syscall_is_user_task() {
     auto *t = syscall_task();
     return t && t->is_user_;
 }
-
-/// @brief Open a vnode as a file descriptor in the current task's fd table.
-/// @return The fd index, or SYS_ERR_GENERIC_FAIL (ABI -1) when the table is
-///         full (issue #257 H6: named, never raw -1).
-int syscall_task_open(void *raw_vn, uint64_t flags) {
-    int fd = syscall_task()->fd_table.alloc();
-    if (fd < 0)
+/// @brief Install a /dev special descriptor (DEV_NULL/TTY/CONSOLE/KBD/
+///        RANDOM) in the current task's fd table; fail-closed otherwise.
+int syscall_open_special(const char *path, uint64_t flags) {
+    auto *task = syscall_task();
+    if (task == nullptr || path == nullptr) {
         return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
-    cap::FileDescription &desc = syscall_task()->fd_table.fds[fd];
-    cap::fd_set_local_node(desc, raw_vn);
-    desc.kind = 0;
-    desc.offset = 0;
-    desc.flags = flags;
-#if CONFIG_VFS_SRV
-    desc.open_id = 0;
-#endif
-    vfs_client::local_node_open(
-        reinterpret_cast<vfs_client::LocalNode *>(raw_vn), flags);
+    }
+    if (path[0] != '/' || path[1] != 'd' || path[2] != 'e' ||
+        path[3] != 'v' || path[4] != '/') {
+        return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+    const char *name = path + 5;
+    cap::FdKind kind = cap::FdKind::NONE;
+    if (strcmp(name, "null") == 0 || strcmp(name, "zero") == 0) {
+        kind = cap::FdKind::DEV_NULL;
+    } else if (strcmp(name, "tty") == 0 ||
+               strcmp(name, "serial") == 0) {
+        kind = cap::FdKind::DEV_TTY;
+    } else if (strcmp(name, "console") == 0) {
+        kind = cap::FdKind::DEV_CONSOLE;
+    } else if (strcmp(name, "kbd") == 0) {
+        kind = cap::FdKind::DEV_KBD;
+    } else if (strcmp(name, "random") == 0) {
+        kind = cap::FdKind::DEV_RANDOM;
+    } else {
+        return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+    const int fd = task->fd_table.alloc();
+    if (fd < 0) {
+        return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
+    }
+    cap::fd_install_special(task->fd_table.fds[fd], kind, flags);
     return fd;
 }
-
-/// @brief Resolve a path and open it as a file descriptor.
-/// @return The fd index, or SYS_ERR_GENERIC_FAIL (ABI -1) when resolution
-///         or creation fails (issue #257 H6).
+/// @brief Resolve a path and open it as a file descriptor (channel route or
+///        kernel-local /dev special kind).  Default-OFF fails closed.
 int syscall_path_open(const char *path, uint64_t flags) {
-    vfs_client::LocalNode *vn = vfs_client::local_resolve(path);
-    if (!vn) {
-        if (flags & vfs::O_CREAT) {
-            if (vfs_client::local_create_err(path, vfs::S_IFREG) !=
-                errors::VFS_ERR_OK)
-                return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
-            vn = vfs_client::local_resolve(path);
-        }
-        if (!vn)
-            return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
+#if CONFIG_VFS_SRV
+    auto *task = syscall_task();
+    if (task == nullptr || path == nullptr) {
+        return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
     }
-    return syscall_task_open(vn, flags);
+    const int64_t routed = vfs_channel_client::open(*task, path, flags);
+    if (routed >= 0) {
+        return static_cast<int>(routed);
+    }
+    if (routed == vfs_channel_client::kRouteKernelLocal) {
+        return syscall_open_special(path, flags);
+    }
+#endif
+    (void)path;
+    (void)flags;
+    return static_cast<int>(errors::SYS_ERR_GENERIC_FAIL);
 }
-
 uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
                          uint64_t arg2, uint64_t arg3, uint64_t *regs) {
     sched_context_service_pending();
@@ -153,13 +164,9 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
         sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-
-    // Issue #225: every syscall proves a user-mode trap frame exists for
-    // the caller (monotonic has_utrap_frame for debugger register reads).
     // Atomic: debugger data calls on other tasks load this flag (cf. S2).
     if (TaskControlBlock *t = syscall_task())
         __atomic_store_n(&t->has_utrap_frame, true, __ATOMIC_RELEASE);
-
 #if defined(CONFIG_DEBUG) && defined(CONFIG_ARCH_X86_64)
     // MP-4 (SMAP) AC-leak detector: AC must be 0 on syscall entry.  A leaked
     // AC=1 (a missed clac in a user-access path) would otherwise be handed to
@@ -170,8 +177,6 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
     if ((arch::read_rflags() & (1ULL << 18)) != 0)
         panic("MP-4: AC flag leaked into syscall entry (missing clac)");
 #endif
-
-    // Issue #92 tiered dispatch: the FAST subset (pointer-free members of
     // SYSCALL_FAST_MASK) skips the canary walk entirely — it dereferences no
     // user memory, so there is nothing for the canary to protect.  FULL-path
     // syscalls keep the canary verify (see canary_check_on_full_path below).
@@ -187,8 +192,6 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
         sched_context_service_pending();
         return ret;
     }
-
-    // FULL path: MP-3 canary verify of user segments (page-table reads, no
     // locks). Mismatch → controlled panic in production; test mode latches
     // g_canary_trip and the syscall returns the ABI failure code so the
     // harness survives.
@@ -202,7 +205,6 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
         sched_context_service_pending();
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-
     kernel::tick_watchdog::checkpoint("syscall_entry:handle:full_pre_dispatch");
     kernel::irq_contract::syscall_exit_epilogue(
         "syscall_exit:handle:full_post_dispatch");
@@ -210,7 +212,6 @@ uint64_t Syscall::handle(uint64_t number, uint64_t arg0, uint64_t arg1,
     sched_context_service_pending();
     return ret;
 }
-
 uint64_t Syscall::handle_fast(uint64_t number, uint64_t arg0, uint64_t arg1,
                               uint64_t arg2, uint64_t arg3, uint64_t *regs) {
     sched_context_service_pending();
@@ -236,5 +237,4 @@ uint64_t Syscall::handle_fast(uint64_t number, uint64_t arg0, uint64_t arg1,
     sched_context_service_pending();
     return ret;
 }
-
 } // namespace kernel

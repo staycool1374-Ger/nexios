@@ -33,7 +33,7 @@
 #if CONFIG_SHM_MGR
 #include <constants.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/ipc_boot.hpp>
 #include <kernel/ipc/shm_mgr.hpp>

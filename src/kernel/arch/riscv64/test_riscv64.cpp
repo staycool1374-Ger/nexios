@@ -51,7 +51,7 @@
 #include <kernel/test/test_sched_helpers.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/elf/elf_loader.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <signal.hpp>
 

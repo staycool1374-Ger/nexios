@@ -36,7 +36,6 @@
 ///   - AsmSwitchState : deferred-context-switch globals shared with
 ///                      isr_stubs.asm — exact extern "C" symbols, atomics +
 ///                      publish-generation protocol.
-///   - VfsState       : cross-module FAT32 partition pointer, RANGE_CHECKED.
 ///   - NetState       : NIC instance pointer, RANGE_CHECKED.
 
 #include <types.hpp>
@@ -45,15 +44,8 @@
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/debug/ipc_sched_trace.hpp> // issue #368: h2_record home
 
-// The Filesystem singletons (initrd_fs/dev_fs/proc_fs/tmpfs_fs/fat32_fs) are
-// module-owned objects defined with file-static ops tables in their own
-// modules — they remain there (correct encapsulation).  This header adds
-// verified access only to the cross-module FAT32 partition pointer.
-namespace kernel {
-namespace fat32 {
-struct Fat32Partition;
-} // namespace fat32
-} // namespace kernel
+// #476 S5-A: the legacy kernel Filesystem singletons/FAT32 partition
+// pointer are retired; VFSD owns backend storage.
 
 // The NIC abstraction lives in the GLOBAL `net` namespace (net.hpp uses
 // `namespace net { struct Nic {...}; }`; virtio_net.hpp re-exports it as
@@ -428,19 +420,6 @@ void lockpark_service_tick_miss() noexcept;
 /// @brief Reset the park latch array + all §4 counters.  Production
 ///        definition; QE wires the call in test_isolate.cpp.
 void lockpark_reset_for_test() noexcept;
-
-// ---------------------------------------------------------------------------
-// VfsState — cross-module FAT32 partition pointer
-// ---------------------------------------------------------------------------
-
-/// @brief Current FAT32 partition instance (nullptr when no FAT32 device is
-///        mounted).  Written at boot by the block-driver probe and by tests.
-///        RANGE_CHECKED: must be null or a kernel-half address.
-kernel::fat32::Fat32Partition *get_fat32_partition() noexcept;
-/// @brief Set the FAT32 partition instance.  Rejected unless @p p is null or
-///        lies in the kernel half (>= CONFIG_HHDM_OFFSET) — guards against
-///        writing a user-space / garbage pointer.
-bool try_set_fat32_partition(kernel::fat32::Fat32Partition *p) noexcept;
 
 // ---------------------------------------------------------------------------
 // NetState — NIC instance pointer

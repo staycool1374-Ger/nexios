@@ -183,57 +183,6 @@ void init_task_main() {
             }
         }
     }
-    // Read /etc/fstab and mount entries
-    {
-        auto fstab = initrd::find("./etc/fstab");
-        if (fstab.data) {
-            const char *p = reinterpret_cast<const char *>(fstab.data);
-            const char *end = p + fstab.size;
-            while (p < end) {
-                while (p < end && (*p == ' ' || *p == '\t'))
-                    ++p;
-                if (p >= end || *p == '#' || *p == '\n') {
-                    while (p < end && *p != '\n')
-                        ++p;
-                    if (p < end)
-                        ++p;
-                    continue;
-                }
-                char fs_name[32];
-                char mp[64];
-                int n = 0;
-                while (p < end && *p != ' ' && *p != '\t' && *p != '\n' &&
-                       n < 31)
-                    fs_name[n++] = *p++;
-                fs_name[n] = '\0';
-                while (p < end && (*p == ' ' || *p == '\t'))
-                    ++p;
-                n = 0;
-                while (p < end && *p != ' ' && *p != '\t' && *p != '\n' &&
-                       n < 63)
-                    mp[n++] = *p++;
-                mp[n] = '\0';
-                while (p < end && *p != '\n')
-                    ++p;
-                if (p < end)
-                    ++p;
-                if (fs_name[0] && mp[0]) {
-                    if (kernel::vfs_client::local_mount_named(fs_name, mp)) {
-                        kernel::Logger::info("init: mounted %s at %s", fs_name,
-                                             mp);
-                    } else {
-                        // Issue #234: mount failures enter the ring.
-                        kernel::Logger::warn("init: mount failed %s at %s",
-                                             fs_name, mp);
-                        kernel::log::dmesg_push_sev(
-                            kernel::log::ErrorSubsystem::INIT,
-                            kernel::log::kDmesgBase_INIT + 15,
-                            kernel::log::LogSeverity::ERROR, mp, 0);
-                    }
-                }
-            }
-        }
-    }
     // ── Background ELF loader task (created before the rc runner so a
     //    background-loader rc can dispatch: the servicing task must exist
     //    before the first request.  Still before the test runner, so it is
@@ -610,7 +559,6 @@ void init_task_main() {
                 // Issue #314: mount the flat file store once the grant is
                 // delivered (best-effort; a failed mount degrades to raw
                 // block access, boot never blocks on it).
-                kernel::vfs_client::local_mount_ramdisk();
             }
         }
     }
@@ -1538,8 +1486,6 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     debug_write("[BOOT] Kernel init...\n");
     kernel::MemPool::init();
     initrd::init(_binary_initrd_cpio_start, _binary_initrd_cpio_end);
-    kernel::vfs_client::local_init();
-    kernel::vfs_client::local_mount_initrd_root();
     kernel::IPC::init();
     kernel::Syscall::init();
     // PfA-A: scheduler boot configuration flows down from kernel_init instead
@@ -1603,7 +1549,6 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
 #ifndef __clang__
 #pragma GCC diagnostic pop
 #endif
-    kernel::driver_client::boot_init_driver_registry();
     debug_write("[BOOT] Kernel init done\n");
     // M4 (#563): the PMM freeze moved to the end of composition
     // (taskdefs reboot_from_table) — freezing here would assert under
@@ -1625,9 +1570,6 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
 #endif
 #endif
 
-    (void)kernel::vfs_client::local_mount_devfs();
-    (void)kernel::vfs_client::local_mount_procfs();
-    (void)kernel::vfs_client::local_mount_tmpfs();
 
     // Issue #275: carve the 16 MiB ramdisk backing store here — after
     // PMM/VMM init and the boot reservations above, before driver probes
@@ -1635,13 +1577,8 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     // degraded (boot continues; the grant below is skipped).
     kernel::ramdiskd::boot_allocate();
 
-    // Probe AHCI/ATA/virtio-blk + mount FAT32 via the S4 block boot client
-    // (legacy driver backend retained inside the legacy TUs until S5).
-    (void)kernel::driver_client::boot_probe_block_and_mount_fat32("/mnt");
+    // #476 S5-A: block-srv owns storage probing; no kernel driver probe.
 
-    // Probe virtio-net via the S4 driver boot client (legacy backend until
-    // S5; under CONFIG_DRIVER_PD_NET the net PD owns the NIC).
-    (void)kernel::driver_client::boot_probe_virtio_net();
 
     boot_mark(kernel::BootStage::DRIVER_PROBE);
 
@@ -1842,6 +1779,11 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
 #endif
     }
 
+#if CONFIG_BLOCK_SRV
+    // #476 S5-A: boot-lifetime shared block window backing owner (idempotent;
+    // absent when BLOCK_SRV=0).
+    (void)kernel::sdf::ensure_block_shared_backing();
+#endif
     // Kill all tasks and rebuild system from the task-definition table
     kernel::task::reboot_from_table();
 }

@@ -37,9 +37,6 @@ namespace kernel {
 namespace errors {
 enum VfsError : uint64_t;
 }
-namespace vfs {
-struct Vnode;
-}
 namespace cap {
 
 /// @brief Capacity of one task's fd table (CONFIG_MAX_FDS = 32).
@@ -70,13 +67,15 @@ struct ChannelFd {
     uint32_t rsvd = 0;     ///< reserved (zero)
 };
 
-/// @brief One descriptor slot (32 bytes; layout pinned).
+/// @brief One descriptor slot (32 bytes; layout pinned).  The first 8
+///        bytes carry a scalar/object id (0 = none; PIPE_CHANNEL encodes
+///        (slot+1) | (write << 32)); no Vnode pointer survives S5-A.
 struct FileDescription {
-    vfs::Vnode *vnode; ///< legacy kernel-local vnode (S5 removal)
-    uint64_t offset;   ///< current read/write offset
-    uint64_t flags;    ///< open flags (e.g. O_NONBLOCK)
-    bool used;         ///< descriptor slot in use
-    uint8_t kind;      ///< FdKind value
+    uint64_t object_id; ///< scalar/object id (pipe end / special object)
+    uint64_t offset;    ///< current read/write offset
+    uint64_t flags;     ///< open flags (e.g. O_NONBLOCK)
+    bool used;          ///< descriptor slot in use
+    uint8_t kind;       ///< FdKind value
 #if CONFIG_VFS_SRV
     /// @brief PD open-description pool id (1-based; 0 = none) at offset 28
     ///        in the existing padding. ON-only so the OFF layout is stable.
@@ -96,8 +95,8 @@ static_assert(__builtin_offsetof(FileDescription, open_id) == 28,
 #endif
 
 /// @brief fd field access helpers.
-static inline vfs::Vnode *fd_vnode(const FileDescription &fd) noexcept {
-    return fd.vnode;
+static inline uint64_t fd_object_id(const FileDescription &fd) noexcept {
+    return fd.object_id;
 }
 static inline uint8_t fd_kind_of(const FileDescription &fd) noexcept {
     return fd.kind;
@@ -113,16 +112,16 @@ static inline bool fd_is_channel(const FileDescription &fd) noexcept {
            fd.kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL);
 }
 static inline bool fd_is_kernel_kind(const FileDescription &fd) noexcept {
-    // Legacy kernel-vnode descriptors (devfs/timerfd/stdio/pipe) carry a
-    // vnode until S5 re-homes them to FdKind special descriptors.
-    return fd.vnode != nullptr || fd.kind != 0;
+    return fd.kind != 0;
 }
-
-static inline void fd_set_local_node(FileDescription &fd, void *node) noexcept {
-    fd.vnode = static_cast<vfs::Vnode *>(node);
-}
-static inline void *fd_local_node(const FileDescription &fd) noexcept {
-    return fd.vnode;
+static inline bool fd_is_special_kind(const FileDescription &fd) noexcept {
+    return fd.kind == static_cast<uint8_t>(FdKind::DEV_NULL) ||
+           fd.kind == static_cast<uint8_t>(FdKind::DEV_TTY) ||
+           fd.kind == static_cast<uint8_t>(FdKind::DEV_CONSOLE) ||
+           fd.kind == static_cast<uint8_t>(FdKind::DEV_KBD) ||
+           fd.kind == static_cast<uint8_t>(FdKind::DEV_RANDOM) ||
+           fd.kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL) ||
+           fd.kind == static_cast<uint8_t>(FdKind::TIMERFD);
 }
 
 /// @brief Per-task file-descriptor table.
@@ -146,15 +145,27 @@ struct FdTable {
     errors::VfsError get_err(int file_descriptor, FileDescription *&out_fd);
 };
 
-/// @brief Install a kernel-local vnode fd entry (open_id = 0).
-void fd_install_kernel(FileDescription &desc, void *vnode, uint64_t flags);
+/// @brief Install a special-fd descriptor (DEV_*/TIMERFD/object_id = 0).
+void fd_install_special(FileDescription &desc, FdKind kind, uint64_t flags);
+/// @brief Create an anonymous pipe pair (PIPE_CHANNEL read/write ends).
+/// @return 0 on success, -1 on table/pipe exhaustion.
+int fd_pipe_create(FdTable &table, int fds[2]);
+/// @brief Special-fd byte read/write (DEV_*/PIPE_CHANNEL).
+int64_t fd_special_read(const FileDescription &desc, uint8_t *buf,
+                        uint64_t count);
+int64_t fd_special_write(const FileDescription &desc, const uint8_t *buf,
+                         uint64_t count);
 /// @brief Share one descriptor (dup/fork/thread clone) with refcount bump.
 void fd_share(const FileDescription &src, FileDescription &dst);
-/// @brief Release one fd (PD-backed route close or kernel vnode close).
+/// @brief Release one fd (PD-backed route close or special/pipe close).
 void fd_release(FdTable &table, int fd, bool allow_ipc);
-/// @brief Loader cleanup: close the vnode op + tracker/fd clear WITHOUT a
-///        vnode refcount decrement (std-fd shared /dev/tty discipline).
+/// @brief Loader cleanup: clear the slot WITHOUT a refcount decrement
+///        (std-fd shared /dev/tty discipline).
 void fd_release_noref(FdTable &table, int fd);
+/// @brief Initialise /dev/tty stdio fds 0..2 on a new task (elf load).
+void fd_open_std_tty(FdTable &table);
+/// @brief Ensure exec keeps valid /dev/tty stdio fds (elf exec path).
+void fd_prepare_exec_std_tty(FdTable &table);
 
 /// @brief Copy every live descriptor from parent to child (fork/clone).
 void fd_fork_copy(const FdTable &parent, FdTable &child);

@@ -43,10 +43,11 @@ void register_scheduler_tests();
 void register_sched_slot_safety_tests(); // issue #513 QE
 void register_task_tests();
 void register_driver_tests();
-void register_vfs_tests();
-void register_tmpfs_tests();
-void register_tmpfs_invalid_mount_tests();
-void register_tmpfs_mount_unmount_failure_tests();
+void register_vfsd_live_tests();
+void register_s5a_devfs_tests();
+void register_s5a_procfs_render_tests();
+void register_s5a_console_tests();
+void register_ahci_live_tests();
 void register_signals_tests();
 void register_process_tests();
 void register_elf_tests();
@@ -100,7 +101,6 @@ void register_exc_table_tests();
 void register_pipe_tests();
 void register_gcov_tests();
 void register_debug_tests();
-void register_framebuffer_tests();
 void register_pml4_clone_tests();
 void register_pt_merge_tests();
 void register_cap_core_tests();
@@ -123,11 +123,7 @@ void register_cap_iommu_tests();
 void register_iommu_live_tests();
 void register_waitpid_tests();
 void register_buffer_pool_tests();
-void register_block_device_tests();
 void register_block_srv_tests();
-void register_vfs_srv_tests();
-void register_fat32_tests();
-void register_vfs_fat32_tests();
 void register_ipc_blocking_tests();
 void register_ipc_oracle_gate_tests();
 void register_ipc_timeout_tests();
@@ -155,8 +151,6 @@ void register_hal_tests();
 void register_buildsystem_tests();
 void register_secure_exec_tests();
 void register_pci_tests();
-void register_virtio_tests();
-void register_dma_tests();
 void register_net_tests();
 void register_ipc_benchmark_tests();
 void register_ipc_robustness_tests();
@@ -288,17 +282,8 @@ void register_ipi_batching_tests();
 void register_tlb_latency_tests();
 void register_pml4_sync_tests();
 #endif
-void register_virtio_blk_req_tests();
-void register_ahci_deep_tests();
-void register_ahci_live_tests();
 void register_initrd_parser_tests();
 void register_ramdisk_tests();
-void register_ramdisk_fs_tests();
-void register_vfs_procfs_tests();
-void register_vfs_tmpfs_corrupt_tests();
-void register_devfs_tests();
-void register_procfs_ops_tests();
-void register_initrd_fs_tests();
 void register_vfs_errors_tests();
 void register_pipe_blocking_tests();
 #if defined(CONFIG_ARCH_AARCH64)
@@ -434,7 +419,7 @@ static void run_task_lifecycle_group() { register_task_lifecycle_tests(); }
 static void run_task_init_group() { register_init_tests(); }
 static void run_initrd_parser_group() { register_initrd_parser_tests(); }
 static void run_ramdisk_group() { register_ramdisk_tests(); }
-static void run_ramdisk_fs_group() { register_ramdisk_fs_tests(); }
+static void run_ramdisk_fs_group() { register_vfsd_live_tests(); }
 static void run_fpu_invariants_group() { register_fpu_inv_tests(); }
 static void run_syscall_core_group() { register_syscall_tests(); }
 static void run_syscall_fuzz_group() { register_syscall_fuzz_tests(); }
@@ -497,24 +482,16 @@ static void run_ipc_extended_group() { register_ipc_extended_tests(); }
 static void run_ipc_lock_free_group() { register_ipc_lock_free_tests(); }
 static void run_ipc_robustness_group() { register_ipc_robustness_tests(); }
 static void run_ipc_pipe_group() { register_pipe_tests(); }
-static void run_vfs_core_group() { register_vfs_tests(); }
-static void run_vfs_tmpfs_group() {
-    register_tmpfs_tests();
-    register_tmpfs_invalid_mount_tests();
-    register_tmpfs_mount_unmount_failure_tests();
-}
+static void run_vfs_core_group() { register_vfsd_live_tests(); }
+static void run_vfs_tmpfs_group() { register_vfsd_live_tests(); }
 static void run_vfs_fstab_group() { register_fstab_tests(); }
-static void run_vfs_fat32_group() { register_fat32_tests(); }
-static void run_vfs_fat32_integration_group() {
-    register_vfs_fat32_tests();
-}
-static void run_vfs_procfs_group() { register_vfs_procfs_tests(); }
-static void run_vfs_tmpfs_corrupt_group() {
-    register_vfs_tmpfs_corrupt_tests();
-}
-static void run_vfs_devfs_group() { register_devfs_tests(); }
-static void run_vfs_procfs_ops_group() { register_procfs_ops_tests(); }
-static void run_vfs_initrd_fs_group() { register_initrd_fs_tests(); }
+static void run_vfs_fat32_group() { register_vfsd_live_tests(); }
+static void run_vfs_fat32_integration_group() { register_vfsd_live_tests(); }
+static void run_vfs_procfs_group() { register_s5a_procfs_render_tests(); }
+static void run_vfs_tmpfs_corrupt_group() { register_vfsd_live_tests(); }
+static void run_vfs_devfs_group() { register_s5a_devfs_tests(); }
+static void run_vfs_procfs_ops_group() { register_s5a_procfs_render_tests(); }
+static void run_vfs_initrd_fs_group() { register_vfsd_live_tests(); }
 static void run_vfs_errors_group() { register_vfs_errors_tests(); }
 static void run_servers_vfsd_group() { register_vfsd_tests(); }
 static void run_servers_vfsd_auth_group() {
@@ -631,17 +608,15 @@ static void run_pml4_sync_group() { register_pml4_sync_tests(); }
 static void run_tlb_shootdown_group() { register_tlb_shootdown_tests(); }
 static void run_smp_census_group() { register_smp_census_tests(); }
 static void run_drivers_core_group() { register_driver_tests(); }
-static void run_drivers_block_group() { register_block_device_tests(); }
+static void run_drivers_block_group() { register_block_srv_tests(); }
 static void run_block_srv_live_group() { register_block_srv_tests(); }
-static void run_vfs_srv_live_group() { register_vfs_srv_tests(); }
+static void run_vfs_srv_live_group() { register_vfsd_live_tests(); }
 static void run_drivers_pci_group() { register_pci_tests(); }
-static void run_drivers_virtio_group() { register_virtio_tests(); }
-static void run_drivers_dma_group() { register_dma_tests(); }
-static void run_drivers_virtio_blk_req_group() {
-    register_virtio_blk_req_tests();
-}
+static void run_drivers_virtio_group() { register_block_srv_tests(); register_net_tests(); }
+static void run_drivers_dma_group() { register_block_srv_tests(); register_net_tests(); }
+static void run_drivers_virtio_blk_req_group() { register_block_srv_tests(); }
 #if defined(CONFIG_ARCH_X86_64)
-static void run_drivers_ahci_deep_group() { register_ahci_deep_tests(); }
+static void run_drivers_ahci_deep_group() { register_block_srv_tests(); }
 #endif
 static void run_network_core_group() { register_net_tests(); }
 static void run_shell_interaction_group() {
@@ -654,7 +629,7 @@ static void run_profiler_sampler_group() {
     register_profiler_sampler_tests();
 }
 static void run_shell_commands_group() { register_shell_commands_tests(); }
-static void run_ui_framebuffer_group() { register_framebuffer_tests(); }
+static void run_ui_framebuffer_group() { register_s5a_console_tests(); }
 static void run_random_core_group() { register_random_tests(); }
 static void run_random_seed_group() { register_random_seed_tests(); }
 static void run_random_syscall_group() { register_random_syscall_tests(); }
@@ -1078,7 +1053,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     //    NOT part of any aggregate — requires the CONFIG_VFS_SRV=1
     //    build plus the live vfs-srv PD (BIND/CAP_GET + shared window).
     //    Scripted runs use a dedicated -Dconfig_defs builddir.
-    {"vfs_srv_live", []() { run_vfs_srv_live_group(); }},
+    {"vfsd_live", []() { run_vfs_srv_live_group(); }},
     {"drivers_pci", []() { run_drivers_pci_group(); }},
     {"drivers_virtio", []() { run_drivers_virtio_group(); }},
     {"drivers_dma", []() { run_drivers_dma_group(); }},
@@ -1174,9 +1149,8 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
      []() {
          register_lib_tests();
          register_checked_ptr_tests();
-         register_block_device_tests();
-         register_fat32_tests();
-         register_vfs_fat32_tests();
+         register_block_srv_tests();
+         register_vfsd_live_tests();
          register_waitpid_tests();
          register_shell_interaction_tests();
          register_hal_bits_tests();

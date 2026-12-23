@@ -69,6 +69,7 @@
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/timer_srv.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/ipc/block_client.hpp>
 #include <kernel/log/log_srv.hpp>
 #include <kernel/task/sched_policy_srv.hpp>
@@ -111,8 +112,74 @@ static void shell_error_path(const char* cmd, const char* path, const char* msg)
     console_client::set_fg(COLOR_DEFAULT);
 }
 
+static void shell_vfs_error(const char* cmd, kernel::errors::VfsError err)
+    __attribute__((unused));
 static void shell_vfs_error(const char* cmd, kernel::errors::VfsError err) {
     shell_error(cmd, kernel::errors::error_string(err));
+}
+
+// #476 S5-A shell VFS helpers: VFSD channel route + fd_table specials only.
+static bool shell_stat_path(const char* path, kernel::vfs::VfsStat& st) {
+    st = kernel::vfs::VfsStat{};
+    auto* task = kernel::Scheduler::current_task();
+    if (task == nullptr || path == nullptr) {
+        return false;
+    }
+#if CONFIG_VFS_SRV
+    const int64_t rc =
+        kernel::vfs_channel_client::stat_path(*task, path, st);
+    if (rc == 0) {
+        return true;
+    }
+    if (rc == kernel::vfs_channel_client::kRouteKernelLocal) {
+        if (strcmp(path, "/dev") == 0) {
+            st.st_mode = kernel::vfs::S_IFDIR;
+            return true;
+        }
+        if (strncmp(path, "/dev/", 5) == 0) {
+            const char* n = path + 5;
+            if (strcmp(n, "null") == 0 || strcmp(n, "zero") == 0 ||
+                strcmp(n, "tty") == 0 || strcmp(n, "serial") == 0 ||
+                strcmp(n, "console") == 0 || strcmp(n, "kbd") == 0 ||
+                strcmp(n, "random") == 0) {
+                st.st_mode = kernel::vfs::S_IFCHR;
+                return true;
+            }
+        }
+    }
+#endif
+    return false;
+}
+
+static int64_t shell_fd_read(int fd, uint8_t* buf, uint64_t count) {
+#if CONFIG_VFS_SRV
+    auto* task = kernel::Scheduler::current_task();
+    if (task == nullptr) return -1;
+    auto* f = task->fd_table.get(fd);
+    if (f == nullptr || f->open_id == 0) return -1;
+    return kernel::vfs_channel_client::read(*f, *task, buf, count);
+#else
+    (void)fd; (void)buf; (void)count;
+    return -1;
+#endif
+}
+
+static int64_t shell_fd_write(int fd, const uint8_t* buf, uint64_t count) {
+#if CONFIG_VFS_SRV
+    auto* task = kernel::Scheduler::current_task();
+    if (task == nullptr) return -1;
+    auto* f = task->fd_table.get(fd);
+    if (f == nullptr || f->open_id == 0) return -1;
+    return kernel::vfs_channel_client::write(*f, *task, buf, count);
+#else
+    (void)fd; (void)buf; (void)count;
+    return -1;
+#endif
+}
+
+static void shell_close_fd(int fd) {
+    auto* task = kernel::Scheduler::current_task();
+    if (task != nullptr && fd >= 0) task->fd_table.free(fd);
 }
 
 // ──────────────────────────────────────────────
@@ -380,7 +447,7 @@ void Shell::init() {
     register_command("driverfault", "Terminate driver PD by role (fault drill)", cmd_driverfault);
 #endif
 #if CONFIG_VFS_SRV_FAULT_INJECT && CONFIG_VFS_SRV
-    register_command("vfsfault", "Terminate vfs-srv PD (fault drill)", cmd_vfsfault);
+    register_command("vfsfault", "Terminate vfsd PD (fault drill)", cmd_vfsfault);
 #endif
 #if CONFIG_BLOCK_SRV_FAULT_INJECT && CONFIG_BLOCK_SRV
     register_command("blockfault", "Terminate block-srv PD (fault drill)", cmd_blockfault);
@@ -542,17 +609,11 @@ int Shell::parse_and_exec(const char* line) {
                         if (fd >= 0) {
                             size_t slen = 0;
                             while (capture_buf[slen]) ++slen;
-                            auto* f = task->fd_table.get(fd);
-                            auto *node = reinterpret_cast<
-                                kernel::vfs_client::LocalNode *>(
-                                f ? kernel::cap::fd_local_node(*f) : nullptr);
-                            if (node && kernel::vfs_client::local_has_write(node)) {
-                                (void)kernel::vfs_client::local_write(
-                                    node,
-                                    reinterpret_cast<const uint8_t*>(capture_buf),
-                                    slen, 0);
-                            }
-                            task->fd_table.free(fd);
+                            (void)shell_fd_write(
+                                fd,
+                                reinterpret_cast<const uint8_t*>(capture_buf),
+                                slen);
+                            shell_close_fd(fd);
                         }
                     }
                 }
@@ -2580,31 +2641,36 @@ void Shell::cmd_jobs(int, const char**) {
     if (shown == 0) console_client::write("  (none)\n");
 }
 
+static const char* shell_pd_name(uint64_t r) {
+    static const char* const kNames[] = {
+        "drv-serial", "drv-kbd", "drv-rtc", "drv-fb", "drv-block",
+        "drv-net", "vfsd", "block-srv", "term-srv", "log-srv",
+        "cap-broker", "watchdogd", "procfs-srv", "proc-mgr", "timer-srv",
+        "supervisor", "sync-srv", "shm-mgr", "entropy-srv",
+        "sched-policy-srv"};
+    return r < (sizeof(kNames) / sizeof(kNames[0])) ? kNames[r] : "pd";
+}
+
 void Shell::cmd_modprobe(int argc, const char** argv) {
     if (argc < 2) {
         console_client::write("Usage: modprobe <driver>\n");
         return;
     }
-    if (kernel::driver_client::driver_load(argv[1])) {
-        console_client::write("Driver loaded: ");
-        console_client::set_fg(COLOR_GREEN);
-        console_client::write(
-            kernel::driver_client::driver_loaded_name(argv[1]));
-        console_client::set_fg(COLOR_DEFAULT);
-        console_client::putchar('\n');
-    } else {
-        shell_error_path("Error", argv[1], "Driver not found or init failed");
-    }
+    // #476 S5-A: kernel DriverRegistry retired; PD roles are fixed at boot.
+    shell_error_path("Error", argv[1], "Driver not found or init failed");
 }
 
 void Shell::cmd_modlist(int, const char**) {
-    size_t count = kernel::driver_client::driver_count();
     console_client::write("Available drivers:\n");
-    if (count == 0) { console_client::write("  (none)\n"); return; }
-    for (size_t i = 0; i < count; ++i) {
-        const char *name = kernel::driver_client::driver_name(i);
-        const char *desc = kernel::driver_client::driver_description(i);
-        if (!name) continue;
+    bool any = false;
+    for (uint64_t r = 0; r < kernel::sdf::kPdRoleCount; ++r) {
+        const auto role = static_cast<kernel::sdf::PdRole>(r);
+        const uint64_t pid = kernel::pd_registry::role_pid(role);
+        if (pid == 0 && !kernel::pd_registry::role_alive(role)) {
+            continue;
+        }
+        any = true;
+        const char* name = shell_pd_name(r);
         console_client::write("  ");
         console_client::set_fg(COLOR_DIR);
         console_client::write(name);
@@ -2612,16 +2678,18 @@ void Shell::cmd_modlist(int, const char**) {
         size_t nlen = 0;
         while (name[nlen]) ++nlen;
         for (size_t p = nlen; p < 16; ++p) console_client::putchar(' ');
-        console_client::write(desc ? desc : "");
-        console_client::write(" [");
-        switch (kernel::driver_client::driver_state(i)) {
-        case 1: console_client::set_fg(COLOR_GREEN); console_client::write("loaded"); break;
-        case 0: console_client::set_fg(COLOR_YELLOW); console_client::write("available"); break;
-        case 2: console_client::set_fg(COLOR_RED); console_client::write("error"); break;
+        console_client::write("PD role [");
+        if (kernel::pd_registry::role_alive(role)) {
+            console_client::set_fg(COLOR_GREEN);
+            console_client::write("running");
+        } else {
+            console_client::set_fg(COLOR_YELLOW);
+            console_client::write("stopped");
         }
         console_client::set_fg(COLOR_DEFAULT);
         console_client::write("]\n");
     }
+    if (!any) console_client::write("  (none)\n");
 }
 
 #if CONFIG_TIMER_SRV_FAULT_INJECT && CONFIG_TIMER_SRV
@@ -2720,7 +2788,7 @@ void Shell::cmd_driverfault(int argc, const char** argv) {
 
 #if CONFIG_VFS_SRV_FAULT_INJECT && CONFIG_VFS_SRV
 /// @brief Diagnostic fault drill (issue #47, strangler step c).
-/// Terminates the vfs-srv PD so the supervisor path (death-notify →
+/// Terminates the vfsd PD so the supervisor path (death-notify →
 /// restart → cap re-derive → rebind) can be demonstrated. Diagnostic
 /// only; compiled out by default (never shipped).
 void Shell::cmd_vfsfault(int, const char**) {
@@ -3030,35 +3098,24 @@ static void build_canonical_path(const char* cwd, const char* target,
 
 void Shell::cmd_cd(int argc, const char** argv) {
     const char* target = (argc < 2) ? "/" : argv[1];
-    auto* vn = kernel::vfs_client::local_resolve(target);
-    if (!vn) {
+    auto* task = kernel::Scheduler::current_task();
+    if (!task) {
+        return;
+    }
+    kernel::vfs::VfsStat st{};
+    if (!shell_stat_path(target, st)) {
         shell_error_path("cd", target, "no such directory");
         return;
     }
-    if (!kernel::vfs_client::local_is_dir(vn)) {
+    if ((st.st_mode & kernel::vfs::S_IFDIR) == 0) {
         shell_error_path("cd", target, "not a directory");
-        kernel::vfs_client::local_release(vn);
         return;
-    }
-    auto* task = kernel::Scheduler::current_task();
-    if (!task) {
-        kernel::vfs_client::local_release(vn);
-        return;
-    }
-    task->cwd_lock_.lock();
-    auto *old = reinterpret_cast<kernel::vfs_client::LocalNode *>(
-        kernel::cap::cwd_legacy_vnode(task->cwd));
-    if (vn == old) {
-        task->cwd_lock_.unlock();
-        kernel::vfs_client::local_release(vn);
-    } else {
-        kernel::cap::cwd_legacy_set(task->cwd, vn);
-        task->cwd_lock_.unlock();
-        kernel::vfs_client::local_release(old);
     }
     char canonical[256];
     build_canonical_path(task->cwd.path, target, canonical, sizeof(canonical));
+    task->cwd_lock_.lock();
     kernel::cap::cwd_set_handle(task->cwd, canonical, 0, 0);
+    task->cwd_lock_.unlock();
 }
 
 void Shell::cmd_export(int argc, const char** argv) {
@@ -3605,10 +3662,16 @@ void Shell::cmd_mkdir(int argc, const char** argv) {
         console_client::write("Usage: mkdir <path>\n");
         return;
     }
-    auto r = kernel::vfs_client::local_mkdir_err(argv[1], 0);
-    if (r != kernel::errors::VFS_ERR_OK) {
-        shell_vfs_error("mkdir", r);
+    auto* task = kernel::Scheduler::current_task();
+    if (!task) return;
+#if CONFIG_VFS_SRV
+    const int64_t r = kernel::vfs_channel_client::mkdir(*task, argv[1], 0);
+    if (r != 0 && r != kernel::vfs_channel_client::kRouteKernelLocal) {
+        shell_error_path("mkdir", argv[1], "failed");
     }
+#else
+    shell_error_path("mkdir", argv[1], "failed");
+#endif
 }
 
 void Shell::cmd_rm(int argc, const char** argv) {
@@ -3616,10 +3679,17 @@ void Shell::cmd_rm(int argc, const char** argv) {
         console_client::write("Usage: rm <path>\n");
         return;
     }
-    auto r = kernel::vfs_client::local_unlink_err(argv[1]);
-    if (r != kernel::errors::VFS_ERR_OK) {
-        shell_vfs_error("rm", r);
+    auto* task = kernel::Scheduler::current_task();
+    if (!task) return;
+#if CONFIG_VFS_SRV
+    const int64_t r =
+        kernel::vfs_channel_client::unlink(*task, argv[1], false);
+    if (r != 0 && r != kernel::vfs_channel_client::kRouteKernelLocal) {
+        shell_error_path("rm", argv[1], "failed");
     }
+#else
+    shell_error_path("rm", argv[1], "failed");
+#endif
 }
 
 void Shell::cmd_rmdir(int argc, const char** argv) {
@@ -3627,10 +3697,17 @@ void Shell::cmd_rmdir(int argc, const char** argv) {
         console_client::write("Usage: rmdir <path>\n");
         return;
     }
-    auto r = kernel::vfs_client::local_unlink_err(argv[1]);
-    if (r != kernel::errors::VFS_ERR_OK) {
-        shell_vfs_error("rmdir", r);
+    auto* task = kernel::Scheduler::current_task();
+    if (!task) return;
+#if CONFIG_VFS_SRV
+    const int64_t r =
+        kernel::vfs_channel_client::unlink(*task, argv[1], true);
+    if (r != 0 && r != kernel::vfs_channel_client::kRouteKernelLocal) {
+        shell_error_path("rmdir", argv[1], "failed");
     }
+#else
+    shell_error_path("rmdir", argv[1], "failed");
+#endif
 }
 
 void Shell::cmd_alias(int argc, const char** argv) {
@@ -3761,20 +3838,21 @@ void Shell::cmd_source(int argc, const char** argv) {
         console_client::write("Usage: source <path>\n");
         return;
     }
-    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
-    if (!vn || !kernel::vfs_client::local_is_reg(vn)) {
+    kernel::vfs::VfsStat st{};
+    if (!shell_stat_path(argv[1], st) ||
+        (st.st_mode & kernel::vfs::S_IFREG) == 0) {
         shell_error_path("source", argv[1], "cannot read");
-        kernel::vfs_client::local_release(vn);
         return;
     }
-    if (!kernel::vfs_client::local_has_read(vn)) {
-        kernel::vfs_client::local_release(vn);
+    int fd = kernel::syscall_path_open(argv[1], kernel::vfs::O_RDONLY);
+    if (fd < 0) {
+        shell_error_path("source", argv[1], "cannot read");
         return;
     }
     uint8_t buf[4096];
-    int64_t nread = kernel::vfs_client::local_read(vn, buf, sizeof(buf) - 1, 0);
+    int64_t nread = shell_fd_read(fd, buf, sizeof(buf) - 1);
+    shell_close_fd(fd);
     if (nread <= 0) {
-        kernel::vfs_client::local_release(vn); // issue #268
         return;
     }
     buf[nread] = '\0';
@@ -3790,7 +3868,6 @@ void Shell::cmd_source(int argc, const char** argv) {
         ++line;
     }
     if (*start) parse_and_exec(start);
-    kernel::vfs_client::local_release(vn); // issue #268: success path owns one release
 }
 
 void Shell::cmd_set(int argc, const char** argv) {
@@ -4062,18 +4139,18 @@ void Shell::cmd_test(int argc, const char** argv) {
             result = a[0] != '\0';
         } else if (op[0] == '-' && op[1] != '\0' && op[2] == '\0') {
             // File tests
-            auto* vn = kernel::vfs_client::local_resolve(a);
+            kernel::vfs::VfsStat st{};
+            const bool ok = shell_stat_path(a, st);
             switch (op[1]) {
             case 'e':
             case 'r':
             case 'w':
-            case 'x': result = vn != nullptr; break;
-            case 'f': result = vn && kernel::vfs_client::local_is_reg(vn); break;
-            case 'd': result = vn && kernel::vfs_client::local_is_dir(vn); break;
-            case 's': result = vn && kernel::vfs_client::local_size(vn) > 0; break;
+            case 'x': result = ok; break;
+            case 'f': result = ok && (st.st_mode & kernel::vfs::S_IFREG) != 0; break;
+            case 'd': result = ok && (st.st_mode & kernel::vfs::S_IFDIR) != 0; break;
+            case 's': result = ok && st.st_size > 0; break;
             default: result = false; break;
             }
-            kernel::vfs_client::local_release(vn); // issue #268
         } else {
             result = false;
         }
@@ -4267,13 +4344,12 @@ void Shell::cmd_pushd(int argc, const char** argv) {
         shell_error("pushd", "directory stack full");
         return;
     }
-    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
-    if (!vn || !kernel::vfs_client::local_is_dir(vn)) {
+    kernel::vfs::VfsStat st{};
+    if (!shell_stat_path(argv[1], st) ||
+        (st.st_mode & kernel::vfs::S_IFDIR) == 0) {
         shell_error_path("pushd", argv[1], "not a directory");
-        kernel::vfs_client::local_release(vn);
         return;
     }
-    kernel::vfs_client::local_release(vn); // probe only; cmd_cd resolves again
     size_t pos = 0;
     for (const char* p = argv[1]; *p && pos < BUF_SIZE - 1; ++p) dir_stack_[dir_stack_count_][pos++] = *p;
     dir_stack_[dir_stack_count_][pos] = '\0';
@@ -4294,56 +4370,49 @@ void Shell::cmd_popd(int, const char**) {
 
 void Shell::cmd_ls(int argc, const char** argv) {
     const char* path = (argc < 2) ? "." : argv[1];
-    auto* vn = kernel::vfs_client::local_resolve(path);
-    if (!vn) {
+    kernel::vfs::VfsStat st{};
+    if (!shell_stat_path(path, st)) {
         shell_error_path("ls", path, "cannot access");
         return;
     }
-    if (!kernel::vfs_client::local_is_dir(vn)) {
+    if ((st.st_mode & kernel::vfs::S_IFDIR) == 0) {
         console_client::write(path);
         console_client::putchar('\n');
-        kernel::vfs_client::local_release(vn);
         return;
     }
-
+    int fd = kernel::syscall_path_open(path, kernel::vfs::O_RDONLY);
+    if (fd < 0) {
+        shell_error_path("ls", path, "cannot access");
+        return;
+    }
     uint64_t pos = 0;
-    kernel::vfs::Dirent dent;
-    while (kernel::vfs_client::local_readdir_merged(vn, pos, dent)) {
+    kernel::vfs::Dirent dent{};
+    while (kernel::vfs_channel_client::readdir(
+               *kernel::Scheduler::current_task(), fd, pos, dent) == 0) {
         if (dent.d_name[0] == '\0') continue;
-        if (str_cmp(dent.d_name, ".") == 0 || str_cmp(dent.d_name, "..") == 0) continue;
-
-        auto* child = kernel::vfs_client::local_lookup_child(vn, dent.d_name);
-        if (!child) {
-            // Mount-table overlay (#346): synthesized entries (e.g. a
-            // child mount shadowing the directory) are invisible to the
-            // underlying lookup — fall back to a full resolve for the
-            // type probe so mount points still highlight as directories.
-            char dir_abs[256];
-            auto* self_task = kernel::Scheduler::current_task();
-            const char* cwd_str =
-                (self_task && self_task->cwd.path[0]) ? self_task->cwd.path : "/";
-            build_canonical_path(cwd_str, path, dir_abs, sizeof(dir_abs));
-            char child_abs[256];
-            size_t abs_idx = 0;
-            while (dir_abs[abs_idx] && abs_idx < sizeof(child_abs) - 1) {
-                child_abs[abs_idx] = dir_abs[abs_idx];
-                ++abs_idx;
-            }
-            if (abs_idx > 1) child_abs[abs_idx++] = '/';
-            size_t name_idx = 0;
-            while (dent.d_name[name_idx] && abs_idx < sizeof(child_abs) - 1) {
-                child_abs[abs_idx++] = dent.d_name[name_idx++];
-            }
-            child_abs[abs_idx] = '\0';
-            child = kernel::vfs_client::local_resolve(child_abs);
+        if (str_cmp(dent.d_name, ".") == 0 ||
+            str_cmp(dent.d_name, "..") == 0) continue;
+        char dir_abs[256];
+        auto* self_task = kernel::Scheduler::current_task();
+        const char* cwd_str =
+            (self_task && self_task->cwd.path[0]) ? self_task->cwd.path : "/";
+        build_canonical_path(cwd_str, path, dir_abs, sizeof(dir_abs));
+        char child_abs[256];
+        size_t abs_idx = 0;
+        while (dir_abs[abs_idx] && abs_idx < sizeof(child_abs) - 1) {
+            child_abs[abs_idx] = dir_abs[abs_idx];
+            ++abs_idx;
         }
-        if (child) {
-            if (kernel::vfs_client::local_is_dir(child)) {
-                console_client::set_fg(COLOR_DIR);
-            } else {
-                console_client::set_fg(COLOR_DEFAULT);
-            }
-            kernel::vfs_client::local_release(child); // issue #268: color probe is owned
+        if (abs_idx > 1) child_abs[abs_idx++] = '/';
+        size_t name_idx = 0;
+        while (dent.d_name[name_idx] && abs_idx < sizeof(child_abs) - 1) {
+            child_abs[abs_idx++] = dent.d_name[name_idx++];
+        }
+        child_abs[abs_idx] = '\0';
+        kernel::vfs::VfsStat child_st{};
+        if (shell_stat_path(child_abs, child_st) &&
+            (child_st.st_mode & kernel::vfs::S_IFDIR) != 0) {
+            console_client::set_fg(COLOR_DIR);
         } else {
             console_client::set_fg(COLOR_DEFAULT);
         }
@@ -4351,7 +4420,7 @@ void Shell::cmd_ls(int argc, const char** argv) {
         console_client::set_fg(COLOR_DEFAULT);
         console_client::putchar('\n');
     }
-    kernel::vfs_client::local_release(vn);
+    shell_close_fd(fd);
 }
 
 static void print_ip(net::Ipv4Addr ip) {
@@ -4587,43 +4656,36 @@ void Shell::cmd_less(int argc, const char** argv) {
         console_client::write("Usage: less <path>\n");
         return;
     }
-
-    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
-    if (!vn || !kernel::vfs_client::local_is_reg(vn)) {
+    kernel::vfs::VfsStat st{};
+    if (!shell_stat_path(argv[1], st) ||
+        (st.st_mode & kernel::vfs::S_IFREG) == 0) {
         shell_error_path("less", argv[1], "No such file");
-        kernel::vfs_client::local_release(vn);
         return;
     }
-    if (!kernel::vfs_client::local_has_read(vn)) {
-        kernel::vfs_client::local_release(vn);
+    int fd = kernel::syscall_path_open(argv[1], kernel::vfs::O_RDONLY);
+    if (fd < 0) {
+        shell_error_path("less", argv[1], "No such file");
         return;
     }
-
     static constexpr int LINES_PER_PAGE = 24;
     static constexpr int BUF_SIZE = 512;
-
     uint8_t buf[BUF_SIZE];
-    uint64_t offset = 0;
     int line_count = 0;
-
     for (;;) {
-        int64_t nread = kernel::vfs_client::local_read(vn, buf, BUF_SIZE, offset);
+        int64_t nread = shell_fd_read(fd, buf, BUF_SIZE);
         if (nread <= 0) break;
-        offset += static_cast<uint64_t>(nread);
-
         for (int64_t i = 0; i < nread; ++i) {
             console_client::putchar(static_cast<char>(buf[i]));
-
             if (buf[i] == '\n') {
                 ++line_count;
                 if (line_count >= LINES_PER_PAGE) {
                     console_client::write("--More--");
                     char c = 0;
                     for (;;) {
-                        bool got = shell_try_get_key(c); // #245 + #340
+                        bool got = shell_try_get_key(c);
                         if (got && (c == 'q' || c == 'Q')) {
                             console_client::putchar('\n');
-                            kernel::vfs_client::local_release(vn); // issue #268
+                            shell_close_fd(fd);
                             return;
                         }
                         if (got) break;
@@ -4635,19 +4697,18 @@ void Shell::cmd_less(int argc, const char** argv) {
             }
         }
     }
-
     char c = 0;
     for (;;) {
-        bool got = shell_try_get_key(c); // issues #245 + #340: UART source
+        bool got = shell_try_get_key(c);
         if (got && (c == 'q' || c == 'Q')) {
             console_client::putchar('\n');
-            kernel::vfs_client::local_release(vn); // issue #268
+            shell_close_fd(fd);
             return;
         }
         if (got) break;
         arch::pause();
     }
-    kernel::vfs_client::local_release(vn); // issue #268
+    shell_close_fd(fd);
 }
 
 void Shell::cmd_cat(int argc, const char** argv) {
@@ -4655,32 +4716,26 @@ void Shell::cmd_cat(int argc, const char** argv) {
         console_client::write("Usage: cat <path>\n");
         return;
     }
-
-    auto* vn = kernel::vfs_client::local_resolve(argv[1]);
-    if (!vn || !kernel::vfs_client::local_is_reg(vn)) {
+    kernel::vfs::VfsStat st{};
+    if (!shell_stat_path(argv[1], st) ||
+        (st.st_mode & kernel::vfs::S_IFREG) == 0) {
         shell_error_path("cat", argv[1], "No such file");
-        kernel::vfs_client::local_release(vn);
         return;
     }
-    if (!kernel::vfs_client::local_has_read(vn)) {
-        shell_error_path("cat", argv[1], "not readable");
-        kernel::vfs_client::local_release(vn);
+    int fd = kernel::syscall_path_open(argv[1], kernel::vfs::O_RDONLY);
+    if (fd < 0) {
+        shell_error_path("cat", argv[1], "No such file");
         return;
     }
-
     static constexpr int BUF_SIZE = 512;
     uint8_t buf[BUF_SIZE];
-    uint64_t offset = 0;
-
     for (;;) {
-        int64_t nread = kernel::vfs_client::local_read(vn, buf, BUF_SIZE, offset);
-        if (nread <= 0)
-            break;
-        offset += static_cast<uint64_t>(nread);
+        int64_t nread = shell_fd_read(fd, buf, BUF_SIZE);
+        if (nread <= 0) break;
         for (int64_t i = 0; i < nread; ++i)
             console_client::putchar(static_cast<char>(buf[i]));
     }
-    kernel::vfs_client::local_release(vn); // issue #268
+    shell_close_fd(fd);
 }
 
 void Shell::cmd_touch(int argc, const char** argv) {
@@ -4689,10 +4744,20 @@ void Shell::cmd_touch(int argc, const char** argv) {
         return;
     }
 
-    auto r = kernel::vfs_client::local_create_err(argv[1], kernel::vfs::S_IFREG);
-    if (r != kernel::errors::VFS_ERR_OK && r != kernel::errors::VFS_ERR_EXISTS) {
-        shell_vfs_error("touch", r);
+#if CONFIG_VFS_SRV
+    const int fd = kernel::syscall_path_open(
+        argv[1], kernel::vfs::O_WRONLY | kernel::vfs::O_CREAT);
+    if (fd >= 0) {
+        shell_close_fd(fd);
+    } else {
+        kernel::vfs::VfsStat st{};
+        if (!shell_stat_path(argv[1], st)) {
+            shell_error_path("touch", argv[1], "failed");
+        }
     }
+#else
+    shell_error_path("touch", argv[1], "failed");
+#endif
 }
 
 void Shell::cmd_dmesg(int argc, const char** argv) {
@@ -4775,18 +4840,15 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
             const char* err_name = kernel::log::error_string(e.subsystem, e.error_code);
             while (*err_name && p < end) *p++ = *err_name++;
             *p++ = ' ';
-
             // Message (inline context)
             const char *msg = e.message; // owned char array, never null
             while (*msg && p < end) *p++ = *msg++;
             *p++ = '\n';
             *p = '\0';
-
             console_client::write(buf);
             total += p - buf;
             return;
         }
-
         // Technical format (default): canonical issue-#234 line via the
         // single renderer (dmesg_task and sys_klog render identically).
         size_t rendered =
@@ -4799,7 +4861,6 @@ void Shell::cmd_dmesg(int argc, const char** argv) {
         console_client::write("Kernel log buffer is empty.\n");
     }
 }
-
 void Shell::cmd_lspci(int /*argc*/, const char** /*argv*/) {
 #if defined(CONFIG_ARCH_X86_64)
     console_client::write("PCI Device Tree:\n");
@@ -4832,5 +4893,4 @@ void Shell::cmd_lspci(int /*argc*/, const char** /*argv*/) {
     console_client::write("PCI not supported on this architecture.\n");
 #endif
 }
-
 } // namespace service

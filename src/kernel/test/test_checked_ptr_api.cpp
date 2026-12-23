@@ -49,7 +49,7 @@
 #include <kernel/ipc/pager_registry.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <signal.hpp>
 #include <string.hpp>
 #include "test_sched_helpers.hpp"

@@ -27,7 +27,7 @@
 #include <kernel/task/task.hpp>
 #include <kernel/test/task_ptr.hpp>
 #include <kernel/syscall/syscall.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/mempool.hpp>
@@ -38,7 +38,7 @@
 #include <kernel/irq_delivery.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/sdf_errors.hpp>
-#include <kernel/driver/driver.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;

@@ -21,7 +21,7 @@
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <string.hpp>
 
 using namespace kernel;

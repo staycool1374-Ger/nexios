@@ -28,6 +28,8 @@
 ///        TLS_SET through the real gate).
 
 #include <test.hpp>
+#include "test_vfs_fixture.hpp"
+
 #include <logger.hpp>
 #include <scope_guard.hpp>
 #include <kernel/syscall/syscall.hpp>
@@ -40,7 +42,7 @@
 #include <kernel/arch/timer.hpp>
 #include <kernel/elf/elf_loader.hpp>
 #include <kernel/memory/vmm.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/nexios_config.h>
 #include <constants.hpp>
@@ -678,39 +680,18 @@ constexpr const char *kErrnoStdoutPath = "/tmp/errno_stdout.txt";
 constexpr uint64_t kErrnoJoinSpins = 10000000ULL;
 
 uint64_t write_errno_image() {
-    kernel::test::mark_vfs_touched();
     size_t size = static_cast<size_t>(_binary_errno_probe_img_end -
                                       _binary_errno_probe_img_start);
     if (size == 0)
         return 0;
-    if (vfs::create(kErrnoImagePath, 0) != 0)
-        return 0;
-    vfs::Vnode *file = vfs::resolve(kErrnoImagePath);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->write == nullptr) {
-        vfs::unlink(kErrnoImagePath);
-        return 0;
-    }
-    size_t off = 0;
-    while (off < size) {
-        size_t chunk = size - off;
-        if (chunk > 4096)
-            chunk = 4096;
-        int64_t written = file->ops->write(
-            *file, _binary_errno_probe_img_start + off, chunk, off);
-        if (written <= 0) {
-            vfs::unlink(kErrnoImagePath);
-            return 0;
-        }
-        off += static_cast<size_t>(written);
-    }
-    return (off == size) ? size : 0ULL;
+    (void)kernel::test::fixture::unlink(kErrnoImagePath);
+    return kernel::test::fixture::write(kErrnoImagePath,
+                                        _binary_errno_probe_img_start, size);
 }
 
 void cleanup_errno_files() {
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kErrnoImagePath);
-    vfs::unlink(kErrnoStdoutPath);
+    (void)kernel::test::fixture::unlink(kErrnoImagePath);
+    (void)kernel::test::fixture::unlink(kErrnoStdoutPath);
 }
 
 bool errno_contains(const char *buf, const char *needle) {
@@ -751,21 +732,13 @@ bool run_errno_probe(char *capture, size_t cap) {
         cleanup_errno_files();
         return false;
     }
-    kernel::test::mark_vfs_touched();
-    if (vfs::create(kErrnoStdoutPath, 0) != 0) {
+    (void)kernel::test::fixture::unlink(kErrnoStdoutPath);
+    if (!kernel::test::fixture::open_into_task_fd(
+            *t, 1, kErrnoStdoutPath, vfs::O_WRONLY | vfs::O_CREAT)) {
         elf::ElfLoader::destroy_completed_tcb(t);
         cleanup_errno_files();
         return false;
     }
-    vfs::Vnode *stdout_vnode = vfs::resolve(kErrnoStdoutPath);
-    if (stdout_vnode == nullptr) {
-        elf::ElfLoader::destroy_completed_tcb(t);
-        cleanup_errno_files();
-        return false;
-    }
-    t->fd_table.fds[1].vnode = stdout_vnode;
-    t->fd_table.fds[1].offset = 0;
-    t->fd_table.fds[1].flags = 0;
     t->priority = 11;
     t->base_priority = 11;
     {
@@ -779,18 +752,10 @@ bool run_errno_probe(char *capture, size_t cap) {
     bool clean = (t->state == TaskState::TERMINATED && t->exit_code == 0);
     size_t pos = 0;
     {
-        vfs::Vnode *cap_file = vfs::resolve(kErrnoStdoutPath);
-        if (cap_file != nullptr && cap_file->ops != nullptr &&
-            cap_file->ops->read != nullptr) {
-            while (pos + 1 < cap) {
-                int64_t rd = cap_file->ops->read(
-                    *cap_file, reinterpret_cast<uint8_t *>(capture + pos),
-                    1, pos);
-                if (rd <= 0)
-                    break;
-                pos += static_cast<size_t>(rd);
-            }
-        }
+        const int64_t rd = kernel::test::fixture::read(
+            kErrnoStdoutPath, reinterpret_cast<uint8_t *>(capture), cap - 1);
+        if (rd > 0)
+            pos = static_cast<size_t>(rd);
     }
     capture[pos] = '\0';
     if (TaskControlBlock::is_valid(t) &&

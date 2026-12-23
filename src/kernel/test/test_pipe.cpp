@@ -21,8 +21,8 @@
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <kernel/vfs/pipe.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/arch/timer.hpp>
@@ -31,6 +31,18 @@
 
 using namespace kernel;
 
+namespace {
+
+/// @brief Create an anonymous PIPE_CHANNEL pair for the current task.
+int test_pipe_create(int fds[2]) {
+    auto *task = Scheduler::current_task();
+    if (task == nullptr)
+        return -1;
+    return cap::fd_pipe_create(task->fd_table, fds);
+}
+
+} // namespace
+
 // Runmode: kernel
 // Testidea: Verifies create_pipe() returns two valid file descriptors.
 // Input: Call create_pipe()
@@ -38,7 +50,7 @@ using namespace kernel;
 // Depends: kernel::vfs::create_pipe
 JARVIS_TEST(pipe_create_returns_two_fds, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    int ret = vfs::create_pipe(fds);
+    int ret = test_pipe_create(fds);
     JARVIS_ASSERT_EQ(0, ret);
     JARVIS_ASSERT(fds[0] >= 0);
     JARVIS_ASSERT(fds[1] >= 0);
@@ -70,30 +82,29 @@ JARVIS_TEST(pipe_read_from_empty_nonblock, "PRE: vfsd, iocd | POST: none") {
     // (expect 0, no wait); free both. All asserts join before cleanup
     // where the fixture allows; fds always freed (no leaks).
     int empty_fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(empty_fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(empty_fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
     task->fd_table.free(empty_fds[1]);
-    auto *empty_reader = task->fd_table.get(empty_fds[0])->vnode;
-    JARVIS_ASSERT(empty_reader != nullptr);
+    cap::FileDescription empty_reader = *task->fd_table.get(empty_fds[0]);
+    JARVIS_ASSERT(cap::fd_is_kind(empty_reader, cap::FdKind::PIPE_CHANNEL));
     uint8_t probe = 0xAA;
     int64_t nread =
-        empty_reader->ops->read(*empty_reader, &probe, sizeof(probe), 0);
+        cap::fd_special_read(empty_reader, &probe, sizeof(probe));
     JARVIS_ASSERT_EQ(0LL, nread);
     task->fd_table.free(empty_fds[0]);
 
     int full_fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(full_fds));
-    auto *full_writer = task->fd_table.get(full_fds[1])->vnode;
-    JARVIS_ASSERT(full_writer != nullptr);
+    JARVIS_ASSERT_EQ(0, test_pipe_create(full_fds));
+    cap::FileDescription full_writer = *task->fd_table.get(full_fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(full_writer, cap::FdKind::PIPE_CHANNEL));
     uint8_t fill[4096];
     memset(fill, 0x5A, sizeof(fill));
-    int64_t filled = full_writer->ops->write(*full_writer, fill,
-                                             sizeof(fill), 0);
+    int64_t filled = cap::fd_special_write(full_writer, fill, sizeof(fill));
     JARVIS_ASSERT_EQ(4096LL, filled);
     uint8_t extra = 0x5A;
     int64_t refused =
-        full_writer->ops->write(*full_writer, &extra, sizeof(extra), 0);
+        cap::fd_special_write(full_writer, &extra, sizeof(extra));
     JARVIS_ASSERT_EQ(0LL, refused);
     task->fd_table.free(full_fds[0]);
     task->fd_table.free(full_fds[1]);
@@ -107,15 +118,15 @@ JARVIS_TEST(pipe_read_from_empty_nonblock, "PRE: vfsd, iocd | POST: none") {
 // Depends: kernel::vfs::Pipe
 JARVIS_TEST(pipe_write_to_full_blocks, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(wnode != nullptr);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
 
     uint8_t buf[5000];
     memset(buf, 0xAB, sizeof(buf));
-    int64_t written = wnode->ops->write(*wnode, buf, sizeof(buf), 0);
+    int64_t written = cap::fd_special_write(wdesc, buf, sizeof(buf));
     JARVIS_ASSERT(written > 0);
     JARVIS_ASSERT(static_cast<uint64_t>(written) <= sizeof(buf));
 
@@ -132,17 +143,17 @@ JARVIS_TEST(pipe_write_to_full_blocks, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(pipe_read_end_closed_returns_epipe,
             "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
 
     task->fd_table.free(fds[0]);
 
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(wnode != nullptr);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
     const char *msg = "test";
     int64_t written =
-        wnode->ops->write(*wnode, reinterpret_cast<const uint8_t *>(msg), 4, 0);
+        cap::fd_special_write(wdesc, reinterpret_cast<const uint8_t *>(msg), 4);
     JARVIS_ASSERT_EQ(static_cast<int64_t>(vfs::VFS_INVALID), written);
 
     task->fd_table.free(fds[1]);
@@ -156,22 +167,22 @@ JARVIS_TEST(pipe_read_end_closed_returns_epipe,
 // Depends: kernel::vfs::Pipe
 JARVIS_TEST(pipe_write_then_read_roundtrip, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(rnode != nullptr);
-    JARVIS_ASSERT(wnode != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
 
     const char *msg = "hello";
     int64_t written =
-        wnode->ops->write(*wnode, reinterpret_cast<const uint8_t *>(msg), 5, 0);
+        cap::fd_special_write(wdesc, reinterpret_cast<const uint8_t *>(msg), 5);
     JARVIS_ASSERT_EQ(5, written);
 
     uint8_t buf[64];
     memset(buf, 0, sizeof(buf));
-    int64_t nread = rnode->ops->read(*rnode, buf, sizeof(buf), 0);
+    int64_t nread = cap::fd_special_read(rdesc, buf, sizeof(buf));
     JARVIS_ASSERT_EQ(5, nread);
     JARVIS_ASSERT(memcmp(buf, "hello", 5) == 0);
 
@@ -183,15 +194,18 @@ JARVIS_TEST(pipe_write_then_read_roundtrip, "PRE: vfsd, iocd | POST: none") {
 namespace {
 
 /// @brief Write end shared with the two sequential writer tasks.
-vfs::Vnode *g_pipe_writer = nullptr;
+cap::FileDescription g_pipe_writer{};
+bool g_pipe_writer_valid = false;
 /// @brief Per-writer byte counts observed inside the dispatched tasks.
 int64_t g_first_written = -1;
 int64_t g_second_written = -1;
 
 /// @brief Blocked-read fixtures (woken-reader test): reader blocks on the
 ///        empty pipe while a live writer waits for BLOCKED then writes.
-vfs::Vnode *g_wake_reader_vnode = nullptr;
-vfs::Vnode *g_wake_writer_vnode = nullptr;
+cap::FileDescription g_wake_reader_desc{};
+cap::FileDescription g_wake_writer_desc{};
+bool g_wake_reader_valid = false;
+bool g_wake_writer_valid = false;
 TaskControlBlock *g_wake_reader_task = nullptr;
 int64_t g_wake_nread = -1;
 uint64_t g_wake_done = 0;
@@ -201,11 +215,10 @@ uint8_t g_wake_buf[64] = {0};
 ///        semaphore wake inside pipe_read (data_avail.wait) must return
 ///        the bytes the writer pushed.
 void pipe_wake_reader_entry() {
-    if (g_wake_reader_vnode != nullptr && g_wake_reader_vnode->ops != nullptr &&
-        g_wake_reader_vnode->ops->read != nullptr) {
+    if (g_wake_reader_valid) {
         uint8_t local[64] = {0};
-        g_wake_nread = g_wake_reader_vnode->ops->read(
-            *g_wake_reader_vnode, local, sizeof(local), 0);
+        g_wake_nread =
+            cap::fd_special_read(g_wake_reader_desc, local, sizeof(local));
         memcpy(g_wake_buf, local, sizeof(g_wake_buf));
     }
     __atomic_store_n(&g_wake_done, 1ULL, __ATOMIC_RELEASE);
@@ -221,10 +234,8 @@ void pipe_wake_writer_entry() {
         arch::pause();
     }
     uint8_t msg[5] = {'h', 'e', 'l', 'l', 'o'};
-    if (g_wake_writer_vnode != nullptr &&
-        g_wake_writer_vnode->ops != nullptr &&
-        g_wake_writer_vnode->ops->write != nullptr) {
-        g_wake_writer_vnode->ops->write(*g_wake_writer_vnode, msg, 5, 0);
+    if (g_wake_writer_valid) {
+        cap::fd_special_write(g_wake_writer_desc, msg, 5);
     }
 }
 
@@ -262,11 +273,15 @@ JARVIS_TEST(pipe_read_block_woken_by_writer, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT(task != nullptr);
 
     int fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
-    g_wake_reader_vnode = task->fd_table.get(fds[0])->vnode;
-    g_wake_writer_vnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(g_wake_reader_vnode != nullptr);
-    JARVIS_ASSERT(g_wake_writer_vnode != nullptr);
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
+    g_wake_reader_desc = *task->fd_table.get(fds[0]);
+    g_wake_writer_desc = *task->fd_table.get(fds[1]);
+    g_wake_reader_valid =
+        cap::fd_is_kind(g_wake_reader_desc, cap::FdKind::PIPE_CHANNEL);
+    g_wake_writer_valid =
+        cap::fd_is_kind(g_wake_writer_desc, cap::FdKind::PIPE_CHANNEL);
+    JARVIS_ASSERT(g_wake_reader_valid);
+    JARVIS_ASSERT(g_wake_writer_valid);
 
     g_wake_nread = -1;
     g_wake_done = 0;
@@ -306,8 +321,8 @@ JARVIS_TEST(pipe_read_block_woken_by_writer, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT_EQ(5LL, g_wake_nread);
     JARVIS_ASSERT(memcmp(g_wake_buf, "hello", 5) == 0);
 
-    g_wake_reader_vnode = nullptr;
-    g_wake_writer_vnode = nullptr;
+    g_wake_reader_valid = false;
+    g_wake_writer_valid = false;
     g_wake_reader_task = nullptr;
     task->fd_table.free(fds[0]);
     task->fd_table.free(fds[1]);
@@ -325,17 +340,17 @@ JARVIS_TEST(pipe_read_block_woken_by_writer, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(pipe_read_returns_buffered_after_writer_close,
             "PRE: vfsd, iocd | POST: none") {
     int fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(rnode != nullptr);
-    JARVIS_ASSERT(wnode != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
 
     const char *msg = "hello";
     int64_t written =
-        wnode->ops->write(*wnode, reinterpret_cast<const uint8_t *>(msg), 5, 0);
+        cap::fd_special_write(wdesc, reinterpret_cast<const uint8_t *>(msg), 5);
     JARVIS_ASSERT_EQ(5LL, written);
 
     // Close the WRITE end; buffered bytes must remain readable.
@@ -343,11 +358,11 @@ JARVIS_TEST(pipe_read_returns_buffered_after_writer_close,
 
     uint8_t buf[64];
     memset(buf, 0, sizeof(buf));
-    int64_t nread = rnode->ops->read(*rnode, buf, sizeof(buf), 0);
+    int64_t nread = cap::fd_special_read(rdesc, buf, sizeof(buf));
     JARVIS_ASSERT_EQ(5LL, nread);
     JARVIS_ASSERT(memcmp(buf, "hello", 5) == 0);
 
-    int64_t eof = rnode->ops->read(*rnode, buf, sizeof(buf), 0);
+    int64_t eof = cap::fd_special_read(rdesc, buf, sizeof(buf));
     JARVIS_ASSERT_EQ(0LL, eof);
 
     task->fd_table.free(fds[0]);
@@ -366,31 +381,31 @@ JARVIS_TEST(pipe_read_returns_buffered_after_writer_close,
 // Depends: kernel::vfs::Pipe ring-buffer cursor arithmetic.
 JARVIS_TEST(pipe_ring_wrap_byte_order, "PRE: vfsd, iocd | POST: none") {
     int fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(rnode != nullptr);
-    JARVIS_ASSERT(wnode != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
 
     uint8_t fill[4096];
     memset(fill, 0x5A, sizeof(fill));
-    JARVIS_ASSERT_EQ(4096LL, wnode->ops->write(*wnode, fill, sizeof(fill), 0));
+    JARVIS_ASSERT_EQ(4096LL, cap::fd_special_write(wdesc, fill, sizeof(fill)));
 
     uint8_t skip[1024];
     memset(skip, 0, sizeof(skip));
-    JARVIS_ASSERT_EQ(1024LL, rnode->ops->read(*rnode, skip, sizeof(skip), 0));
+    JARVIS_ASSERT_EQ(1024LL, cap::fd_special_read(rdesc, skip, sizeof(skip)));
 
     uint8_t refill[1024];
     memset(refill, 0xCC, sizeof(refill));
     JARVIS_ASSERT_EQ(
-        1024LL, wnode->ops->write(*wnode, refill, sizeof(refill), 0));
+        1024LL, cap::fd_special_write(wdesc, refill, sizeof(refill)));
 
     uint8_t drained[4096];
     memset(drained, 0, sizeof(drained));
     JARVIS_ASSERT_EQ(
-        4096LL, rnode->ops->read(*rnode, drained, sizeof(drained), 0));
+        4096LL, cap::fd_special_read(rdesc, drained, sizeof(drained)));
     for (size_t idx = 0; idx < 3072; ++idx) {
         JARVIS_ASSERT_EQ(0x5A, drained[idx]);
     }
@@ -415,33 +430,32 @@ JARVIS_TEST(pipe_ring_wrap_byte_order, "PRE: vfsd, iocd | POST: none") {
 // Depends: pipe_open O_NONBLOCK, pipe_read/write -EAGAIN paths
 JARVIS_TEST(pipe_o_nonblock_eagain, "PRE: vfsd, iocd | POST: none") {
     int fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(rnode != nullptr);
-    JARVIS_ASSERT(wnode != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
 
     // Read end non-blocking: empty pipe + live writer fails closed.
-    JARVIS_ASSERT_EQ(0, rnode->ops->open(
-                            *rnode, static_cast<uint64_t>(
-                                        vfs::O_NONBLOCK)));
+    JARVIS_ASSERT_EQ(0, cap::fd_local_fcntl(
+                            task->fd_table, fds[0], 2,
+                            static_cast<uint64_t>(vfs::O_NONBLOCK)));
     uint8_t probe = 0xAA;
-    JARVIS_ASSERT_EQ(-11, rnode->ops->read(*rnode, &probe, sizeof(probe),
-                                           0));
+    JARVIS_ASSERT_EQ(-11, cap::fd_special_read(rdesc, &probe, sizeof(probe)));
 
     // Write end non-blocking: full pipe fails closed.
-    JARVIS_ASSERT_EQ(0, wnode->ops->open(
-                            *wnode, static_cast<uint64_t>(
-                                        vfs::O_NONBLOCK)));
+    JARVIS_ASSERT_EQ(0, cap::fd_local_fcntl(
+                            task->fd_table, fds[1], 2,
+                            static_cast<uint64_t>(vfs::O_NONBLOCK)));
     uint8_t fill[4096];
     memset(fill, 0x5A, sizeof(fill));
-    JARVIS_ASSERT_EQ(4096LL, wnode->ops->write(*wnode, fill,
-                                               sizeof(fill), 0));
+    JARVIS_ASSERT_EQ(4096LL, cap::fd_special_write(wdesc, fill,
+                                                   sizeof(fill)));
     uint8_t extra = 0x5A;
-    JARVIS_ASSERT_EQ(-11, wnode->ops->write(*wnode, &extra,
-                                            sizeof(extra), 0));
+    JARVIS_ASSERT_EQ(-11, cap::fd_special_write(wdesc, &extra,
+                                                sizeof(extra)));
 
     task->fd_table.free(fds[0]);
     task->fd_table.free(fds[1]);
@@ -464,13 +478,15 @@ JARVIS_TEST(pipe_multiple_writers_no_interleaving,
     // together; join both; read 2048 in harness; assert two uniform
     // runs (either order); free fds.
     int fds[2] = {-1, -1};
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    g_pipe_writer = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(rnode != nullptr);
-    JARVIS_ASSERT(g_pipe_writer != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    g_pipe_writer = *task->fd_table.get(fds[1]);
+    g_pipe_writer_valid = true;
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(
+        cap::fd_is_kind(g_pipe_writer, cap::FdKind::PIPE_CHANNEL));
     g_first_written = -1;
     g_second_written = -1;
 
@@ -478,11 +494,9 @@ JARVIS_TEST(pipe_multiple_writers_no_interleaving,
         []() {
             uint8_t block[1024];
             memset(block, 0xAA, sizeof(block));
-            if (g_pipe_writer != nullptr &&
-                g_pipe_writer->ops != nullptr &&
-                g_pipe_writer->ops->write != nullptr) {
-                g_first_written = g_pipe_writer->ops->write(
-                    *g_pipe_writer, block, sizeof(block), 0);
+            if (g_pipe_writer_valid) {
+                g_first_written =
+                    cap::fd_special_write(g_pipe_writer, block, sizeof(block));
             }
         },
         11, 10);
@@ -491,11 +505,9 @@ JARVIS_TEST(pipe_multiple_writers_no_interleaving,
         []() {
             uint8_t block[1024];
             memset(block, 0xBB, sizeof(block));
-            if (g_pipe_writer != nullptr &&
-                g_pipe_writer->ops != nullptr &&
-                g_pipe_writer->ops->write != nullptr) {
-                g_second_written = g_pipe_writer->ops->write(
-                    *g_pipe_writer, block, sizeof(block), 0);
+            if (g_pipe_writer_valid) {
+                g_second_written =
+                    cap::fd_special_write(g_pipe_writer, block, sizeof(block));
             }
         },
         11, 10);
@@ -516,8 +528,7 @@ JARVIS_TEST(pipe_multiple_writers_no_interleaving,
 
     uint8_t both[2048];
     memset(both, 0, sizeof(both));
-    int64_t nread =
-        rnode->ops->read(*rnode, both, sizeof(both), 0);
+    int64_t nread = cap::fd_special_read(rdesc, both, sizeof(both));
     JARVIS_ASSERT_EQ(2048LL, nread);
     // Either order, but each half must be one uniform run (write
     // atomicity: no torn bytes inside a single write).
@@ -541,7 +552,7 @@ JARVIS_TEST(pipe_multiple_writers_no_interleaving,
         }
     }
 
-    g_pipe_writer = nullptr;
+    g_pipe_writer_valid = false;
     task->fd_table.free(fds[0]);
     task->fd_table.free(fds[1]);
     JARVIS_TEST_PASS();

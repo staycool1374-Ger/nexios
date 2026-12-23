@@ -758,25 +758,6 @@ JARVIS_TEST(global_nic_range_checked, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Same RANGE_CHECKED contract for the FAT32 partition pointer.
-// Input: try_set_fat32_partition with a low-canonical pointer, then null.
-// Expect: Rejection leaves the getter unchanged; null stores; boot value
-//         restored via ScopeGuard.
-// Depends: kernel::gs VfsState accessors (issue #136)
-JARVIS_TEST(global_fat32_range_checked, "PRE: none | POST: none") {
-    kernel::fat32::Fat32Partition *before = gs::get_fat32_partition();
-    ScopeGuard restore_part(
-        [before]() { gs::try_set_fat32_partition(before); });
-    auto *low_part =
-        reinterpret_cast<kernel::fat32::Fat32Partition *>(0x2000ULL);
-    JARVIS_ASSERT(!gs::try_set_fat32_partition(low_part));
-    JARVIS_ASSERT(gs::get_fat32_partition() == before);
-    JARVIS_ASSERT(gs::try_set_fat32_partition(nullptr));
-    JARVIS_ASSERT(gs::get_fat32_partition() == nullptr);
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
 // Testidea: The canary-trip latch (MP-3) sets atomically field-by-field and
 //           resets to zero; the SMAP recovery IP is readable by tests.
 // Input: reset, set(0xA11CE, 3, 0x1234), read, reset.
@@ -876,7 +857,6 @@ void register_kernel_top_tests() {
     JARVIS_REGISTER_TEST(global_verify_write_rules);
     JARVIS_REGISTER_TEST(global_boot_epoch_boot_only);
     JARVIS_REGISTER_TEST(global_nic_range_checked);
-    JARVIS_REGISTER_TEST(global_fat32_range_checked);
     JARVIS_REGISTER_TEST(global_canary_latch_set_reset);
     JARVIS_REGISTER_TEST(global_teststate_save_restore);
     JARVIS_REGISTER_TEST(global_diag_hooks_safe);

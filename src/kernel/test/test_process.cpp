@@ -39,7 +39,7 @@
 #include <scope_guard.hpp>
 #include <constants.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
-#include <kernel/vfs/pipe.hpp>
+#include <kernel/cap/fd_table.hpp>
 
 using namespace kernel;
 
@@ -636,7 +636,7 @@ JARVIS_TEST(process_clone_pipe_fd_refcount, "PRE: vfsd, iocd | POST: none") {
     {
         test::ScopedCurrentTask scope(*parent);
         int fds[2];
-        ret = vfs::create_pipe(fds);
+        ret = cap::fd_pipe_create(parent->fd_table, fds);
         if (ret == 0) {
             uint64_t regs[37] = {};
             test::make_synthetic_clone_frame(regs);

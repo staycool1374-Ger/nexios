@@ -128,8 +128,6 @@ void open_desc_add_ref(uint32_t open_id);
 
 #endif // CONFIG_VFS_SRV
 
-struct Vnode;
-
 } // namespace vfs
 
 namespace vfsd {
@@ -224,6 +222,49 @@ constexpr uint64_t kVfsNameOffset = 0x3000;
 constexpr uint64_t kVfsMaxName = 64;
 constexpr uint64_t kVfsHdrOffset = 0x3080;
 constexpr uint64_t kVfsStatsOffset = 0x30C0;
+
+/// @brief VFSD control header (#476 S5-A), exact 64 B at kVfsHdrOffset.
+///        Published by the kernel under claim before every send with a
+///        release fence; the VFSD validates it on every VfsRpc op after
+///        an acquire fence.  Mirrored byte-for-byte in userspace/vfsd.c.
+constexpr uint64_t kVfsControlHeaderMagic = 0x56464354484C4431ULL;
+constexpr uint32_t kVfsControlHeaderVersion = 1;
+struct VfsControlHeader {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t vfs_epoch;
+    uint64_t block_srv_pid;
+    uint32_t block_srv_gen;
+    uint32_t block_srv_epoch;
+    uint32_t block_backend;
+    uint32_t block_shared_pages;
+    uint64_t block_shared_phys;
+    uint64_t block_sectors;
+    uint64_t ramdiskd_pid;
+};
+static_assert(sizeof(VfsControlHeader) == 64,
+              "VfsControlHeader must be exactly 64 B");
+static_assert(__builtin_offsetof(VfsControlHeader, magic) == 0, "hdr magic");
+static_assert(__builtin_offsetof(VfsControlHeader, version) == 8,
+              "hdr version");
+static_assert(__builtin_offsetof(VfsControlHeader, vfs_epoch) == 12,
+              "hdr vfs_epoch");
+static_assert(__builtin_offsetof(VfsControlHeader, block_srv_pid) == 16,
+              "hdr block_srv_pid");
+static_assert(__builtin_offsetof(VfsControlHeader, block_srv_gen) == 24,
+              "hdr block_srv_gen");
+static_assert(__builtin_offsetof(VfsControlHeader, block_srv_epoch) == 28,
+              "hdr block_srv_epoch");
+static_assert(__builtin_offsetof(VfsControlHeader, block_backend) == 32,
+              "hdr block_backend");
+static_assert(__builtin_offsetof(VfsControlHeader, block_shared_pages) == 36,
+              "hdr block_shared_pages");
+static_assert(__builtin_offsetof(VfsControlHeader, block_shared_phys) == 40,
+              "hdr block_shared_phys");
+static_assert(__builtin_offsetof(VfsControlHeader, block_sectors) == 48,
+              "hdr block_sectors");
+static_assert(__builtin_offsetof(VfsControlHeader, ramdiskd_pid) == 56,
+              "hdr ramdiskd_pid");
 
 /// @brief Backend status block published by the PD (≤ 48 B, magic-gated).
 struct VfsBackendStatus {

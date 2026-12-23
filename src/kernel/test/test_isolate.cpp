@@ -29,10 +29,12 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
-#include <kernel/vfs/vfsd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/ipc/vfs_client.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <kernel/vfs/tmpfs.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/irq_thread.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/debug/crash_dump.hpp>
@@ -67,7 +69,7 @@
 #include <kernel/debug/debug_stop.hpp>
 #include <kernel/debug/debug_bind.hpp>
 #if CONFIG_BLOCK_SRV
-#include <kernel/driver/block_srv.hpp>
+#include <kernel/ipc/block_client.hpp>
 #endif
 #include <kernel/ipc/pager_registry.hpp>
 #include <kernel/cap/msix.hpp>
@@ -1593,7 +1595,7 @@ bool snapshot_create() {
 
     // ---- VFSD / IOCD PIDs ----
     *reinterpret_cast<uint64_t *>(g_snapshot + off_vfsd_pid()) =
-        vfsd::get_vfsd_pid();
+        vfs_client::get_pid();
     *reinterpret_cast<uint64_t *>(g_snapshot + off_iocd_pid()) =
         iocd::get_iocd_pid();
     *reinterpret_cast<uint64_t *>(g_snapshot + off_watchdogd_pid()) =
@@ -1602,7 +1604,7 @@ bool snapshot_create() {
     *reinterpret_cast<uint64_t *>(g_snapshot + off_kbd_owned()) =
         iocd::is_keyboard_owned() ? 1ULL : 0ULL;
     Logger::info("[SNAP:SAVE] vfsd_pid=%u iocd_pid=%u watchdogd_pid=%u",
-                 vfsd::get_vfsd_pid(), iocd::get_iocd_pid(),
+                 vfs_client::get_pid(), iocd::get_iocd_pid(),
                  watchdogd::get_watchdogd_pid());
 
     // ---- BufferPool ----
@@ -3188,8 +3190,8 @@ void snapshot_restore(const char *test_name) {
     // issued.  Only the ready queue needs rebuilding (runq links desync from
     // cleanup_test_tasks).
     if (kernel::gs::get_vfs_touched()) {
-        kernel::vfs::reset_and_remount();
-        kernel::vfs::tmpfs_reset_root();
+        vfs_client::snapshot_reset();
+        vfs_channel_client::snapshot_reset();
         reload_daemon_tasks();
     } else {
         Scheduler::rebuild_ready_queue();
@@ -3210,7 +3212,7 @@ void snapshot_restore(const char *test_name) {
     }
 
     // ---- VFSD / IOCD PIDs ----
-    vfsd::set_vfsd_pid(
+    vfs_client::set_pid(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_vfsd_pid()));
     iocd::set_iocd_pid(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_iocd_pid()));
@@ -3221,7 +3223,7 @@ void snapshot_restore(const char *test_name) {
     iocd::set_keyboard_owned(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_kbd_owned()) != 0);
     Logger::info("[SNAP:RESTORE] vfsd_pid=%u iocd_pid=%u watchdogd_pid=%u",
-                 vfsd::get_vfsd_pid(), iocd::get_iocd_pid(),
+                 vfs_client::get_pid(), iocd::get_iocd_pid(),
                  watchdogd::get_watchdogd_pid());
 
     // ---- Reset monitor-task handoff flag ----

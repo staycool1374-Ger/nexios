@@ -113,9 +113,6 @@ selftest_infra_rel = [
 selftest_tests_rel = [
   'src/kernel/test/test_lib.cpp',
   'src/kernel/test/test_checked_ptr.cpp',
-  'src/kernel/test/test_block_device.cpp',
-  'src/kernel/test/test_fat32.cpp',
-  'src/kernel/test/test_vfs_fat32.cpp',
   'src/kernel/test/test_waitpid.cpp',
   'src/kernel/test/test_shell_interaction.cpp',
   'src/kernel/test/test_hal_bits.cpp',

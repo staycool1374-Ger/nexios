@@ -477,7 +477,7 @@ void init_task_common(TaskControlBlock &tcb) {
     tcb.generation = next_task_generation();
     for (size_t i = 0; i < cap::kMaxFds; ++i) {
         tcb.fd_table.fds[i].used = false;
-        tcb.fd_table.fds[i].vnode = nullptr;
+        tcb.fd_table.fds[i].object_id = 0;
         tcb.fd_table.fds[i].offset = 0;
         tcb.fd_table.fds[i].flags = 0;
         tcb.fd_table.fds[i].kind = 0;
@@ -2313,7 +2313,7 @@ TaskControlBlock *TaskControlBlock::clone(uint64_t *regs) {
     // birth add lives here. Pairs with the remove in complete_teardown.
     kernel::test::ResourceTracker::instance().track_task_add();
 
-    // Copy fd_table.  Each copied used vnode gets a vnode_ref_inc (mirrors the
+    // Copy fd_table.  Each shared descriptor bumps its object refcount (mirrors
     // dup2/open/dup discipline): the child owns an independent reference and
     // must decrement it at cleanup.  Without the bump a forked child
     // over-decrements vnodes at teardown -> premature vnode close -> double
@@ -2321,7 +2321,7 @@ TaskControlBlock *TaskControlBlock::clone(uint64_t *regs) {
     // reference-counted.
     cap::fd_fork_copy(parent->fd_table, tcb->fd_table);
 
-    // Copy cwd (shared handle/epoch/cached path + vnode ref for fallback)
+    // Copy cwd (cached path + VFSD handle/epoch)
     cap::cwd_copy(parent->cwd, tcb->cwd);
 
     // Buffer pool starts empty — buffers are NOT inherited on fork

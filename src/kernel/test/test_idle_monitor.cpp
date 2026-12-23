@@ -26,7 +26,8 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/idle_monitor.hpp>
 #include <kernel/task/exit_record.hpp>
-#include <kernel/vfs/vfsd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/irq_guard.hpp>
@@ -915,9 +916,9 @@ JARVIS_TEST(exit_record_daemon_and_kernel_excluded, "PRE: none | POST: none") {
     JARVIS_ASSERT(ring_empty());
     auto *u = TaskControlBlock::create_user(forever_entry, 5, 10, 32_KiB);
     JARVIS_ASSERT(u != nullptr);
-    JARVIS_ASSERT(kernel::vfsd::get_vfsd_pid() != 0);
+    JARVIS_ASSERT(kernel::pd_registry::role_pid(kernel::sdf::PdRole::VFS_SRV) != 0);
     const uint64_t saved_id = u->id;
-    u->id = kernel::vfsd::get_vfsd_pid();
+    u->id = kernel::pd_registry::role_pid(kernel::sdf::PdRole::VFS_SRV);
     kernel::idle_record_task_exit(*u, arch::Timer::ticks());
     JARVIS_ASSERT(ring_empty());
     u->id = saved_id;

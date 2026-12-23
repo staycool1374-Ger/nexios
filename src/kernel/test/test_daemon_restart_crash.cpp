@@ -41,8 +41,9 @@
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -97,7 +98,7 @@ JARVIS_TEST(daemon_restart_after_cleanup_crash, "PRE: vfsd,iocd") {
 // Expect: Both daemon PIDs unchanged, both tasks still live.
 // Depends: kernel::daemon lifecycle, vfsd/iocd pid getters
 JARVIS_TEST(daemon_unknown_name_rejected, "PRE: vfsd, iocd | POST: none") {
-    const uint64_t vfsd_before = vfsd::get_vfsd_pid();
+    const uint64_t vfsd_before = vfs_client::get_pid();
     const uint64_t iocd_before = iocd::get_iocd_pid();
     JARVIS_ASSERT(vfsd_before != 0);
     JARVIS_ASSERT(iocd_before != 0);
@@ -109,7 +110,7 @@ JARVIS_TEST(daemon_unknown_name_rejected, "PRE: vfsd, iocd | POST: none") {
     daemon::terminate("");
     daemon::reset_restart_count("");
 
-    JARVIS_ASSERT_EQ(vfsd_before, vfsd::get_vfsd_pid());
+    JARVIS_ASSERT_EQ(vfsd_before, vfs_client::get_pid());
     JARVIS_ASSERT_EQ(iocd_before, iocd::get_iocd_pid());
     JARVIS_ASSERT(Scheduler::find_task(vfsd_before) != nullptr);
     JARVIS_ASSERT(Scheduler::find_task(iocd_before) != nullptr);

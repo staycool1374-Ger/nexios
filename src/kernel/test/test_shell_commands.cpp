@@ -31,11 +31,12 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <services/shell.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <services/program.hpp>
-#include <kernel/vfs/vfs.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/watchdog/watchdogd.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -61,11 +62,11 @@ constexpr size_t k_capture_size = 4096;
 void run_shell(const char *command, char *buffer, size_t size) {
     if (buffer) {
         buffer[0] = '\0';
-        service::Terminal::capture_begin(buffer, size);
+        kernel::console_client::capture_begin(buffer, size);
     }
     service::Shell::execute(command);
     if (buffer)
-        service::Terminal::capture_end();
+        kernel::console_client::capture_end();
 }
 
 /// @brief Freestanding substring search (no strstr in the kernel lib).
@@ -95,8 +96,7 @@ size_t count_char(const char *text, char wanted) {
 /// @brief Guarantees "/", "/dev", "/proc" and "/tmp" are mounted — only "/"
 /// is mounted at boot; the rest appear after the first VFS-touching restore.
 void ensure_standard_mounts() {
-    if (vfs::resolve("/tmp") == nullptr)
-        vfs::reset_and_remount();
+    kernel::gs::mark_vfs_touched(true);
 }
 
 /// @brief Capture buffer for full top frames (task table exceeds 4 KiB).
@@ -157,7 +157,8 @@ uint64_t top_index_of(const char *hay, const char *needle) {
 // Depends: service::Terminal, service::Shell
 JARVIS_TEST(shell_capture_observes_command_output,
             "PRE: vfsd, iocd | POST: none") {
-    bool live = service::Terminal::instance() != nullptr;
+    bool live = kernel::console_client::cols() > 0 &&
+                kernel::console_client::rows() > 0;
 
     char out[k_capture_size];
     run_shell("echo zz-capture-marker", out, sizeof(out));
@@ -272,7 +273,7 @@ JARVIS_TEST(shell_runelf_debug_flag_contract, "PRE: vfsd, iocd | POST: none") {
 // tasks are gone and the cell is 0.
 // Depends: service::Shell, ElfLoader, task::pid cell, Scheduler
 JARVIS_TEST(shell_runelf_debug_spawn_success, "PRE: vfsd, iocd | POST: none") {
-    const uint64_t vfsd_before = kernel::vfsd::get_vfsd_pid();
+    const uint64_t vfsd_before = kernel::vfs_client::get_pid();
     const uint64_t iocd_before = kernel::iocd::get_iocd_pid();
     const uint64_t watchdogd_before = kernel::watchdogd::get_watchdogd_pid();
     char load[k_capture_size];
@@ -285,7 +286,7 @@ JARVIS_TEST(shell_runelf_debug_spawn_success, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT(debugd != 0);
     auto *dt = kernel::Scheduler::find_task(debugd);
     JARVIS_ASSERT(dt != nullptr && kernel::TaskControlBlock::is_valid(dt));
-    JARVIS_ASSERT(kernel::vfsd::get_vfsd_pid() == vfsd_before);
+    JARVIS_ASSERT(kernel::vfs_client::get_pid() == vfsd_before);
     JARVIS_ASSERT(kernel::iocd::get_iocd_pid() == iocd_before);
     JARVIS_ASSERT(kernel::watchdogd::get_watchdogd_pid() == watchdogd_before);
     // Parse "Started task #N" for the target id, then tear down both

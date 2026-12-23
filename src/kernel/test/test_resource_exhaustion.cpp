@@ -27,7 +27,8 @@
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/pmm.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/cap/fd_table.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -43,20 +44,21 @@ TEST_CLASS(FdTableExhaustion) {
 
     // Fill fdtable to capacity
     int fds_allocated = 0;
-    for (size_t i = 0; i < vfs::MAX_FDS; ++i) {
+    for (size_t i = 0; i < cap::kMaxFds; ++i) {
         if (task->fd_table.fds[i].used == false) {
             task->fd_table.fds[i].used = true;
-            task->fd_table.fds[i].vnode = nullptr;
+            task->fd_table.fds[i].object_id = 0;
+            task->fd_table.fds[i].kind = 0;
             task->fd_table.fds[i].flags = 0;
             task->fd_table.fds[i].offset = 0;
             ++fds_allocated;
         }
     }
-    CT_ASSERT(fds_allocated <= static_cast<int>(vfs::MAX_FDS));
+    CT_ASSERT(fds_allocated <= static_cast<int>(cap::kMaxFds));
 
     // Ensure no slot is free
     bool any_free = false;
-    for (size_t i = 0; i < vfs::MAX_FDS; ++i) {
+    for (size_t i = 0; i < cap::kMaxFds; ++i) {
         if (!task->fd_table.fds[i].used) {
             any_free = true;
             break;
@@ -65,11 +67,11 @@ TEST_CLASS(FdTableExhaustion) {
     CT_ASSERT(!any_free);
 
     // Close one
-    task->fd_table.fds[vfs::MAX_FDS - 1].used = false;
+    task->fd_table.fds[cap::kMaxFds - 1].used = false;
 
     // Verify reopen works
     bool found_free = false;
-    for (size_t i = 0; i < vfs::MAX_FDS; ++i) {
+    for (size_t i = 0; i < cap::kMaxFds; ++i) {
         if (!task->fd_table.fds[i].used) {
             task->fd_table.fds[i].used = true;
             found_free = true;

@@ -29,7 +29,7 @@
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/memory/checked_ptr.hpp>
 #include <constants.hpp>

@@ -261,6 +261,11 @@ void pd_restart_block_srv(uint64_t pid) {
         return;
     }
     kernel::block_srv::block_srv_on_restart(pid);
+#if CONFIG_VFS_SRV
+    // Re-convey the VFSD row caps/header with the new block peer identity
+    // (no VFS epoch bump; shared FRAME backing stays boot-lifetime).
+    (void)kernel::vfs_client::bind();
+#endif
 }
 uint64_t pd_pid_block_srv() {
     return kernel::block_srv::get_block_srv_pid();
@@ -1027,7 +1032,7 @@ void reboot_from_table() {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
     CONFIG_DRIVER_PD_NET ||                                                   \
-    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV || CONFIG_TERM_SRV ||                  \
+    CONFIG_VFS_SRV || CONFIG_BLOCK_SRV ||                                     \
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
     CONFIG_SYNC_SRV || CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV ||               \
@@ -1095,7 +1100,6 @@ void reboot_from_table() {
     debug_write_hex(Scheduler::task_count());
     debug_write("\n");
 #endif
-
     // M4 (#563): freeze kernel pools at end of composition and hand free
     // memory to the root task as Untyped caps. Single-threaded here (APs
     // still parked pre-gate); the IrqGuard scope keeps the freeze walk +
@@ -1112,7 +1116,6 @@ void reboot_from_table() {
         }
 #endif
     }
-
 #if defined(CONFIG_ARCH_X86_64)
     // Issue #25 C1: publish the AP scheduler start-gate AFTER spawning
     // (tables quiescent from here on) and before the idle loop.  APs spin
@@ -1129,7 +1132,6 @@ void reboot_from_table() {
     // ap_main until this lands; post-gate they adopt idle tasks and tick).
     kernel::smp::publish_scheduler_ready();
 #endif
-
     // 5. Switch to idle-task stack and enter the idle loop
     if (idle) {
 #if defined(CONFIG_ARCH_X86_64)
@@ -1143,7 +1145,6 @@ void reboot_from_table() {
                      : "memory");
 #endif
     }
-
     // Issue #244: reboot/idle diagnostics are debug-only (release boots
     // straight into a clean console for the shell).
 #if defined(CONFIG_DEBUG)
@@ -1196,6 +1197,5 @@ void reboot_from_table() {
     }
     __builtin_unreachable();
 }
-
 } // namespace task
 } // namespace kernel

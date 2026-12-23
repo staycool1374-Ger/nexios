@@ -595,7 +595,7 @@ TaskControlBlock *carve_fork(uint64_t *regs) noexcept {
     // here with provenance — clone keeps its text); msg_queue/notify/
     // event_group re-created + buffer pool empty + TLS/brk inherited by
     // value in create_carved.  Nothing here is deep-copied: no page
-    // tables, no vnodes, no CNode.
+    // tables, no Vnode engine, no CNode.
     cap::fd_fork_copy(parent->fd_table, child->fd_table);
     cap::cwd_copy(parent->cwd, child->cwd);
 

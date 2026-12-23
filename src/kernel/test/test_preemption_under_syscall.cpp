@@ -24,11 +24,13 @@
 #include <scope_guard.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/tmpfs.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/arch/io.hpp>
 #include "test_sched_helpers.hpp"
+#include "test_vfs_fixture.hpp"
+
 
 using namespace kernel;
 using namespace kernel::vfs;
@@ -48,15 +50,26 @@ static void tp_highpri_task() {
 }
 
 static void tp_lowpri_write() {
-    Vnode *file = vfs::resolve("/tmp_preempt_prio/data.bin");
-    if (!file)
+#if CONFIG_VFS_SRV
+    constexpr const char *kPreemptPath = "/tmp/preempt_data.bin";
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr)
         return;
-    const char buf[64] = {0};
+    const int64_t fd = vfs_channel_client::open(
+        *cur, kPreemptPath, vfs::O_WRONLY | vfs::O_CREAT);
+    if (fd < 0)
+        return;
+    auto *file = cur->fd_table.get(static_cast<int>(fd));
+    const uint8_t buf[64] = {0};
     for (uint64_t i = 0; i < 50 && !tp_done_; ++i) {
-        file->ops->write(*file, reinterpret_cast<const uint8_t *>(buf), 64, 0);
+        if (file != nullptr) {
+            (void)vfs_channel_client::write(*file, *cur, buf, sizeof(buf));
+        }
         for (uint64_t w = 0; w < 500; ++w)
             arch::pause();
     }
+    cur->fd_table.free(static_cast<int>(fd));
+#endif
 }
 
 // --- brk preemption ---
@@ -153,10 +166,9 @@ JARVIS_TEST(preempt_highpri_during_tmpfs_write,
     tp_highpri_count_ = 0;
     tp_done_ = false;
 
-    int ret = vfs::mount(tmpfs_fs, "/tmp_preempt_prio");
-    JARVIS_ASSERT_EQ(0, ret);
-    ret = vfs::create("/tmp_preempt_prio/data.bin", 0);
-    JARVIS_ASSERT_EQ(0, ret);
+    constexpr const char *kPreemptPath = "/tmp/preempt_data.bin";
+    (void)kernel::test::fixture::unlink(kPreemptPath);
+    JARVIS_ASSERT(kernel::test::fixture::exists("/tmp"));
 
     auto *high = TaskControlBlock::create(tp_highpri_task, 10, 1);
     JARVIS_ASSERT(high != nullptr);
@@ -168,7 +180,7 @@ JARVIS_TEST(preempt_highpri_during_tmpfs_write,
 
     auto guard = ScopeGuard([&]() {
         kernel::test::terminate_and_drain2(high, low);
-        vfs::unlink("/tmp_preempt_prio/data.bin");
+        (void)kernel::test::fixture::unlink(kPreemptPath);
     });
 
     for (int h = 0; h < 200 && !tp_done_; ++h)

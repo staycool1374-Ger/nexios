@@ -59,7 +59,7 @@ inline constexpr int FW_CFG_DMA_TIMEOUT_ITERS = 1000000;
 
 /// @brief fw_cfg MMIO virtual base (HHDM alias / identity, same convention
 /// as virtio_mmio_virt()).
-inline uint64_t fw_cfg_virt() {
+inline uint64_t fwcfg_virt() {
 #if defined(CONFIG_ARCH_AARCH64)
     return kernel::HHDM_OFFSET + FW_CFG_MMIO_BASE;
 #elif defined(CONFIG_ARCH_RISCV64)
@@ -70,13 +70,13 @@ inline uint64_t fw_cfg_virt() {
 }
 
 /// @brief Byte-swap helpers to big-endian wire order (constexpr-safe).
-inline constexpr uint16_t fw_cfg_be16(uint16_t v) {
+inline constexpr uint16_t fwcfg_be16(uint16_t v) {
     return static_cast<uint16_t>(((v & 0xFFU) << 8) | ((v >> 8) & 0xFFU));
 }
-inline constexpr uint32_t fw_cfg_be32(uint32_t v) {
+inline constexpr uint32_t fwcfg_be32(uint32_t v) {
     return __builtin_bswap32(v);
 }
-inline constexpr uint64_t fw_cfg_be64(uint64_t v) {
+inline constexpr uint64_t fwcfg_be64(uint64_t v) {
     return __builtin_bswap64(v);
 }
 
@@ -86,17 +86,17 @@ namespace kernel::fwcfg {
 
 /// @brief Probe for QEMU fw_cfg ("QEMU" signature read-back).
 /// @return true when the device answers.
-bool fw_cfg_probe();
+bool fwcfg_probe();
 
 /// @brief Find a file in the fw_cfg directory by exact name.
 /// @param name NUL-terminated file name (matched exactly, bounded).
 /// @param selector Receives the file selector on success.
 /// @return true on success.
-bool fw_cfg_find_file(const char *name, uint16_t &selector);
+bool fwcfg_find_file(const char *name, uint16_t &selector);
 
 /// @brief DMA-write @p len bytes from @p src into file @p selector.
 /// @return true on completion without the ERROR bit.
-bool fw_cfg_dma_write(uint16_t selector, const void *src, uint32_t len);
+bool fwcfg_dma_write(uint16_t selector, const void *src, uint32_t len);
 
 } // namespace kernel::fwcfg
 

@@ -21,10 +21,10 @@
 /// @file vfs_client.hpp
 /// @brief Kernel VFSD client (issue #476 S4): VFS_SRV bind, TaskDef PID/
 ///        fault hooks, identity/epoch/revoke lifecycle and constants.
-///        Implementation lives in the retained legacy vfs/vfs.cpp until
-///        S5 (callers include only this header).  VFSD owns the
-///        namespace/backends/open/policy; this client only carries the
-///        bounded control RPC and lifecycle hooks.
+///        Implementation lives in the retained S4 ipc/ipc.cpp home
+///        (#476 S5-A).  VFSD owns the namespace/backends/open/policy; this
+///        client carries the bounded control RPC, lifecycle hooks and the
+///        pure client probe wrappers (declared in namespace vfs_srv below).
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
@@ -36,9 +36,6 @@ namespace kernel {
 struct TaskControlBlock;
 
 namespace vfs_client {
-
-/// @brief Opaque kernel-local VFS handle (S4 fallback path; S5 removes).
-struct LocalNode;
 
 /// @brief Control staging window size (4 pages).
 inline constexpr uint64_t kControlPages = vfs_srv::kVfsRegionPages;
@@ -89,66 +86,31 @@ void route_stats_reset();
 bool test_drop_pd_window();
 
 
-/// @name Kernel-local VFS fallback client (default/OFF path)
-///       Clean non-vfs facade over the retained kernel VFS TUs until S5.
-/// @{
-void local_init();
-bool local_mount_initrd_root();
-bool local_mount_devfs();
-bool local_mount_procfs();
-bool local_mount_tmpfs();
-bool local_mount_fat32(const char *mount_point);
-void local_mount_ramdisk();
-bool local_mount_named(const char *fs_name, const char *mount_point);
-
-LocalNode *local_resolve(const char *path);
-LocalNode *local_resolve_parent(const char *path, const char *&out_name);
-void local_release(LocalNode *node);
-bool local_identity_match(const LocalNode *before, const LocalNode *after,
-                          uint64_t ino_before);
-uint64_t local_ino(const LocalNode *node);
-uint64_t local_size(const LocalNode *node);
-uint16_t local_mode(const LocalNode *node);
-bool local_is_dir(const LocalNode *node);
-bool local_is_reg(const LocalNode *node);
-bool local_has_read(const LocalNode *node);
-bool local_has_write(const LocalNode *node);
-bool local_has_lseek(const LocalNode *node);
-bool local_has_fstat(const LocalNode *node);
-bool local_has_ioctl(const LocalNode *node);
-int64_t local_read(LocalNode *node, uint8_t *buffer, uint64_t count,
-                   uint64_t offset);
-int64_t local_write(LocalNode *node, const uint8_t *buffer, uint64_t count,
-                    uint64_t offset);
-int64_t local_lseek(LocalNode *node, int64_t offset, int whence,
-                    uint64_t *out_pos);
-int local_fstat(LocalNode *node, vfs::VfsStat &st);
-int local_ioctl(LocalNode *node, uint64_t request,
-                kernel::CheckedPtr<uint8_t> arg);
-bool local_readdir_merged(LocalNode *node, uint64_t &pos, vfs::Dirent &dent);
-LocalNode *local_lookup_child(LocalNode *node, const char *name);
-int local_create_child(LocalNode *parent, const char *name, uint16_t mode);
-int local_mkdir_child(LocalNode *parent, const char *name, uint16_t mode);
-int local_unlink_child(LocalNode *parent, const char *name);
-errors::VfsError local_mkdir_err(const char *path, uint16_t mode);
-errors::VfsError local_unlink_err(const char *path);
-errors::VfsError local_create_err(const char *path, uint16_t mode);
-int local_create_pipe(int fds[2]);
-
-LocalNode *local_root_vnode();
-void local_node_open(LocalNode *node, uint64_t flags);
-void local_node_hold(LocalNode *node);
-bool local_node_drop(LocalNode *node);
-void local_node_drop_maybe_close(LocalNode *node);
-void local_node_release_ref(LocalNode *node);
-void local_fd_release_node(LocalNode *node, bool allow_ipc);
-void local_fd_release_noref(LocalNode *node);
-
-/// @brief Initialise /dev/tty stdio fds 0..2 on a new task (elf load).
-void local_open_std_fds(TaskControlBlock &tcb);
-/// @brief Ensure exec keeps valid /dev/tty stdio fds (elf exec path).
-void local_prepare_exec_std_fds(TaskControlBlock &tcb);
-/// @}
-
 } // namespace vfs_client
+
+namespace vfs_srv {
+/// @brief Pure client probe wrappers (#476 S5-A): control-window RPCs with
+///        VFSD-owned backends; used by vfsd_live/backend diagnostics.
+int64_t vfs_srv_open(VfsBackend backend, const char *path, uint64_t flags,
+                     uint64_t &handle);
+int64_t vfs_srv_close(uint64_t handle);
+int64_t vfs_srv_read(uint64_t handle, uint64_t offset, uint8_t *out,
+                     uint64_t size);
+int64_t vfs_srv_write(uint64_t handle, uint64_t offset, const uint8_t *in,
+                      uint64_t size);
+int64_t vfs_srv_stat(VfsBackend backend, const char *path,
+                     uint64_t &st_size, uint64_t &st_mode);
+int64_t vfs_srv_readdir(VfsBackend backend, const char *path,
+                        uint64_t &next_ino, char *name_out);
+int64_t vfs_srv_create(VfsBackend backend, const char *path, uint64_t mode);
+int64_t vfs_srv_unlink(VfsBackend backend, const char *path);
+bool vfs_srv_backend_status(VfsBackend backend, VfsBackendStatus &out);
+int64_t vfs_srv_fault_backend(VfsBackend backend);
+int64_t vfs_srv_resolve(VfsBackend backend, const char *path,
+                        VfsResolveResult &out);
+int64_t vfs_srv_open_meta(VfsBackend backend, const char *path,
+                          uint64_t flags, bool create,
+                          uint32_t expected_parent_ino,
+                          uint32_t expected_object_ino, VfsOpenMeta &out);
+} // namespace vfs_srv
 } // namespace kernel

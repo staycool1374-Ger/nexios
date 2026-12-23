@@ -46,7 +46,7 @@
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/elf/elf_loader.hpp>
 #include <signal.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 
 /// @brief aarch64 EL0 fork smoke test (issue #104): the fork-marker program
 ///        forks; the child prints CHILD-MARKER and exits 0; the parent

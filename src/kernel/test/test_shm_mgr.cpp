@@ -32,7 +32,7 @@
 #if CONFIG_SERIAL_TX_SHM
 #include <constants.hpp>
 #include <kernel/arch/io.hpp>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
@@ -154,7 +154,7 @@ JARVIS_TEST(shm_epoch_reject_counter_serial_tx,
             // First write resolves and binds the current header epoch.
             const char first_byte = 'A';
             g_epoch_first_write_ok =
-                kernel::driver_pds::serial_tx_write(&first_byte, 1) ? 1 : 0;
+                kernel::driver_client::serial_tx_write(&first_byte, 1) ? 1 : 0;
             // Establish a nonzero bound: pin the header, bump the proxy
             // so the next write re-resolves onto the pinned epoch.
             const uint64_t pinned = shm::shm_ring_epoch(hdr) == 0
@@ -164,30 +164,30 @@ JARVIS_TEST(shm_epoch_reject_counter_serial_tx,
                 Scheduler::terminate(*cur, 1);
                 return;
             }
-            kernel::driver_pds::pd_bump_epoch();
+            kernel::driver_client::pd_bump_epoch();
             const char second_byte = 'B';
             g_epoch_rebind_write_ok =
-                kernel::driver_pds::serial_tx_write(&second_byte, 1) ? 1 : 0;
+                kernel::driver_client::serial_tx_write(&second_byte, 1) ? 1 : 0;
             // Force the header one past the bound: this batch must drop.
             if (!shm::shm_ring_set_epoch(hdr, pinned + 1)) {
                 Scheduler::terminate(*cur, 1);
                 return;
             }
             const uint64_t rejects_before =
-                kernel::driver_pds::shm_epoch_rejects();
+                kernel::driver_client::shm_epoch_rejects();
             const char third_byte = 'C';
             const bool rejected =
-                kernel::driver_pds::serial_tx_write(&third_byte, 1);
+                kernel::driver_client::serial_tx_write(&third_byte, 1);
             g_epoch_rejected_write_ok = rejected ? 0 : 1;
             const uint64_t rejects_after =
-                kernel::driver_pds::shm_epoch_rejects();
+                kernel::driver_client::shm_epoch_rejects();
             g_epoch_reject_delta = rejects_after >= rejects_before
                                        ? rejects_after - rejects_before
                                        : 0;
             // The next call re-resolves onto the new epoch and succeeds.
             const char fourth_byte = 'D';
             g_epoch_final_write_ok =
-                kernel::driver_pds::serial_tx_write(&fourth_byte, 1) ? 1 : 0;
+                kernel::driver_client::serial_tx_write(&fourth_byte, 1) ? 1 : 0;
             g_epoch_ring_has_data =
                 shm::shm_ring_has_data(hdr) ? 1 : 0;
             Scheduler::terminate(*cur, 0);

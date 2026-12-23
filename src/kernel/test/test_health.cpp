@@ -26,8 +26,8 @@
 #include <kernel/health/health_status.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/procfs.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/proc/proc_svc.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <string.hpp>
 #include "test_sched_helpers.hpp"
 
@@ -152,16 +152,15 @@ bool g_proc_user_read_done = false;
 
 void health_proc_gate_entry() {
     auto *cur = Scheduler::current_task();
-    vfs::Vnode *root = vfs::proc_fs.get_root();
-    vfs::Vnode *node =
-        (root != nullptr) ? root->ops->lookup(*root, "health") : nullptr;
-    if (cur == nullptr || node == nullptr) {
+    if (cur == nullptr) {
         return;
     }
     uint8_t buf[8] = {};
     cur->is_user_ = true;
-    g_proc_user_read = static_cast<uint64_t>(
-        node->ops->read(*node, buf, sizeof(buf), 0));
+    uint64_t len = 0;
+    const bool ok = proc::procfs_render_path("/proc/health", buf,
+                                             sizeof(buf), len);
+    g_proc_user_read = ok ? len : static_cast<uint64_t>(vfs::VFS_INVALID);
     cur->is_user_ = false;
     g_proc_user_read_done = true;
 }
@@ -277,20 +276,19 @@ JARVIS_TEST(health_proc_filesystem, "PRE: vfsd, iocd | POST: none") {
                      Syscall::handle(kHealthNr,
                                      reinterpret_cast<uint64_t>(&before),
                                      kHealthSize, 0, 0, nullptr));
-    vfs::Vnode *root = vfs::proc_fs.get_root();
-    JARVIS_ASSERT(root != nullptr);
-    vfs::Vnode *node = root->ops->lookup(*root, "health");
-    JARVIS_ASSERT(node != nullptr);
-    vfs::VfsStat st{};
-    JARVIS_ASSERT_EQ(0, node->ops->fstat(*node, st));
-    JARVIS_ASSERT((st.st_mode & vfs::S_IFREG) != 0);
-    JARVIS_ASSERT(st.st_size > 0);
+    proc::ProcfsNode node{};
+    JARVIS_ASSERT(proc::procfs_lookup("/proc/health", node));
+    JARVIS_ASSERT((node.mode & vfs::S_IFREG) != 0);
+    JARVIS_ASSERT(node.size > 0);
     uint8_t buf[256] = {};
-    const int64_t nread = node->ops->read(*node, buf, sizeof(buf) - 1, 0);
-    JARVIS_ASSERT(nread > 0);
+    uint64_t nread_u = 0;
+    JARVIS_ASSERT(proc::procfs_render_path(
+        "/proc/health", buf, sizeof(buf) - 1, nread_u));
+    JARVIS_ASSERT(nread_u > 0);
+    const int64_t nread = static_cast<int64_t>(nread_u);
     buf[nread] = '\0';
     const auto *text = reinterpret_cast<const char *>(buf);
-    JARVIS_ASSERT_EQ(static_cast<int64_t>(st.st_size), nread);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(node.size), nread);
     JARVIS_ASSERT_EQ(1ULL, parse_kv(text, "version="));
     const uint64_t deadlock = parse_kv(text, "deadlock_count=");
     const uint64_t recovered = parse_kv(text, "recovered_count=");
@@ -304,13 +302,10 @@ JARVIS_TEST(health_proc_filesystem, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT(recovered <= after.recovered_count);
     JARVIS_ASSERT(watchdog >= before.watchdog_firings);
     JARVIS_ASSERT(watchdog <= after.watchdog_firings);
-    uint8_t junk[4] = {0};
-    JARVIS_ASSERT_EQ(static_cast<int64_t>(vfs::VFS_INVALID),
-                     node->ops->write(*node, junk, sizeof(junk), 0));
-    uint64_t seek_end = 0;
-    JARVIS_ASSERT_EQ(static_cast<int64_t>(st.st_size),
-                     node->ops->lseek(*node, 0, vfs::SEEK_END, &seek_end));
-    JARVIS_ASSERT_EQ(st.st_size, seek_end);
+    // #476 S5-A: procfs is a read-only Vnode-free renderer; the old
+    // write-VFS_INVALID / SEEK_END probes map to the read-only mode and
+    // the exact full-size render above (no writable bits in the node).
+    JARVIS_ASSERT((node.mode & 0222U) == 0);
     auto *t = run_health_task(health_proc_gate_entry);
     JARVIS_ASSERT(t != nullptr);
     JARVIS_ASSERT(g_proc_user_read_done);

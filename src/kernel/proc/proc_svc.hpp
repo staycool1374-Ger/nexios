@@ -33,8 +33,10 @@
 #pragma once
 
 #include <types.hpp>
+#include <kernel/nexios_config.h>
 #include <kernel/proc/proc_errors.hpp>
 #include <kernel/proc/proc_wire.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 
 namespace kernel::proc {
 
@@ -91,5 +93,27 @@ class ProcSvc {
     static errors::ProcError
     handle_decision(const ProcMgrRpc &decision) noexcept;
 };
+
+/// @brief Vnode-free procfs node view (#476 S5-A): ino/mode/size/pid;
+///        the renderer below replaces the retired procfs Vnode engine.
+struct ProcfsNode {
+    uint64_t ino;
+    uint16_t mode;
+    uint64_t size;
+    uint64_t pid;
+    uint8_t is_dir;
+};
+
+/// @brief Resolve @p path (e.g. "/proc/meminfo", "/proc/self/stat",
+///        "/proc/<pid>") to a node view.  False when absent/unknown.
+bool procfs_lookup(const char *path, ProcfsNode &out) noexcept;
+/// @brief Enumerate /proc root entries (static entries first, then live
+///        task PIDs).  Returns false at end/invalid position.
+bool procfs_readdir(uint64_t &pos, vfs::Dirent &dent) noexcept;
+/// @brief Render a procfs file (meminfo, pci, health, self/pid stat and
+///        watchdog) into @p buf bounded by @p cap.  False for directories
+///        or unknown paths.
+bool procfs_render_path(const char *path, uint8_t *buf, uint64_t cap,
+                        uint64_t &out_len) noexcept;
 
 } // namespace kernel::proc

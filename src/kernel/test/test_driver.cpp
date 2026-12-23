@@ -22,8 +22,8 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <string.hpp>
-#include <kernel/driver/driver.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/ipc/ipc.hpp>
@@ -39,334 +39,13 @@
 #include <kernel/arch/keyboard.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/nexios_config.h>
-#include <kernel/driver/driver_pds.hpp>
+#include <kernel/ipc/driver_client.hpp>
 #include <kernel/ipc/shm_ring.hpp>
-#include <services/terminal/framebuffer.hpp>
+#include <kernel/log/console_client.hpp>
 
 using namespace kernel;
 
 namespace {
-
-/// @brief Single IOCD request/response from a dispatched kernel task
-///        (fixture-safe: the daemon replies to args[0], so the caller
-///        passes its own live pid; a bogus args[0] would strand the
-///        send_sync). Returns the reply result, or -99 on transport
-///        failure. data0_out is filled when non-null.
-int64_t iocd_roundtrip(uint64_t self_pid, uint64_t type, uint64_t arg1,
-                       uint64_t *data0_out) {
-    const uint64_t iocd_pid = kernel::iocd::get_iocd_pid();
-    if (iocd_pid == 0)
-        return -99;
-    kernel::iocd::Msg req{};
-    req.type = type;
-    req.args[0] = self_pid;
-    req.args[1] = arg1;
-    kernel::Message send{};
-    send.sender_id = self_pid;
-    send.type = type;
-    send.data_size = sizeof(req);
-    __builtin_memcpy(send.data, &req, sizeof(req));
-    kernel::Message reply{};
-    if (!kernel::IPC::send_sync(iocd_pid, send, reply))
-        return -99;
-    if (reply.data_size < sizeof(kernel::iocd::Reply))
-        return -99;
-    kernel::iocd::Reply rpl{};
-    __builtin_memcpy(&rpl, reply.data, sizeof(rpl));
-    if (data0_out != nullptr)
-        *data0_out = rpl.data[0];
-    return rpl.result;
-}
-
-} // namespace
-
-// Runmode: kernel
-// Testidea: Tests that an existing driver ("keyboard") can be found by name
-// and that a nonexistent driver returns nullptr
-// Input: "keyboard" (existing driver name), "nonexistent_driver_xyz"
-// (non-existing driver name)
-// Expect: DriverRegistry::find("keyboard") returns a non-null pointer with
-// name matching "keyboard"; find("nonexistent_driver_xyz") returns nullptr
-// Depends: DriverRegistry
-JARVIS_TEST(driver_registry_find, "PRE: iocd | POST: none") {
-    auto *drv = DriverRegistry::find("keyboard");
-    JARVIS_ASSERT(drv != nullptr);
-    JARVIS_ASSERT_EQ(0, strcmp(drv->name, "keyboard"));
-    drv = DriverRegistry::find("nonexistent_driver_xyz");
-    JARVIS_ASSERT(drv == nullptr);
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: Verifies the driver registry contains at least 4 drivers and
-// that both "keyboard" and "timer" are present
-// Input: DriverRegistry::count() and DriverRegistry::get(i) for each index
-// 0..cnt-1
-// Expect: count >= 4, has_kbd == true, has_timer == true
-// Depends: DriverRegistry
-JARVIS_TEST(driver_registry_count, "PRE: iocd | POST: none") {
-    size_t cnt = DriverRegistry::count();
-    JARVIS_ASSERT(cnt >= 4);
-    bool has_kbd = false, has_timer = false;
-    for (size_t i = 0; i < cnt; ++i) {
-        auto *d = DriverRegistry::get(i);
-        if (d) {
-            if (strcmp(d->name, "keyboard") == 0)
-                has_kbd = true;
-            if (strcmp(d->name, "timer") == 0)
-                has_timer = true;
-        }
-    }
-    JARVIS_ASSERT(has_kbd);
-    JARVIS_ASSERT(has_timer);
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: Verifies the IOCD server boots and registers its PID, mirroring
-// the vfsd boot pin: the recorded PID is non-zero and resolves to a live
-// task. Fails loud if the daemon never registered (fail-closed boot).
-// Input: iocd::get_iocd_pid() + Scheduler::find_task(pid)
-// Expect: pid != 0 and the task lookup succeeds
-// Depends: IOCD server, Scheduler
-JARVIS_TEST(iocd_server_boots, "PRE: iocd | POST: none") {
-    uint64_t pid = iocd::get_iocd_pid();
-    JARVIS_ASSERT(pid != 0);
-    auto *task = Scheduler::find_task(pid);
-    JARVIS_ASSERT(task != nullptr);
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: Keyboard path integrated in IOCD end-to-end over live IPC: a
-// REAL dispatched kernel task drains the daemon byte queue, then proves the
-// empty-queue contract (result 0 + data 0). Serve-path proof (the daemon
-// responds, never blocks); decode tables are pinned separately by
-// hal_keyboard_decode (24 tests), so this test owns the IPC round-trip.
-// Input: dispatched task drives IOCD_KEYBOARD_READ until empty, then one
-// final read; harness joins and asserts
-// Expect: drain terminates with result 0; final read result 0, data[0] 0;
-// zero tracker delta (harness)
-// Depends: IOCD server, live IPC, Scheduler
-JARVIS_TEST(keyboard_driver_in_iocd, "PRE: iocd | POST: none") {
-    static int64_t g_kbd_drain_result = -99;
-    static uint64_t g_kbd_drain_data = 1;
-    static int64_t g_kbd_final_result = -99;
-    static uint64_t g_kbd_final_data = 1;
-
-    auto *t = TaskControlBlock::create(
-        []() {
-            auto *cur = Scheduler::current_task();
-            const uint64_t self = cur ? cur->id : 0;
-            uint64_t data = 0;
-            int64_t last = -99;
-            for (int i = 0; i < 64; ++i) {
-                last = iocd_roundtrip(self, iocd::IOCD_KEYBOARD_READ, 0,
-                                      &data);
-                if (last != 1)
-                    break;
-            }
-            g_kbd_drain_result = last;
-            g_kbd_drain_data = data;
-            g_kbd_final_result =
-                iocd_roundtrip(self, iocd::IOCD_KEYBOARD_READ, 0, &data);
-            g_kbd_final_data = data;
-        },
-        11, 10);
-    JARVIS_ASSERT(t != nullptr);
-    Scheduler::add_task(*t);
-    Scheduler::reschedule();
-    kernel::test::wait_for_termination_safe(t);
-    kernel::test::terminate_if_live(t);
-    Scheduler::drain_zombie_list();
-
-    JARVIS_ASSERT_FMT(g_kbd_drain_result == 0, "drain end: %ld",
-                      g_kbd_drain_result);
-    JARVIS_ASSERT_EQ(0ULL, g_kbd_drain_data);
-    JARVIS_ASSERT_FMT(g_kbd_final_result == 0, "empty read: %ld",
-                      g_kbd_final_result);
-    JARVIS_ASSERT_EQ(0ULL, g_kbd_final_data);
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: Serial path via IOCD fails closed: the daemon's serial handlers
-// are unimplemented stubs that deny every request. The test pins the
-// fail-closed contract (never silent success, never a hang) from a REAL
-// dispatched kernel task over live IPC.
-// Input: dispatched task drives IOCD_SERIAL_READ + IOCD_SERIAL_WRITE;
-// harness joins and asserts
-// Expect: both replies arrive with result -1
-// Depends: IOCD server, live IPC, Scheduler
-JARVIS_TEST(serial_driver_in_iocd, "PRE: iocd | POST: none") {
-    static int64_t g_ser_read = -99;
-    static int64_t g_ser_write = -99;
-
-    auto *t = TaskControlBlock::create(
-        []() {
-            auto *cur = Scheduler::current_task();
-            const uint64_t self = cur ? cur->id : 0;
-            g_ser_read = iocd_roundtrip(self, iocd::IOCD_SERIAL_READ, 0,
-                                        nullptr);
-            g_ser_write = iocd_roundtrip(self, iocd::IOCD_SERIAL_WRITE, 0,
-                                         nullptr);
-        },
-        11, 10);
-    JARVIS_ASSERT(t != nullptr);
-    Scheduler::add_task(*t);
-    Scheduler::reschedule();
-    kernel::test::wait_for_termination_safe(t);
-    kernel::test::terminate_if_live(t);
-    Scheduler::drain_zombie_list();
-
-    JARVIS_ASSERT_FMT(g_ser_read == -1, "serial read: %ld", g_ser_read);
-    JARVIS_ASSERT_FMT(g_ser_write == -1, "serial write: %ld", g_ser_write);
-    JARVIS_TEST_PASS();
-}
-
-namespace {
-
-/// @brief Daemon round-trip from any kernel task context (fixture-safe:
-///        takes the sender pid explicitly since the daemon replies to
-///        args[0]). Returns the reply result, or -99 on transport failure.
-int64_t drv_mmio_roundtrip(uint64_t self_pid, uint64_t type, uint64_t bar) {
-    const uint64_t iocd_pid = kernel::iocd::get_iocd_pid();
-    if (iocd_pid == 0)
-        return -99;
-    kernel::iocd::Msg req{};
-    req.type = type;
-    req.args[0] = self_pid;
-    req.args[1] = bar;
-    kernel::Message send{};
-    send.sender_id = self_pid;
-    send.type = type;
-    send.data_size = sizeof(req);
-    __builtin_memcpy(send.data, &req, sizeof(req));
-    kernel::Message reply{};
-    if (!kernel::IPC::send_sync(iocd_pid, send, reply))
-        return -99;
-    if (reply.data_size < sizeof(kernel::iocd::Reply))
-        return -99;
-    kernel::iocd::Reply rpl{};
-    __builtin_memcpy(&rpl, reply.data, sizeof(rpl));
-    return rpl.result;
-}
-
-uint64_t g_drv_phys = 0;
-uint64_t g_drv_map_va = 0;
-uint64_t g_drv_sys_unmap = 0;
-int64_t g_drv_reg = -99;
-int64_t g_drv_map = -99;
-int64_t g_drv_unmap = -99;
-int64_t g_drv_unreg = -99;
-
-} // namespace
-
-// Runmode: kernel
-// Testidea: Driver MMIO end-to-end across both layers (issue #303 item
-//           4): a fixture driver registers with the live iocd, gets a
-//           policy grant for bar 0, installs a REAL MEMORY MmioCap for a
-//           PMM test page, maps it via SYS_MMIO_MAP in its own cspace,
-//           then unwinds everything (UNMAP, daemon UNMAP, UNREGISTER).
-//           The daemon authorizes WHO/WHICH (policy); the kernel
-//           enforces WHAT via caps — no cap passes through the daemon
-//           (documented split; kernel PTE teardown stays with drain_task).
-// Input: dispatched fixture task drives register → daemon-MAP → cap
-//        install → SYS_MMIO_MAP → SYS_MMIO_UNMAP → daemon-UNMAP →
-//        UNREGISTER; harness joins and asserts.
-// Expect: all daemon results 0; VA in the user MMIO window; sys unmap 0;
-//         MmioUserMap live_count 0; zero tracker delta (harness).
-// Depends: iocd policy handler, MmioCap, MmioUserMap, live IPC.
-JARVIS_TEST(driver_server_mmio_via_caps, "PRE: iocd | POST: none") {
-    g_drv_phys = PMM::alloc_user_page();
-    JARVIS_ASSERT(g_drv_phys != 0);
-    g_drv_map_va = 0;
-    g_drv_sys_unmap = 0;
-    g_drv_reg = -99;
-    g_drv_map = -99;
-    g_drv_unmap = -99;
-    g_drv_unreg = -99;
-
-    auto *t = TaskControlBlock::create(
-        []() {
-            auto *cur = Scheduler::current_task();
-            const uint64_t self = cur ? cur->id : 0;
-            // Policy leg: register + grant over live IPC.
-            iocd::Msg reg{};
-            reg.type = iocd::IOCD_REGISTER_DEVICE;
-            reg.args[0] = self;
-            reg.args[1] = 0;
-            __builtin_memcpy(&reg.args[2], "drv-mmio", 9);
-            Message sreg{};
-            sreg.sender_id = self;
-            sreg.type = iocd::IOCD_REGISTER_DEVICE;
-            sreg.data_size = sizeof(reg);
-            __builtin_memcpy(sreg.data, &reg, sizeof(reg));
-            Message rreg{};
-            if (IPC::send_sync(iocd::get_iocd_pid(), sreg, rreg) &&
-                rreg.data_size >= sizeof(iocd::Reply)) {
-                iocd::Reply rr{};
-                __builtin_memcpy(&rr, rreg.data, sizeof(rr));
-                g_drv_reg = rr.result;
-            }
-            g_drv_map = drv_mmio_roundtrip(self, iocd::IOCD_MMIO_MAP, 0);
-            // Mechanism leg: real cap + syscall dispatch in own cspace.
-            if (g_drv_reg == 0 && g_drv_map == 0 && cur != nullptr) {
-                cur->ensure_cspace();
-                cap::CNode *cs = cur->get_cspace();
-                auto *mmio = cap::MmioCap::create(
-                    g_drv_phys, arch::PAGE_SIZE,
-                    arch::PciBarType::MEMORY_32);
-                if (mmio != nullptr) {
-                    int s = cs->install(mmio, cap::CapType::Mmio,
-                                        cap::CapRights::WRITE);
-                    if (s >= 0) {
-                        uint64_t h = cap::encode_handle(
-                            cs->cspace_id, static_cast<uint32_t>(s),
-                            cs->slot_gen(static_cast<uint32_t>(s)));
-                        g_drv_map_va = Syscall::handle(
-                            static_cast<uint64_t>(SyscallNumber::MMIO_MAP),
-                            h, 0, 0, 0, nullptr);
-                        if (g_drv_map_va != static_cast<uint64_t>(-1)) {
-                            g_drv_sys_unmap = Syscall::handle(
-                                static_cast<uint64_t>(
-                                    SyscallNumber::MMIO_UNMAP),
-                                g_drv_map_va, 0, 0, 0, nullptr);
-                        }
-                        cs->remove(static_cast<uint32_t>(s));
-                    }
-                    mmio->release();
-                }
-            }
-            g_drv_unmap =
-                drv_mmio_roundtrip(self, iocd::IOCD_MMIO_UNMAP, 0);
-            g_drv_unreg = drv_mmio_roundtrip(
-                self, iocd::IOCD_UNREGISTER_DEVICE, 0);
-            Scheduler::terminate(*cur, 0);
-        },
-        11, 10);
-    JARVIS_ASSERT(t != nullptr);
-    JARVIS_ASSERT(t->get_page_table() != 0);
-    Scheduler::add_task(*t);
-    Scheduler::reschedule();
-    kernel::test::wait_for_termination_safe(t);
-    Scheduler::drain_zombie_list();
-
-    JARVIS_ASSERT_FMT(g_drv_reg == 0, "register: %ld", g_drv_reg);
-    JARVIS_ASSERT_FMT(g_drv_map == 0, "daemon MAP: %ld", g_drv_map);
-    JARVIS_ASSERT_FMT(g_drv_map_va != static_cast<uint64_t>(-1),
-                      "SYS_MMIO_MAP failed");
-    JARVIS_ASSERT_FMT(
-        g_drv_map_va >= CONFIG_USER_MMIO_VA_BASE,
-        "VA 0x%lx outside user MMIO window", g_drv_map_va);
-    JARVIS_ASSERT_FMT(g_drv_sys_unmap == 0, "SYS_MMIO_UNMAP: %lu",
-                      g_drv_sys_unmap);
-    JARVIS_ASSERT_FMT(g_drv_unmap == 0, "daemon UNMAP: %ld", g_drv_unmap);
-    JARVIS_ASSERT_FMT(g_drv_unreg == 0, "UNREGISTER: %ld", g_drv_unreg);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
-    PMM::free_page(g_drv_phys);
-    JARVIS_TEST_PASS();
-}
 
 // Runmode: kernel
 // Testidea: FLAW-08 — Serial::puts/putchar return promptly on a live COM1
@@ -407,6 +86,8 @@ JARVIS_TEST(keyboard_init_bounded_drain, "PRE: iocd | POST: none") {
     JARVIS_ASSERT(!arch::Keyboard::is_alt());
     JARVIS_TEST_PASS();
 }
+
+} // namespace
 
 // Runmode: kernel
 // Testidea: SHM TX ring protocol on real frames (issue #51 step-c-prime):
@@ -565,15 +246,20 @@ JARVIS_TEST(serial_tx_sdf_row_shape, "PRE: none | POST: none") {
     const uint64_t count =
         kernel::sdf::sdf_row(kernel::sdf::PdRole::SERIAL, specs);
     g_tx_shape_count = count;
-    JARVIS_ASSERT_FMT(count == 2, "SERIAL row count %lu want 2", count);
+    JARVIS_ASSERT_FMT(count == 3, "SERIAL row count %lu want 3", count);
     JARVIS_ASSERT(specs[0].kind == kernel::sdf::CapKind::MMIO);
     g_tx_shape_kind1 = static_cast<uint64_t>(specs[1].kind);
     g_tx_shape_size1 = specs[1].size;
     JARVIS_ASSERT(specs[1].kind == kernel::sdf::CapKind::SHM);
+    JARVIS_ASSERT(specs[2].kind == kernel::sdf::CapKind::SHM);
     JARVIS_ASSERT_FMT(
         specs[1].size ==
             kernel::sdf::kSerialTxRingPages * arch::PAGE_SIZE,
-        "SHM size %lu", specs[1].size);
+        "TX SHM size %lu", specs[1].size);
+    JARVIS_ASSERT_FMT(
+        specs[2].size ==
+            kernel::sdf::kSerialRxRingPages * arch::PAGE_SIZE,
+        "RX SHM size %lu", specs[2].size);
 #else
     // Row tables compiled out with the PD compose TU — the shape is
     // asserted by absence (link-clean by construction, #643).
@@ -764,212 +450,6 @@ JARVIS_TEST(serial_tx_sdf_compose_mint_fail_clears, "PRE: none | POST: none") {
 }
 #endif
 
-// Runmode: kernel
-// Testidea: SHM TX producer drop accounting (issue #51 QE finding #1):
-// quiesce the PD drain via the drain_hold hook, fill the live ring
-// through serial_tx_write, prove the drop counter advances by exactly
-// the overfill in bytes, then pop the test bytes back out (consumer-
-// side discard while held — no console garbage) and release the hold
-// BEFORE any accounting assert (a held drain across a failure would
-// wedge the console for every later test).
-// Input: hold=1; fill (free + 8 elems) + 16 extra elems in 7 B writes;
-// pop-all discard; hold=0.
-// Expect: dropped delta over the extra phase == 112 B exactly;
-// pop-all drains n_elem; ring valid before and after.
-// Depends: live composed SERIAL ring (ON TX_SHM build), shm_ring
-// protocol, HHDM alias, kernel-quiet test window (same assumption as
-// the klog exact-count tests — no other task prints mid-test).
-#if CONFIG_SERIAL_TX_SHM
-JARVIS_TEST(serial_tx_producer_drop_counter, "PRE: live serial ring | POST: drained") {
-    // Address the producer's ring (not the SDF record): an in-test
-    // compose on a fixture task republishes the record without moving
-    // the producer's epoch-pinned cache, so the record may point at a
-    // dead fixture's ring while the producer still writes the live one.
-    bool live = kernel::driver_pds::serial_tx_test_hold(true);
-    const uint64_t phys = kernel::driver_pds::serial_tx_test_phys();
-    const uint64_t pages = kernel::sdf::kSerialTxRingPages;
-    auto *hdr = reinterpret_cast<kernel::shm::SharedRingHeader *>(
-        arch::HHDM_OFFSET + phys);
-    live = live && phys != 0 && kernel::shm::shm_ring_valid(hdr);
-    if (!live) {
-        kernel::driver_pds::serial_tx_test_hold(false);
-        JARVIS_ASSERT_FMT(false, "no live serial TX ring");
-    }
-    uint64_t raw = (pages - 1) * arch::PAGE_SIZE;
-    uint64_t cap = 1;
-    while (cap * 2 <= raw) {
-        cap *= 2;
-    }
-    const uint64_t esz = kernel::sdf::kSerialTxRingElemSize;
-    const uint64_t n_elem = cap / esz;
-    const uint64_t head = __atomic_load_n(&hdr->head, __ATOMIC_RELAXED);
-    const uint64_t tail = __atomic_load_n(&hdr->tail, __ATOMIC_ACQUIRE);
-    const uint64_t used = head - tail;
-    const uint64_t free_bytes = cap - used;
-    uint8_t one[7] = {7, 1, 2, 3, 4, 5, 6};
-    const uint64_t fill_elems = free_bytes / esz + 8;
-    for (uint64_t i = 0; i < fill_elems; ++i) {
-        one[1] = static_cast<uint8_t>(i & 0xFF);
-        if (!kernel::driver_pds::serial_tx_write(
-                reinterpret_cast<const char *>(one), 7)) {
-            kernel::driver_pds::serial_tx_test_hold(false);
-            JARVIS_ASSERT_FMT(false, "fill write %lu failed", i);
-        }
-    }
-    const uint64_t dropped_before = kernel::driver_pds::serial_tx_dropped();
-    constexpr uint64_t kExtraElems = 16;
-    for (uint64_t i = 0; i < kExtraElems; ++i) {
-        one[1] = static_cast<uint8_t>((i + 64) & 0xFF);
-        if (!kernel::driver_pds::serial_tx_write(
-                reinterpret_cast<const char *>(one), 7)) {
-            kernel::driver_pds::serial_tx_test_hold(false);
-            JARVIS_ASSERT_FMT(false, "extra write %lu failed", i);
-        }
-    }
-    const uint64_t dropped_after = kernel::driver_pds::serial_tx_dropped();
-    uint8_t elem[kernel::sdf::kSerialTxRingElemSize] = {};
-    uint8_t *data_base = reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET +
-                                                      phys +
-                                                      arch::PAGE_SIZE);
-    uint64_t popped = 0;
-    while (kernel::shm::shm_ring_pop(hdr, data_base, elem)) {
-        ++popped;
-    }
-    const bool hold_released =
-        kernel::driver_pds::serial_tx_test_hold(false);
-    JARVIS_ASSERT_FMT(hold_released, "hold release failed");
-    JARVIS_ASSERT_FMT(dropped_after - dropped_before == kExtraElems * 7,
-                      "drops %lu want %lu",
-                      dropped_after - dropped_before, kExtraElems * 7);
-    JARVIS_ASSERT_FMT(popped == n_elem, "popped %lu want %lu", popped,
-                      n_elem);
-    JARVIS_ASSERT(kernel::shm::shm_ring_valid(hdr));
-    JARVIS_TEST_PASS();
-}
-#endif
-
-#if CONFIG_DRIVER_PD_FB
-// Runmode: kernel
-// Testidea: Console PD renders kernel-fed text into the device-owned
-// scanout under a hard per-pass cell budget (issue #51 items 2/4): the
-// bounded-operation contract is proven exactly (pass_max_cells) and
-// observably (a pixel written by the PD is readable by the kernel).
-// Input: 900 '#' bytes through the text ring + PRESENT pumps; then a
-// quiesced second batch to prove the drain hold is honoured
-// Expect: all bytes rendered, no pass above CONSOLE_CELLS_PER_PASS, the
-// glyph pixels present at cell (0,0), slot (0,0) still '#' (no scroll)
-// and zero rendering while the hold is set; degraded builds (no fb
-// backend) must fail the bind closed instead of rendering
-// Depends: Framebuffer backend, SDF FB row (SHM + DMA_REGION + scanout
-// chunks: MMIO for device memory, FRAME pins for RAM-backed scanouts),
-// console PD (fb-pd.c.elf), HHDM alias
-JARVIS_TEST(fb_bounded_render, "PRE: console unbound | POST: drained") {
-    const bool bound = kernel::driver_pds::pd_bind_console();
-    if (!service::Framebuffer::available()) {
-        // Degraded contract: no backend, no scanout cap, bind must fail
-        // closed (never a half-bound console). The explicit return is
-        // load-bearing: JARVIS_TEST_PASS records but does not return.
-        JARVIS_ASSERT_FMT(!bound, "bind must fail without a backend");
-        JARVIS_TEST_PASS();
-        return;
-    }
-    JARVIS_ASSERT_FMT(bound, "pd_bind_console failed with fb available");
-    kernel::driver_pds::ConsoleStatus st{};
-    JARVIS_ASSERT(kernel::driver_pds::console_status(st));
-    JARVIS_ASSERT_FMT(st.scanout_mapped == 1, "scanout not mapped");
-    JARVIS_ASSERT_FMT(st.ring_mapped == 1, "ring not mapped");
-    JARVIS_ASSERT_FMT(st.cols > 0 && st.rows > 0, "grid %lux%lu", st.cols,
-                      st.rows);
-    const uint64_t cells_before = st.rendered_cells;
-
-    constexpr uint64_t kChars = 900;
-    char text[kChars];
-    for (uint64_t i = 0; i < kChars; ++i) {
-        text[i] = '#';
-    }
-    const uint64_t accepted =
-        kernel::driver_pds::console_write(text, kChars);
-    JARVIS_ASSERT_FMT(accepted == kChars, "accepted %lu want %lu", accepted,
-                      kChars);
-    uint64_t guard = 64;
-    do {
-        JARVIS_ASSERT(kernel::driver_pds::console_test_pump());
-        JARVIS_ASSERT(kernel::driver_pds::console_status(st));
-    } while (cells_before + kChars > st.rendered_cells && --guard != 0);
-    if (st.rendered_cells != cells_before + kChars) {
-        // Mismatch diagnostic (fires only on failure): the PD consumed
-        // the tail (tail == head) but under-counted iff the pass budget
-        // crosses an element boundary — see console_drain's peek rule.
-
-        const uint64_t rphys = kernel::driver_pds::console_test_ring_phys();
-        auto *rhdr = reinterpret_cast<kernel::shm::SharedRingHeader *>(
-            arch::HHDM_OFFSET + rphys);
-        Logger::info("[console] render mismatch: %lu want=%lu head=%lu tail=%lu "
-                     "cap=%lu esz=%lu",
-                     (unsigned long)st.rendered_cells,
-                     (unsigned long)(cells_before + kChars),
-                     (unsigned long)__atomic_load_n(&rhdr->head,
-                                                    __ATOMIC_RELAXED),
-                     (unsigned long)__atomic_load_n(&rhdr->tail,
-                                                    __ATOMIC_RELAXED),
-                     (unsigned long)rhdr->capacity,
-                     (unsigned long)rhdr->element_size);
-    }
-    JARVIS_ASSERT_FMT(st.rendered_cells == cells_before + kChars,
-                      "rendered %lu want %lu", st.rendered_cells,
-                      cells_before + kChars);
-    JARVIS_ASSERT_FMT(st.pass_max_cells > 0 &&
-                          st.pass_max_cells <= kernel::driver_pds::kConsoleCellsPerPass,
-                      "pass_max %lu bound %lu", st.pass_max_cells,
-                      kernel::driver_pds::kConsoleCellsPerPass);
-    JARVIS_ASSERT_FMT(st.passes >= 2, "passes %lu want >= 2", st.passes);
-
-    // Pixel oracle: the PD mapped the scanout separately from the kernel,
-    // so a glyph visible through the kernel's mapping proves the device
-    // cap (not a kernel-side shortcut) produced the pixels.
-    uint32_t fg_px = 0;
-    uint32_t bg_px = 0;
-    for (uint32_t y = 0; y < 16; ++y) {
-        for (uint32_t x = 0; x < 8; ++x) {
-            if (service::Framebuffer::get_pixel(x, y) == 0x00C8C8C8) {
-                ++fg_px;
-            } else {
-                ++bg_px;
-            }
-        }
-    }
-    JARVIS_ASSERT_FMT(fg_px > 0 && bg_px > 0, "glyph fg=%lu bg=%lu", fg_px,
-                      bg_px);
-
-    // Quiesce: while held the PD must not consume the ring at all.
-    JARVIS_ASSERT(kernel::driver_pds::console_test_hold(true));
-    const uint64_t held_before = st.rendered_cells;
-    const uint64_t held_accepted =
-        kernel::driver_pds::console_write(text, kChars);
-    JARVIS_ASSERT_FMT(held_accepted == kChars, "held accepted %lu",
-                      held_accepted);
-    for (uint64_t i = 0; i < 4; ++i) {
-        JARVIS_ASSERT(kernel::driver_pds::console_test_pump());
-    }
-    JARVIS_ASSERT(kernel::driver_pds::console_status(st));
-    JARVIS_ASSERT_FMT(st.rendered_cells == held_before,
-                      "held drain moved %lu -> %lu", held_before,
-                      st.rendered_cells);
-    // Post-hold: the 900 chars queued while held must all render —
-    // the quiesce hook delays, never loses. Releasing re-arms the drain;
-    // one bounded guard loop proves the exact backlog drains.
-    JARVIS_ASSERT(kernel::driver_pds::console_test_hold(false));
-    guard = 64;
-    do {
-        JARVIS_ASSERT(kernel::driver_pds::console_test_pump());
-        JARVIS_ASSERT(kernel::driver_pds::console_status(st));
-    } while (held_before + kChars > st.rendered_cells && --guard != 0);
-    JARVIS_ASSERT_FMT(st.rendered_cells == held_before + kChars,
-                      "post-hold rendered %lu want %lu", st.rendered_cells,
-                      held_before + kChars);
-    JARVIS_TEST_PASS();
-}
-#endif
 
 // Runmode: kernel
 // Testidea: SHM TX ring wraparound (issue #51 QE): interleave pushes and
@@ -1089,18 +569,8 @@ void register_driver_tests() {
     JARVIS_REGISTER_TEST(serial_tx_sdf_row_shape);
     JARVIS_REGISTER_TEST(serial_tx_sdf_compose_shm);
     JARVIS_REGISTER_TEST(serial_tx_sdf_compose_mint_fail_clears);
-    JARVIS_REGISTER_TEST(serial_tx_producer_drop_counter);
-#endif
-#if CONFIG_DRIVER_PD_FB
-    JARVIS_REGISTER_TEST(fb_bounded_render);
 #endif
     Logger::info("Registering driver tests");
-    JARVIS_REGISTER_TEST(driver_registry_find);
-    JARVIS_REGISTER_TEST(driver_registry_count);
-    JARVIS_REGISTER_TEST(iocd_server_boots);
-    JARVIS_REGISTER_TEST(keyboard_driver_in_iocd);
-    JARVIS_REGISTER_TEST(serial_driver_in_iocd);
-    JARVIS_REGISTER_TEST(driver_server_mmio_via_caps);
     JARVIS_REGISTER_TEST(serial_putchar_bounded_ok);
     JARVIS_REGISTER_TEST(keyboard_init_bounded_drain);
 }
