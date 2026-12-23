@@ -1532,3 +1532,24 @@ keeping the shipped defaults until the S4 QE gate:
   in those retained dirs, tests and userspace. S5 migrates the 62-entry
   test scan and removes `src/kernel/vfs/**` + `src/kernel/driver/**`
   (keeping only the new client/header homes and `ipc/pd_registry.cpp`).
+
+## #476 S5-A — legacy directory closure and VFSD LOCAL ownership (landed; defaults OFF)
+
+S5-A closes the legacy production directories: `src/kernel/vfs/`,
+`src/kernel/driver/`, `src/kernel/term/`, `src/kernel/console/` and
+`src/services/terminal/` are deleted together with the retired userspace
+legacy PDs/parity tooling and `src/programs/demo/`.  Retained client/protocol
+homes are the S4 headers plus `ipc/ipc.cpp`, `ipc/pd_registry.cpp`,
+`cap/cap.cpp`, `proc/proc_svc.cpp`, `task/boot_sdf.cpp`,
+`log/console_tx.cpp`, `input/serial_input.cpp` and
+`arch/x86_64/keyboard.cpp`.  VFSD owns INITRD/FAT32/RAMDISK/PROCFS
+validation/DEVFS metadata/PIPE data reads; kernel keeps boot initrd parsing,
+the bounded procfs renderer, capability/fd semantics and raw panic/debug
+paths.  The footprint gate (`tools/meson/check_footprint.py` +
+`tools/meson/footprint-manifest.txt`) pins 500 files / 154,731-line ceiling
+and rejects `.inl`/`.inc` absorption.  **Defaults remain OFF in S5-A**
+(`CONFIG_VFS_SRV=0`, `CONFIG_BLOCK_SRV=0`, driver-PD knobs 0; frame-map 8,
+SHM rings 8, thread base 0x64000000); ON-override builddirs exercise VFSD/PD
+paths.  Driver-PD idle blocking/wake and default flips remain S5-B/S5-C.
+The compile-time `kernel_footprint_no_vfs_driver_terminal` test and host
+`host/test_footprint_gate` pin the closure.

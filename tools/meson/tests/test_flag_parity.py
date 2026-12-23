@@ -130,7 +130,10 @@ def main():
         dups = sorted({f for f in actual if f in seen or seen.add(f)})
         actual_set, expected_set = set(actual), set(expected)
         missing = sorted(expected_set - actual_set)
-        extra = sorted(actual_set - expected_set)
+        # Config-override builddirs add -DCONFIG_* knobs by design (ON-override
+        # S5 matrices); they are not flag drift.
+        extra = sorted(f for f in actual_set - expected_set
+                       if not f.startswith("-DCONFIG_"))
         if missing or extra:
             failures += 1
             print("flag drift in: %s" % " ".join(tokens[-3:]))

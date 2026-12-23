@@ -30,7 +30,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"basic_atomic",         12,    0,       0      },  // atomic RMW ops, litmus, acquire/release
 
     // configuration
-    {"configuration_build",  10,   8,       8      },  // build system + config sanity (CPUID/CR3 parts x86-only)
+    {"configuration_build",  11,   9,       9      },  // build system + config sanity (CPUID/CR3 parts x86-only)
     {"release_build",         2,    0,       0      },  // actual -O2 release-build contract (TF_RELEASE)
 
     // data_structures
@@ -118,11 +118,11 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_broker_live",       17,  17,      17     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, unreachable deny/no-RPC/hot-cache/VFS-advisory/self-call (#656), PD-restart fallback
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
-    {"vfs_procfs",             9,   0,       0      },  // procfs nodes
-    {"vfs_tmpfs_corrupt",      7,   0,       0      },  // tmpfs corruption/timeout analogues
-    {"vfs_devfs",             10,   0,       0      },  // devfs device nodes
-    {"vfs_procfs_ops",         6,   0,       0      },  // procfs per-node op contracts
-    {"vfs_initrd_fs",          9,   0,       0      },  // initrd filesystem vnodes
+    {"vfs_procfs",            10,   0,       0      },  // procfs renderer nodes
+    {"vfs_tmpfs_corrupt",     19,   0,       0      },  // VFSD live replacement matrix
+    {"vfs_devfs",              1,   0,       0      },  // S5-A devfs special-fd semantics
+    {"vfs_procfs_ops",        10,   0,       0      },  // procfs renderer contracts
+    {"vfs_initrd_fs",         19,   0,       0      },  // VFSD live replacement matrix
     {"vfs_errors",             6,   0,       0      },  // VfsError API codes
     {"hal_rtc_datetime",       6,    5,       5      },  // RTC date arithmetic (no BCD off-x86)
     {"hal_keyboard_decode",   10,   12,     13      },  // keyboard decode tables/modifiers + serial facade off-x86
@@ -153,7 +153,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"drivers_ahci_deep",      10,   0,       0      },  // AHCI protocol + completion/ISR contracts
     {"ahci_live",              5,    0,       0      },  // real AHCI path on q35 variant (not in all)
     {"block_srv_live",         8,    8,       8      },  // block-srv PD live path, CONFIG_BLOCK_SRV=1 (issue #47 step-b1; +4 IRQ b2)
-    {"vfs_srv_live",           14,   14,      14     },  // vfs-srv PD live path, CONFIG_VFS_SRV=1 (issue #47 step-b3)
+    {"vfsd_live",              19,   19,      19     },  // VFSD live path, CONFIG_VFS_SRV=1 (S5-A)
     {"initrd_parser",          9,    0,       0      },  // cpio parser
 
     // ipc
@@ -166,11 +166,11 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"ipc_pipe",              10,   0,       0      },  // kernel pipe object (9 + O_NONBLOCK canary, issue #474)
 
     // vfs
-    {"vfs_core",             25,   0,       0      },  // fdtable, resolve, mount, mkdir, unlink, borrow guards, /bin
-    {"vfs_tmpfs",            10,   0,       0      },  // tmpfs + invalid mounts
+    {"vfs_core",             19,   0,       0      },  // VFSD live replacement matrix
+    {"vfs_tmpfs",            19,   0,       0      },  // VFSD live replacement matrix
     {"vfs_fstab",             5,   0,       0      },  // fstab parsing
-    {"vfs_fat32",            40,   0,       0      },  // FAT32 unit tests
-    {"vfs_fat32_integration", 16,   0,       0      },  // VFS on FAT32, stable-ino pins
+    {"vfs_fat32",            19,   0,       0      },  // VFSD live replacement matrix
+    {"vfs_fat32_integration", 19,   0,       0      },  // VFSD live replacement matrix
 
     // servers
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
@@ -259,7 +259,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"profiler_sampler",     6,    0,       0      },  // sampling profiler API
     {"shell_commands",       35,    0,       0      },  // shell command surface
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
-    {"ui_framebuffer",        6,    0,       0      },  // framebuffer init/draw/clear/scroll + render pin
+    {"ui_framebuffer",        1,    0,       0      },  // console PD capture/async queue replacement
     {"path_tracer",           7,    0,       0      },  // PathTracer core primitive
     {"scheduler_dispatch_path", 4, 4,      4      },  // dispatch segments (#677: registers fully off-x86)
     {"task_path",             6,    0,       0      },  // task create/cleanup segments + teardown chain
@@ -408,7 +408,7 @@ inline void validate_all_consistency() {
     };
     static constexpr const char *k_specials[] = {
         "ahci_live", "iommu_live", "task_fpu", "task_tcb_log",
-        "block_srv_live", "vfs_srv_live",
+        "block_srv_live", "vfsd_live",
         nullptr,
     };
     size_t sum_covered = 0;

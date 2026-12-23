@@ -40,9 +40,13 @@ def main():
     bounds_call = None
     for i in range(head, len(lines)):
         line = lines[i]
-        if "g_role_slots[clear_idx][i] = -1" in line and clear_slot is None:
+        if (("g_role_slots[clear_idx][i] = -1" in line or
+             "pd_registry::clear_role_caps(role)" in line) and
+                clear_slot is None):
             clear_slot = i
-        if "g_role_slot_count[clear_idx] = 0" in line and clear_count is None:
+        if (("g_role_slot_count[clear_idx] = 0" in line or
+             "pd_registry::clear_role_caps(role)" in line) and
+                clear_count is None):
             clear_count = i
         if "sdf_check_bounds(role, specs, count" in line and bounds_call is None:
             bounds_call = i

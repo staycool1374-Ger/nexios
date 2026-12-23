@@ -59,3 +59,11 @@ S2 landed: `TERM_SRV` TaskDef/hooks are removed; shell `termprobe`/
 `termfault` probe/terminate the console PD (`drv-fb`); legacy term parity
 and fault scripts plus `fb-pd.c`/`term-srv*.c` artifacts remain pending
 S5 deletion.
+
+## #476 S5-A retirement
+
+`CONFIG_TERM_SRV`/`CONFIG_TERM_SRV_FAULT_INJECT`, `src/kernel/term/term_srv.*`,
+`userspace/term-srv.c`, `userspace/term-srv-parity.c` and the term-srv parity/
+fault-monitor tooling are removed in S5-A.  `PdRole::TERM_SRV` remains in the
+enumerated row table for row-index stability (policy-only/no device); builds
+requesting `CONFIG_TERM_SRV=1` fail closed in `nexios_config.h`.

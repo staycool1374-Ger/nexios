@@ -333,7 +333,7 @@ default stays 0 pending QE) and retires `CONFIG_DRIVER_PD_BLOCK` (directs to
 retired); S5 removes `CONFIG_TERM_SRV` and lands final release defaults
 (`CONFIG_VFS_SRV=1`, `CONFIG_BLOCK_SRV=1`, `CONFIG_DRIVER_PD_SERIAL/RTC/FB/NET=1`,
 `CONFIG_DRIVER_PD_KBD=1` x86-only/0 off-x86, `CONFIG_SERIAL_TX_SHM=1`;
-`CONFIG_DRIVER_PD_BLOCK` removed/error; `CONFIG_DRIVER_PD_MAX_CAPS=16`, frame
+`CONFIG_DRIVER_PD_BLOCK` removed/error; `CONFIG_DRIVER_PD_MAX_CAPS=8`, frame
 maps 64, SHM rings 64, VFS channels 16, initrd max 6 MiB). Each flip lands with
 its test migration and 2×3 + style/sched-lock gates.
 
@@ -368,3 +368,18 @@ this slice):**
   `test_isolate`/`test_iocd`/`test_daemon_restart_crash`/`test_infra`/
   `test_idle_monitor`/`test_vfsd`/`test_vfsd_auth`, `vfs_srv_live` →
   `vfsd_live`, `block_srv_live` arch rows.
+
+## #476 S5-A configuration boundary (landed; defaults unchanged)
+
+S5-A removes `CONFIG_TERM_SRV`/`CONFIG_TERM_SRV_FAULT_INJECT` and keeps every
+other shipped default unchanged from S4: `CONFIG_VFS_SRV=0`,
+`CONFIG_BLOCK_SRV=0`, `CONFIG_DRIVER_PD_SERIAL=0`, `CONFIG_DRIVER_PD_KBD=0`,
+`CONFIG_DRIVER_PD_RTC=0`, `CONFIG_DRIVER_PD_FB=0`, `CONFIG_DRIVER_PD_NET=0`,
+`CONFIG_SERIAL_TX_SHM=0`, `CONFIG_DRIVER_PD_MAX_CAPS=8`,
+`CONFIG_CAP_MAX_FRAME_MAPS=8`, `CONFIG_SHM_MGR_MAX_RINGS=8`,
+`CONFIG_USER_THREAD_STACK_BASE=0x64000000`, `CONFIG_VFS_MAX_CHANNELS=16`,
+`CONFIG_VFS_INITRD_MAX_BYTES=0x600000`, `CONFIG_VFS_INITRD_MAX_CHUNKS=3`.
+The ON-override matrix enables VFS_SRV/BLOCK_SRV/driver PDs/frame maps/SHM
+rings/thread base via `-Dconfig_defs=...`; default-OFF runtime remains
+compile/link only in S5-A.  Default flips (VFS_SRV/BLOCK_SRV/driver PDs/
+budget) land with S5-B/S5-C.

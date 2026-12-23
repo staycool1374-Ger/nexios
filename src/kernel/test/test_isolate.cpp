@@ -32,6 +32,8 @@
 #include <kernel/ipc/vfs_types.hpp>
 #include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/task/boot_sdf.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/ipc/vfs_types.hpp>
 #include <kernel/ipc/iocd_client.hpp>
@@ -1398,6 +1400,32 @@ bool snapshot_create() {
     // PMM/PT-pool interaction), so all captures below stay exact.
     if (auto *harness = Scheduler::get_harness_task())
         harness->ensure_cspace();
+    // #476 S5-A: pre-create the FrameUserMap leaf tables for the VFSD and
+    // block-srv SHM windows before the snapshot baseline.  Both PDs bind
+    // lazily on the first test op; without this preallocation the first
+    // SYS_FRAME_MAP allocates a leaf page inside a per-test ResourceTracker
+    // window (PMM +1 residual, then skipped by user-page restore).
+    {
+        const uint64_t roles[2] = {
+            vfs_client::get_pid(),
+#if CONFIG_BLOCK_SRV
+            block_srv::get_block_srv_pid(),
+#else
+            0,
+#endif
+        };
+        for (uint64_t pid : roles) {
+            if (pid == 0)
+                continue;
+            auto *t = Scheduler::find_task(pid);
+            if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC ||
+                !t->is_user_ || t->get_page_table() == 0)
+                continue;
+            (void)VMM::preallocate_user_window(
+                t->get_page_table(), CONFIG_USER_SHM_VA_BASE, 8,
+                CONFIG_USER_SHM_REGION_SIZE);
+        }
+    }
     // Issue #25 C1: the AP is quiesced across the whole snapshot window
     // (flag + cancel all arms per the spec order).  The window opens right
     // after the snapshot-buffer allocation below (an alloc-failure early
@@ -3252,6 +3280,39 @@ void snapshot_restore(const char *test_name) {
         // test that granted ports can never leak a permissive bitmap or a
         // dangling owner across snapshot cycles.
         arch::iopb_snapshot_reset();
+        // #476 S5: baseline PDs (serial/kbd/rtc/block-srv) grant their SDF
+        // I/O-port caps before the snapshot and rely on them across tests;
+        // the reset above clears the IOPB pool, so re-claim and re-grant the
+        // baseline roles' IO-port caps now (test-isolation baseline).
+        for (uint64_t r = 0; r < sdf::kPdRoleCount; ++r) {
+            const auto role = static_cast<sdf::PdRole>(r);
+            const uint64_t raw_pid = kernel::pd_registry::role_pid(role);
+            if (raw_pid == 0) {
+                continue;
+            }
+            auto *task = Scheduler::find_task(raw_pid);
+            if (task == nullptr || task->magic != TaskControlBlock::TCB_MAGIC ||
+                !task->is_user_) {
+                continue;
+            }
+            sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+            const uint64_t n = sdf::sdf_row(role, specs);
+            if (n == 0 || n > sdf::kMaxCapsPerRole) {
+                continue;
+            }
+            for (uint64_t ci = 0; ci < n; ++ci) {
+                if (specs[ci].kind != sdf::CapKind::MMIO ||
+                    specs[ci].io_port == 0 || specs[ci].size == 0) {
+                    continue;
+                }
+                if (!arch::iopb_claim(*task)) {
+                    break;
+                }
+                (void)arch::iopb_grant_range(
+                    *task, static_cast<uint16_t>(specs[ci].addr),
+                    static_cast<uint32_t>(specs[ci].size));
+            }
+        }
         // NOTE: MmioUserMap / FrameUserMap / PagerRegistry pin releases moved
         // to the pre-MemPool-restore block above (issue #320) — a pin release
         // after the MemPool refcount rewind is an over-release (premature

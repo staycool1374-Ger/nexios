@@ -87,3 +87,14 @@ No-SMMU aarch64/riscv64 degrades to serial-only console text. Legacy
 `Framebuffer`/`Terminal` path stays only when `CONFIG_DRIVER_PD_FB=0`;
 pending config flip raises `CONFIG_DRIVER_PD_MAX_CAPS=16` and sets
 `CONFIG_DRIVER_PD_FB=1` after QE migration.
+
+## #476 S5-A console closure (landed; defaults OFF)
+
+`userspace/console.c` (PdRole::FB) is the single console/terminal/
+framebuffer PD when `CONFIG_DRIVER_PD_FB=1`.  The kernel-side Terminal/
+Framebuffer/urc engine is deleted; `log/console_tx.cpp` always compiles the
+kernel capture buffer, async URC queue, SHM TX ring and raw emergency/debug
+paths, reporting `display_available=false`/backend `none` in OFF builds.
+S5-A keeps `CONFIG_DRIVER_PD_FB=0` default; ON-override runs the console PD
+path.  Console capture/status and `s5a_console_async_queue` provide the
+replacement evidence.

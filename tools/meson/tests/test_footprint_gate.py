@@ -172,8 +172,8 @@ def test_relocation_budget() -> None:
     assert moved == 5439, moved
     assert moved + 300 <= 5800
     assert 1022 <= 1150
-    assert sum(CF.EXPECTED_DELTAS.values()) == 7900
-    assert 7900 + CF.OTHER_POOL_CEILING == CF.ALLOWANCE_LINES == 9000
+    assert sum(CF.EXPECTED_DELTAS.values()) == 8350
+    assert 8350 + CF.OTHER_POOL_CEILING == CF.ALLOWANCE_LINES == 9000
     assert 145731 + 9000 == CF.TOTAL_CEILING == 154731
     # Manifest pins: every non-pinned file delta pool <= 650 and arithmetic
     # already validated by check_manifest_pins.

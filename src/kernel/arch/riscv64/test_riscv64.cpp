@@ -48,6 +48,7 @@
 #include <kernel/memory/vmm.hpp>
 #include <lib/string.hpp>
 #include <constants.hpp>
+#include <kernel/test/test_vfs_fixture.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/elf/elf_loader.hpp>
@@ -1278,32 +1279,14 @@ namespace {
 constexpr const char *kM2ImagePath = "/tmp/riscv64_m2_probe.elf";
 
 uint64_t m2_write_file(const char *path, const uint8_t *data, size_t size) {
-    kernel::test::mark_vfs_touched();
     if (size == 0)
         return 0;
-    if (kernel::vfs::create(path, 0) != 0)
-        return 0;
-    kernel::vfs::Vnode *file = kernel::vfs::resolve(path);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->write == nullptr) {
-        kernel::test::mark_vfs_touched();
-        kernel::vfs::unlink(path);
+    const uint64_t written = kernel::test::fixture::write(path, data, size);
+    if (written != size) {
+        (void)kernel::test::fixture::unlink(path);
         return 0;
     }
-    size_t off = 0;
-    while (off < size) {
-        size_t chunk = size - off;
-        if (chunk > 4096)
-            chunk = 4096;
-        int64_t written = file->ops->write(*file, data + off, chunk, off);
-        if (written <= 0) {
-            kernel::test::mark_vfs_touched();
-            kernel::vfs::unlink(path);
-            return 0;
-        }
-        off += static_cast<uint64_t>(written);
-    }
-    return (off == size) ? size : 0ULL;
+    return written;
 }
 }  // namespace
 
@@ -1355,8 +1338,7 @@ JARVIS_TEST(riscv64_elf_ecall_smoke, "PRE: none | POST: none") {
         t != Scheduler::current_task())
         (void)Scheduler::terminate_err(*t, t->exit_code);
     Scheduler::drain_zombie_list();
-    kernel::test::mark_vfs_touched();
-    kernel::vfs::unlink(kM2ImagePath);
+    (void)kernel::test::fixture::unlink(kM2ImagePath);
     JARVIS_ASSERT_FMT(is_term, "riscv64 ELF task not TERMINATED");
     JARVIS_ASSERT_FMT(exit_code == 0,
                       "riscv64 ELF exit=0x%lx scause=0x%lx stval=0x%lx "
