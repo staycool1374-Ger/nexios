@@ -107,6 +107,19 @@ def load_manifest(arch, lang):
     )
 
 
+def load_config_defs(builddir):
+    """Return the explicit -DCONFIG_* tokens declared in this builddir."""
+    cmd = Path(builddir) / "meson-private" / "cmd_line.txt"
+    if not cmd.exists():
+        return set()
+    for line in cmd.read_text().splitlines():
+        if line.startswith("config_defs"):
+            _, _, val = line.partition("=")
+            val = val.strip().strip("\"'")
+            return {t.strip() for t in val.split(",") if t.strip()}
+    return set()
+
+
 def main():
     """Compare real per-TU flags against the frozen manifests."""
     if len(sys.argv) != 3:
@@ -114,6 +127,7 @@ def main():
         return 2
     builddir = Path(sys.argv[1])
     arch = sys.argv[2]
+    config_defs = load_config_defs(builddir)
     failures = 0
     checked = {"cpp": 0, "cc": 0}
     for lang, tokens, path in compile_units(str(builddir)):
@@ -130,10 +144,10 @@ def main():
         dups = sorted({f for f in actual if f in seen or seen.add(f)})
         actual_set, expected_set = set(actual), set(expected)
         missing = sorted(expected_set - actual_set)
-        # Config-override builddirs add -DCONFIG_* knobs by design (ON-override
-        # S5 matrices); they are not flag drift.
+        # ON-override builddirs add exactly the -DCONFIG_* tokens declared
+        # in their config_defs; any other CONFIG drift still fails.
         extra = sorted(f for f in actual_set - expected_set
-                       if not f.startswith("-DCONFIG_"))
+                       if f not in config_defs)
         if missing or extra:
             failures += 1
             print("flag drift in: %s" % " ".join(tokens[-3:]))

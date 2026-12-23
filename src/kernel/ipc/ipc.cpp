@@ -4205,18 +4205,18 @@ int64_t vfs_srv_close_async_task(uint64_t pd_handle) {
     const int64_t rc = send_noreply_close_locked(pd_handle);
     if (rc == 0) {
         if (claimed) {
-            claim_release();
+            vfs_srv::claim_release();
         }
         return 0;
     }
     if (enqueue_close_entry(pd_handle)) {
         if (claimed) {
-            claim_release();
+            vfs_srv::claim_release();
         }
         return 0;
     }
     if (claimed) {
-        claim_release();
+        vfs_srv::claim_release();
     }
     // Ring full: task-context bounded sync CLOSE fallback (outside locks).
     return vfs_srv_close(pd_handle);
@@ -4249,7 +4249,7 @@ int64_t vfs_srv_fault_corrupt() {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4283,7 +4283,7 @@ int64_t vfs_srv_open(VfsBackend backend, const char *path, uint64_t flags,
             handle = reply.ino;
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4307,7 +4307,7 @@ int64_t vfs_srv_close(uint64_t handle) {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4371,7 +4371,7 @@ int64_t vfs_srv_read(uint64_t handle, uint64_t offset, uint8_t *out,
         }
         rc = static_cast<int64_t>(got);
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4406,7 +4406,7 @@ int64_t vfs_srv_write(uint64_t handle, uint64_t offset, const uint8_t *in,
             }
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4438,7 +4438,7 @@ int64_t vfs_srv_stat(VfsBackend backend, const char *path,
             st_mode = reply.size;
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4476,7 +4476,7 @@ int64_t vfs_srv_readdir(VfsBackend backend, const char *path,
             next_ino = reply.ino;
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4502,7 +4502,7 @@ int64_t vfs_srv_create(VfsBackend backend, const char *path,
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4526,7 +4526,7 @@ int64_t vfs_srv_unlink(VfsBackend backend, const char *path) {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4566,7 +4566,7 @@ bool vfs_srv_backend_status(VfsBackend backend, VfsBackendStatus &out) {
         out = local;
         ok = true;
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return ok;
 }
 
@@ -4590,7 +4590,7 @@ int64_t vfs_srv_fault_backend(VfsBackend backend) {
         }
         rc = static_cast<int64_t>(static_cast<int16_t>(reply.status));
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4662,7 +4662,7 @@ int64_t vfs_srv_resolve(VfsBackend backend, const char *path,
             out.backend = reply.flags;
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4720,7 +4720,7 @@ int64_t vfs_srv_open_meta(VfsBackend backend, const char *path,
             rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4764,7 +4764,7 @@ int64_t vfs_srv_stat_meta(VfsBackend backend, const char *path,
             }
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4809,7 +4809,7 @@ int64_t vfs_srv_readdir_meta(VfsBackend backend, const char *path,
             next_ino = reply.ino;
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4860,7 +4860,7 @@ int64_t mutate_meta(VfsSrvOp op, VfsBackend backend, const char *path,
             rc = -static_cast<int64_t>(kVfsErrnoEAGAIN);
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4926,7 +4926,7 @@ int64_t vfs_srv_channel_bind(uint32_t slot, uint64_t phys,
             }
         }
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return rc;
 }
 
@@ -4949,7 +4949,7 @@ bool vfs_srv_test_drop_pd_window() {
         }
         ok = status_of(reply) == 0;
     } while (false);
-    claim_release();
+    vfs_srv::claim_release();
     return ok;
 }
 
@@ -6625,13 +6625,24 @@ bool send_service_wake(uint32_t slot_idx, uint32_t chan_gen, uint32_t seq,
     msg.sender_id = cur->id;
     msg.data_size = sizeof(rpc);
     __builtin_memcpy(msg.data, &rpc, sizeof(rpc));
+    // Plan-r5 F-2: serialize the 64 B control-header publication with all
+    // other VFS direct sends under the VFS claim (bounded fail on busy).
+    int64_t claim_busy = 0;
+    if (!vfs_srv::claim_acquire(claim_busy)) {
+        inc(g_stats.wake_send_failures);
+        inc(g_stats.pending_wakes);
+        __atomic_store_n(&s.pending_wake_needed, 1, __ATOMIC_RELAXED);
+        return false;
+    }
     if (!vfs_route::vfs_srv_publish_header()) {
+        vfs_srv::claim_release();
         inc(g_stats.wake_send_failures);
         inc(g_stats.pending_wakes);
         __atomic_store_n(&s.pending_wake_needed, 1, __ATOMIC_RELAXED);
         return false;
     }
     const bool ok = IPC::send(pd_pid, msg, IpcFlags::NONBLOCK);
+    vfs_srv::claim_release();
     if (ok) {
         inc(g_stats.wake_sends);
         inc(g_stats.service_calls);

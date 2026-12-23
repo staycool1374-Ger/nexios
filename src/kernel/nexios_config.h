@@ -871,6 +871,11 @@
 /// drains to UART (bounded, drop-on-full, empty-to-nonempty NOTIFY);
 /// 0 = 51c behavior (per-char WRITE RPC when CONFIG_DRIVER_PD_SERIAL, else
 /// raw UART). Default: 0 (reversibility; the ring path needs re-audit).
+// #476 S5-A: legacy TERM_SRV retired; reject explicit enable loudly.
+#ifdef CONFIG_TERM_SRV
+#error "CONFIG_TERM_SRV retired in #476 S5-A (console PD owns display)"
+#endif
+
 #ifndef CONFIG_SERIAL_TX_SHM
 #define CONFIG_SERIAL_TX_SHM 0
 #endif

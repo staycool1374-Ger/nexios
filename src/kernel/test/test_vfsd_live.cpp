@@ -225,7 +225,9 @@ JARVIS_TEST(s5a_devfs_special_fd_semantics,
 // Depends: cap/fd_table.hpp PIPE_CHANNEL
 JARVIS_TEST(s5a_pipe_channel_fd, "PRE: none | POST: none") {
     kernel::gs::mark_vfs_touched(true);
-    cap::FdTable table;
+    auto *task = Scheduler::current_task();
+    JARVIS_ASSERT(task != nullptr);
+    cap::FdTable &table = task->fd_table;
     int fds[2] = {-1, -1};
     JARVIS_ASSERT_EQ(0, cap::fd_pipe_create(table, fds));
     const uint8_t msg[5] = {'h', 'e', 'l', 'l', 'o'};
@@ -240,16 +242,24 @@ JARVIS_TEST(s5a_pipe_channel_fd, "PRE: none | POST: none") {
     uint8_t extra = 0x5A;
     JARVIS_ASSERT_EQ(0LL, cap::fd_special_write(table.fds[fds[1]], &extra,
                                                 1));
-    table.free_err(fds[1]);
-    JARVIS_ASSERT_EQ(0LL, cap::fd_special_read(table.fds[fds[0]], out, 1));
-    table.free_err(fds[0]);
+    table.free(fds[1]);
+    // One buffered byte remains after writer close; drain it, then EOF.
+    JARVIS_ASSERT_EQ(1LL, cap::fd_special_read(table.fds[fds[0]], out, 1));
+    JARVIS_ASSERT_EQ(0x5A, out[0]);
+    table.free(fds[0]);
+
+    int eof_fds[2] = {-1, -1};
+    JARVIS_ASSERT_EQ(0, cap::fd_pipe_create(table, eof_fds));
+    table.free(eof_fds[1]);
+    JARVIS_ASSERT_EQ(0LL, cap::fd_special_read(table.fds[eof_fds[0]], out, 1));
+    table.free(eof_fds[0]);
 
     int fds2[2] = {-1, -1};
     JARVIS_ASSERT_EQ(0, cap::fd_pipe_create(table, fds2));
-    table.free_err(fds2[0]);
+    table.free(fds2[0]);
     JARVIS_ASSERT_EQ(vfs::VFS_INVALID,
                      cap::fd_special_write(table.fds[fds2[1]], &extra, 1));
-    table.free_err(fds2[1]);
+    table.free(fds2[1]);
     JARVIS_TEST_PASS();
 }
 
@@ -383,7 +393,7 @@ JARVIS_TEST(vfsd_live_initrd_digest, "PRE: bound | POST: closed") {
         off += want;
     }
     JARVIS_ASSERT_EQ(first, second);
-    JARVIS_ASSERT(first != kFnvOffset);
+    JARVIS_ASSERT_EQ(0xCF15BDAF82469869ULL, first);
     Logger::info("S VFS initrd digest=%lx size=%lu", first, size);
     JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_close(handle));
     JARVIS_TEST_PASS();
@@ -432,6 +442,7 @@ JARVIS_TEST(vfsd_live_fat32_digest, "PRE: bound | POST: closed") {
         first = vfs_fnv1a(chunk, want, first);
         off += want;
     }
+    JARVIS_ASSERT_EQ(0x7E86DB086D253BAULL, first);
     Logger::info("S VFS fat32 digest=%lx size=%lu", first, size);
     JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_close(handle));
     JARVIS_TEST_PASS();
@@ -479,6 +490,7 @@ JARVIS_TEST(vfsd_live_fat32m_digest, "PRE: bound | POST: closed") {
         digest = vfs_fnv1a(chunk, want, digest);
         off += want;
     }
+    JARVIS_ASSERT_EQ(0xF1AAA600AEEF31E5ULL, digest);
     Logger::info("S VFS fat32m digest=%lx size=%lu", digest, size);
     JARVIS_ASSERT_EQ(0, vfs_srv::vfs_srv_close(handle));
     JARVIS_TEST_PASS();
@@ -1127,6 +1139,7 @@ void register_vfsd_live_tests() {
     JARVIS_REGISTER_TEST(vfsd_live_toctou_identity_match_and_drift);
     JARVIS_REGISTER_TEST(vfsd_live_fat32_readonly_or_degraded);
     JARVIS_REGISTER_TEST(vfsd_live_ramdisk_failclosed);
+    JARVIS_REGISTER_TEST(s5a_pipe_channel_fd);
 }
 
 void register_s5a_devfs_tests() {
