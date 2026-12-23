@@ -82,6 +82,8 @@ enum drv_cap_tag {
     DRV_CAP_TAG_NET_RX_RING = 24,
     DRV_CAP_TAG_NET_TX_RING = 25,
     DRV_CAP_TAG_NET_SHARED_WINDOW = 26,
+    DRV_CAP_TAG_VFS_BLOCK_SHARED = 27, /* VFSD row: 1-page FRAME alias to
+                                        * the block shared data page */
 };
 
 /* #476 S1 tagged multi-cap BIND_CAP descriptor (mirrors kernel

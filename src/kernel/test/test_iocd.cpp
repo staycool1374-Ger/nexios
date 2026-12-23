@@ -24,9 +24,10 @@
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/ipc/ipc.hpp>
-#include <kernel/driver/driver.hpp>
-#include <kernel/driver/iocd.hpp>
-#include <kernel/vfs/vfsd.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/ipc/iocd_client.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_client.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
@@ -225,9 +226,9 @@ int64_t iocd_keyboard_read(uint64_t pid, uint64_t &byte_out) {
 JARVIS_TEST(iocd_boots_and_registers, "PRE: vfsd, iocd | POST: iocd") {
     uint64_t pid = iocd::get_iocd_pid();
     Logger::info("[TEST:iocd_boots_and_registers] pid=%u vfsd_pid=%u", pid,
-                 vfsd::get_vfsd_pid());
+                 vfs_client::get_pid());
     JARVIS_ASSERT(pid != 0);
-    uint64_t vfsd_pid = vfsd::get_vfsd_pid();
+    uint64_t vfsd_pid = vfs_client::get_pid();
     JARVIS_ASSERT(vfsd_pid != 0);
     auto *vfsd_task = Scheduler::find_task(vfsd_pid);
     JARVIS_ASSERT(vfsd_task != nullptr);

@@ -29,7 +29,7 @@
 using namespace kernel;
 
 #if CONFIG_BLOCK_SRV
-#include <kernel/driver/block_srv.hpp>
+#include <kernel/ipc/block_client.hpp>
 #include <string.hpp>
 #endif
 

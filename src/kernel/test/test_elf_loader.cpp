@@ -21,12 +21,14 @@
 ///        taxonomy, cancel, concurrency guards, multiple cycles.
 
 #include <test.hpp>
+#include "test_vfs_fixture.hpp"
+
 #include <logger.hpp>
 #include <kernel/nexios_config.h>
 #include <crc32.hpp>
 #include <kernel/elf/elf.hpp>
 #include <kernel/elf/elf_loader.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/memory/vmm.hpp>
@@ -100,23 +102,12 @@ uint64_t build_minimal_elf(elf::ELF64Header *hdr, uint8_t *data) {
     return code_offset + 0x1000;
 }
 
-/// @brief Write a file to the boot tmpfs at /tmp and return its total size.
+/// @brief Write a file through the VFSD route and return its total size.
 uint64_t write_file(const char *path, const uint8_t *data, uint64_t size) {
-    kernel::test::mark_vfs_touched();
-    int ret = vfs::create(path, 0);
-    if (ret != 0)
-        return 0;
-    vfs::Vnode *file = vfs::resolve(path);
-    if (!file || !file->ops || !file->ops->write)
-        return 0;
-    int64_t written = file->ops->write(*file, data, size, 0);
-    return static_cast<uint64_t>(written);
+    return kernel::test::fixture::write(path, data, size);
 }
 
-void cleanup_file(const char *path) {
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(path);
-}
+void cleanup_file(const char *path) { (void)kernel::test::fixture::unlink(path); }
 
 } // namespace
 
@@ -389,20 +380,10 @@ JARVIS_TEST(loader_stub_mismatch_fail_closed, "PRE: vfsd, iocd | POST: none") {
 #endif
     // 1. Read pristine image bytes from initrd (bounded: reject > 128 KiB).
     static uint8_t s_mm_img[128 * 1024];
-    vfs::Vnode *src = vfs::resolve("/hey.c.elf");
-    JARVIS_ASSERT_FMT(src != nullptr && src->ops != nullptr &&
-                          src->ops->read != nullptr,
-                      "mismatch: cannot resolve /hey.c.elf");
-    uint64_t img_sz = 0;
-    while (img_sz < sizeof(s_mm_img)) {
-        uint64_t chunk = sizeof(s_mm_img) - img_sz;
-        if (chunk > 4096)
-            chunk = 4096;
-        int64_t rd = src->ops->read(*src, s_mm_img + img_sz, chunk, img_sz);
-        if (rd <= 0)
-            break;
-        img_sz += static_cast<uint64_t>(rd);
-    }
+    const int64_t rd = kernel::test::fixture::read(
+        "/hey.c.elf", s_mm_img, sizeof(s_mm_img));
+    JARVIS_ASSERT_FMT(rd > 0, "mismatch: cannot resolve /hey.c.elf");
+    uint64_t img_sz = static_cast<uint64_t>(rd);
     JARVIS_ASSERT_FMT(img_sz > 64 && img_sz < sizeof(s_mm_img),
                       "mismatch: bad image size %lu",
                       (unsigned long)img_sz);
@@ -468,13 +449,9 @@ JARVIS_TEST(loader_stub_mismatch_fail_closed, "PRE: vfsd, iocd | POST: none") {
     // FdTable::free would dec a vnode ref never inc'd).
     constexpr const char *kCapPath = "/tmp/mismatch-stderr.txt";
     JARVIS_ASSERT(t->fd_table.fds[2].used);
-    kernel::test::mark_vfs_touched();
-    JARVIS_ASSERT(vfs::create(kCapPath, 0) == 0);
-    vfs::Vnode *capvn = vfs::resolve(kCapPath);
-    JARVIS_ASSERT(capvn != nullptr);
-    t->fd_table.fds[2].vnode = capvn;
-    t->fd_table.fds[2].offset = 0;
-    t->fd_table.fds[2].flags = 0;
+    kernel::test::fixture::unlink(kCapPath);
+    JARVIS_ASSERT(kernel::test::fixture::open_into_task_fd(
+        *t, 2, kCapPath, vfs::O_WRONLY | vfs::O_CREAT));
     // 5. Dispatch and join (prio 11: the harness idles below it).
     t->priority = 11;
     t->base_priority = 11;
@@ -493,22 +470,15 @@ JARVIS_TEST(loader_stub_mismatch_fail_closed, "PRE: vfsd, iocd | POST: none") {
     Scheduler::drain_zombie_list();
     char diag[96]{};
     uint64_t dpos = 0;
-    vfs::Vnode *cap = vfs::resolve(kCapPath);
-    if (cap != nullptr && cap->ops != nullptr && cap->ops->read != nullptr) {
-        while (dpos < sizeof(diag) - 1) {
-            int64_t rd = cap->ops->read(*cap,
-                                        reinterpret_cast<uint8_t *>(diag) +
-                                            dpos,
-                                        1, dpos);
-            if (rd <= 0)
-                break;
-            dpos += static_cast<uint64_t>(rd);
-        }
+    {
+        const int64_t rd = kernel::test::fixture::read(
+            kCapPath, reinterpret_cast<uint8_t *>(diag), sizeof(diag) - 1);
+        if (rd > 0)
+            dpos = static_cast<uint64_t>(rd);
     }
     diag[dpos] = '\0';
     cleanup_file(kMmPath);
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kCapPath);
+    kernel::test::fixture::unlink(kCapPath);
     JARVIS_ASSERT_FMT(exited, "mismatch task did not terminate");
     JARVIS_ASSERT_FMT(code == 0xC0DE, "mismatch exit code 0x%lx, want 0xC0DE",
                       (unsigned long)code);
@@ -1364,7 +1334,7 @@ JARVIS_TEST(rerun_byte_identity_deleted_file, "PRE: none | POST: none") {
     delete t1;
     // File deleted — rerun must not touch filesystem
     cleanup_file("/tmp/rerun1.elf");
-    JARVIS_ASSERT(vfs::resolve("/tmp/rerun1.elf") == nullptr);
+    JARVIS_ASSERT(!kernel::test::fixture::exists("/tmp/rerun1.elf"));
     const char *reason = nullptr;
     auto *t2 = elf::ElfLoader::try_rerun(&reason);
     JARVIS_ASSERT_FMT(t2 != nullptr, "rerun failed: %s", reason ? reason : "?");

@@ -36,12 +36,11 @@
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/vfs/fat32.hpp>
-#include <kernel/vfs/fat32_fs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/core/global_state.hpp>
-#include <kernel/driver/block_device.hpp>
+#include <kernel/ipc/block_client.hpp>
 #include <kernel/memory/mempool.hpp>
 #include "test_sched_helpers.hpp"
 
@@ -66,7 +65,7 @@ void release_task(TaskControlBlock *t) {
 // Expect: is_vfsd_task() is true for the real daemon, false for a test task.
 // Depends: kernel::vfsd, kernel::Scheduler
 JARVIS_TEST(vfsd_self_authorization, "PRE: vfsd, iocd | POST: none") {
-    uint64_t daemon_pid = vfsd::get_vfsd_pid();
+    uint64_t daemon_pid = vfs_client::get_pid();
     JARVIS_ASSERT(daemon_pid != 0);
     auto *daemon = Scheduler::find_task(daemon_pid);
     JARVIS_ASSERT(daemon != nullptr);
@@ -503,8 +502,8 @@ JARVIS_TEST(vfsd_dup2_occupied_target, "PRE: vfsd, iocd | POST: none") {
 // Runmode: kernel
 // Testidea: mkdir+unlink roundtrip through dispatched syscalls on tmpfs:
 // create, resolve-visible, remove, resolve-gone. Closes sys_mkdir/unlink.
-// Input: Dispatched task mkdirs /tmp/AUDIT_D1, resolves, unlinks, resolves.
-// Expect: mkdir 0, visible, unlink 0, gone.
+// Input: Dispatched task mkdirs /tmp/AUDIT_D1, resolves, rmdirs, resolves.
+// Expect: mkdir 0, visible, rmdir 0, gone.
 // Depends: kernel::Syscall, tmpfs /tmp
 JARVIS_TEST(vfsd_mkdir_unlink_roundtrip, "PRE: vfsd, iocd | POST: none") {
     static uint64_t g_mkdir = 0;
@@ -515,14 +514,22 @@ JARVIS_TEST(vfsd_mkdir_unlink_roundtrip, "PRE: vfsd, iocd | POST: none") {
     auto *t = TaskControlBlock::create(
         []() {
             const char *dir = "/tmp/AUDIT_D1";
+            auto *cur = Scheduler::current_task();
             g_mkdir = Syscall::handle(
                 static_cast<uint64_t>(SyscallNumber::MKDIR),
                 reinterpret_cast<uint64_t>(dir), 0, 0, 0, nullptr);
-            g_seen = (vfs::resolve(dir) != nullptr) ? 1ULL : 0ULL;
+            vfs::VfsStat st{};
+            g_seen = (cur != nullptr &&
+                      vfs_channel_client::stat_path(*cur, dir, st) == 0)
+                         ? 1ULL
+                         : 0ULL;
             g_unlink = Syscall::handle(
-                static_cast<uint64_t>(SyscallNumber::UNLINK),
+                static_cast<uint64_t>(SyscallNumber::RMDIR),
                 reinterpret_cast<uint64_t>(dir), 0, 0, 0, nullptr);
-            g_gone = (vfs::resolve(dir) == nullptr) ? 1ULL : 0ULL;
+            g_gone = (cur != nullptr &&
+                      vfs_channel_client::stat_path(*cur, dir, st) != 0)
+                         ? 1ULL
+                         : 0ULL;
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
@@ -580,9 +587,9 @@ JARVIS_TEST(vfsd_mkdir_rejected, "PRE: vfsd, iocd | POST: none") {
 // Runmode: kernel
 // Testidea: rmdir enforces directory semantics via dispatch — non-empty
 // rmdir fails, and empty rmdir succeeds after draining the child.
-// Input: Dispatched task mkdirs P + P/C, rmdirs P (fail), unlinks C,
+// Input: Dispatched task mkdirs P + P/C, rmdirs P (fail), rmdirs C,
 // rmdirs P (ok).
-// Expect: rmdir-nonempty != 0; unlink 0; rmdir-empty 0.
+// Expect: rmdir-nonempty != 0; child rmdir 0; rmdir-empty 0.
 // Depends: kernel::Syscall, tmpfs unlink
 JARVIS_TEST(vfsd_rmdir_nonempty, "PRE: vfsd, iocd | POST: none") {
     static uint64_t g_rmdir_full = 0;
@@ -607,7 +614,7 @@ JARVIS_TEST(vfsd_rmdir_nonempty, "PRE: vfsd, iocd | POST: none") {
             if (g_rmdir_full == 0)
                 return;
             g_unlink = Syscall::handle(
-                static_cast<uint64_t>(SyscallNumber::UNLINK),
+                static_cast<uint64_t>(SyscallNumber::RMDIR),
                 reinterpret_cast<uint64_t>(child), 0, 0, 0, nullptr);
             g_rmdir_empty = Syscall::handle(
                 static_cast<uint64_t>(SyscallNumber::RMDIR),
@@ -1019,141 +1026,97 @@ JARVIS_TEST(vfsd_initrd_open_succeeds, "PRE: vfsd, iocd | POST: none") {
 }
 
 namespace {
- // Predicate-level fixtures (issue #332 negative controls): vnode pairs
- // with equal ino/size/mode at distinct addresses. Only the
- // readonly-declared table may match — a mutator-free but writable table
- // (fat32_file_ops shape: no mutators, readonly false) must still deny,
- // because mutability may live on a sibling table.
- vfs::VnodeOps g_imm_ops = {};
- vfs::VnodeOps g_mut_ops = {};
- vfs::VnodeOps g_plain_ops = {};
- vfs::VnodeOps g_stable_ops = {};
- int stub_mkdir(vfs::Vnode &, const char *, uint16_t) {
-     return 0;
- }
+
+/// @brief VFSD RESOLVE/OPEN expected-ino precondition fixtures (issue
+///        #332/#333 TOCTOU guard, migrated #476 S5-A): the Vnode identity
+///        predicate retired with the Vnode engine; the same drift shapes
+///        are now enforced by VFSD OPEN precondition checks (expected
+///        parent/object ino mismatch -> -EAGAIN, no fresh object).
+
 } // namespace
 
 // Runmode: kernel
-// Testidea: The widened identity still denies mutable-ops vnodes (issue
-// #332 TOCTOU guard) — equal fields at distinct addresses must deny
-// when any namespace mutator exists, accept when none do.
-// Input: Stack vnode pairs (mutable vs immutable ops tables).
-// Expect: mutable denies, immutable accepts, same-pointer accepts,
-//         null denies. No syscalls, no locks.
-// Depends: vfs::vnode_identity_match
-JARVIS_TEST(vfsd_identity_mutable_denied, "PRE: none | POST: none") {
-    g_mut_ops.mkdir = stub_mkdir;
-    g_imm_ops.readonly = true;
-    vfs::Vnode imm_a{};
-    imm_a.ops = &g_imm_ops;
-    imm_a.ino = 1;
-    imm_a.size = 10;
-    imm_a.mode = vfs::S_IFREG;
-    vfs::Vnode imm_b{};
-    imm_b.ops = &g_imm_ops;
-    imm_b.ino = 1;
-    imm_b.size = 10;
-    imm_b.mode = vfs::S_IFREG;
-    JARVIS_ASSERT(vfs::vnode_identity_match(&imm_a, &imm_b, 1));
-    JARVIS_ASSERT(vfs::vnode_identity_match(&imm_a, &imm_a, 1));
-    vfs::Vnode mut_a{};
-    mut_a.ops = &g_mut_ops;
-    mut_a.ino = 1;
-    mut_a.size = 10;
-    mut_a.mode = vfs::S_IFREG;
-    vfs::Vnode mut_b{};
-    mut_b.ops = &g_mut_ops;
-    mut_b.ino = 1;
-    mut_b.size = 10;
-    mut_b.mode = vfs::S_IFREG;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&mut_a, &mut_b, 1));
-    // fat32_file_ops shape (no mutators, writable image, readonly
-    // false): must deny — ops-shape alone never admits (audit S1).
-    vfs::Vnode plain_a{};
-    plain_a.ops = &g_plain_ops;
-    plain_a.ino = 1;
-    plain_a.size = 10;
-    plain_a.mode = vfs::S_IFREG;
-    vfs::Vnode plain_b{};
-    plain_b.ops = &g_plain_ops;
-    plain_b.ino = 1;
-    plain_b.size = 10;
-    plain_b.mode = vfs::S_IFREG;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&plain_a, &plain_b, 1));
-    JARVIS_ASSERT(!vfs::vnode_identity_match(nullptr, &imm_a, 1));
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&imm_a, nullptr, 1));
-    imm_b.size = 11;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&imm_a, &imm_b, 1));
+// Testidea: VFSD OPEN denies a mismatched expected object inode
+// (TOCTOU drift) and accepts the exact RESOLVE-observed identity.
+// Input: RESOLVE /hey.c.elf (INITRD); OPEN with matching identity,
+//        mismatched parent, mismatched object, then zero (wildcard).
+// Expect: mismatch pairs return -EAGAIN; matching/wildcard succeed and
+//         close cleanly; no Vnode identity predicate remains.
+// Depends: ipc/vfs_client.hpp vfs_srv_resolve/open_meta, VFSD INITRD
+JARVIS_TEST(vfsd_identity_mutable_denied, "PRE: vfsd, iocd | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    vfs_srv::VfsResolveResult res{};
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_resolve(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf",
+                              res));
+    JARVIS_ASSERT(res.object_ino != 0);
+    JARVIS_ASSERT(res.parent_ino != 0);
+    vfs_srv::VfsOpenMeta meta{};
+    int64_t rc = vfs_srv::vfs_srv_open_meta(
+        vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0, false,
+        res.parent_ino, res.object_ino, meta);
+    JARVIS_ASSERT_EQ(0LL, rc);
+    JARVIS_ASSERT(meta.object_ino == res.object_ino);
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(meta.handle));
+
+    int64_t bad_parent = vfs_srv::vfs_srv_open_meta(
+        vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0, false,
+        res.parent_ino + 1U, res.object_ino, meta);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(-11), bad_parent); // -EAGAIN
+    int64_t bad_object = vfs_srv::vfs_srv_open_meta(
+        vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0, false,
+        res.parent_ino, res.object_ino + 1U, meta);
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(-11), bad_object); // -EAGAIN
+    int64_t wildcard = vfs_srv::vfs_srv_open_meta(
+        vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0, false, 0, 0, meta);
+    JARVIS_ASSERT_EQ(0LL, wildcard);
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(meta.handle));
+#else
+    JARVIS_TEST_PASS();
+#endif
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
-// Testidea: The stable-ino gate (issue #333) accepts same-key fresh
-// vnodes on a declared table and still denies every drift shape.
-// Input: Stack vnode pairs over a stable_ino-declared table.
-// Expect: equal nonzero key accepts (both orders); size/mode drift,
-//         stale ino, zero ino, ops mismatch, null deny.
-// Depends: vfs::vnode_identity_match
-JARVIS_TEST(vfsd_identity_stable_accepted, "PRE: none | POST: none") {
-    g_stable_ops.stable_ino = true;
-    vfs::Vnode a{};
-    a.ops = &g_stable_ops;
-    a.ino = 0x00020005ULL;
-    a.size = 14;
-    a.mode = vfs::S_IFREG;
-    vfs::Vnode b{};
-    b.ops = &g_stable_ops;
-    b.ino = 0x00020005ULL;
-    b.size = 14;
-    b.mode = vfs::S_IFREG;
-    JARVIS_ASSERT(vfs::vnode_identity_match(&a, &b, 0x00020005ULL));
-    JARVIS_ASSERT(vfs::vnode_identity_match(&b, &a, 0x00020005ULL));
-    vfs::Vnode size_drift = b;
-    size_drift.size = 15;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&a, &size_drift, a.ino));
-    vfs::Vnode mode_drift = b;
-    mode_drift.mode = vfs::S_IFDIR;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&a, &mode_drift, a.ino));
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&a, &b, 0x00020006ULL));
-    vfs::Vnode zero_a{};
-    zero_a.ops = &g_stable_ops;
-    zero_a.ino = 0;
-    vfs::Vnode zero_b{};
-    zero_b.ops = &g_stable_ops;
-    zero_b.ino = 0;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&zero_a, &zero_b, 0));
-    vfs::Vnode other_ops = b;
-    other_ops.ops = &g_plain_ops;
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&a, &other_ops, a.ino));
-    JARVIS_ASSERT(!vfs::vnode_identity_match(nullptr, &b, b.ino));
-    JARVIS_ASSERT(!vfs::vnode_identity_match(&a, nullptr, a.ino));
+// Testidea: Repeated VFSD RESOLVE returns a stable (object, parent) inode
+// identity; OPEN accepts the stable pair and denies every drift shape.
+// Input: Two RESOLVE rounds on /hey.c.elf; OPEN matching / drift.
+// Expect: both resolves equal; matching opens; drift rejects -EAGAIN.
+// Depends: ipc/vfs_client.hpp vfs_srv_resolve/open_meta
+JARVIS_TEST(vfsd_identity_stable_accepted, "PRE: vfsd, iocd | POST: none") {
+    kernel::gs::mark_vfs_touched(true);
+#if CONFIG_VFS_SRV
+    vfs_srv::VfsResolveResult a{};
+    vfs_srv::VfsResolveResult b{};
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_resolve(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf", a));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_resolve(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf", b));
+    JARVIS_ASSERT_EQ(a.object_ino, b.object_ino);
+    JARVIS_ASSERT_EQ(a.parent_ino, b.parent_ino);
+    vfs_srv::VfsOpenMeta m{};
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_open_meta(
+                              vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0,
+                              false, a.parent_ino, a.object_ino, m));
+    JARVIS_ASSERT_EQ(0LL, vfs_srv::vfs_srv_close(m.handle));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(-11),
+                     vfs_srv::vfs_srv_open_meta(
+                         vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0, false,
+                         a.parent_ino, a.object_ino + 7U, m));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(-11),
+                     vfs_srv::vfs_srv_open_meta(
+                         vfs_srv::VfsBackend::INITRD, "/hey.c.elf", 0, false,
+                         a.parent_ino + 7U, a.object_ino, m));
+#else
+    JARVIS_TEST_PASS();
+#endif
     JARVIS_TEST_PASS();
 }
 
-// E2E fixture (issue #333): the shared read-only fat32 test image,
-// mounted at /mnt for one OPEN round-trip. reset_and_remount clears
-// the mount between tests, so no teardown is needed.
-// File scope on purpose: inside the anonymous namespace below, the
-// extern "C" names get internal linkage and GCC 15 mangles them.
-extern "C" uint8_t _binary_build_fat32_img_start[];
-extern "C" uint8_t _binary_build_fat32_img_end[];
-
-namespace {
-void setup_fat32_mnt() {
-    if (!kernel::gs::get_fat32_partition()) {
-        uint64_t bytes = static_cast<uint64_t>(
-            _binary_build_fat32_img_end - _binary_build_fat32_img_start);
-        auto *dev = new kernel::block::MockBlockDevice(
-            _binary_build_fat32_img_start, bytes / kernel::fat32::SECTOR_SIZE,
-            true);
-        auto *partition = new kernel::fat32::Fat32Partition(*dev);
-        if (partition && partition->mount())
-            kernel::gs::try_set_fat32_partition(partition);
-    }
-    kernel::vfs::mount_fat32("/mnt");
-}
-} // namespace
-
+// E2E fixture (issue #333): the shared read-only fat32 test image is
+// served by VFSD's FAT32 backend (#476 S5-A: kernel Fat32Partition and
+// mount_fat32 retired; namespace /mnt -> VFSD FAT32 backend).
 // Runmode: kernel
 // Testidea: sys_open on a fat32 path survives the TOCTOU re-resolve
 // (issue #333) — both resolves allocate fresh vnodes, so only the
@@ -1163,7 +1126,7 @@ void setup_fat32_mnt() {
 // Expect: fd >= 0, close == 0. Fails pre-fix (identity mismatch → -1).
 // Depends: kernel::Syscall, fat32 image, mount, vnode_identity_match
 JARVIS_TEST(vfsd_fat32_open_succeeds, "PRE: vfsd, iocd | POST: none") {
-    setup_fat32_mnt();
+    kernel::gs::mark_vfs_touched(true);
     static uint64_t g_fd = 0;
     static uint64_t g_close = 0;
 

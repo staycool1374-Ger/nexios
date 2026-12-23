@@ -133,3 +133,19 @@ sole block owner; `block-pd.c` is filtered out of packaging/initrd
 staging and `drv-block`/`CONFIG_DRIVER_PD_BLOCK` stay retired (source
 files deleted in S5). Defaults remain `CONFIG_BLOCK_SRV=0` pending the
 S4 QE gate (`block_srv_live` arch rows).
+
+## #476 S5-A block closure (landed; defaults OFF)
+
+`CONFIG_BLOCK_SRV` remains the sole block-server knob and defaults OFF in
+S5-A.  `userspace/block-srv.c` plus the re-homed client in `ipc/ipc.cpp`
+(`block_client.hpp`) accept the boot-lifetime 4-page `FRAME` shared backing
+(`BLOCK_SHARED`) for x86 and degraded off-x86; the `BLOCK_SRV` row always
+emits the pinned `FRAME` cap when backing exists and degrades fail-closed
+when device caps are absent.  The boot-lifetime backing is allocated once by
+`ensure_block_shared_backing()` and shared read-only by VFSD through a 1-page
+`VFS_BLOCK_SHARED` alias at `block_phys + BLK_DATA_OFF` (data page co-locates
+block header/status/IRQ-stats at 0x200..0x4FF; VFSD never writes through the
+alias).  Legacy `driver/block_srv.cpp`/`block-pd.c`/AHCI/ATA/virtio block
+kernel code is deleted; `block_srv_bind()` clears bound state on every
+failure and `block_srv_on_restart()` republishes a zeroed header (backend
+NONE/sectors 0/phys 0) until the next bind.  Defaults flip remains S5-B/C.

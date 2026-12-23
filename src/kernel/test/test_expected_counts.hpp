@@ -21,8 +21,8 @@ struct ExpectedCounts {
 
 static constexpr ExpectedCounts k_expected_counts[] = {
     // Class name           x86_64  aarch64  riscv64
-    {"safe",                165,    0,       0      },  // curated debug/release smoke subset (lag fixed to dump-counts: +8 shared waitpid group)
-    {"selftest",            165,    0,       0      },  // same as safe
+    {"safe",                151,    0,       0      },  // curated debug/release smoke subset (lag fixed to dump-counts: +8 shared waitpid group)
+    {"selftest",            151,    0,       0      },  // same as safe
     {"testrunner",           16,    0,       0      },  // harness, freelist, infra, expected-panic
 
     // basic
@@ -30,7 +30,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"basic_atomic",         12,    0,       0      },  // atomic RMW ops, litmus, acquire/release
 
     // configuration
-    {"configuration_build",  10,   8,       8      },  // build system + config sanity (CPUID/CR3 parts x86-only)
+    {"configuration_build",  11,   9,       9      },  // build system + config sanity (CPUID/CR3 parts x86-only)
     {"release_build",         2,    0,       0      },  // actual -O2 release-build contract (TF_RELEASE)
 
     // data_structures
@@ -40,12 +40,12 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // synchronization
     {"synchronization_spinlock", 10, 0,      0      },  // spinlock + stress
-    {"synchronization_sync", 25,    0,       0      },  // semaphore, mutex, queue, event group, block pattern, latch + #565 remove_waiter + #743 user-sem stubs
+    {"synchronization_sync", 21,    0,       0      },  // semaphore, mutex, queue, event group, block pattern, latch + #565 remove_waiter
     {"synchronization_locking", 19, 0,       0      },  // locking + stress
     {"synchronization_lock_order",  16, 0,    0      },  // nested spinlock acquisition order + M2 park x8 + #545 Cycle C inv x2 + #578 depth-0 park x2
     {"synchronization_lock_validator",  6, 0, 0      },  // lock validator
     {"synchronization_irq_guard",  7, 0,      0      },  // irq guard + audit + #644 trap-scope x3
-    {"synchronization_pip",  15,    0,       0      },  // pip + queue_pip + #742 user-mutex stubs
+    {"synchronization_pip",  10,    0,       0      },  // pip + queue_pip
     {"synchronization_pcp",   8,    0,       0      },  // pcp + mutex_pcp
     {"synchronization_pi_donation",  5, 0,   0      },  // PI donation mutex + semaphore
 
@@ -76,7 +76,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"fpu_invariants",        5,    0,       0      },  // FPU/SIMD context invariants
 
     // syscall
-    {"syscall_core",         35,    32,      32     },  // syscall interface, user-task probes, affinity, error strings, ABI + #746 version/surface record
+    {"syscall_core",         33,    30,      30     },  // syscall interface, user-task probes, affinity, error strings, ABI
     {"syscall_fuzz",          4,    0,       0      },  // syscall fuzzing
     {"syscall_fastpath",      5,    0,       0      },  // tiered FAST/FULL dispatch
     {"debug_syscall",         29,   29,      29     },  // debugger syscalls: attach/codec/park/mem/grants/launch/traps
@@ -118,11 +118,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_broker_live",       17,  17,      17     },  // #515 live PD policy contract (QE): set/get/clear round-trips, enforce gate, consult-on-miss + fill sibling, stale-word, epoch/owner invalidation, gen-mismatch, authority, rpc bound, crash-restart + fault-drill, unreachable deny/no-RPC/hot-cache/VFS-advisory/self-call (#656), PD-restart fallback
     {"ipc_fastpath",          14,   0,       0      },  // in-register IPC fastpath
     {"ipc_pipe_blocking",      6,   0,       0      },  // pipe blocking semantics
-    {"vfs_procfs",             9,   0,       0      },  // procfs nodes
-    {"vfs_tmpfs_corrupt",      7,   0,       0      },  // tmpfs corruption/timeout analogues
-    {"vfs_devfs",             10,   0,       0      },  // devfs device nodes
-    {"vfs_procfs_ops",         6,   0,       0      },  // procfs per-node op contracts
-    {"vfs_initrd_fs",          9,   0,       0      },  // initrd filesystem vnodes
+    {"vfs_procfs",            10,   0,       0      },  // procfs renderer nodes  // VFSD live replacement matrix
+    {"vfs_devfs",             10,   0,       0      },  // S5-A devfs special-fd semantics  // procfs renderer contracts  // VFSD live replacement matrix
     {"vfs_errors",             6,   0,       0      },  // VfsError API codes
     {"hal_rtc_datetime",       6,    5,       5      },  // RTC date arithmetic (no BCD off-x86)
     {"hal_keyboard_decode",   10,   12,     13      },  // keyboard decode tables/modifiers + serial facade off-x86
@@ -148,16 +145,10 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"lazy_tlb",             4,    0,       0      },  // lazy shootdown policy
     {"ipi_batching",         4,    0,       0      },  // IPI batching
     {"tlb_latency",          4,    0,       0      },  // TLB latency profiling
-    {"pml4_sync",            5,    0,       0      },  // PML4 sync (part stubs)
-    {"drivers_virtio_blk_req", 13,   0,       0      },  // virtio-blk request path + completion/ISR contracts
-    {"drivers_ahci_deep",      10,   0,       0      },  // AHCI protocol + completion/ISR contracts
-    {"ahci_live",              5,    0,       0      },  // real AHCI path on q35 variant (not in all)
+    {"pml4_sync",            5,    0,       0      },  // PML4 sync (part stubs)  // virtio-blk request path + completion/ISR contracts  // AHCI protocol + completion/ISR contracts
+    {"ahci_live",              3,    0,       0      },  // real AHCI path on q35 variant (not in all)
     {"block_srv_live",         8,    8,       8      },  // block-srv PD live path, CONFIG_BLOCK_SRV=1 (issue #47 step-b1; +4 IRQ b2)
-    {"vfs_srv_live",           14,   14,      14     },  // vfs-srv PD live path, CONFIG_VFS_SRV=1 (issue #47 step-b3)
-    {"vfs_chan_live",           7,    7,       7     },  // #517 per-open channel live path (ON gate)
-    {"vfs_route_live",          5,    5,       5     },  // #517 route/auth/claim live path (ON gate)
-    {"vfs_chan_fault",          8,    8,       8     },  // #517 channel revoke/rollback/close fault paths (ON gate)
-    {"vfs_chan_epoch",          2,    2,       2     },  // #517 epoch/restart rebind (ON gate)
+    {"vfsd_live",              46,   46,      46     },  // VFSD live path, CONFIG_VFS_SRV=1 (S5-A)
     {"initrd_parser",          9,    0,       0      },  // cpio parser
 
     // ipc
@@ -169,12 +160,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"ipc_robustness",        11,   0,       0      },  // malformed, wraparound, concurrent, cleanup, matching
     {"ipc_pipe",              10,   0,       0      },  // kernel pipe object (9 + O_NONBLOCK canary, issue #474)
 
-    // vfs
-    {"vfs_core",             25,   0,       0      },  // fdtable, resolve, mount, mkdir, unlink, borrow guards, /bin
-    {"vfs_tmpfs",            10,   0,       0      },  // tmpfs + invalid mounts
-    {"vfs_fstab",             5,   0,       0      },  // fstab parsing
-    {"vfs_fat32",            40,   0,       0      },  // FAT32 unit tests
-    {"vfs_fat32_integration", 16,   0,       0      },  // VFS on FAT32, stable-ino pins
+    // vfs  // VFSD live replacement matrix  // VFSD live replacement matrix
+    {"vfs_fstab",             5,   0,       0      },  // fstab parsing  // VFSD live replacement matrix  // VFSD live replacement matrix
 
     // servers
     {"servers_vfsd",         18,   0,       0      },  // VFS daemon kernel-bypass ops/auth
@@ -196,7 +183,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"memory_determinism",    4,    0,       0      },  // PMM exhaustion, no-dynamic-alloc cycles
     {"memory_checked_ptr",    4,    0,       0      },  // CheckedPtr + signal frames
     {"memory_resource_exhaustion", 5, 0,      0      },  // fd, task, buffer, pool exhaustion
-    {"memory_stack_alloc",   16,    0,       0      },  // stack alloc, guard pages, overflow hook + #745 watermark stubs
+    {"memory_stack_alloc",   12,    0,       0      },  // stack alloc, guard pages, overflow hook
     {"memory_stack_profiler", 6,    0,       0      },  // stack depth profiling
 #if CONFIG_STATIC_POOLS_ONLY
     {"memory_static_pools",   9,    0,       0      },  // static pools + reserve + F21 page-table deny + #638 unlink/rollback
@@ -227,7 +214,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // timing
     {"timing_core",          19,    0,       0      },  // tick accounting, alarm, RMS, deadline list
-    {"posix_time",           13,    0,       0      },  // clock/nanosleep/timer over HRT wheel + #744 periodic-wait stubs
+    {"posix_time",           10,    0,       0      },  // clock/nanosleep/timer over HRT wheel
 
     // hal
     {"hal_core",             14,    0,       0      },  // HAL page tables, context, interrupts, timers, IO, CPUID
@@ -241,11 +228,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"hal_rtc",               2,    0,       0      },  // RTC read/BCD
 
     // drivers
-    {"drivers_core",          8,    0,       0      },  // driver registry, keyboard/serial, MMIO caps, bounded waits
-    {"drivers_block",        12,    0,       0      },  // block device, ATA_PIO, AHCI
-    {"drivers_pci",          16,    4,       4      },  // PCI enumeration, MSI, BARs + off-x86 ECAM regression
-    {"drivers_virtio",       11,    0,       0      },  // VirtIO probe, features, queues
-    {"drivers_dma",          19,    0,       0      },  // DMA buffer/SG/PRD + engine locking
+    {"drivers_core",          8,    0,       0      },  // driver registry, keyboard/serial, MMIO caps, bounded waits  // block device, ATA_PIO, AHCI
+    {"drivers_pci",          16,    4,       4      },  // PCI enumeration, MSI, BARs + off-x86 ECAM regression  // VirtIO probe, features, queues  // DMA buffer/SG/PRD + engine locking
 
     // network
     {"network_core",          18,   0,       0      },  // MAC/IPv4/ARP/checksum, mock-NIC RX, ICMP/UDP, malformed rejection
@@ -263,7 +247,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"profiler_sampler",     6,    0,       0      },  // sampling profiler API
     {"shell_commands",       35,    0,       0      },  // shell command surface
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
-    {"ui_framebuffer",        6,    0,       0      },  // framebuffer init/draw/clear/scroll + render pin
+    {"ui_framebuffer",        1,    0,       0      },  // console PD capture/async queue replacement
     {"path_tracer",           7,    0,       0      },  // PathTracer core primitive
     {"scheduler_dispatch_path", 4, 4,      4      },  // dispatch segments (#677: registers fully off-x86)
     {"task_path",             6,    0,       0      },  // task create/cleanup segments + teardown chain
@@ -322,11 +306,11 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     // core_* — split of the former `core` aggregate. Values filled from
     // measured `dump-counts` output; 0 disables validation.
     {"core_basic",          98,   0,       0      },  // basic + data_structures + stack_cookie + pointer_isolation
-    {"core_sync",           121,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3 + #565 remove_waiter + #742/#743 user-object stubs
+    {"core_sync",           112,  0,       0      },  // synchronization_* incl. pip/pcp/donation/err_api + M2 park/order x8 + #545 Cycle C inv x2 + #578 depth-0 park x2 + #644 trap-scope x3 + #565 remove_waiter
     {"core_sched",          164, 163,     163      },  // scheduler_* + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 + #556 F4 direct_seam_waiver_requires_marked + #649 x3 + #568 sched_policy_srv x13 + #722 contract x7 (x86_64 only for sched_tss_rsp0_contract) (x86 = 164; off-x86 = 163)
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
-    {"core_memory",         163,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain + #745 stack-watermark stubs (measured)
-    {"core_syscall",        91,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection) + #746 ABI record
+    {"core_memory",         159,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain (measured)
+    {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
     {"ipc",                114,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
     {"capability",          212,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured; #665 cap_death x3 added)
@@ -338,15 +322,15 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"libc_thread",           4,    0,       0      },  // atomics + errno cell (x86_64 only)
     {"libc_syscall",          4,    0,       0      },  // image size, getpid, write-cross, no-corruption
     {"cross_boundary",        3,    0,       0      },  // ring3 vfsd/iocd chains + keyboard delivery (x86_64 only)
-    {"storage",             167,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
+    {"storage",              93,  0,       0      },  // vfs_* + initrd_parser + ramdisk + fat32 pins + readdir overlay
     {"servers",             92,   88,      88     },  // servers_* + services_framework + supervisor x8 + M1 death funnel x8 + #573 F21 failure-budget x5 + #707 restore-reconcile x4 (x86-only class) (measured)
-    {"drivers",             111,   66,      66     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
+    {"drivers",              43,   31,      31     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 135,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 83,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
     {"smp_multicpu",        23,   4,       4      },  // smp_bringup + smp_sched (x86) + census + tlb_shootdown E2E (2-CPU)
     {"tlb_shootdown",          3,   3,       3      },  // cross-CPU shootdown E2E (skips single-CPU)
-    {"deadline",            151,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time (+ #744 periodic-wait stubs)
-    {"ui",                  87,   87,      87     },  // shell_* + framebuffer + debug_dump + sampler
+    {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time
+    {"ui",                  83,   83,      83     },  // shell_* + framebuffer + debug_dump + sampler
     {"logging_debug",       49,   49,      49      },  // dmesg + klog + debug + gcov + #569 log_srv x12 (measured dump-counts)
     {"random",              28,   0,       0      },  // random_* + #566 entropy_srv x11
     {"bench",               39,   0,       0      },  // bench_* (TF_BENCH) incl. 4 mk_baseline M0 F17
@@ -412,8 +396,7 @@ inline void validate_all_consistency() {
     };
     static constexpr const char *k_specials[] = {
         "ahci_live", "iommu_live", "task_fpu", "task_tcb_log",
-        "block_srv_live", "vfs_srv_live",
-        "vfs_chan_live", "vfs_route_live", "vfs_chan_fault", "vfs_chan_epoch",
+        "block_srv_live", "vfsd_live",
         nullptr,
     };
     size_t sum_covered = 0;

@@ -50,6 +50,7 @@ host_tests = [
   'test_sched_policy_wire_parity',
   'test_log_srv_wire_parity',
   'test_apply_gate_vectors',
+  'test_footprint_gate',
 ]
 foreach name : host_tests
   test('host/' + name,

@@ -29,11 +29,14 @@
 #include <kernel/task/scheduler.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/vfs/vfs_srv.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/pd_registry.hpp>
+#include <kernel/task/boot_sdf.hpp>
 #include <kernel/log/dmesg.hpp>
-#include <kernel/vfs/tmpfs.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/irq_thread.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/debug/crash_dump.hpp>
@@ -68,7 +71,7 @@
 #include <kernel/debug/debug_stop.hpp>
 #include <kernel/debug/debug_bind.hpp>
 #if CONFIG_BLOCK_SRV
-#include <kernel/driver/block_srv.hpp>
+#include <kernel/ipc/block_client.hpp>
 #endif
 #include <kernel/ipc/pager_registry.hpp>
 #include <kernel/cap/msix.hpp>
@@ -231,22 +234,8 @@ static size_t off_kbd_owned() {
     return off_watchdogd_pid() + sizeof(uint64_t);
 }
 
-#if CONFIG_VFS_SRV
-// Issue #517: the vfs-srv PD identity cell (pid/gen/epoch) is a TU static,
-// not snapshot content; saved/restored beside the daemon PIDs so a test that
-// bumps/revokes/restores it cannot leak into the next cycle.
-static size_t off_vfs_srv_identity() {
-    return off_kbd_owned() + sizeof(uint64_t);
-}
-#endif
-
 static size_t off_bufpool() {
-#if CONFIG_VFS_SRV
-    return off_vfs_srv_identity() +
-           sizeof(kernel::vfs_srv::VfsSrvIdentity);
-#else
     return off_kbd_owned() + sizeof(uint64_t);
-#endif
 }
 
 static constexpr uint64_t CANARY_BEFORE  = 0xCAFEBABE00000001ULL;
@@ -778,22 +767,6 @@ frozen_contract_violation(const TaskControlBlock *t, uint64_t cpu,
                       "contract violation: AP-affine tasks must join/drain "
                       "before the test returns reason=");
     Logger::raw_write(reason ? reason : "?");
-    // #737 diagnostic: the task's own view plus every CPU's current, so a
-    // recurrence shows whether the AP is running it, blocked, or stale.
-    Logger::raw_write(" | t_state=");
-    Logger::print_dec(t ? static_cast<uint64_t>(t->state) : 0);
-    Logger::raw_write(" t_running_on_cpu=");
-    Logger::print_dec(
-        t ? static_cast<uint64_t>(static_cast<long>(t->running_on_cpu)) : 0);
-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-        auto *cur = Scheduler::current_on_cpu(c);
-        Logger::raw_write(" cpu");
-        Logger::print_dec(c);
-        Logger::raw_write("=");
-        Logger::print_dec(cur ? cur->id : 0);
-        Logger::raw_write("/");
-        Logger::print_dec(cur ? static_cast<uint64_t>(cur->state) : 0);
-    }
     Logger::raw_write("\n");
     panic("snapshot_restore: live AP task absent from restored snapshot set");
     for (;;) {
@@ -1427,6 +1400,32 @@ bool snapshot_create() {
     // PMM/PT-pool interaction), so all captures below stay exact.
     if (auto *harness = Scheduler::get_harness_task())
         harness->ensure_cspace();
+    // #476 S5-A: pre-create the FrameUserMap leaf tables for the VFSD and
+    // block-srv SHM windows before the snapshot baseline.  Both PDs bind
+    // lazily on the first test op; without this preallocation the first
+    // SYS_FRAME_MAP allocates a leaf page inside a per-test ResourceTracker
+    // window (PMM +1 residual, then skipped by user-page restore).
+    {
+        const uint64_t roles[2] = {
+            vfs_client::get_pid(),
+#if CONFIG_BLOCK_SRV
+            block_srv::get_block_srv_pid(),
+#else
+            0,
+#endif
+        };
+        for (uint64_t pid : roles) {
+            if (pid == 0)
+                continue;
+            auto *t = Scheduler::find_task(pid);
+            if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC ||
+                !t->is_user_ || t->get_page_table() == 0)
+                continue;
+            (void)VMM::preallocate_user_window(
+                t->get_page_table(), CONFIG_USER_SHM_VA_BASE, 8,
+                CONFIG_USER_SHM_REGION_SIZE);
+        }
+    }
     // Issue #25 C1: the AP is quiesced across the whole snapshot window
     // (flag + cancel all arms per the spec order).  The window opens right
     // after the snapshot-buffer allocation below (an alloc-failure early
@@ -1624,22 +1623,16 @@ bool snapshot_create() {
 
     // ---- VFSD / IOCD PIDs ----
     *reinterpret_cast<uint64_t *>(g_snapshot + off_vfsd_pid()) =
-        vfsd::get_vfsd_pid();
+        vfs_client::get_pid();
     *reinterpret_cast<uint64_t *>(g_snapshot + off_iocd_pid()) =
         iocd::get_iocd_pid();
     *reinterpret_cast<uint64_t *>(g_snapshot + off_watchdogd_pid()) =
         watchdogd::get_watchdogd_pid();
-#if CONFIG_VFS_SRV
-    // Issue #517: vfs-srv PD identity beside the daemon PIDs.
-    *reinterpret_cast<kernel::vfs_srv::VfsSrvIdentity *>(
-        g_snapshot + off_vfs_srv_identity()) =
-        kernel::vfs_srv::vfs_srv_capture_identity();
-#endif
     // Issue #340 P1: snapshot the keyboard-ownership routing flag.
     *reinterpret_cast<uint64_t *>(g_snapshot + off_kbd_owned()) =
         iocd::is_keyboard_owned() ? 1ULL : 0ULL;
     Logger::info("[SNAP:SAVE] vfsd_pid=%u iocd_pid=%u watchdogd_pid=%u",
-                 vfsd::get_vfsd_pid(), iocd::get_iocd_pid(),
+                 vfs_client::get_pid(), iocd::get_iocd_pid(),
                  watchdogd::get_watchdogd_pid());
 
     // ---- BufferPool ----
@@ -2358,14 +2351,6 @@ void snapshot_restore(const char *test_name) {
     cap::FrameUserMap::snapshot_reset();
     cap::MmioUserMap::snapshot_reset();
     kernel::ipc::PagerRegistry::snapshot_reset();
-#if CONFIG_VFS_SRV
-    // Issue #517: per-open channel slots, the route OpenDescription pool,
-    // the pending-close ring and the bound cache are TU statics outside the
-    // snapshot.  Reclaim them HERE, before the MemPool/PMM rewind below
-    // (same live-first order as the pin registries): CNode remove_if via the
-    // pinned PD CSpace, notify re-init, FrameCap revoke/release.
-    kernel::vfs_srv::vfs_srv_snapshot_reset();
-#endif
     // F2 (#555): the derivation table holds value-only edges keyed by CNode
     // serial. The rewind below restores slots/MemPool from baseline, so any
     // edge recorded after the snapshot would name a recycled slot or a stale
@@ -3233,8 +3218,8 @@ void snapshot_restore(const char *test_name) {
     // issued.  Only the ready queue needs rebuilding (runq links desync from
     // cleanup_test_tasks).
     if (kernel::gs::get_vfs_touched()) {
-        kernel::vfs::reset_and_remount();
-        kernel::vfs::tmpfs_reset_root();
+        vfs_client::snapshot_reset();
+        vfs_channel_client::snapshot_reset();
         reload_daemon_tasks();
     } else {
         Scheduler::rebuild_ready_queue();
@@ -3255,24 +3240,18 @@ void snapshot_restore(const char *test_name) {
     }
 
     // ---- VFSD / IOCD PIDs ----
-    vfsd::set_vfsd_pid(
+    vfs_client::set_pid(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_vfsd_pid()));
     iocd::set_iocd_pid(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_iocd_pid()));
     watchdogd::set_watchdogd_pid(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_watchdogd_pid()));
-#if CONFIG_VFS_SRV
-    // Issue #517: restore the PD identity captured at snapshot time.
-    kernel::vfs_srv::vfs_srv_restore_identity(
-        *reinterpret_cast<const kernel::vfs_srv::VfsSrvIdentity *>(
-            g_snapshot + off_vfs_srv_identity()));
-#endif
     // Issue #340 P1: restore input routing with the daemon PIDs (a test
     // aborting with ownership set must not reroute later tests).
     iocd::set_keyboard_owned(
         *reinterpret_cast<uint64_t *>(g_snapshot + off_kbd_owned()) != 0);
     Logger::info("[SNAP:RESTORE] vfsd_pid=%u iocd_pid=%u watchdogd_pid=%u",
-                 vfsd::get_vfsd_pid(), iocd::get_iocd_pid(),
+                 vfs_client::get_pid(), iocd::get_iocd_pid(),
                  watchdogd::get_watchdogd_pid());
 
     // ---- Reset monitor-task handoff flag ----
@@ -3301,6 +3280,45 @@ void snapshot_restore(const char *test_name) {
         // test that granted ports can never leak a permissive bitmap or a
         // dangling owner across snapshot cycles.
         arch::iopb_snapshot_reset();
+        // #476 S5: baseline PDs (serial/kbd/rtc/block-srv) grant their SDF
+        // I/O-port caps before the snapshot and rely on them across tests;
+        // the reset above clears the IOPB pool, so re-claim and re-grant the
+        // baseline roles' IO-port caps now (test-isolation baseline).
+        for (uint64_t r = 0; r < sdf::kPdRoleCount; ++r) {
+            const auto role = static_cast<sdf::PdRole>(r);
+            const uint64_t raw_pid = kernel::pd_registry::role_pid(role);
+            if (raw_pid == 0) {
+                continue;
+            }
+            auto *task = Scheduler::find_task(raw_pid);
+            if (task == nullptr || task->magic != TaskControlBlock::TCB_MAGIC ||
+                !task->is_user_) {
+                continue;
+            }
+            sdf::CapSpec specs[sdf::kMaxCapsPerRole] = {};
+            const uint64_t n = sdf::sdf_row(role, specs);
+            if (n == 0 || n > sdf::kMaxCapsPerRole) {
+                continue;
+            }
+            for (uint64_t ci = 0; ci < n; ++ci) {
+                if (specs[ci].kind != sdf::CapKind::MMIO ||
+                    specs[ci].io_port == 0 || specs[ci].size == 0) {
+                    continue;
+                }
+                if (!arch::iopb_claim(*task)) {
+                    break;
+                }
+                // Record the baseline grant in the ledger so the port
+                // range tracks the baseline non-revocable role grant
+                // (nullptr cap marker: no single cap owns it).
+                (void)arch::iopb_ledger_add(
+                    *task, nullptr, static_cast<uint16_t>(specs[ci].addr),
+                    static_cast<uint32_t>(specs[ci].size));
+                (void)arch::iopb_grant_range(
+                    *task, static_cast<uint16_t>(specs[ci].addr),
+                    static_cast<uint32_t>(specs[ci].size));
+            }
+        }
         // NOTE: MmioUserMap / FrameUserMap / PagerRegistry pin releases moved
         // to the pre-MemPool-restore block above (issue #320) — a pin release
         // after the MemPool refcount rewind is an over-release (premature

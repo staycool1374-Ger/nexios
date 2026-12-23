@@ -439,7 +439,7 @@ uint64_t Syscall::sys_timerfd_create(uint64_t arg0, uint64_t arg1, uint64_t,
         return kNeg(time::kPosixErrAgain);
     }
     cap::FileDescription &d = cur->fd_table.fds[created_fd];
-    d.vnode = nullptr;
+    d.object_id = 0;
     d.offset = make_timerfd_tag(created_index, created_gen);
     d.flags = arg1;
     d.used = true;
@@ -473,7 +473,7 @@ uint64_t Syscall::sys_timerfd_create(uint64_t arg0, uint64_t arg1, uint64_t,
         return kNeg(time::kPosixErrAgain);
     }
     cap::FileDescription &d = cur->fd_table.fds[created_fd];
-    d.vnode = nullptr;
+    d.object_id = 0;
     d.offset = make_timerfd_tag(index, slot_gen);
     d.flags = flags;
     d.used = true;

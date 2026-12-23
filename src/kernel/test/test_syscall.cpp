@@ -45,7 +45,8 @@
 // including <libc/sdk_version.h> compiles clean).
 #include <libc/sdk_version.h>
 #include <kernel/memory/vmm.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/cap/fd_table.hpp>
 #include <signal.hpp>
 #include "test_sched_helpers.hpp"
 
@@ -694,7 +695,7 @@ JARVIS_TEST(syscall_user_getrlimit_roundtrip, "PRE: none | POST: none") {
     JARVIS_ASSERT(ran);
     JARVIS_ASSERT_EQ(0ULL, ret_a);
     JARVIS_ASSERT_EQ(0ULL, ret_b);
-    JARVIS_ASSERT_EQ(static_cast<uint64_t>(vfs::MAX_FDS), cur);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(cap::kMaxFds), cur);
     JARVIS_ASSERT_EQ(cur, max);
 #else
     JARVIS_TEST_PASS();

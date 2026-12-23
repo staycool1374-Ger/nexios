@@ -31,8 +31,6 @@
 #include <kernel/sync/spsc_ring.hpp>
 #include <kernel/ipc/serial_client.hpp>
 #include <kernel/ipc/pd_registry.hpp>
-#include <kernel/ipc/iocd_client.hpp>
-#include <kernel/ipc/ipc.hpp>
 #include <kernel/ipc/shm_ring.hpp>
 #include <kernel/ipc/driver_client.hpp>
 #include <kernel/memory/address.hpp>
@@ -353,36 +351,6 @@ bool kbd_pd_pop(char &out) noexcept {
     return false;
 }
 
-bool legacy_iocd_keyboard_read(char &out, bool &daemon_up) noexcept {
-    daemon_up = false;
-    const uint64_t pid = iocd::get_iocd_pid();
-    if (pid == 0) {
-        return false;
-    }
-    iocd::Msg req{};
-    req.type = iocd::IOCD_KEYBOARD_READ;
-    auto *cur = Scheduler::current_task();
-    req.args[0] = cur ? cur->id : 0;
-    Message send{};
-    send.sender_id = req.args[0];
-    send.type = req.type;
-    send.data_size = sizeof(req);
-    __builtin_memcpy(send.data, &req, sizeof(req));
-    Message reply{};
-    if (!IPC::send_sync(pid, send, reply) ||
-        reply.data_size < sizeof(iocd::Reply)) {
-        return false; // daemon dying/unreachable: fall through to hardware
-    }
-    iocd::Reply rpl{};
-    __builtin_memcpy(&rpl, reply.data, sizeof(rpl));
-    daemon_up = true;
-    if (rpl.result == 1) {
-        out = static_cast<char>(rpl.data[0]);
-        return true;
-    }
-    return false;
-}
-
 void drain_kbd_pd_ring() noexcept {
     if (!ensure_kbd_bound()) {
         return;
@@ -421,13 +389,8 @@ bool kbd_pop(char &out) noexcept {
     if (sdf::pd_owns_device(sdf::PdRole::KBD)) {
         return kbd_pd_pop(out);
     }
-    bool daemon_up = false;
-    if (legacy_iocd_keyboard_read(out, daemon_up)) {
-        return true;
-    }
-    if (daemon_up) {
-        return false; // daemon up, queue empty: single-ownership invariant
-    }
+    // #476 S5-A: legacy IOCD keyboard IPC path retired; KBD PD ring when
+    // owned, else the kernel decode/ring seam.
     return arch::Keyboard::getchar(out);
 }
 

@@ -65,8 +65,10 @@ console/terminal/framebuffer PD on `PdRole::FB`, parsing tagged caps
 (`TAG_CONSOLE_RING`, `TAG_CONSOLE_STATUS`, `TAG_SCANOUT`, and per-arch transport:
 x86 scanout MMIO only; aarch64/riscv virtio-gpu `TAG_VIRTIO_MMIO`/`TAG_VIRTIO_IRQ`/
 `TAG_DMA_REGION`, or ramfb `TAG_FWCFG_MMIO` at 0x09020000/0x10100000 + DMA region;
-no fw_cfg I/O-port caps, x86 has no fw_cfg/ramfb). Kernel only discovers topology and
-mints PMM FRAME scanout caps; console PD owns all device programming/render/text/status
+no fw_cfg I/O-port caps, x86 has no fw_cfg/ramfb). Kernel only discovers topology (retained read-only discovery home
+`arch/boot_discovery.cpp`: virtio transport metadata + fw_cfg signature/
+`etc/ramfb` directory probe; no fw_cfg DMA/device programming in the kernel)
+and mints PMM FRAME scanout caps; console PD owns all device programming/render/text/status
 and a capture seam for UI tests. `CONFIG_DRIVER_PD_MAX_CAPS` rises 8→16 in S2 with
 `test_sdf_bounds` migration; no-SMMU aarch64/riscv degrade to serial-only console
 text. `CONFIG_DRIVER_PD_FB` stays 0 in S0; legacy fb-pd/term-srv/parity artifacts are
@@ -87,3 +89,14 @@ No-SMMU aarch64/riscv64 degrades to serial-only console text. Legacy
 `Framebuffer`/`Terminal` path stays only when `CONFIG_DRIVER_PD_FB=0`;
 pending config flip raises `CONFIG_DRIVER_PD_MAX_CAPS=16` and sets
 `CONFIG_DRIVER_PD_FB=1` after QE migration.
+
+## #476 S5-A console closure (landed; defaults OFF)
+
+`userspace/console.c` (PdRole::FB) is the single console/terminal/
+framebuffer PD when `CONFIG_DRIVER_PD_FB=1`.  The kernel-side Terminal/
+Framebuffer/urc engine is deleted; `log/console_tx.cpp` always compiles the
+kernel capture buffer, async URC queue, SHM TX ring and raw emergency/debug
+paths, reporting `display_available=false`/backend `none` in OFF builds.
+S5-A keeps `CONFIG_DRIVER_PD_FB=0` default; ON-override runs the console PD
+path.  Console capture/status and `s5a_console_async_queue` provide the
+replacement evidence.

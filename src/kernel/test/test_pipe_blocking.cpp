@@ -16,8 +16,8 @@
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <kernel/vfs/pipe.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/cap/fd_table.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/test/test_sched_helpers.hpp>
@@ -31,8 +31,8 @@ namespace {
 /// runs exclusively).  Result fields are written ONLY by worker tasks and
 /// read ONLY after both workers reached TERMINATED.
 struct PipeCtx {
-    vfs::Vnode *rnode = nullptr;
-    vfs::Vnode *wnode = nullptr;
+    cap::FileDescription rdesc{};
+    cap::FileDescription wdesc{};
     TaskControlBlock *harness = nullptr;
     int64_t reader_result = -999;
     int64_t writer_result = -999;
@@ -46,6 +46,15 @@ PipeCtx g_pipe_ctx;
 
 /// @brief Snapshot helper: returns a fresh zeroed context.
 void reset_ctx(PipeCtx &ctx) { ctx = PipeCtx{}; }
+
+/// @brief Create an anonymous PIPE_CHANNEL pair for the current task
+///        (#476 S5-A: no Vnode engine; special-fd pipe slots).
+int test_pipe_create(int fds[2]) {
+    auto *task = Scheduler::current_task();
+    if (task == nullptr)
+        return -1;
+    return cap::fd_pipe_create(task->fd_table, fds);
+}
 
 } // namespace
 
@@ -61,20 +70,20 @@ void reset_ctx(PipeCtx &ctx) { ctx = PipeCtx{}; }
 // Depends: vfs::create_pipe, sync::Semaphore, Scheduler
 JARVIS_TEST(pipe_blk_reader_wakes_on_write, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
     reset_ctx(g_pipe_ctx);
-    g_pipe_ctx.rnode = task->fd_table.get(fds[0])->vnode;
-    g_pipe_ctx.wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(g_pipe_ctx.rnode != nullptr);
-    JARVIS_ASSERT(g_pipe_ctx.wnode != nullptr);
+    g_pipe_ctx.rdesc = *task->fd_table.get(fds[0]);
+    g_pipe_ctx.wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(g_pipe_ctx.rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(g_pipe_ctx.wdesc, cap::FdKind::PIPE_CHANNEL));
 
     auto *reader = TaskControlBlock::create(
         []() {
             uint8_t buf[16] = {};
-            int64_t n = g_pipe_ctx.rnode->ops->read(*g_pipe_ctx.rnode, buf,
-                                                    sizeof(buf), 0);
+            int64_t n = cap::fd_special_read(g_pipe_ctx.rdesc, buf,
+                                             sizeof(buf));
             g_pipe_ctx.reader_result = n;
             if (n > 0)
                 memcpy(g_pipe_ctx.reader_buf, buf, static_cast<size_t>(n));
@@ -85,8 +94,8 @@ JARVIS_TEST(pipe_blk_reader_wakes_on_write, "PRE: vfsd, iocd | POST: none") {
     auto *writer = TaskControlBlock::create(
         []() {
             const uint8_t msg[4] = {'p', 'i', 'n', 'g'};
-            g_pipe_ctx.writer_result = g_pipe_ctx.wnode->ops->write(
-                *g_pipe_ctx.wnode, msg, sizeof(msg), 0);
+            g_pipe_ctx.writer_result =
+                cap::fd_special_write(g_pipe_ctx.wdesc, msg, sizeof(msg));
         },
         12, 10);
     JARVIS_ASSERT(writer != nullptr);
@@ -132,27 +141,28 @@ JARVIS_TEST(pipe_blk_reader_wakes_on_write, "PRE: vfsd, iocd | POST: none") {
 // Depends: vfs::create_pipe
 JARVIS_TEST(pipe_blk_full_pipe_partial_write, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    auto *wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(rnode != nullptr && wnode != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    cap::FileDescription wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc, cap::FdKind::PIPE_CHANNEL));
 
     vfs::VfsStat st{};
-    JARVIS_ASSERT_EQ(0, rnode->ops->fstat(*rnode, st));
+    JARVIS_ASSERT(cap::fd_local_fstat(task->fd_table, fds[0], st));
     bool fstat_chr = (st.st_mode & vfs::S_IFCHR) != 0;
 
     uint8_t payload[4096];
     memset(payload, 0x11, sizeof(payload));
-    int64_t fill = wnode->ops->write(*wnode, payload, sizeof(payload), 0);
+    int64_t fill = cap::fd_special_write(wdesc, payload, sizeof(payload));
 
     uint8_t extra[10] = {};
-    int64_t overflow = wnode->ops->write(*wnode, extra, sizeof(extra), 0);
+    int64_t overflow = cap::fd_special_write(wdesc, extra, sizeof(extra));
 
     uint8_t drained[4096];
-    int64_t nread = rnode->ops->read(*rnode, drained, sizeof(drained), 0);
-    int64_t refill = wnode->ops->write(*wnode, extra, sizeof(extra), 0);
+    int64_t nread = cap::fd_special_read(rdesc, drained, sizeof(drained));
+    int64_t refill = cap::fd_special_write(wdesc, extra, sizeof(extra));
 
     task->fd_table.free(fds[0]);
     task->fd_table.free(fds[1]);
@@ -178,20 +188,20 @@ JARVIS_TEST(pipe_blk_full_pipe_partial_write, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(pipe_blk_write_close_wakes_reader_eof,
             "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
     reset_ctx(g_pipe_ctx);
-    g_pipe_ctx.rnode = task->fd_table.get(fds[0])->vnode;
+    g_pipe_ctx.rdesc = *task->fd_table.get(fds[0]);
     g_pipe_ctx.harness = task;
     g_pipe_ctx.wfd = fds[1];
-    JARVIS_ASSERT(g_pipe_ctx.rnode != nullptr);
+    JARVIS_ASSERT(cap::fd_is_kind(g_pipe_ctx.rdesc, cap::FdKind::PIPE_CHANNEL));
 
     auto *reader = TaskControlBlock::create(
         []() {
             uint8_t buf[16] = {};
-            int64_t n = g_pipe_ctx.rnode->ops->read(*g_pipe_ctx.rnode, buf,
-                                                    sizeof(buf), 0);
+            int64_t n = cap::fd_special_read(g_pipe_ctx.rdesc, buf,
+                                             sizeof(buf));
             g_pipe_ctx.reader_result = n;
         },
         11, 10);
@@ -240,12 +250,12 @@ JARVIS_TEST(pipe_blk_write_close_wakes_reader_eof,
 // Depends: vfs::create_pipe, pipe_read_close
 JARVIS_TEST(pipe_blk_read_close_fails_writer, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
     reset_ctx(g_pipe_ctx);
-    g_pipe_ctx.wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(g_pipe_ctx.wnode != nullptr);
+    g_pipe_ctx.wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(g_pipe_ctx.wdesc, cap::FdKind::PIPE_CHANNEL));
 
     // Close the read end first: pipe_read_close marks read_closed.
     task->fd_table.free(fds[0]);
@@ -253,8 +263,8 @@ JARVIS_TEST(pipe_blk_read_close_fails_writer, "PRE: vfsd, iocd | POST: none") {
     auto *writer = TaskControlBlock::create(
         []() {
             const uint8_t msg[2] = {'x', 'y'};
-            g_pipe_ctx.writer_result = g_pipe_ctx.wnode->ops->write(
-                *g_pipe_ctx.wnode, msg, sizeof(msg), 0);
+            g_pipe_ctx.writer_result =
+                cap::fd_special_write(g_pipe_ctx.wdesc, msg, sizeof(msg));
         },
         12, 10);
     JARVIS_ASSERT(writer != nullptr);
@@ -290,20 +300,20 @@ JARVIS_TEST(pipe_blk_read_close_fails_writer, "PRE: vfsd, iocd | POST: none") {
 // Depends: vfs::create_pipe, sync::Semaphore wake ordering
 JARVIS_TEST(pipe_blk_two_readers_ordered, "PRE: vfsd, iocd | POST: none") {
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
     reset_ctx(g_pipe_ctx);
-    g_pipe_ctx.rnode = task->fd_table.get(fds[0])->vnode;
-    g_pipe_ctx.wnode = task->fd_table.get(fds[1])->vnode;
-    JARVIS_ASSERT(g_pipe_ctx.rnode != nullptr);
-    JARVIS_ASSERT(g_pipe_ctx.wnode != nullptr);
+    g_pipe_ctx.rdesc = *task->fd_table.get(fds[0]);
+    g_pipe_ctx.wdesc = *task->fd_table.get(fds[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(g_pipe_ctx.rdesc, cap::FdKind::PIPE_CHANNEL));
+    JARVIS_ASSERT(cap::fd_is_kind(g_pipe_ctx.wdesc, cap::FdKind::PIPE_CHANNEL));
 
     auto *reader1 = TaskControlBlock::create(
         []() {
             uint8_t buf[6] = {};
-            int64_t n = g_pipe_ctx.rnode->ops->read(*g_pipe_ctx.rnode, buf,
-                                                    sizeof(buf), 0);
+            int64_t n = cap::fd_special_read(g_pipe_ctx.rdesc, buf,
+                                             sizeof(buf));
             g_pipe_ctx.reader_result = n;
             if (n > 0)
                 memcpy(g_pipe_ctx.reader_buf, buf, static_cast<size_t>(n));
@@ -313,8 +323,8 @@ JARVIS_TEST(pipe_blk_two_readers_ordered, "PRE: vfsd, iocd | POST: none") {
     auto *reader2 = TaskControlBlock::create(
         []() {
             uint8_t buf[6] = {};
-            int64_t n = g_pipe_ctx.rnode->ops->read(*g_pipe_ctx.rnode, buf,
-                                                    sizeof(buf), 0);
+            int64_t n = cap::fd_special_read(g_pipe_ctx.rdesc, buf,
+                                             sizeof(buf));
             g_pipe_ctx.reader2_result = n;
             if (n > 0)
                 memcpy(g_pipe_ctx.reader2_buf, buf, static_cast<size_t>(n));
@@ -326,11 +336,9 @@ JARVIS_TEST(pipe_blk_two_readers_ordered, "PRE: vfsd, iocd | POST: none") {
             const uint8_t msg1[6] = {'m', 's', 'g', '_', 'a', '1'};
             const uint8_t msg2[6] = {'m', 's', 'g', '_', 'b', '2'};
             g_pipe_ctx.writer_result =
-                g_pipe_ctx.wnode->ops->write(*g_pipe_ctx.wnode, msg1,
-                                             sizeof(msg1), 0);
+                cap::fd_special_write(g_pipe_ctx.wdesc, msg1, sizeof(msg1));
             g_pipe_ctx.writer_result +=
-                g_pipe_ctx.wnode->ops->write(*g_pipe_ctx.wnode, msg2,
-                                             sizeof(msg2), 0);
+                cap::fd_special_write(g_pipe_ctx.wdesc, msg2, sizeof(msg2));
         },
         13, 10);
     JARVIS_ASSERT(writer != nullptr);
@@ -388,16 +396,16 @@ JARVIS_TEST(pipe_blk_two_readers_ordered, "PRE: vfsd, iocd | POST: none") {
 JARVIS_TEST(pipe_blk_closed_end_error_paths, "PRE: vfsd, iocd | POST: none") {
     // (a) write end closed → read drains to EOF 0
     int fds[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds));
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds));
     auto *task = Scheduler::current_task();
     JARVIS_ASSERT(task != nullptr);
-    auto *rnode = task->fd_table.get(fds[0])->vnode;
-    JARVIS_ASSERT(rnode != nullptr);
+    cap::FileDescription rdesc = *task->fd_table.get(fds[0]);
+    JARVIS_ASSERT(cap::fd_is_kind(rdesc, cap::FdKind::PIPE_CHANNEL));
     task->fd_table.free(fds[1]);
     uint8_t buf[4] = {};
-    int64_t eof = rnode->ops->read(*rnode, buf, sizeof(buf), 0);
+    int64_t eof = cap::fd_special_read(rdesc, buf, sizeof(buf));
     int64_t read_after_close =
-        rnode->ops->read(*rnode, buf, sizeof(buf), 0);
+        cap::fd_special_read(rdesc, buf, sizeof(buf));
     task->fd_table.free(fds[0]);
     JARVIS_ASSERT_EQ(static_cast<int64_t>(0), eof);
     JARVIS_ASSERT_EQ(static_cast<int64_t>(0), read_after_close);
@@ -407,12 +415,12 @@ JARVIS_TEST(pipe_blk_closed_end_error_paths, "PRE: vfsd, iocd | POST: none") {
     //     read end cannot be probed after the close — the observable
     //     contract is the failing write through the still-live write end.
     int fds2[2];
-    JARVIS_ASSERT_EQ(0, vfs::create_pipe(fds2));
-    auto *wnode2 = task->fd_table.get(fds2[1])->vnode;
-    JARVIS_ASSERT(wnode2 != nullptr);
+    JARVIS_ASSERT_EQ(0, test_pipe_create(fds2));
+    cap::FileDescription wdesc2 = *task->fd_table.get(fds2[1]);
+    JARVIS_ASSERT(cap::fd_is_kind(wdesc2, cap::FdKind::PIPE_CHANNEL));
     task->fd_table.free(fds2[0]);
     const uint8_t msg[2] = {'z', 'z'};
-    int64_t write_err = wnode2->ops->write(*wnode2, msg, sizeof(msg), 0);
+    int64_t write_err = cap::fd_special_write(wdesc2, msg, sizeof(msg));
     task->fd_table.free(fds2[1]);
     JARVIS_ASSERT_EQ(vfs::VFS_INVALID, write_err);
     JARVIS_TEST_PASS();

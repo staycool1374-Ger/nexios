@@ -90,6 +90,8 @@ enum class CapTag : uint8_t {
     NET_RX_RING = 24,     ///< NET row: RX ring SHM/DMA region
     NET_TX_RING = 25,     ///< NET row: TX ring SHM/DMA region
     NET_SHARED_WINDOW = 26,///< NET row: shared packet window
+    VFS_BLOCK_SHARED = 27, ///< VFS_SRV row: 1-page FRAME alias to the
+                           ///< boot-lifetime block shared data page
 };
 
 /// @brief Per-role cap order/tag contract (#476 S0; implemented per slice):
@@ -100,8 +102,12 @@ enum class CapTag : uint8_t {
 ///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 4KiB, VIRTIO_IRQ,
 ///        DMA_REGION 2 pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION
 ///        2 pages), only when the DMA/IOMMU gate allows device caps];
-///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3];
-///        BLOCK_SRV: [BLOCK_SHARED, BLOCK_MMIO?, BLOCK_IRQ?];
+///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3,
+///                  VFS_BLOCK_SHARED?] (the trailing FRAME alias is
+///                  emitted only when CONFIG_BLOCK_SRV=1 and the shared
+///                  backing exists);
+///        BLOCK_SRV: [BLOCK_SHARED (FRAME pinned 4-page boot-lifetime
+///                   backing), BLOCK_MMIO?, BLOCK_IRQ?];
 ///        NET (S3): [NET_MMIO, NET_IRQ, NET_DMA, NET_RX_RING, NET_TX_RING,
 ///        NET_SHARED_WINDOW] on x86_64 when a NIC topology was captured;
 ///        zero caps (explicit degraded allowlist) when no device or no
@@ -267,6 +273,15 @@ static_assert(kNetSharedWindowPages == 27,
 /// mints.
 uint64_t sdf_row(PdRole role, CapSpec *out);
 
+#if CONFIG_BLOCK_SRV
+/// @brief Single boot-lifetime owner of the 4-page block shared window
+///        (#476 S5-A): idempotent, allocates zeroed user pages once via
+///        PMM::alloc_user_contiguous, never frees them.  Failure leaves
+///        phys/pages 0 and returns false (degraded capless block row).
+///        Guarded #if CONFIG_BLOCK_SRV: no symbol exists when off.
+bool ensure_block_shared_backing() noexcept;
+#endif
+
 /// @brief Per-row compose-time demand bounds (F10, #563; INV-MK-2).
 ///        All members initialized (§10.3); the compose demand check
 ///        refuses a row whose declared demand exceeds any of these before
@@ -306,20 +321,17 @@ RowBounds sdf_role_bounds(PdRole role);
 ///        composed role is Restartable; out-of-enum values answer
 ///        Critical (fail closed, never Restartable). Pure.
 RestartClass sdf_role_restart_class(PdRole role);
-
 /// @brief Fail-safe declaration probe (issue #191): whether the row
 ///        declares a fail-safe contribution for §9.3 R-MEM.
 /// @param[out] bit_out 1 when declared, 0 when not — written on every
 ///        return (fail-closed, issue #634).
 /// @return True when declared; false otherwise.
 bool sdf_role_failsafe(PdRole role, uint32_t &bit_out);
-
 /// @brief Declared channels for @p role (issue #191): SUPERVISOR returns
 ///        one DEATH_NOTIFY entry, every other role zero.
 /// @param[out] out Caller-provided buffer (≥ kMaxChannelsPerRole).
 /// @return Declared channel count.
 uint64_t sdf_role_channels(PdRole role, ChannelSpec *out);
-
 /// @brief Composition-wide demand check (issue #191, the exact INV-MK-2
 ///        close): sums every role's declared demand against the §7.3
 ///        system bounds and requires a restart class per role plus a
@@ -328,7 +340,6 @@ uint64_t sdf_role_channels(PdRole role, ChannelSpec *out);
 /// @param[out] err_out Specific SdfError on refusal (untouched on success).
 /// @return True when the composed description fits; false otherwise.
 bool sdf_check_composition(errors::SdfError &err_out);
-
 /// @brief Compose-time demand check (INV-MK-2): the row's declared demand
 ///        (cap count, object budget, slot footprint, Untyped quota, death
 ///        watches) against its configured bound. Pure, no side effects.
@@ -336,7 +347,6 @@ bool sdf_check_composition(errors::SdfError &err_out);
 ///         specific SdfError otherwise (nothing minted, nothing installed).
 bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
                       errors::SdfError &err_out);
-
 /// @brief Compose a PD's caps: mint every CapSpec of @p role and install
 /// into the task's CSpace (all-or-nothing; rollback on any failure).
 /// Refuses a row whose demand exceeds its configured bound (INV-MK-2), a
@@ -351,14 +361,12 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
 /// knob-gated and a knob-off build fails a cap-bearing row closed — the
 /// same contract as a failed mint (nothing installed, issue #655).
 bool sdf_compose(TaskControlBlock &task, PdRole role);
-
 /// @brief Read back the SDF-composed TX-ring backing store for @p role
 /// (issue #51 step-c-prime): the SHM mint's (phys, pages), written only
 /// after the whole row composes; cleared on any (re)compose start.
 /// @return true with *phys_out/*pages_out filled on a live ring record,
 /// false when the role carries no SHM spec (knob off / compose failed).
 bool sdf_shm_tx_phys(PdRole role, uint64_t &phys_out, uint64_t &pages_out);
-
 /// @brief Read back the SDF-composed DMA_REGION window for @p role
 /// (issue #47 step-b1): the DMA_REGION mint's (phys, pages), written
 /// only after the whole row composes; cleared on any (re)compose start.
@@ -366,13 +374,11 @@ bool sdf_shm_tx_phys(PdRole role, uint64_t &phys_out, uint64_t &pages_out);
 /// false when the role carries no DMA_REGION spec.
 bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
                     uint64_t &pages_out);
-
 /// @brief Re-derive a PD's caps after disposal (restart path): dispose is
 /// owned by the caller (cap revoke/drain first); this re-mints the row.
 /// Never inherits a domain, vector, or mapping — always fresh mints.
 /// @return Same contract as sdf_compose.
 bool sdf_rebind(TaskControlBlock &task, PdRole role);
-
 /// @brief Composed cap handle lookup (issue #51 step-c): the (slot,
 ///        generation) pair sdf_compose minted for @p role at boot/rebind.
 ///        Kernel→PD BIND conveys the PD's own handles back to it through
@@ -383,13 +389,11 @@ bool sdf_rebind(TaskControlBlock &task, PdRole role);
 ///         behavior and the kernel keeps the raw path).
 /// Compiled in every build (issue #655): state-read only, never mints.
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen);
-
 /// @brief Single device owner (issue #48 S1): exactly one of {kernel, PD}
 /// may own a device. Compile-time selected by the PD knobs.
 /// @return true when @p role owns the device (its OFF knob compiled out
 /// the kernel bring-up), false when the kernel keeps it.
 bool pd_owns_device(PdRole role);
-
 /// @brief Structural policy-only predicate (issues #47/#51): true only
 /// for roles whose SDF row MUST NOT carry device caps (IRQ/MSIX/MMIO/
 /// DMA) — VFS_SRV by design, TERM_SRV/LOG_SRV/CAP_BROKER/WDOG_MON/
@@ -402,13 +406,11 @@ bool pd_owns_device(PdRole role);
 /// PROCFS_SRV, PROC_MGR, TIMER_SRV, SUPERVISOR; false otherwise.
 /// Compiled in every build (issue #655): pure predicate, never mints.
 bool sdf_policy_only(PdRole role);
-
 /// @brief Capture block topology for the BLOCK_SRV row (issue #47 S2):
 /// AHCI ABAR (PCI-discovered, x86) or virtio-blk transport ranges.
 /// Idempotent; keeps at most kMaxCapsPerRole page-aligned MMIO specs.
 /// @return true when capture ran (row may still be empty on unknown hw).
 bool capture_block_topology();
-
 /// @brief Capture NET topology for the NET row (#476 S3): HAL-only
 ///        discovery of a virtio-net transport (x86_64 PCI metadata /
 ///        off-x86 DTB/board slots).  Discovery only — never maps MMIO,
@@ -417,7 +419,6 @@ bool capture_block_topology();
 ///        still returns zero caps until the SMMU/IOMMU gate lands.
 /// @return true when a NIC topology was discovered.
 bool capture_net_topology();
-
 /// @brief True when @p role may compose with zero caps (explicit
 /// allowlist): VFS_SRV always (no ambient authority — the row is its
 /// memory-only data window; a zero-cap compose still starts the PD
@@ -428,6 +429,5 @@ bool capture_net_topology();
 /// WDOG_MON/PROCFS_SRV/PROC_MGR, empty sets by structural rule).
 /// Compiled in every build (issue #655): pure allowlist, never mints.
 bool sdf_zero_caps_allowed(PdRole role);
-
 } // namespace sdf
 } // namespace kernel

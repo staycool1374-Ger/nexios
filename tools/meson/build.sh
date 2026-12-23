@@ -47,6 +47,16 @@ if ! python3 "$ROOT/tools/sched_lock_scan.py" --root "$ROOT" --gate \
         --baseline "$ROOT/audits/sched-lock-baseline-722.txt" >&2 || true
     exit 1
 fi
+# Production footprint gate (#476 S5-A): all production source extensions
+# under src/kernel (excluding test), src/services and src/programs are pinned
+# in the baseline-anchored manifest with per-file/total ceilings and a legacy
+# identity content scan. Fail closed on .inl/.inc absorption, forbidden dirs,
+# manifest drift or ceiling overrun.
+if ! python3 "$ROOT/tools/meson/check_footprint.py" --root "$ROOT" \
+        --manifest "$ROOT/tools/meson/footprint-manifest.txt"; then
+    echo "FOOTPRINT GATE FAILED (#476 S5-A production closure)" >&2
+    exit 1
+fi
 MESON_BIN="$(command -v meson || true)"
 if [ -z "$MESON_BIN" ]; then
     echo "ERROR: meson not found (pip install 'meson==1.12.0')" >&2

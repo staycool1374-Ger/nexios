@@ -31,8 +31,8 @@
 #include <kernel/task/task.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/arch/irq_guard.hpp>
-#include <kernel/vfs/procfs.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/proc/proc_svc.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -161,23 +161,23 @@ JARVIS_TEST(watchdog_expiry_kill_default, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: /proc/<pid>/watchdog shows live state, write declined.
-// Input: lookup("1"), then lookup("watchdog") inside; read + write.
-// Expect: read shows "armed=" label; write returns VFS_INVALID (kick
-//         exclusively via syscall).
-// Depends: PidWatchdogVnode (issues #41/#277)
+// Testidea: /proc/<pid>/watchdog shows live state and is read-only.
+// Input: lookup("/proc/1/watchdog"), render via procfs_render_path.
+// Expect: lookup succeeds with mode read-only (no write bits); rendered
+//         bytes contain the "armed=" label (kick exclusively via syscall).
+// Depends: procfs_recorder / ProcfsNode (issues #41/#277, #476 S5-A)
 JARVIS_TEST(watchdog_proc_node_read, "PRE: vfsd | POST: none") {
-    vfs::Vnode *root = vfs::proc_fs.get_root();
-    JARVIS_ASSERT(root != nullptr);
-    vfs::Vnode *piddir = root->ops->lookup(*root, "1");
-    JARVIS_ASSERT(piddir != nullptr);
-    vfs::Vnode *wdog = piddir->ops->lookup(*piddir, "watchdog");
-    JARVIS_ASSERT(wdog != nullptr);
+    proc::ProcfsNode node{};
+    JARVIS_ASSERT(proc::procfs_lookup("/proc/1/watchdog", node));
+    JARVIS_ASSERT((node.mode & vfs::S_IFREG) != 0);
+    JARVIS_ASSERT((node.mode & 0222U) == 0);
     uint8_t buf[160] = {};
-    int64_t nread = wdog->ops->read(*wdog, buf, sizeof(buf) - 1, 0);
+    uint64_t nread = 0;
+    JARVIS_ASSERT(proc::procfs_render_path("/proc/1/watchdog", buf,
+                                           sizeof(buf), nread));
     JARVIS_ASSERT(nread > 0);
     bool has_armed = false;
-    for (int64_t i = 0; i + 6 <= nread; ++i) {
+    for (uint64_t i = 0; i + 6 <= nread; ++i) {
         if (buf[i] == 'a' && buf[i + 1] == 'r' && buf[i + 2] == 'm' &&
             buf[i + 3] == 'e' && buf[i + 4] == 'd' && buf[i + 5] == '=') {
             has_armed = true;
@@ -185,9 +185,6 @@ JARVIS_TEST(watchdog_proc_node_read, "PRE: vfsd | POST: none") {
         }
     }
     JARVIS_ASSERT(has_armed);
-    int64_t nwrote = wdog->ops->write(*wdog, buf, 1, 0);
-    JARVIS_ASSERT(nwrote == vfs::VFS_INVALID);
-    piddir->ops->close(*piddir);
 }
 
 // Runmode: kernel

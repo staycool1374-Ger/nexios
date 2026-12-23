@@ -22,7 +22,7 @@
 #include <test.hpp>
 #include <logger.hpp>
 #include <services/shell.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 
 using namespace kernel;
 
@@ -53,14 +53,14 @@ bool redirect_contains(const char *buf, const char *needle) {
 // Depends: service::Shell, service::Terminal
 JARVIS_TEST(shell_redirect_to_devnull, "PRE: vfsd, iocd | POST: none") {
     char cap[256] = {};
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("echo test > /dev/null");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(!redirect_contains(cap, "test"));
     char after[64] = {};
-    service::Terminal::capture_begin(after, sizeof(after));
-    service::Terminal::write("ALIVE");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_begin(after, sizeof(after));
+    kernel::console_client::write("ALIVE");
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(redirect_contains(after, "ALIVE"));
     JARVIS_TEST_PASS();
 }
@@ -75,9 +75,9 @@ JARVIS_TEST(shell_redirect_to_devnull, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell
 JARVIS_TEST(shell_redirect_no_target, "PRE: vfsd, iocd | POST: none") {
     char cap[256] = {};
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("echo test >");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(redirect_contains(cap, "test"));
     JARVIS_ASSERT(redirect_contains(cap, ">"));
     JARVIS_TEST_PASS();
@@ -95,15 +95,15 @@ JARVIS_TEST(shell_redirect_no_target, "PRE: vfsd, iocd | POST: none") {
 // Depends: service::Shell
 JARVIS_TEST(shell_redirect_capture_output, "PRE: vfsd, iocd | POST: none") {
     char cap[256] = {};
-    service::Terminal::capture_begin(cap, sizeof(cap));
+    kernel::console_client::capture_begin(cap, sizeof(cap));
     service::Shell::execute("garbing > /dev/null");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(redirect_contains(cap, "Unknown"));
     JARVIS_ASSERT(redirect_contains(cap, "garbing"));
     char cap2[256] = {};
-    service::Terminal::capture_begin(cap2, sizeof(cap2));
+    kernel::console_client::capture_begin(cap2, sizeof(cap2));
     service::Shell::execute("echo HELLO > /dev/null");
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
     JARVIS_ASSERT(!redirect_contains(cap2, "HELLO"));
     JARVIS_TEST_PASS();
 }

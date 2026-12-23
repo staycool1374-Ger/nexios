@@ -40,11 +40,11 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/keyboard.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 #include <kernel/ipc/ipc.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include "test_ring3_vehicle.hpp"
 #include "test_sched_helpers.hpp"

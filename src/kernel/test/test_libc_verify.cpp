@@ -33,13 +33,15 @@
 #include <kernel/memory/vmm.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/sync/semaphore.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include "test_sched_helpers.hpp"
+#include "test_vfs_fixture.hpp"
+
 #include <constants.hpp>
 
 using namespace kernel;
@@ -62,62 +64,27 @@ constexpr const char *kStdinData = "1234\n";
 // Writes in 4 KiB chunks (a single 174 KiB write exceeds tmpfs call
 // limits and returns short).
 void cleanup_image_file() {
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kImagePath);
+    (void)kernel::test::fixture::unlink(kImagePath);
 }
 
 uint64_t write_image_file() {
-    kernel::test::mark_vfs_touched();
     size_t size = static_cast<size_t>(_binary_libc_verify_img_end -
                                       _binary_libc_verify_img_start);
     if (size == 0)
         return 0;
-    if (vfs::create(kImagePath, 0) != 0)
-        return 0;
-    vfs::Vnode *file = vfs::resolve(kImagePath);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->write == nullptr) {
-        cleanup_image_file();
-        return 0;
-    }
-    size_t off = 0;
-    while (off < size) {
-        size_t chunk = size - off;
-        if (chunk > 4096)
-            chunk = 4096;
-        int64_t written = file->ops->write(
-            *file, _binary_libc_verify_img_start + off, chunk, off);
-        if (written <= 0) {
-            cleanup_image_file();
-            return 0;
-        }
-        off += static_cast<size_t>(written);
-    }
-    return (off == size) ? size : 0ULL;
+    (void)kernel::test::fixture::unlink(kImagePath);
+    return kernel::test::fixture::write(
+        kImagePath, _binary_libc_verify_img_start, size);
 }
 
 void cleanup_stdin_file() {
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kStdinPath);
+    (void)kernel::test::fixture::unlink(kStdinPath);
 }
 
 uint64_t write_stdin_file() {
-    kernel::test::mark_vfs_touched();
-    if (vfs::create(kStdinPath, 0) != 0)
-        return 0;
-    vfs::Vnode *file = vfs::resolve(kStdinPath);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->write == nullptr) {
-        cleanup_stdin_file();
-        return 0;
-    }
-    int64_t written = file->ops->write(
-        *file, reinterpret_cast<const uint8_t *>(kStdinData), 5, 0);
-    if (written != 5) {
-        cleanup_stdin_file();
-        return 0;
-    }
-    return 5ULL;
+    (void)kernel::test::fixture::unlink(kStdinPath);
+    return kernel::test::fixture::write(
+        kStdinPath, reinterpret_cast<const uint8_t *>(kStdinData), 5);
 }
 
 bool serial_contains(const char *buf, const char *needle) {
@@ -229,16 +196,13 @@ VerifyOutcome run_verify_impl(bool admitted) {
         cleanup_stdin_file();
         return out;
     }
-    vfs::Vnode *stdin_vnode = vfs::resolve(kStdinPath);
-    if (stdin_vnode == nullptr) {
+    if (!kernel::test::fixture::open_into_task_fd(*t, 0, kStdinPath,
+                                                 vfs::O_RDONLY)) {
         elf::ElfLoader::destroy_completed_tcb(t);
         cleanup_image_file();
         cleanup_stdin_file();
         return out;
     }
-    t->fd_table.fds[0].vnode = stdin_vnode;
-    t->fd_table.fds[0].offset = 0;
-    t->fd_table.fds[0].flags = 0;
 
     // Repoint stdout at a tmpfs capture file (byte-exact; UART
     // loopback overruns on bursts > 16 B and is undrainable mid-burst).
@@ -249,25 +213,14 @@ VerifyOutcome run_verify_impl(bool admitted) {
         cleanup_stdin_file();
         return out;
     }
-    kernel::test::mark_vfs_touched();
-    if (vfs::create(kStdoutPath, 0) != 0) {
+    (void)kernel::test::fixture::unlink(kStdoutPath);
+    if (!kernel::test::fixture::open_into_task_fd(
+            *t, 1, kStdoutPath, vfs::O_WRONLY | vfs::O_CREAT)) {
         elf::ElfLoader::destroy_completed_tcb(t);
         cleanup_image_file();
         cleanup_stdin_file();
         return out;
     }
-    vfs::Vnode *stdout_vnode = vfs::resolve(kStdoutPath);
-    if (stdout_vnode == nullptr) {
-        elf::ElfLoader::destroy_completed_tcb(t);
-        cleanup_image_file();
-        cleanup_stdin_file();
-        kernel::test::mark_vfs_touched();
-        vfs::unlink(kStdoutPath);
-        return out;
-    }
-    t->fd_table.fds[1].vnode = stdout_vnode;
-    t->fd_table.fds[1].offset = 0;
-    t->fd_table.fds[1].flags = 0;
 
     // The loader assigns prio 2, but the harness (prio 10) would starve a
     // lower-priority waitee forever after the first dispatch demotes the
@@ -319,19 +272,10 @@ VerifyOutcome run_verify_impl(bool admitted) {
     // Read back the stdout capture file, then tear down (BEFORE assert:
     // test_syscall.cpp:651-655 rule).
     {
-        vfs::Vnode *cap = vfs::resolve(kStdoutPath);
-        size_t pos = 0;
-        if (cap != nullptr && cap->ops != nullptr &&
-            cap->ops->read != nullptr) {
-            while (pos < sizeof(out.capture) - 1) {
-                int64_t rd = cap->ops->read(
-                    *cap, reinterpret_cast<uint8_t *>(out.capture + pos),
-                    1, pos);
-                if (rd <= 0)
-                    break;
-                pos += static_cast<size_t>(rd);
-            }
-        }
+        const int64_t rd = kernel::test::fixture::read(
+            kStdoutPath, reinterpret_cast<uint8_t *>(out.capture),
+            sizeof(out.capture) - 1);
+        size_t pos = rd > 0 ? static_cast<size_t>(rd) : 0;
         out.capture[pos] = '\0';
     }
     // Issue #431: reap every completed task, not just clean exits. A
@@ -349,8 +293,7 @@ VerifyOutcome run_verify_impl(bool admitted) {
     Scheduler::drain_zombie_list();
     cleanup_image_file();
     cleanup_stdin_file();
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kStdoutPath);
+    (void)kernel::test::fixture::unlink(kStdoutPath);
     out.joined = clean;
     out.clean_exit = clean;
     (void)exited;
@@ -446,9 +389,8 @@ JARVIS_TEST(libc_verify_scanf_read, "PRE: vfsd | POST: none") {
 JARVIS_TEST(libc_verify_ring3_create_trunc, "PRE: vfsd | POST: none") {
     constexpr const char *kCreated = "/tmp/libc_created.txt";
     constexpr const char *kEmpty = "/tmp/libc_empty.txt";
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kCreated); // stale cleanup from an aborted run
-    vfs::unlink(kEmpty);
+    (void)kernel::test::fixture::unlink(kCreated);
+    (void)kernel::test::fixture::unlink(kEmpty);
     VerifyOutcome o = run_verify_program();
     JARVIS_ASSERT(o.joined);
     JARVIS_ASSERT(serial_contains(o.capture, "LIBC_VERIFY: created 1 1"));
@@ -459,18 +401,14 @@ JARVIS_TEST(libc_verify_ring3_create_trunc, "PRE: vfsd | POST: none") {
     static const char kExpect[] = "created-by-ring3";
     char got[16]{};
     {
-        vfs::Vnode *f = vfs::resolve(kCreated);
-        JARVIS_ASSERT(f != nullptr && f->ops != nullptr &&
-                      f->ops->read != nullptr);
-        int64_t rd = f->ops->read(*f, reinterpret_cast<uint8_t *>(got),
-                                  sizeof(got), 0);
+        const int64_t rd = kernel::test::fixture::read(
+            kCreated, reinterpret_cast<uint8_t *>(got), sizeof(got));
         JARVIS_ASSERT(rd == 16);
     }
     for (size_t i = 0; i < sizeof(got); ++i)
         JARVIS_ASSERT(got[i] == kExpect[i]);
-    kernel::test::mark_vfs_touched();
-    vfs::unlink(kCreated);
-    vfs::unlink(kEmpty);
+    (void)kernel::test::fixture::unlink(kCreated);
+    (void)kernel::test::fixture::unlink(kEmpty);
     JARVIS_TEST_PASS();
 }
 

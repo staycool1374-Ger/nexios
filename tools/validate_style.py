@@ -275,14 +275,9 @@ class MemoryChecker(Checker):
     # (brace may be on its own line), which excludes calls/declarations.
     _func_start = re.compile(
         r'([\w]+(?:::[\w]+)*)\s*\([^;{}]*\)\s*(?:const\s*)?\{?\s*$')
-    # Boot-time driver/FS probe routines and the kernel entry point. These
-    # allocate a handful of objects exactly once during boot (not on any
-    # real-time path), so heap new/delete is accepted policy there.
+    # Kernel entry point only (#476 S5-A): the legacy driver/FS probe
+    # exemptions were retired with the in-kernel driver closure.
     _boot_alloc_funcs = {
-        "AhciDriver::probe",
-        "AtaPioDriver::probe_first_drive",
-        "VirtioBlkDriver::probe",
-        "virtio_net_probe",
         "higherhalf_entry",
     }
 
@@ -586,9 +581,8 @@ class FormattingChecker(Checker):
 
     _tab = re.compile(r"^\t", re.MULTILINE)
 
-    _excluded_files = {
-        "src/services/terminal/font.hpp",   # font glyph data tables
-    }
+    # #476 S5-A: no legacy-path formatting exclusion survives the closure.
+    _excluded_files: set[str] = set()
 
     def check_file(self, rel_path: str, text: str) -> None:
         if rel_path in self._excluded_files:
@@ -642,11 +636,6 @@ class RefOverPtrChecker(Checker):
         "src/kernel/memory/mempool.hpp",           # pool allocator - void* interface
         "src/kernel/memory/mempool.cpp",           # pool allocator - void* interface
         "src/kernel/gcov/gcov_handler.cpp",        # gcov callbacks - void* function pointers
-        "src/kernel/vfs/vfs.hpp",                  # VnodeOps function pointer signatures
-        "src/kernel/vfs/devfs.cpp",                # VFS callback signatures (buffer params)
-        "src/kernel/vfs/initrd_fs.cpp",            # VFS callback signatures (buffer params)
-        "src/kernel/vfs/pipe.cpp",                 # VFS callback signatures (buffer params)
-        "src/kernel/vfs/procfs.cpp",               # VFS callback signatures (buffer params)
         "src/kernel/task/task.hpp",                # internal TCB child list - nullable pointers
         "src/kernel/task/task.cpp",                # internal TCB child list - nullable pointers
         "src/kernel/task/scheduler.hpp",           # id_table helpers - internal hash table
@@ -1267,6 +1256,8 @@ def collect_source_files(root: str) -> list[tuple[str, str]]:
     workspace = Path.cwd().resolve()
 
     for path in root_path.rglob("*"):
+        # #476 S5-A: .inl/.inc are never admitted as production source
+        # (tools/meson/check_footprint.py additionally rejects them).
         if path.suffix not in (".cpp", ".hpp", ".h", ".c", ".S", ".asm"):
             continue
         if ".git" in path.parts or "build" in path.parts or "obj" in path.parts:

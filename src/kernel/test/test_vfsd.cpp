@@ -27,8 +27,9 @@
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/ipc/ipc.hpp>
@@ -65,7 +66,7 @@ void run_kernel_task(void (*entry)()) {
 ///        Returns true on transport success and fills @p reply_out.
 bool vfsd_roundtrip(uint64_t self_pid, uint64_t type, uint64_t arg0,
                     uint64_t arg1, const char *path, vfsd::Reply &reply_out) {
-    const uint64_t daemon_pid = vfsd::get_vfsd_pid();
+    const uint64_t daemon_pid = vfs_client::get_pid();
     if (daemon_pid == 0)
         return false;
     vfsd::Msg req{};
@@ -99,10 +100,10 @@ bool vfsd_roundtrip(uint64_t self_pid, uint64_t type, uint64_t arg0,
 // Runmode: kernel
 // Testidea: Verifies that the VFS daemon boots and registers its PID
 // Input: None
-// Expect: vfsd::get_vfsd_pid() returns a non-zero PID
+// Expect: vfs_client::get_pid() returns a non-zero PID
 // Depends: kernel/vfs/vfsd
 JARVIS_TEST(vfsd_boots_and_registers, "PRE: vfsd, iocd | POST: none") {
-    uint64_t pid = vfsd::get_vfsd_pid();
+    uint64_t pid = vfs_client::get_pid();
     Logger::info("[TEST:vfsd_boots_and_registers] pid=%u", pid);
     JARVIS_ASSERT(pid != 0);
     auto *task = Scheduler::find_task(pid);

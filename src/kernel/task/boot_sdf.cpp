@@ -7,7 +7,7 @@
     CONFIG_DRIVER_PD_KBD || CONFIG_DRIVER_PD_RTC ||                           \
     CONFIG_DRIVER_PD_FB || CONFIG_DRIVER_PD_BLOCK ||                          \
     CONFIG_DRIVER_PD_NET || CONFIG_VFS_SRV || CONFIG_BLOCK_SRV ||             \
-    CONFIG_TERM_SRV || CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                 \
+    CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                                    \
     CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
     CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV ||            \
     CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV)
@@ -18,6 +18,7 @@
 #include <kernel/task/task_fwd.hpp>
 #include <kernel/elf/boot_image.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/block_client.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_mgr.hpp>
@@ -25,9 +26,6 @@
 #include <kernel/arch/hal/display_topology.hpp>
 #include <kernel/arch/hal/irq_vectors.hpp>
 #include <kernel/iommu/iommu.hpp>
-#if !CONFIG_DRIVER_PD_FB
-#include <services/terminal/framebuffer.hpp>
-#endif
 #include <kernel/memory/address.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/arch/virtio.hpp>
@@ -37,11 +35,9 @@
 #else
 #include <kernel/arch/hal/fw_cfg.hpp>
 #endif
-
 namespace kernel {
 namespace sdf {
 namespace {
-
 // Row-metadata topology cells (unconditional, issue #655): read by the
 // always-compiled row query surface (`sdf_row` and friends). Written only
 // by the gated `capture_block_topology()` at boot compose. `[[maybe_unused]]`:
@@ -53,7 +49,6 @@ namespace {
 [[maybe_unused]] uint64_t g_block_irq_phys = 0;
 [[maybe_unused]] uint32_t g_block_ahci_bdf = 0;
 [[maybe_unused]] bool g_block_ahci_valid = false;
-
 // NET topology cells (#476 S3), written only by capture_net_topology()
 // from HAL discovery metadata; read by the always-compiled sdf_row(NET).
 [[maybe_unused]] bool g_net_present = false;
@@ -62,12 +57,39 @@ namespace {
 [[maybe_unused]] uint32_t g_net_irq_vector = 0;
 [[maybe_unused]] uint32_t g_net_pci_bdf = 0;
 [[maybe_unused]] bool g_net_msix = false;
-
+// Block shared backing cell (#476 S5-A): boot-lifetime, owned by
+// ensure_block_shared_backing(); static so sdf_row (pure) can read it.
+#if CONFIG_BLOCK_SRV
+uint64_t g_block_shared_phys = 0;
+uint64_t g_block_shared_pages = 0;
+#endif
 } // namespace
-
+#if CONFIG_BLOCK_SRV
+bool ensure_block_shared_backing() noexcept {
+    if (g_block_shared_phys != 0) {
+        return true;
+    }
+    static_assert(block_srv::kBlockDataOffset == arch::PAGE_SIZE,
+                  "VFS_BLOCK_SHARED alias requires block data offset == page");
+    const uint64_t pages = block_srv::kBlockRegionPages;
+    if (pages == 0) {
+        return false;
+    }
+    const uint64_t phys = PMM::alloc_user_contiguous(pages);
+    if (phys == 0) {
+        g_block_shared_phys = 0;
+        g_block_shared_pages = 0;
+        return false;
+    }
+    void *va = reinterpret_cast<void *>(arch::HHDM_OFFSET + phys);
+    memset(va, 0, static_cast<size_t>(pages) * arch::PAGE_SIZE);
+    g_block_shared_pages = pages;
+    __atomic_store_n(&g_block_shared_phys, phys, __ATOMIC_RELEASE);
+    return true;
+}
+#endif
 // Composed cap records moved to pd_registry (#476 S1): publication/read
 // runs under the dense Leaf lock and is generalized per role/cap.
-
 bool capture_net_topology() {
     g_net_present = false;
     g_net_mmio_phys = 0;
@@ -98,19 +120,12 @@ bool capture_net_topology() {
     }
     return g_net_present;
 }
-
 } // namespace sdf
-
 namespace display_topology {
-
 namespace {
-
 Topology g_topology{};
-
 } // namespace
-
 const Topology &get() noexcept { return g_topology; }
-
 bool dma_allowed() noexcept {
 #if defined(CONFIG_ARCH_X86_64)
     // x86_64 has the VT-d gate; the LFB path itself needs no DMA.
@@ -122,7 +137,6 @@ bool dma_allowed() noexcept {
     return kernel::iommu::IoMmuManager::probe();
 #endif
 }
-
 bool capture() noexcept {
     g_topology = Topology{};
 #if defined(CONFIG_ARCH_X86_64)
@@ -164,9 +178,7 @@ bool capture() noexcept {
         g_topology.virtio_mmio_size = 0x1000U;
         g_topology.virtio_irq = transport.mmio_irq;
     } else {
-        uint16_t selector = 0;
-        if (kernel::fwcfg::fw_cfg_probe() &&
-            kernel::fwcfg::fw_cfg_find_file("etc/ramfb", selector)) {
+        if (kernel::fwcfg::discovery_ramfb_present()) {
             g_topology.backend = Backend::Ramfb;
             g_topology.name = "ramfb";
             g_topology.width = kMaxScanoutWidth;
@@ -183,7 +195,6 @@ bool capture() noexcept {
 #endif
     return g_topology.backend != Backend::None;
 }
-
 bool ensure_scanout_backing() noexcept {
 #if defined(CONFIG_ARCH_X86_64)
     return g_topology.backend == Backend::Multiboot2Lfb &&
@@ -219,12 +230,9 @@ bool ensure_scanout_backing() noexcept {
     return true;
 #endif
 }
-
 } // namespace display_topology
 } // namespace kernel
-
 #if NEXIOS_SDF_COMPOSE_ENABLED
-
 #include <kernel/task/task.hpp>
 #include <kernel/cap/cap.hpp>
 #include <kernel/cap/mmio.hpp>
@@ -239,11 +247,12 @@ bool ensure_scanout_backing() noexcept {
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/ipc/shm_ring.hpp>
-
+#if CONFIG_BLOCK_SRV
+#include <kernel/ipc/block_client.hpp>
+#endif
 namespace kernel {
 namespace sdf {
 namespace {
-
 // Captured block topology (issue #47 S2): set once by
 // capture_block_topology() before reboot_from_table()'s IrqGuard.
 // (Row cells hoisted above the guard, issue #655.)
@@ -255,7 +264,6 @@ bool g_block_dma = false;
 // Captured AHCI BDF (issue #47 step-b2): valid when an AHCI HBA was
 // found; the MSIX row variant conveys (bdf, entry 0).
 // (BDF/valid cells hoisted above the guard, issue #655.)
-
 // Last SHM mint record: mint_one stages (phys, pages) here; sdf_compose
 // snapshots them per index and publishes the generalized role record set
 // into pd_registry only after the whole row composes (all-or-nothing — a
@@ -269,7 +277,6 @@ uint64_t g_last_shm_pages = 0;
 // mint_one, so rows with one DMA_REGION window publish it on success.
 uint64_t g_last_dma_phys = 0;
 uint64_t g_last_dma_pages = 0;
-
 /// @brief Mint one CapSpec into the task CSpace (all-or-nothing caller).
 /// @return slot index or -1. Created caps are disposed by the caller on
 ///         any later failure (rollback) or owned by the CSpace on success.
@@ -484,7 +491,6 @@ int mint_one(TaskControlBlock &task, const CapSpec &spec, uint32_t *gen_out) {
     }
     return slot;
 }
-
 void rollback(TaskControlBlock &task, const int *slots, uint64_t count) {
     task.ensure_cspace();
     cap::CNode *space = task.get_cspace();
@@ -497,9 +503,7 @@ void rollback(TaskControlBlock &task, const int *slots, uint64_t count) {
         }
     }
 }
-
 } // namespace
-
 bool capture_block_topology() {
     g_block_mmio_count = 0;
     g_block_dma = false;
@@ -560,7 +564,6 @@ bool capture_block_topology() {
     g_block_dma = kernel::iommu::IoMmuManager::probe_hardware();
     return true;
 }
-
 // The server-PD gate above covers compose machinery with server-type
 // dependencies. The two pure bound helpers below intentionally compile
 // unconditionally (F10 QE seam, testbed cap_sdf): values-only over header
@@ -573,21 +576,17 @@ bool capture_block_topology() {
 } // namespace sdf
 } // namespace kernel
 #endif // NEXIOS_SDF_COMPOSE_ENABLED (mint machinery + capture; row metadata lives above, unconditional)
-
 // Namespace reopened: the kernel::sdf opening above sits inside the gated
 // region, so the unconditional helpers below need their own scope.
 namespace kernel {
 namespace sdf {
-
 bool sdf_shm_tx_phys(PdRole role, uint64_t &phys_out, uint64_t &pages_out) {
     return pd_registry::get_role_shm(role, phys_out, pages_out);
 }
-
 bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
                     uint64_t &pages_out) {
     return pd_registry::get_role_frame(role, idx, phys_out, pages_out);
 }
-
 uint64_t sdf_row(PdRole role, CapSpec *out) {
     if (out == nullptr) {
         return 0;
@@ -660,7 +659,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 #endif
     }
     case PdRole::FB: {
-#if CONFIG_DRIVER_PD_FB
         // Console PD row (#476 S2): parse by tag, never fixed index:
         //   CONSOLE_RING   SHM text ring (kernel -> console PD);
         //   CONSOLE_STATUS DMA_REGION render/status counters;
@@ -757,37 +755,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
 #endif
         (void)transport;
         return n;
-#else
-        // Default-off (#476 S2 behavior unchanged): pre-S2 row driven by
-        // the legacy kernel Framebuffer probe (fixed order SHM ring,
-        // DMA status, scanout chunks of MMIO/FRAME per backing).
-        uint64_t n = 0;
-        out[n++] = CapSpec{CapKind::SHM, 0,
-                           kConsoleRingPages * arch::PAGE_SIZE, 0, 0};
-        out[n++] = CapSpec{CapKind::DMA_REGION, 0,
-                           kConsoleStatusPages * arch::PAGE_SIZE, 0, 0};
-        const uint64_t phys = service::Framebuffer::scanout_phys();
-        const uint64_t bytes = service::Framebuffer::scanout_bytes();
-        if (phys != 0 && bytes != 0) {
-            const bool ram = service::Framebuffer::scanout_ram_backed();
-            const uint64_t chunk =
-                ram ? kConsoleFrameChunk : kConsoleMmioChunk;
-            const uint64_t chunks = (bytes + chunk - 1) / chunk;
-            if (chunks > kConsoleMaxScanoutChunks) {
-                return n;
-            }
-            const CapKind kind = ram ? CapKind::FRAME : CapKind::MMIO;
-            for (uint64_t i = 0; i < chunks && n < kMaxCapsPerRole; ++i) {
-                const uint64_t off = i * chunk;
-                uint64_t size = bytes - off;
-                if (size > chunk) {
-                    size = chunk;
-                }
-                out[n++] = CapSpec{kind, phys + off, size, 0, 0};
-            }
-        }
-        return n;
-#endif
     }
     case PdRole::BLOCK:
         // Retired (#476): block-srv is the sole block owner; drv-block is
@@ -871,6 +838,20 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
             out[n++] = CapSpec{CapKind::DMA_REGION, 0, size, 0, 0, 0, 0,
                                CapTag::VFS_INITRD_CHUNK};
         }
+#if CONFIG_BLOCK_SRV
+        // #476 S5-A: 1-page FRAME alias into the boot-lifetime block shared
+        // backing data page (block_phys + block_srv::kBlockDataOffset).  Omitted when
+        // the backing allocation failed (VFSD still binds, FAT32 degraded).
+        if (g_block_shared_phys != 0 && g_block_shared_pages != 0) {
+            if (n >= kMaxCapsPerRole) {
+                return 0;
+            }
+            out[n++] = CapSpec{CapKind::FRAME,
+                               g_block_shared_phys + block_srv::kBlockDataOffset,
+                               arch::PAGE_SIZE, 0, 0, 0, 0,
+                               CapTag::VFS_BLOCK_SHARED};
+        }
+#endif
         return n;
     }
     case PdRole::BLOCK_SRV: {
@@ -882,11 +863,21 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // 4-page sector/queue window is the first cap.  Degraded rows
         // compose zero caps (explicit allowlist, logged by caller).
         uint64_t n = 0;
-        if (n < kMaxCapsPerRole) {
-            out[n++] = CapSpec{CapKind::DMA_REGION, 0,
-                               4 * arch::PAGE_SIZE, 0, 0, 0, 0,
-                               CapTag::BLOCK_SHARED};
+#if CONFIG_BLOCK_SRV
+        // #476 S5-A: backing is allocated once at boot/compose; sdf_row is
+        // a pure query.  Absent backing => capless degraded row (allowed by
+        // sdf_zero_caps_allowed(BLOCK_SRV)); block I/O fails closed.
+        if (g_block_shared_phys == 0 || g_block_shared_pages == 0) {
+            return 0;
         }
+        if (n < kMaxCapsPerRole) {
+            out[n++] = CapSpec{CapKind::FRAME, g_block_shared_phys,
+                               g_block_shared_pages * arch::PAGE_SIZE, 0, 0,
+                               0, 0, CapTag::BLOCK_SHARED};
+        }
+#else
+        return 0;
+#endif
 #if defined(CONFIG_ARCH_X86_64)
 #if CONFIG_BLOCK_SRV_AHCI_MSI
         if (g_block_ahci_valid && n + 2 <= kMaxCapsPerRole &&
@@ -916,10 +907,11 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
                                CapTag::BLOCK_IRQ};
         }
 #else
-        // aarch64/riscv64: no probed IOMMU -> fail-closed degraded row.
+        // aarch64/riscv64: no probed IOMMU -> degraded device caps, but the
+        // FRAME BLOCK_SHARED cap remains (VFSD binds; FAT32 live bit 0).
         if (!kernel::iommu::IoMmuManager::probe() ||
             g_block_mmio_count == 0 || g_block_irq_vector == 0) {
-            return 0;
+            return n;
         }
         if (n < kMaxCapsPerRole) {
             CapSpec mmio = g_block_mmio[0];
@@ -933,7 +925,7 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
                 out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0,
                                    irq_vec, 0, 0, 0, CapTag::BLOCK_IRQ};
             } else {
-                return 0;
+                return n;
             }
         }
 #endif
@@ -1008,7 +1000,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
     }
     return 0;
 }
-
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
     // WDOG_MON + PROCFS_SRV + PROC_MGR + TIMER_SRV + SUPERVISOR + SYNC_SRV
@@ -1025,7 +1016,6 @@ bool sdf_zero_caps_allowed(PdRole role) {
            role == PdRole::SYNC_SRV || role == PdRole::SHM_MGR ||
            role == PdRole::ENTROPY_SRV || role == PdRole::SCHED_POLICY_SRV;
 }
-
 bool sdf_policy_only(PdRole role) {
     // Structural no-double-ownership rule (issues #47/#51, #240, #390,
     // #54, #564, #194, #191, #565, #567, #566, #568): policy-only roles must
@@ -1039,7 +1029,6 @@ bool sdf_policy_only(PdRole role) {
            role == PdRole::SHM_MGR || role == PdRole::ENTROPY_SRV ||
            role == PdRole::SCHED_POLICY_SRV;
 }
-
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
     pd_registry::CapRecord rec{};
     if (!pd_registry::get_role_cap(role, idx, rec)) {
@@ -1049,7 +1038,6 @@ bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
     gen = rec.gen;
     return true;
 }
-
 bool sdf_compose(TaskControlBlock &task, PdRole role) {
     CapSpec specs[kMaxCapsPerRole] = {};
     // Issue #191 (S1) + #646 (S2, INV-B): clear the persisted slot cells
@@ -1069,6 +1057,11 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     if (role == PdRole::VFS_SRV && boot_image::initrd_oversize()) {
         return false; // fail closed: initrd exceeds CONFIG_VFS_INITRD_MAX_BYTES
     }
+#if CONFIG_BLOCK_SRV
+    if (role == PdRole::BLOCK_SRV || role == PdRole::VFS_SRV) {
+        (void)ensure_block_shared_backing();
+    }
+#endif
 #if CONFIG_DRIVER_PD_FB
     // SDF mint allocates the single contiguous PMM scanout backing for
     // RAM-backed displays before the FB row is built; degraded/no-SMMU
@@ -1207,6 +1200,10 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         } else if (specs[i].kind == CapKind::DMA_REGION) {
             rec.addr = dma_phys[i];
             rec.pages = dma_pages[i];
+        } else if (specs[i].kind == CapKind::FRAME) {
+            rec.addr = specs[i].addr;
+            rec.pages = (specs[i].size + arch::PAGE_SIZE - 1) /
+                        arch::PAGE_SIZE;
         } else {
             rec.addr = specs[i].addr;
         }
@@ -1228,13 +1225,11 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     return false;
 #endif
 }
-
 bool sdf_rebind(TaskControlBlock &task, PdRole role) {
     // Restart path: disposal (revoke + drain) is owned by the caller;
     // re-derive only — never inherit a domain, vector, or mapping.
     return sdf_compose(task, role);
 }
-
 bool pd_owns_device(PdRole role) {
     switch (role) {
     case PdRole::SERIAL:
@@ -1270,7 +1265,6 @@ bool pd_owns_device(PdRole role) {
     }
     return false;
 }
-
 RowBounds sdf_role_bounds(PdRole role) {
     // Values-only over the existing rows (F10 mechanism). Unknown roles
     // read zero bounds (fail closed downstream). M5 (#191): the
@@ -1299,7 +1293,6 @@ RowBounds sdf_role_bounds(PdRole role) {
     }
     return row;
 }
-
 bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
                       errors::SdfError &err_out) {
     err_out = errors::SDF_ERR_OK;
@@ -1342,7 +1335,6 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
     }
     return true;
 }
-
 RestartClass sdf_role_restart_class(PdRole role) {
     // §9.3 classes, issue #191. SUPERVISOR is Critical (no restart; the
     // Q12 two-phase lands at M12). Every other composed role is
@@ -1386,7 +1378,6 @@ RestartClass sdf_role_restart_class(PdRole role) {
     }
     return RestartClass::Critical;
 }
-
 bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     // Issue #191: declaration probe for §9.3 R-MEM. Every composed role
     // declares a fail-safe contribution at M5 (the safe-output/quiesce
@@ -1421,7 +1412,6 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     }
     return false;
 }
-
 uint64_t sdf_role_channels(PdRole role, ChannelSpec *out) {
     // Issue #191: SUPERVISOR declares one DEATH_NOTIFY channel; every
     // other role declares none at M5 (channels mint at M12).
@@ -1434,7 +1424,6 @@ uint64_t sdf_role_channels(PdRole role, ChannelSpec *out) {
     }
     return 0;
 }
-
 bool sdf_check_composition(errors::SdfError &err_out) {
     // Issue #191: the exact INV-MK-2 close. Pure, no locks, no state.
     // Sums every role's declared demand against the §7.3 system bounds
@@ -1487,7 +1476,6 @@ bool sdf_check_composition(errors::SdfError &err_out) {
     }
     return true;
 }
-
 } // namespace sdf
 } // namespace kernel
 

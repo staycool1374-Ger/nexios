@@ -123,6 +123,46 @@ JARVIS_TEST(config_sporadic_budget_le_period, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: Legacy kernel VFS/driver/terminal headers are gone (issue #476
+//           S5-A closure); retained config macros stay structurally valid in
+//           both default-OFF and ON-override builds.  Compile-time probes
+//           cover the 8 named deleted header categories; the host
+//           test_footprint_gate proves zero legacy dirs/manifest closure.
+// Input: Compile-time __has_include probes + config macro bounds.
+// Expect: Deleted-header categories absent; retired CONFIG_TERM_SRV errors.
+// Depends: include tree, kernel/nexios_config.h
+JARVIS_TEST(kernel_footprint_no_vfs_driver_terminal,
+             "PRE: none | POST: none") {
+#if defined(__has_include)
+#if __has_include(<kernel/vfs/vfs.hpp>) ||                                   \
+    __has_include(<kernel/vfs/vfs_srv.hpp>) ||                                \
+    __has_include(<kernel/driver/driver.hpp>) ||                             \
+    __has_include(<kernel/driver/block_srv.hpp>) ||                          \
+    __has_include(<kernel/term/term_srv.hpp>) ||                             \
+    __has_include(<kernel/console/urc.hpp>) ||                               \
+    __has_include(<services/terminal/terminal.hpp>) ||                       \
+    __has_include(<services/terminal/framebuffer.hpp>)
+#error "legacy kernel VFS/driver/terminal headers must be deleted (S5-A)"
+#endif
+#endif
+#ifdef CONFIG_TERM_SRV
+#error "CONFIG_TERM_SRV retired in #476 S5-A"
+#endif
+    JARVIS_ASSERT(CONFIG_VFS_SRV == 0 || CONFIG_VFS_SRV == 1);
+    JARVIS_ASSERT(CONFIG_BLOCK_SRV == 0 || CONFIG_BLOCK_SRV == 1);
+    JARVIS_ASSERT(CONFIG_DRIVER_PD_SERIAL == 0 || CONFIG_DRIVER_PD_SERIAL == 1);
+    JARVIS_ASSERT(CONFIG_DRIVER_PD_RTC == 0 || CONFIG_DRIVER_PD_RTC == 1);
+    JARVIS_ASSERT(CONFIG_DRIVER_PD_FB == 0 || CONFIG_DRIVER_PD_FB == 1);
+    JARVIS_ASSERT(CONFIG_DRIVER_PD_NET == 0 || CONFIG_DRIVER_PD_NET == 1);
+    JARVIS_ASSERT(CONFIG_SERIAL_TX_SHM == 0 || CONFIG_SERIAL_TX_SHM == 1);
+    JARVIS_ASSERT(CONFIG_DRIVER_PD_MAX_CAPS > 0);
+    JARVIS_ASSERT(CONFIG_CAP_MAX_FRAME_MAPS > 0);
+    JARVIS_ASSERT(CONFIG_SHM_MGR_MAX_RINGS > 0);
+    JARVIS_ASSERT(CONFIG_VFS_MAX_CHANNELS > 0);
+    JARVIS_TEST_PASS();
+}
+
 void register_config_checks_tests() {
     Logger::info("Registering config-check tests");
     JARVIS_REGISTER_TEST(config_ceiling_ge_max_prio);
@@ -130,4 +170,5 @@ void register_config_checks_tests() {
     JARVIS_REGISTER_TEST(config_stack_size_bounds);
     JARVIS_REGISTER_TEST(config_hard_rt_dependents);
     JARVIS_REGISTER_TEST(config_sporadic_budget_le_period);
+    JARVIS_REGISTER_TEST(kernel_footprint_no_vfs_driver_terminal);
 }

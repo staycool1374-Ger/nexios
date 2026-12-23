@@ -29,7 +29,7 @@
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include "test_ring3_vehicle.hpp"
 

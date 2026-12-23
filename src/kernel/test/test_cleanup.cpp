@@ -24,7 +24,7 @@
 #include <kernel/test/resource_tracker.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/task.hpp>
-#include <kernel/driver/driver.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/irq_thread.hpp>
@@ -66,8 +66,8 @@ void test_cleanup_all() {
     }
     Scheduler::reap_orphans();
 
-    // ---- 3. Unload all drivers ----
-    DriverRegistry::unload_all();
+    // ---- 3. Reset PD registry (drivers retired, #476 S5-A) ----
+    pd_registry::reset_for_test();
 
     // ---- 4. Clear dmesg ----
     kernel::log::DmesgService::instance().clear();

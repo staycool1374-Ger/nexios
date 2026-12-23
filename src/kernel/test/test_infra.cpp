@@ -27,8 +27,9 @@
 #include <kernel/core/global_state.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/task/scheduler.hpp>
-#include <kernel/vfs/vfsd.hpp>
-#include <kernel/driver/iocd.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/iocd_client.hpp>
 
 using namespace kernel;
 
@@ -69,7 +70,7 @@ JARVIS_TEST(infra_mark_vfs_touched_sets_flag, "PRE: none | POST: none") {
 //           the lazy path skips daemon reload entirely (v0.3.8, ~70-80%
 //           overhead reduction).  This test records the PIDs, touches
 //           nothing, and the next snapshot_restore is expected to keep them.
-// Input: Record vfsd::get_vfsd_pid() / iocd::get_iocd_pid(); verify tasks
+// Input: Record vfs_client::get_pid() / iocd::get_iocd_pid(); verify tasks
 //        exist; snapshot/restore between tests must not change them.
 // Expect: Both PIDs non-zero and their TCBs live.  Guard: if no snapshot is
 //         active (harness isolation disabled) the test FAILS rather than
@@ -82,7 +83,7 @@ JARVIS_TEST(infra_daemon_state_preserved_when_vfs_untouched,
         JARVIS_FAIL("snapshot isolation inactive — cannot verify restore "
                     "preservation (refusing to pass vacuously)");
     }
-    uint64_t vfsd_pid = vfsd::get_vfsd_pid();
+    uint64_t vfsd_pid = vfs_client::get_pid();
     uint64_t iocd_pid = iocd::get_iocd_pid();
     JARVIS_ASSERT_FMT(vfsd_pid != 0, "vfsd PID must be registered");
     JARVIS_ASSERT_FMT(iocd_pid != 0, "iocd PID must be registered");

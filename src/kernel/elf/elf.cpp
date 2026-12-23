@@ -473,7 +473,7 @@ recover_argv:
 
 /// @brief Open /dev/tty as stdin/stdout/stderr for a new task.
 static void open_std_fds(TaskControlBlock &tcb) {
-    vfs_client::local_open_std_fds(tcb);
+    cap::fd_open_std_tty(tcb.fd_table);
 }
 
 static void install_segment_canaries(TaskControlBlock *tcb,
@@ -925,7 +925,7 @@ bool exec_into_current(const ELF64Header *hdr, const uint8_t *data,
     tcb->program_break_start = mem::HEAP_VADDR;
     tcb->program_break = mem::HEAP_VADDR + INITIAL_HEAP_SIZE;
 
-    vfs_client::local_prepare_exec_std_fds(*tcb);
+    cap::fd_prepare_exec_std_tty(tcb->fd_table);
 
 #if defined(CONFIG_ARCH_X86_64)
     regs[17] = hdr->entry;

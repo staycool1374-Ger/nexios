@@ -46,7 +46,8 @@
 #include <kernel/test/test_isolate.hpp>
 #include <kernel/elf/elf_loader.hpp>
 #include <signal.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/test/test_vfs_fixture.hpp>
 
 /// @brief aarch64 EL0 fork smoke test (issue #104): the fork-marker program
 ///        forks; the child prints CHILD-MARKER and exits 0; the parent
@@ -70,37 +71,18 @@ constexpr const char *kFmImagePath = "/tmp/fork_marker.elf";
 constexpr const char *kFmStdoutPath = "/tmp/fork_stdout.txt";
 
 void fm_cleanup(const char *path) {
-    kernel::test::mark_vfs_touched();
-    kernel::vfs::unlink(path);
+    (void)kernel::test::fixture::unlink(path);
 }
 
 uint64_t fm_write_file(const char *path, const uint8_t *data, size_t size) {
-    kernel::test::mark_vfs_touched();
     if (size == 0)
         return 0;
-    if (kernel::vfs::create(path, 0) != 0)
-        return 0;
-    kernel::vfs::Vnode *file = kernel::vfs::resolve(path);
-    if (file == nullptr || file->ops == nullptr ||
-        file->ops->write == nullptr) {
+    const uint64_t written = kernel::test::fixture::write(path, data, size);
+    if (written != size) {
         fm_cleanup(path);
         return 0;
     }
-    // 4 KiB chunks: a single large write exceeds tmpfs call limits.
-    size_t off = 0;
-    while (off < size) {
-        size_t chunk = size - off;
-        if (chunk > 4096)
-            chunk = 4096;
-        int64_t written =
-            file->ops->write(*file, data + off, chunk, off);
-        if (written <= 0) {
-            fm_cleanup(path);
-            return 0;
-        }
-        off += static_cast<size_t>(written);
-    }
-    return (off == size) ? size : 0ULL;
+    return written;
 }
 
 bool fm_capture_contains(const char *capbuf, const char *needle) {
@@ -140,15 +122,11 @@ JARVIS_TEST(aarch64_fork_marker_smoke, "PRE: none | POST: none") {
                       "take_completed failed");
     JARVIS_ASSERT_FMT(t->fd_table.fds[1].used, "fd1 not set by loader");
     test::mark_vfs_touched();
-    JARVIS_ASSERT_FMT(vfs::create(kFmStdoutPath, 0) == 0,
-                      "stdout create failed");
-    vfs::Vnode *cap_vn = vfs::resolve(kFmStdoutPath);
-    JARVIS_ASSERT_FMT(cap_vn != nullptr, "stdout resolve failed");
-    // Direct slot overwrite (no free/alloc: destroy_completed_tcb no-dec
-    // discipline, mirroring test_libc_verify).
-    t->fd_table.fds[1].vnode = cap_vn;
-    t->fd_table.fds[1].offset = 0;
-    t->fd_table.fds[1].flags = 0;
+    (void)test::fixture::unlink(kFmStdoutPath);
+    (void)test::fixture::write(kFmStdoutPath, nullptr, 0);
+    JARVIS_ASSERT_FMT(test::fixture::open_into_task_fd(
+                          *t, 1, kFmStdoutPath, vfs::O_WRONLY),
+                      "stdout open failed");
     // Prio 11: the harness idles lower-priority waitees would starve
     // (every driven test uses >= 11).  Set before add_task (not yet
     // queued: no re-bucket needed).
@@ -165,30 +143,18 @@ JARVIS_TEST(aarch64_fork_marker_smoke, "PRE: none | POST: none") {
     // Read back the capture BEFORE teardown; teardown mirrors the
     // test_syscall.cpp fixture pattern (is_valid + terminate-if-needed).
     static char capbuf[256];
-    size_t pos = 0;
-    {
-        vfs::Vnode *cap = vfs::resolve(kFmStdoutPath);
-        if (cap != nullptr && cap->ops != nullptr &&
-            cap->ops->read != nullptr) {
-            while (pos < sizeof(capbuf) - 1) {
-                int64_t rd = cap->ops->read(
-                    *cap, reinterpret_cast<uint8_t *>(capbuf + pos), 1,
-                    pos);
-                if (rd <= 0)
-                    break;
-                pos += static_cast<size_t>(rd);
-            }
-        }
-        capbuf[pos] = '\0';
-    }
+    const int64_t cap_rd = test::fixture::read(
+        kFmStdoutPath, reinterpret_cast<uint8_t *>(capbuf),
+        sizeof(capbuf) - 1);
+    const size_t pos = cap_rd > 0 ? static_cast<size_t>(cap_rd) : 0;
+    capbuf[pos] = '\0';
     bool parent_ok = fm_capture_contains(capbuf, "PARENT-OK");
     if (TaskControlBlock::is_valid(t) &&
         (t->state != TaskState::TERMINATED || t->exit_code == 0))
         Scheduler::terminate(*t, 0);
     Scheduler::drain_zombie_list();
     fm_cleanup(kFmImagePath);
-    test::mark_vfs_touched();
-    vfs::unlink(kFmStdoutPath);
+    fm_cleanup(kFmStdoutPath);
     JARVIS_ASSERT_FMT(clean, "fork-marker did not exit clean");
     JARVIS_ASSERT_FMT(parent_ok, "PARENT-OK missing from capture");
     JARVIS_TEST_PASS();

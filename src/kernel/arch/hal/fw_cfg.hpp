@@ -19,10 +19,10 @@
  */
 
 /// @file fw_cfg.hpp (clean S4 home)
-/// @brief Minimal QEMU fw_cfg MMIO driver (issue #394 Slice B). Register
-/// file only: no interrupts, no allocation, bounded polls. Wire order is
-/// big-endian throughout (selector, DMA control/length/address, file
-/// payloads); the helpers byte-swap from host order explicitly.
+/// @brief QEMU fw_cfg boot-discovery probe (issue #394 Slice B; retained
+/// home #476 S5-A `arch/boot_discovery.cpp`). Read-only signature and
+/// file-directory discovery for `etc/ramfb`; no device programming or DMA
+/// (console PD owns fw_cfg writes).
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
@@ -49,13 +49,8 @@ inline constexpr uint64_t FW_CFG_DMA = 0x10;      // u64 BE DMA address
 // Well-known selectors.
 inline constexpr uint16_t FW_CFG_SIG = 0x0000;      // "QEMU" (4 bytes)
 inline constexpr uint16_t FW_CFG_FILE_DIR = 0x0019; // file directory
-// DMA control bits.
-inline constexpr uint32_t FW_CFG_DMA_ERROR = 1U << 0;
-inline constexpr uint32_t FW_CFG_DMA_SELECT = 1U << 3;
-inline constexpr uint32_t FW_CFG_DMA_WRITE = 1U << 4;
 // Bounds.
 inline constexpr uint32_t FW_CFG_MAX_DIR_FILES = 128;
-inline constexpr int FW_CFG_DMA_TIMEOUT_ITERS = 1000000;
 
 /// @brief fw_cfg MMIO virtual base (HHDM alias / identity, same convention
 /// as virtio_mmio_virt()).
@@ -94,9 +89,9 @@ bool fw_cfg_probe();
 /// @return true on success.
 bool fw_cfg_find_file(const char *name, uint16_t &selector);
 
-/// @brief DMA-write @p len bytes from @p src into file @p selector.
-/// @return true on completion without the ERROR bit.
-bool fw_cfg_dma_write(uint16_t selector, const void *src, uint32_t len);
+/// @brief True when fw_cfg advertises the `etc/ramfb` file (read-only).
+bool discovery_ramfb_present();
+
 
 } // namespace kernel::fwcfg
 

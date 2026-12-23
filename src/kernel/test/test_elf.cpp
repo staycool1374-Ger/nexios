@@ -25,7 +25,8 @@
 #include <kernel/memory/pmm.hpp>
 #include <constants.hpp>
 #include <string.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
+#include <kernel/cap/fd_table.hpp>
 
 using namespace kernel;
 
@@ -232,12 +233,12 @@ JARVIS_TEST(elf_load_invalid_segment, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
-// Testidea: Validates that elf::load sets up stdin/stdout/stderr file
-// descriptors pointing to /dev/tty for the new task.
+// Testidea: Validates that elf::load sets up stdin/stdout/stderr as
+// /dev/tty special descriptors (FdKind::DEV_TTY) for the new task.
 // Input: A minimal ELF64 binary constructed via build_minimal_elf
-// Expect: JARVIS_ASSERT checks tcb non-null, /dev/tty resolves, and fd_table
-// entries 0-2 exist, are used, and point to the tty vnode
-// Depends: test, elf, vfs
+// Expect: JARVIS_ASSERT checks tcb non-null, fd_table entries 0-2 exist,
+// are used, and are DEV_TTY special fds (no Vnode engine).
+// Depends: test, elf, cap/fd_table
 JARVIS_TEST(elf_load_sets_std_fds, "PRE: vfsd, iocd | POST: none") {
     elf::ELF64Header hdr{};
     elf::ELF64ProgramHeader phdr{};
@@ -247,14 +248,11 @@ JARVIS_TEST(elf_load_sets_std_fds, "PRE: vfsd, iocd | POST: none") {
     auto *tcb = elf::load(&hdr, data);
     JARVIS_ASSERT(tcb != nullptr);
 
-    auto *tty = vfs::resolve("/dev/tty");
-    JARVIS_ASSERT(tty != nullptr);
-
     for (int fd = 0; fd < 3; ++fd) {
         auto *f = tcb->fd_table.get(fd);
         JARVIS_ASSERT(f != nullptr);
         JARVIS_ASSERT(f->used);
-        JARVIS_ASSERT(f->vnode == tty);
+        JARVIS_ASSERT(cap::fd_is_kind(*f, cap::FdKind::DEV_TTY));
     }
 
     tcb->cleanup();

@@ -107,6 +107,25 @@ def load_manifest(arch, lang):
     )
 
 
+def load_config_defs(builddir):
+    """Return the explicit -DCONFIG_* tokens declared in this builddir."""
+    cmd = Path(builddir) / "meson-private" / "cmd_line.txt"
+    if not cmd.exists():
+        return set()
+    for line in cmd.read_text().splitlines():
+        if line.startswith("config_defs"):
+            _, _, val = line.partition("=")
+            val = val.strip().strip("\"'")
+            return {t.strip() for t in val.split(",") if t.strip()}
+    return set()
+
+
+def extra_flags(actual_set, expected_set, config_defs):
+    """Extra flags allowed only when declared in builddir config_defs."""
+    return sorted(f for f in actual_set - expected_set
+                  if f not in config_defs)
+
+
 def main():
     """Compare real per-TU flags against the frozen manifests."""
     if len(sys.argv) != 3:
@@ -114,6 +133,13 @@ def main():
         return 2
     builddir = Path(sys.argv[1])
     arch = sys.argv[2]
+    config_defs = load_config_defs(builddir)
+    # Self-check teeth: declared CONFIG tokens pass, undeclared CONFIG and
+    # non-CONFIG extras still fail.
+    assert extra_flags({"-DCONFIG_X=1", "-DCONFIG_Y=2", "-DSOME_EXTRA"},
+                       set(), {"-DCONFIG_X=1"}) == [
+                           "-DCONFIG_Y=2", "-DSOME_EXTRA"]
+    print("  PASS config_defs-scoped extra-flag teeth")
     failures = 0
     checked = {"cpp": 0, "cc": 0}
     for lang, tokens, path in compile_units(str(builddir)):
@@ -130,7 +156,9 @@ def main():
         dups = sorted({f for f in actual if f in seen or seen.add(f)})
         actual_set, expected_set = set(actual), set(expected)
         missing = sorted(expected_set - actual_set)
-        extra = sorted(actual_set - expected_set)
+        # ON-override builddirs add exactly the -DCONFIG_* tokens declared
+        # in their config_defs; any other CONFIG drift still fails.
+        extra = extra_flags(actual_set, expected_set, config_defs)
         if missing or extra:
             failures += 1
             print("flag drift in: %s" % " ".join(tokens[-3:]))

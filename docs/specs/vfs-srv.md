@@ -380,3 +380,25 @@ devfs/console/tty/kbd special fds/clients; `timerfd` lives in
 0x600000 (`CONFIG_VFS_INITRD_MAX_CHUNKS=3`), kernel copies via HHDM at compose
 from `_binary_initrd_cpio_start/_end`; current initrd 2,733,056/3,073,536/
 3,045,376 B ⇒ 2 chunks.
+
+## #476 S5-A VFSD LOCAL backend ownership (landed; defaults OFF)
+
+VFSD (`userspace/vfsd.c`) owns LOCAL backend data reads: INITRD cpio-newc
+parser over mapped `VFS_INITRD_CHUNK` chunks (bounded 128 entries/64 B name/
+6 MiB/3 chunks), read-only FAT32 over block-srv `BlockRpc` FRAME shared-window
+reads (root-only, bounded BPB/chain, `-EROFS` writes, `-ENOTDIR` subdirs),
+RAMDISK over chunked ramdiskd IPC with bounded `vfsd_peer_rpc` (1000-tick
+timeout + 8x64 B pending inbox), PROCFS header/prefix validation against the
+kernel renderer, TMPFS/PIPE/DEVFS metadata unchanged.  The kernel stages only
+names/bytes in the VFS control window and serializes header publication:
+every direct VFS send site (including `send_service_wake` in the remote
+channel wake path, which acquires the VFS claim around
+`publish_control_header()` + `IPC::send(NONBLOCK)` and fails closed when the
+claim is busy) publishes the 64 B `VfsControlHeader` under the claim before
+send; the header is validated after every receive (acquire fence).  `VfsBackend::FAT32` is read-only and
+root-only in S5-A (documented feature narrowing); block-srv/ramdiskd peer
+absence, stale epoch, malformed reply and header mismatch fail closed with
+typed errors.  Client probe wrappers live in `ipc/vfs_client.hpp`; legacy
+`src/kernel/vfs/**` is deleted.  Defaults remain OFF in S5-A; `vfsd_live`
+supplies live evidence on ON-override builddirs.  `vfs_srv_live` is replaced
+by `vfsd_live`.

@@ -27,7 +27,7 @@
 
 #include <test.hpp>
 #include <logger.hpp>
-#include <services/terminal/terminal.hpp>
+#include <kernel/log/console_client.hpp>
 #include <services/program.hpp>
 #include <string.hpp>
 
@@ -69,11 +69,11 @@ size_t count_char(const char *text, char wanted) {
 
 void begin_capture(char *buffer, size_t size) {
     buffer[0] = '\0';
-    service::Terminal::capture_begin(buffer, size);
+    kernel::console_client::capture_begin(buffer, size);
 }
 
 void end_capture() {
-    service::Terminal::capture_end();
+    kernel::console_client::capture_end();
 }
 
 } // namespace
@@ -87,15 +87,18 @@ void end_capture() {
 // Depends: service::Terminal
 JARVIS_TEST(services_terminal_colors_and_instance,
             "PRE: vfsd, iocd | POST: none") {
-    bool live = service::Terminal::instance() != nullptr;
+    // #476 S5: under console-PD ownership there is no kernel Terminal
+    // singleton; liveness is the bound console grid.
+    bool live = kernel::console_client::cols() > 0 &&
+                kernel::console_client::rows() > 0;
 
     char out[k_capture_size];
     begin_capture(out, sizeof(out));
-    service::Terminal::set_fg(0x00FF00);
-    service::Terminal::set_bg(0x101010);
-    service::Terminal::write("zz-color-marker");
-    service::Terminal::set_fg(k_default_fg);
-    service::Terminal::set_bg(k_default_bg);
+    kernel::console_client::set_fg(0x00FF00);
+    kernel::console_client::set_bg(0x101010);
+    kernel::console_client::write("zz-color-marker");
+    kernel::console_client::set_fg(k_default_fg);
+    kernel::console_client::set_bg(k_default_bg);
     end_capture();
 
     JARVIS_ASSERT(live);
@@ -114,12 +117,12 @@ JARVIS_TEST(services_terminal_write_length_bounded,
             "PRE: vfsd, iocd | POST: none") {
     char out[k_capture_size];
     begin_capture(out, sizeof(out));
-    service::Terminal::write("abcdef", 3);
+    kernel::console_client::write("abcdef", 3);
     end_capture();
 
     char full[k_capture_size];
     begin_capture(full, sizeof(full));
-    service::Terminal::write("abcdef");
+    kernel::console_client::write("abcdef");
     end_capture();
 
     JARVIS_ASSERT(has(out, "abc"));
@@ -141,10 +144,10 @@ JARVIS_TEST(services_terminal_cursor_and_splash_are_render_only,
             "PRE: vfsd, iocd | POST: none") {
     char out[k_capture_size];
     begin_capture(out, sizeof(out));
-    service::Terminal::set_cursor_visible(true);
-    service::Terminal::set_cursor_visible(false);
-    service::Terminal::show_splash();
-    service::Terminal::write("zz-splash-marker");
+    kernel::console_client::set_cursor_visible(true);
+    kernel::console_client::set_cursor_visible(false);
+    kernel::console_client::show_splash();
+    kernel::console_client::write("zz-splash-marker");
     end_capture();
 
     size_t marker_len = strlen("zz-splash-marker");
@@ -167,11 +170,11 @@ JARVIS_TEST(services_terminal_cursor_and_splash_are_render_only,
 JARVIS_TEST(services_terminal_fb_gate_keeps_serial,
             "PRE: vfsd, iocd | POST: none") {
     char out[k_capture_size];
-    service::Terminal::set_fb_enabled(false);
+    kernel::console_client::set_fb_enabled(false);
     begin_capture(out, sizeof(out));
-    service::Terminal::write("zz-fb-off-marker");
+    kernel::console_client::write("zz-fb-off-marker");
     end_capture();
-    service::Terminal::set_fb_enabled(true);
+    kernel::console_client::set_fb_enabled(true);
 
     JARVIS_ASSERT(has(out, "zz-fb-off-marker"));
     JARVIS_TEST_PASS();
@@ -186,12 +189,12 @@ JARVIS_TEST(services_terminal_fb_gate_keeps_serial,
 // Depends: service::Terminal
 JARVIS_TEST(services_terminal_scrolls_on_overflow,
             "PRE: vfsd, iocd | POST: none") {
-    service::Terminal::clear();
+    kernel::console_client::clear();
 
     char out[k_capture_size];
     begin_capture(out, sizeof(out));
     for (int line = 0; line < k_scroll_lines; ++line)
-        service::Terminal::putchar('\n');
+        kernel::console_client::putchar('\n');
     end_capture();
 
     size_t newlines = count_char(out, '\n');
@@ -251,12 +254,12 @@ JARVIS_TEST(services_terminal_puts_and_backspace,
             "PRE: vfsd, iocd | POST: none") {
     char out[k_capture_size];
     begin_capture(out, sizeof(out));
-    service::Terminal::puts("zz-puts-marker");
+    kernel::console_client::puts("zz-puts-marker");
     end_capture();
 
     char erased[k_capture_size];
     begin_capture(erased, sizeof(erased));
-    service::Terminal::putchar('\b');
+    kernel::console_client::putchar('\b');
     end_capture();
 
     bool has_text = has(out, "zz-puts-marker");

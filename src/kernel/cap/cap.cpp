@@ -32,11 +32,19 @@
 #include <kernel/cap/cwd.hpp>
 #include <kernel/time/timerfd.hpp>
 #include <kernel/ipc/vfs_types.hpp>
-#include <kernel/ipc/vfs_client.hpp>
 #include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/ipc/serial_client.hpp>
+#include <kernel/log/console_client.hpp>
+#include <kernel/input/input_clients.hpp>
+#include <kernel/random.hpp>
+#include <kernel/sync/mutex.hpp>
+#include <kernel/sync/semaphore.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
+#include <kernel/arch/io.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
+#include <kernel/task/tick_watchdog.hpp>
 
 // Placement new (defined in lib/new.cpp, no <new> header in freestanding)
 inline void *operator new(unsigned long, void *placement) noexcept {
@@ -44,12 +52,6 @@ inline void *operator new(unsigned long, void *placement) noexcept {
 }
 
 namespace kernel::cap {
-
-namespace {
-inline vfs_client::LocalNode *local_node_cast(void *node) {
-    return reinterpret_cast<vfs_client::LocalNode *>(node);
-}
-} // namespace
 
 CNode *CNode::create(uint32_t cspace_id) {
     auto *node = static_cast<CNode *>(MemPool::alloc(sizeof(CNode)));
@@ -738,7 +740,7 @@ int FdTable::alloc() {
     for (size_t i = 0; i < kMaxFds; ++i) {
         if (!fds[i].used) {
             fds[i].used = true;
-            fd_set_local_node(fds[i], nullptr);
+            fds[i].object_id = 0;
             fds[i].offset = 0;
             fds[i].flags = 0;
             fds[i].kind = 0;
@@ -756,7 +758,7 @@ errors::VfsError FdTable::alloc_err(int &out_fd) {
     for (size_t i = 0; i < kMaxFds; ++i) {
         if (!fds[i].used) {
             fds[i].used = true;
-            fd_set_local_node(fds[i], nullptr);
+            fds[i].object_id = 0;
             fds[i].offset = 0;
             fds[i].flags = 0;
             fds[i].kind = 0;
@@ -1045,25 +1047,238 @@ void open_desc_snapshot_reset() {
 namespace kernel {
 namespace cap {
 
-void fd_install_kernel(FileDescription &desc, void *vnode,
-                       uint64_t flags) {
-    fd_set_local_node(desc, vnode);
+namespace {
+
+constexpr size_t kPipeCount = 16;
+constexpr size_t kPipeBufSize = 4096;
+constexpr uint64_t kPipeWriteBit = 1ULL << 32;
+
+struct PipeSlot {
+    bool used;
+    uint8_t data[kPipeBufSize];
+    uint32_t read_pos;
+    uint32_t write_pos;
+    uint32_t count;
+    uint32_t read_refs;
+    uint32_t write_refs;
+    bool read_closed;
+    bool write_closed;
+    bool read_nonblock;
+    bool write_nonblock;
+    sync::Mutex lock;
+    sync::Semaphore data_avail;
+};
+
+PipeSlot g_pipes[kPipeCount];
+sync::SpinLock g_pipe_table_lock{};
+
+int pipe_slot_index(uint64_t object_id) noexcept {
+    const uint64_t idx = object_id & 0xFFFFFFFFULL;
+    if (idx == 0 || idx > kPipeCount) {
+        return -1;
+    }
+    return static_cast<int>(idx - 1);
+}
+
+bool pipe_is_write_end(uint64_t object_id) noexcept {
+    return (object_id & kPipeWriteBit) != 0;
+}
+
+PipeSlot *pipe_slot_for(uint64_t object_id) noexcept {
+    const int idx = pipe_slot_index(object_id);
+    if (idx < 0 || !g_pipes[idx].used) {
+        return nullptr;
+    }
+    return &g_pipes[idx];
+}
+
+void pipe_add_end_ref(uint64_t object_id) noexcept {
+    PipeSlot *pb = pipe_slot_for(object_id);
+    if (pb == nullptr) {
+        return;
+    }
+    pb->lock.lock();
+    if (pipe_is_write_end(object_id)) {
+        pb->write_refs++;
+    } else {
+        pb->read_refs++;
+    }
+    pb->lock.unlock();
+}
+
+void pipe_close_end(uint64_t object_id) noexcept {
+    PipeSlot *pb = pipe_slot_for(object_id);
+    if (pb == nullptr) {
+        return;
+    }
+    bool post = false;
+    bool free_slot = false;
+    pb->lock.lock();
+    if (pipe_is_write_end(object_id)) {
+        if (pb->write_refs > 0) {
+            --pb->write_refs;
+        }
+        if (pb->write_refs == 0) {
+            pb->write_closed = true;
+            post = true;
+        }
+    } else {
+        if (pb->read_refs > 0) {
+            --pb->read_refs;
+        }
+        if (pb->read_refs == 0) {
+            pb->read_closed = true;
+        }
+    }
+    if (pb->read_refs == 0 && pb->write_refs == 0) {
+        pb->used = false;
+        free_slot = true;
+    }
+    pb->lock.unlock();
+    if (post) {
+        pb->data_avail.post();
+    }
+    if (free_slot) {
+        kernel::test::ResourceTracker::instance()
+            .track_pipe_buffer_remove();
+    }
+}
+
+int64_t pipe_read_end(const FileDescription &desc, uint8_t *buffer,
+                      uint64_t count) noexcept {
+    if (count == 0) {
+        return 0;
+    }
+    if (pipe_is_write_end(desc.object_id)) {
+        return vfs::VFS_INVALID;
+    }
+    PipeSlot *pb = pipe_slot_for(desc.object_id);
+    if (pb == nullptr || pb->read_closed) {
+        return vfs::VFS_INVALID;
+    }
+    pb->lock.lock();
+    while (pb->count == 0) {
+        if (pb->write_closed) {
+            pb->lock.unlock();
+            return 0;
+        }
+        if (pb->read_closed) {
+            pb->lock.unlock();
+            return vfs::VFS_INVALID;
+        }
+        if (__atomic_load_n(&pb->read_nonblock, __ATOMIC_ACQUIRE)) {
+            pb->lock.unlock();
+            return -11; // -EAGAIN
+        }
+        pb->lock.unlock();
+        pb->data_avail.wait();
+        pb->lock.lock();
+    }
+    uint64_t total = 0;
+    while (total < count && pb->count > 0) {
+        buffer[total++] = pb->data[pb->read_pos];
+        pb->read_pos = (pb->read_pos + 1) % kPipeBufSize;
+        --pb->count;
+    }
+    pb->lock.unlock();
+    return static_cast<int64_t>(total);
+}
+
+int64_t pipe_write_end(const FileDescription &desc, const uint8_t *buf,
+                       uint64_t count) noexcept {
+    if (pipe_is_write_end(desc.object_id) == false) {
+        return vfs::VFS_INVALID;
+    }
+    PipeSlot *pb = pipe_slot_for(desc.object_id);
+    if (pb == nullptr || pb->read_closed || pb->write_closed) {
+        return vfs::VFS_INVALID;
+    }
+    pb->lock.lock();
+    if (pb->read_closed || pb->write_closed) {
+        pb->lock.unlock();
+        return vfs::VFS_INVALID;
+    }
+    if (pb->count >= kPipeBufSize &&
+        __atomic_load_n(&pb->write_nonblock, __ATOMIC_ACQUIRE)) {
+        pb->lock.unlock();
+        return -11; // -EAGAIN
+    }
+    uint64_t total = 0;
+    while (total < count && pb->count < kPipeBufSize) {
+        pb->data[pb->write_pos] = buf[total++];
+        pb->write_pos = (pb->write_pos + 1) % kPipeBufSize;
+        ++pb->count;
+    }
+    pb->lock.unlock();
+    if (total > 0) {
+        pb->data_avail.post();
+    }
+    return static_cast<int64_t>(total);
+}
+
+} // namespace
+
+void fd_install_special(FileDescription &desc, FdKind kind,
+                        uint64_t flags) {
+    desc.object_id = 0;
     desc.offset = 0;
     desc.flags = flags;
     desc.used = true;
-    desc.kind = 0;
+    desc.kind = static_cast<uint8_t>(kind);
 #if CONFIG_VFS_SRV
     desc.open_id = 0;
 #endif
 }
 
+int fd_pipe_create(FdTable &table, int fds[2]) {
+    fds[0] = -1;
+    fds[1] = -1;
+    int slot_idx = -1;
+    {
+        sync::IrqSpinLockGuard guard(g_pipe_table_lock);
+        for (size_t i = 0; i < kPipeCount; ++i) {
+            if (g_pipes[i].used) {
+                continue;
+            }
+            new (&g_pipes[i]) PipeSlot();
+            g_pipes[i].used = true;
+            g_pipes[i].read_refs = 1;
+            g_pipes[i].write_refs = 1;
+            slot_idx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (slot_idx < 0) {
+        return -1;
+    }
+    const int rfd = table.alloc();
+    if (rfd < 0) {
+        g_pipes[slot_idx].used = false;
+        return -1;
+    }
+    const int wfd = table.alloc();
+    if (wfd < 0) {
+        table.free(rfd);
+        g_pipes[slot_idx].used = false;
+        return -1;
+    }
+    const uint64_t base = static_cast<uint64_t>(slot_idx) + 1ULL;
+    fd_install_special(table.fds[rfd], FdKind::PIPE_CHANNEL, 0);
+    table.fds[rfd].object_id = base;
+    fd_install_special(table.fds[wfd], FdKind::PIPE_CHANNEL, 0);
+    table.fds[wfd].object_id = base | kPipeWriteBit;
+    kernel::test::ResourceTracker::instance().track_pipe_buffer_add();
+    fds[0] = rfd;
+    fds[1] = wfd;
+    return 0;
+}
+
 void fd_share(const FileDescription &src, FileDescription &dst) {
     dst = src;
-    void *node = fd_local_node(dst);
-    if (node != nullptr) {
-        vfs_client::local_node_hold(local_node_cast(node));
+    if (dst.kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL)) {
+        pipe_add_end_ref(dst.object_id);
     }
-    if (dst.kind == static_cast<uint8_t>(FdKind::TIMERFD) && node == nullptr) {
+    if (dst.kind == static_cast<uint8_t>(FdKind::TIMERFD)) {
         time::timerfd::retain_tag(dst.offset);
     }
 #if CONFIG_VFS_SRV
@@ -1087,11 +1302,11 @@ void fd_release(FdTable &table, int fd, bool allow_ipc) {
     const uint32_t open_id = 0;
     (void)open_id;
 #endif
-    void *vn = fd_local_node(d);
     const uint8_t kind = d.kind;
+    const uint64_t object_id = d.object_id;
     const uint64_t tag = d.offset;
     d.used = false;
-    fd_set_local_node(d, nullptr);
+    d.object_id = 0;
     d.offset = 0;
     d.flags = 0;
     d.kind = 0;
@@ -1099,11 +1314,15 @@ void fd_release(FdTable &table, int fd, bool allow_ipc) {
     d.open_id = 0;
 #endif
     kernel::test::ResourceTracker::instance().track_fd_remove();
-    if (kind == static_cast<uint8_t>(FdKind::TIMERFD) && vn == nullptr) {
+    if (kind == static_cast<uint8_t>(FdKind::TIMERFD)) {
         auto *cur = Scheduler::current_task();
         const uint64_t owner_id = cur ? cur->id : 0;
         const uint32_t owner_gen = cur ? cur->generation : 0;
         time::timerfd::close_tag(tag, owner_id, owner_gen);
+        return;
+    }
+    if (kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL)) {
+        pipe_close_end(object_id);
         return;
     }
 #if CONFIG_VFS_SRV
@@ -1114,10 +1333,9 @@ void fd_release(FdTable &table, int fd, bool allow_ipc) {
         }
         return;
     }
+#else
+    (void)allow_ipc;
 #endif
-    if (vn != nullptr) {
-        vfs_client::local_fd_release_node(local_node_cast(vn), allow_ipc);
-    }
 }
 
 void fd_release_noref(FdTable &table, int fd) {
@@ -1128,19 +1346,20 @@ void fd_release_noref(FdTable &table, int fd) {
     if (!d.used) {
         return;
     }
-    void *vn = fd_local_node(d);
-    if (vn != nullptr) {
-        vfs_client::local_fd_release_noref(local_node_cast(vn));
-    }
+    const uint8_t kind = d.kind;
+    const uint64_t object_id = d.object_id;
     kernel::test::ResourceTracker::instance().track_fd_remove();
     d.used = false;
-    fd_set_local_node(d, nullptr);
+    d.object_id = 0;
     d.offset = 0;
     d.flags = 0;
     d.kind = 0;
 #if CONFIG_VFS_SRV
     d.open_id = 0;
 #endif
+    if (kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL)) {
+        pipe_close_end(object_id);
+    }
 }
 
 void fd_fork_copy(const FdTable &parent, FdTable &child) {
@@ -1168,13 +1387,8 @@ int64_t fd_local_lseek(FdTable &table, int fd, int64_t offset, int whence) {
         break;
     case 2: { // SEEK_END
         base = 0;
-        void *node = fd_local_node(*d);
-        if (node != nullptr) {
-            base = static_cast<int64_t>(
-                vfs_client::local_size(local_node_cast(node)));
-        }
 #if CONFIG_VFS_SRV
-        else if (d->open_id != 0) {
+        if (d->open_id != 0) {
             vfs::OpenDescription *od = vfs::open_desc_get(d->open_id);
             if (od != nullptr) {
                 base = static_cast<int64_t>(od->file_size);
@@ -1207,10 +1421,10 @@ bool fd_local_fstat(const FdTable &table, int fd, vfs::VfsStat &out) {
     case FdKind::DEV_CONSOLE:
     case FdKind::DEV_KBD:
     case FdKind::DEV_RANDOM:
+    case FdKind::PIPE_CHANNEL:
     case FdKind::TIMERFD:
         out.st_mode = vfs::S_IFCHR;
         return true;
-    case FdKind::PIPE_CHANNEL:
     case FdKind::CHANNEL:
         out.st_mode = vfs::S_IFREG;
         return true;
@@ -1229,6 +1443,19 @@ int64_t fd_local_fcntl(FdTable &table, int fd, uint64_t cmd, uint64_t arg) {
     }
     if (cmd == 2) { // write update
         d->flags = (arg & 0xFFFFU);
+        if (d->kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL)) {
+            PipeSlot *pb = pipe_slot_for(d->object_id);
+            if (pb != nullptr) {
+                const bool nonblock = (d->flags & vfs::O_NONBLOCK) != 0;
+                if (pipe_is_write_end(d->object_id)) {
+                    __atomic_store_n(&pb->write_nonblock, nonblock,
+                                     __ATOMIC_RELEASE);
+                } else {
+                    __atomic_store_n(&pb->read_nonblock, nonblock,
+                                     __ATOMIC_RELEASE);
+                }
+            }
+        }
         return 0;
     }
     return -22; // -EINVAL
@@ -1270,113 +1497,139 @@ int fd_local_dup2(FdTable &table, int old_fd, int new_fd) {
     return new_fd;
 }
 
-} // namespace cap
-} // namespace kernel
-
-namespace kernel {
-namespace cap {
-
-namespace {
-// Legacy kernel-VFS cwd vnode side table (S4 compatibility; removed S5).
-// Keyed by the CwdState address (&TaskControlBlock::cwd), bounded by the
-// task capacity with headroom; no dynamic allocation.
-struct CwdVnodeEntry {
-    const CwdState *key;
-    void *vnode;
-};
-constexpr size_t kCwdVnodeSlots = 128;
-CwdVnodeEntry g_cwd_vnodes[kCwdVnodeSlots] = {};
-
-CwdVnodeEntry *cwd_entry(const CwdState *key) {
-    for (size_t i = 0; i < kCwdVnodeSlots; ++i) {
-        if (g_cwd_vnodes[i].key == key) {
-            return &g_cwd_vnodes[i];
+int64_t fd_special_read(const FileDescription &desc, uint8_t *buf,
+                        uint64_t count) {
+    switch (static_cast<FdKind>(desc.kind)) {
+    case FdKind::DEV_NULL:
+        return 0;
+    case FdKind::DEV_TTY: {
+        if (count == 0) {
+            return 0;
+        }
+        const bool raw = (desc.flags & vfs::O_RAWTTY) != 0;
+        char character = 0;
+        (void)character;
+#if CONFIG_DRIVER_PD_SERIAL
+        if (serial_client::rx_poll_byte(character)) {
+            buf[0] = static_cast<uint8_t>(
+                raw ? character : (character == '\r' ? '\n' : character));
+            return 1;
+        }
+#else
+#if defined(CONFIG_ARCH_X86_64)
+        if ((arch::inb(arch::COM1_LSR) & 1U) != 0) {
+            character = static_cast<char>(arch::inb(arch::COM1));
+            buf[0] = static_cast<uint8_t>(
+                raw ? character : (character == '\r' ? '\n' : character));
+            return 1;
+        }
+#endif
+#endif
+        char key_char = 0;
+        if (!raw && input_clients::kbd_pop(key_char)) {
+            buf[0] = static_cast<uint8_t>(key_char);
+            return 1;
+        }
+        return vfs::VFS_INVALID;
+    }
+    case FdKind::DEV_CONSOLE:
+        return vfs::VFS_INVALID;
+    case FdKind::DEV_KBD: {
+        if (count == 0) {
+            return 0;
+        }
+        char key_char = 0;
+        while (true) {
+            tick_watchdog::checkpoint("special:kbd_wait");
+            if (input_clients::kbd_pop(key_char)) {
+                buf[0] = static_cast<uint8_t>(key_char);
+                return 1;
+            }
+            if ((desc.flags & vfs::O_NONBLOCK) != 0) {
+                return vfs::VFS_INVALID;
+            }
+            auto *cur = Scheduler::current_task();
+            if (!cur || sched_context_forbids_blocking_wait(cur)) {
+                return vfs::VFS_INVALID;
+            }
+            cur->state = TaskState::BLOCKED;
+            Scheduler::note_block_transition("special_kbd_wait", cur);
+            Scheduler::reschedule();
+            if (cur->is_user_) {
+                arch::sti();
+                arch::hlt();
+                arch::cli();
+            }
         }
     }
-    return nullptr;
-}
-CwdVnodeEntry *cwd_entry_alloc(const CwdState *key) {
-    CwdVnodeEntry *e = cwd_entry(key);
-    if (e != nullptr) {
-        return e;
+    case FdKind::DEV_RANDOM:
+        random_fill(buf, count);
+        return static_cast<int64_t>(count);
+    case FdKind::PIPE_CHANNEL:
+        return pipe_read_end(desc, buf, count);
+    default:
+        return vfs::VFS_INVALID;
     }
-    for (size_t i = 0; i < kCwdVnodeSlots; ++i) {
-        if (g_cwd_vnodes[i].key == nullptr) {
-            g_cwd_vnodes[i].key = key;
-            g_cwd_vnodes[i].vnode = nullptr;
-            return &g_cwd_vnodes[i];
+}
+
+int64_t fd_special_write(const FileDescription &desc, const uint8_t *buf,
+                         uint64_t count) {
+    switch (static_cast<FdKind>(desc.kind)) {
+    case FdKind::DEV_NULL:
+    case FdKind::DEV_RANDOM:
+        return static_cast<int64_t>(count);
+    case FdKind::DEV_TTY:
+    case FdKind::DEV_CONSOLE:
+        (void)console_client::write(reinterpret_cast<const char *>(buf),
+                                    count);
+        return static_cast<int64_t>(count);
+    case FdKind::DEV_KBD:
+        return vfs::VFS_INVALID;
+    case FdKind::PIPE_CHANNEL:
+        return pipe_write_end(desc, buf, count);
+    default:
+        return vfs::VFS_INVALID;
+    }
+}
+
+void fd_open_std_tty(FdTable &table) {
+    for (int std_fd = 0; std_fd < 3; ++std_fd) {
+        int fd = table.alloc();
+        if (fd == std_fd) {
+            fd_install_special(table.fds[fd], FdKind::DEV_TTY, 0);
         }
     }
-    return nullptr;
 }
-void cwd_entry_clear(const CwdState *key) {
-    CwdVnodeEntry *e = cwd_entry(key);
-    if (e != nullptr) {
-        e->key = nullptr;
-        e->vnode = nullptr;
+
+void fd_prepare_exec_std_tty(FdTable &table) {
+    FileDescription *fd0 = table.get(0);
+    if (fd0 != nullptr &&
+        fd0->kind == static_cast<uint8_t>(FdKind::DEV_TTY)) {
+        return;
     }
+    for (int std_fd = 0; std_fd < 3; ++std_fd) {
+        if (table.get(std_fd) != nullptr) {
+            table.free(std_fd);
+        }
+    }
+    fd_open_std_tty(table);
 }
-} // namespace
 
 void cwd_init(CwdState &state) noexcept {
     __builtin_memset(state.path, 0, sizeof(state.path));
     state.path[0] = '/';
     state.path[1] = '\0';
     cwd_pack_handle(state, 0, 1);
-    void *root = vfs_client::local_root_vnode();
-    CwdVnodeEntry *e = cwd_entry_alloc(&state);
-    if (e != nullptr) {
-        e->vnode = root;
-    }
-    if (root != nullptr) {
-        vfs_client::local_node_hold(local_node_cast(root));
-    }
 }
 
 void cwd_copy(const CwdState &src, CwdState &dst) noexcept {
     __builtin_memcpy(dst.path, src.path, sizeof(dst.path));
     dst.handle = src.handle;
-    void *vn = cwd_legacy_vnode(src);
-    CwdVnodeEntry *e = cwd_entry_alloc(&dst);
-    if (e != nullptr) {
-        e->vnode = vn;
-    }
-    if (vn != nullptr) {
-        vfs_client::local_node_hold(local_node_cast(vn));
-    }
 }
 
 void cwd_clear(CwdState &state) noexcept {
-    void *vn = cwd_legacy_vnode(state);
-    if (vn != nullptr) {
-        (void)vfs_client::local_node_drop(local_node_cast(vn));
-    }
-    cwd_entry_clear(&state);
     state.handle = 0;
     state.path[0] = '\0';
-}
-
-void cwd_set(CwdState &state, const char *path, void *vnode) noexcept {
-    void *next = vnode;
-    void *old = cwd_legacy_vnode(state);
-    if (next != nullptr) {
-        vfs_client::local_node_hold(local_node_cast(next));
-    }
-    if (old != nullptr) {
-        vfs_client::local_node_drop_maybe_close(local_node_cast(old));
-    }
-    CwdVnodeEntry *e = cwd_entry_alloc(&state);
-    if (e != nullptr) {
-        e->vnode = next;
-    }
-    size_t i = 0;
-    if (path) {
-        while (path[i] != '\0' && i + 1 < sizeof(state.path)) {
-            state.path[i] = path[i];
-            ++i;
-        }
-    }
-    state.path[i] = '\0';
 }
 
 void cwd_set_handle(CwdState &state, const char *path,
@@ -1395,18 +1648,6 @@ void cwd_set_handle(CwdState &state, const char *path,
         state.path[i] = '\0';
     }
     cwd_pack_handle(state, ino, epoch == 0 ? 1 : epoch);
-}
-
-void *cwd_legacy_vnode(const CwdState &state) noexcept {
-    CwdVnodeEntry *e = cwd_entry(&state);
-    return e != nullptr ? e->vnode : nullptr;
-}
-
-void cwd_legacy_set(CwdState &state, void *vnode) noexcept {
-    CwdVnodeEntry *e = cwd_entry_alloc(&state);
-    if (e != nullptr) {
-        e->vnode = vnode;
-    }
 }
 
 } // namespace cap

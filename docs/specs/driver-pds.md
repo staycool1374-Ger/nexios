@@ -261,3 +261,15 @@ VFS_CONTROL/VFS_INITRD_CHUNK, BLOCK_SHARED/BLOCK_MMIO/BLOCK_IRQ, NET_MMIO/
 NET_IRQ/NET_DMA/NET_RX_RING/NET_TX_RING/NET_SHARED_WINDOW.
 `CONFIG_DRIVER_PD_MAX_CAPS=8` in S0 (S2 raises to 16 with `test_sdf_bounds`
 migration) bounds `kMaxCapsPerRole`/`RowBounds`; S0 publishes no runtime flip.
+
+## #476 S5-A driver/terminal closure (landed; defaults OFF)
+
+Legacy `src/kernel/driver`, `src/kernel/term`, `src/kernel/console`,
+`src/services/terminal` and retired `fb-pd`/`block-pd`/`term-srv` userspace/
+parity artifacts are deleted.  Retained driver PDs are `serial-pd.c`,
+`kbd-pd.c`, `rtc-pd.c`, `console.c`, `net-pd.c`, `block-srv.c`; the kernel
+keeps only the SDF role registry/client wrappers in `ipc/pd_registry.cpp`,
+`ipc/driver_client.hpp`, `serial_client` and `console_client` raw/emergency
+paths.  Driver-PD knobs remain OFF by default in S5-A (ON-override builddirs
+enable them).  The 1-tick polling idle-wake behavior is unchanged in S5-A;
+event-driven idle blocking remains S5-B/S5-C (see #476 decision comment).

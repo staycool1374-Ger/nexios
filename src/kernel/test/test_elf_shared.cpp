@@ -3,6 +3,8 @@
 ///        docs/specs/elf-shared-libs.md §5).
 
 #include <test.hpp>
+#include "test_vfs_fixture.hpp"
+
 #include <logger.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/elf/elf.hpp>
@@ -13,7 +15,7 @@
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/address.hpp>
-#include <kernel/vfs/vfs.hpp>
+#include <kernel/ipc/vfs_types.hpp>
 #include <kernel/arch/irq_guard.hpp>
 #include <kernel/test/test_isolate.hpp>
 #include <string.hpp>
@@ -40,17 +42,7 @@ constexpr uint64_t kExecGot = 0x401000; // Exec GOT slot VA.
 constexpr uint64_t kSonameOff = 1;
 
 uint64_t write_file(const char *path, const uint8_t *data, uint64_t size) {
-    kernel::test::mark_vfs_touched();
-    int ret = vfs::create(path, 0);
-    if (ret != 0) {
-        return 0;
-    }
-    vfs::Vnode *file = vfs::resolve(path);
-    if (!file || !file->ops || !file->ops->write) {
-        return 0;
-    }
-    int64_t written = file->ops->write(*file, data, size, 0);
-    return static_cast<uint64_t>(written);
+    return kernel::test::fixture::write(path, data, size);
 }
 
 /// @brief Parametric synthetic shared object (ET_DYN, fixed base).
@@ -461,7 +453,7 @@ JARVIS_TEST(elf_shared_single_lib_resolution, "PRE: isolate | POST: none") {
                           true};
     uint64_t exec_size = build_exec(exec_image, exec_spec);
     JARVIS_ASSERT(exec_size == 0x3000);
-    vfs::mkdir("/tmp/elfshared", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared");
     JARVIS_ASSERT(write_file("/tmp/elfshared/libfoo.so", lib_image,
                              lib_size) == lib_size);
     uint64_t pml4 = VMM::clone_kernel_pml4();
@@ -487,7 +479,7 @@ JARVIS_TEST(elf_shared_single_lib_resolution, "PRE: isolate | POST: none") {
     VMM::free_user_pages(pml4);
     PMM::free_page(pml4);
     kernel::test::mark_vfs_touched();
-    vfs::unlink("/tmp/elfshared/libfoo.so");
+    (void)kernel::test::fixture::unlink("/tmp/elfshared/libfoo.so");
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
 #endif
@@ -515,7 +507,7 @@ JARVIS_TEST(elf_shared_dedup_two_execs_same_soname,
     JARVIS_ASSERT(build_exec(exec_a, ea) == 0x3000);
     ExecSpec eb = {{kSoname, nullptr, nullptr, nullptr}, 1, 0x410000, true};
     JARVIS_ASSERT(build_exec(exec_b, eb) == 0x3000);
-    vfs::mkdir("/tmp/elfshared2", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared2");
     // Whole measured section under one IrqGuard: PMM free_memory is
     // global, and the load path yields (reschedule) — without frozen
     // ticks a concurrent daemon allocation would perturb the delta.
@@ -571,7 +563,7 @@ JARVIS_TEST(elf_shared_dedup_two_execs_same_soname,
     VMM::free_user_pages(pb);
     PMM::free_page(pb);
     kernel::test::mark_vfs_touched();
-    vfs::unlink(kSoname);
+    (void)kernel::test::fixture::unlink(kSoname);
     JARVIS_ASSERT(PMM::free_memory() == free_before);
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
@@ -640,7 +632,7 @@ JARVIS_TEST(elf_shared_cycle_detected, "PRE: isolate | POST: none") {
     // Frozen ticks + fixtures inside the window (see dedup note).
     arch::IrqGuard pm_quiet{};
     uint64_t free_before = PMM::free_memory();
-    vfs::mkdir("/tmp/elfshared4", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared4");
     JARVIS_ASSERT(write_file(kA, lib_a, 0x3000) == 0x3000);
     JARVIS_ASSERT(write_file(kB, lib_b, 0x3000) == 0x3000);
     uint64_t pml4 = VMM::clone_kernel_pml4();
@@ -659,8 +651,8 @@ JARVIS_TEST(elf_shared_cycle_detected, "PRE: isolate | POST: none") {
     VMM::free_user_pages(pml4);
     PMM::free_page(pml4);
     kernel::test::mark_vfs_touched();
-    vfs::unlink(kA);
-    vfs::unlink(kB);
+    (void)kernel::test::fixture::unlink(kA);
+    (void)kernel::test::fixture::unlink(kB);
     JARVIS_ASSERT(PMM::free_memory() == free_before);
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
@@ -692,7 +684,7 @@ JARVIS_TEST(elf_shared_depth_cap, "PRE: isolate | POST: none") {
         paths[i][p++] = 'o';
         paths[i][p] = '\0';
     }
-    vfs::mkdir("/tmp/elfshared5", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared5");
     // Frozen ticks first; fixtures are created inside the window so
     // their blocks (allocated at write, freed at unlink) balance too.
     arch::IrqGuard pm_quiet{};
@@ -730,7 +722,7 @@ JARVIS_TEST(elf_shared_depth_cap, "PRE: isolate | POST: none") {
     PMM::free_page(pml4);
     kernel::test::mark_vfs_touched();
     for (uint64_t i = 0; i < 9; ++i) {
-        vfs::unlink(paths[i]);
+        (void)kernel::test::fixture::unlink(paths[i]);
     }
     JARVIS_ASSERT(PMM::free_memory() == free_before);
 #else
@@ -760,7 +752,7 @@ JARVIS_TEST(elf_shared_cancel_during_deps, "PRE: isolate | POST: none") {
     JARVIS_ASSERT(build_so(lib_b, sb) == 0x3000);
     ExecSpec ee = {{kA, kB, nullptr, nullptr}, 2, kExecBase, true};
     JARVIS_ASSERT(build_exec(exec_image, ee) == 0x3000);
-    vfs::mkdir("/tmp/elfshared6", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared6");
     JARVIS_ASSERT(write_file(kA, lib_a, 0x3000) == 0x3000);
     JARVIS_ASSERT(write_file(kB, lib_b, 0x3000) == 0x3000);
     JARVIS_ASSERT(write_file(kApp, exec_image, 0x3000) == 0x3000);
@@ -782,9 +774,9 @@ JARVIS_TEST(elf_shared_cancel_during_deps, "PRE: isolate | POST: none") {
     JARVIS_ASSERT(elf::SharedLibCache::instance().find(kA) == nullptr);
     JARVIS_ASSERT(elf::SharedLibCache::instance().find(kB) == nullptr);
     kernel::test::mark_vfs_touched();
-    vfs::unlink(kA);
-    vfs::unlink(kB);
-    vfs::unlink(kApp);
+    (void)kernel::test::fixture::unlink(kA);
+    (void)kernel::test::fixture::unlink(kB);
+    (void)kernel::test::fixture::unlink(kApp);
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
 #endif
@@ -809,7 +801,7 @@ JARVIS_TEST(elf_shared_wx_restored_after_reloc,
     JARVIS_ASSERT(build_exec(exec_image, ee) == 0x3000);
     arch::IrqGuard pm_quiet{};
     uint64_t free_before = PMM::free_memory();
-    vfs::mkdir("/tmp/elfshared7", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared7");
     JARVIS_ASSERT(write_file(kSoname, lib_image, 0x3000) == 0x3000);
     uint64_t pml4 = VMM::clone_kernel_pml4();
     JARVIS_ASSERT(pml4 != 0);
@@ -839,7 +831,7 @@ JARVIS_TEST(elf_shared_wx_restored_after_reloc,
     VMM::free_user_pages(pml4);
     PMM::free_page(pml4);
     kernel::test::mark_vfs_touched();
-    vfs::unlink(kSoname);
+    (void)kernel::test::fixture::unlink(kSoname);
     JARVIS_ASSERT(PMM::free_memory() == free_before);
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
@@ -865,7 +857,7 @@ JARVIS_TEST(elf_shared_layout_conflict, "PRE: isolate | POST: none") {
     JARVIS_ASSERT(build_exec(exec_image, ee) == 0x3000);
     arch::IrqGuard pm_quiet{};
     uint64_t free_before = PMM::free_memory();
-    vfs::mkdir("/tmp/elfshared8", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared8");
     JARVIS_ASSERT(write_file(kSoname, lib_image, 0x3000) == 0x3000);
     uint64_t pml4 = VMM::clone_kernel_pml4();
     JARVIS_ASSERT(pml4 != 0);
@@ -885,7 +877,7 @@ JARVIS_TEST(elf_shared_layout_conflict, "PRE: isolate | POST: none") {
     VMM::free_user_pages(pml4);
     PMM::free_page(pml4);
     kernel::test::mark_vfs_touched();
-    vfs::unlink(kSoname);
+    (void)kernel::test::fixture::unlink(kSoname);
     JARVIS_ASSERT(PMM::free_memory() == free_before);
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
@@ -917,7 +909,7 @@ JARVIS_TEST(elf_shared_loader_success_handoff, "PRE: isolate | POST: none") {
     JARVIS_ASSERT(build_so(lib_b, sb) == 0x3000);
     ExecSpec ee = {{kA, kB, nullptr, nullptr}, 2, kExecBase, true};
     JARVIS_ASSERT(build_exec(exec_image, ee) == 0x3000);
-    vfs::mkdir("/tmp/elfshared9", 0);
+    (void)kernel::test::fixture::mkdir("/tmp/elfshared9");
     JARVIS_ASSERT(write_file(kA, lib_a, 0x3000) == 0x3000);
     JARVIS_ASSERT(write_file(kB, lib_b, 0x3000) == 0x3000);
     JARVIS_ASSERT(write_file(kApp, exec_image, 0x3000) == 0x3000);
@@ -950,9 +942,9 @@ JARVIS_TEST(elf_shared_loader_success_handoff, "PRE: isolate | POST: none") {
     JARVIS_ASSERT(elf::SharedLibCache::instance().find(kA) == nullptr);
     JARVIS_ASSERT(elf::SharedLibCache::instance().find(kB) == nullptr);
     kernel::test::mark_vfs_touched();
-    vfs::unlink(kA);
-    vfs::unlink(kB);
-    vfs::unlink(kApp);
+    (void)kernel::test::fixture::unlink(kA);
+    (void)kernel::test::fixture::unlink(kB);
+    (void)kernel::test::fixture::unlink(kApp);
 #else
     Logger::warn("elf_shared test skipped (not x86_64)");
 #endif

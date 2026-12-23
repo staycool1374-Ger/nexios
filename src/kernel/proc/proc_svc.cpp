@@ -38,7 +38,13 @@
 #include <kernel/task/task.hpp>
 #include <kernel/task/sched_context.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/cap/fd_table.hpp>
 #include <kernel/elf/elf.hpp>
+#include <kernel/elf/boot_image.hpp>
+#include <initrd/initrd.hpp>
+#include <kernel/arch/pci.hpp>
+#include <kernel/health/health_status.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/memory/checked_ptr.hpp>
@@ -523,7 +529,6 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
             -errors::from_sched_context_error(static_cast<uint64_t>(
                 task::SchedContextError::OPERATION_FORBIDDEN)));
     }
-    vfs_client::LocalNode *vn = nullptr;
     char path_buf[SYSCALL_MAX_PATH];
 #if CONFIG_PROC_MGR
     // Issue #564 F11 Stage B: verdict after the early presence gates
@@ -539,9 +544,6 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     if (!strncpy_from_user(path_buf, reinterpret_cast<const char *>(arg0),
                            SYSCALL_MAX_PATH))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-    vn = vfs_client::local_resolve(path_buf);
-    if (!vn)
-        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto *argv = reinterpret_cast<const char *const *>(arg1);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -549,32 +551,71 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     // VULN-H4/W1 + VULN-U2: validate both arrays with hard bounds and
     // accumulate the combined string length for the stack-reservation check.
     uint64_t str_total = 0;
-    if (!validate_argv_envp(argv, true, &str_total)) {
-        vfs_client::local_release(vn); // issue #268: vn already owned here
+    if (!validate_argv_envp(argv, true, &str_total) ||
+        !validate_argv_envp(envp, true, &str_total)) {
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-    if (!validate_argv_envp(envp, true, &str_total)) {
-        vfs_client::local_release(vn); // issue #268
+    // #476 S5-A: image read via initrd::find (boot image) or the VFSD
+    // channel client; no kernel LocalNode/Vnode engine path.
+    uint64_t image_size = 0;
+    const initrd::InitrdFile ifile = initrd::find(path_buf);
+    if (ifile.data != nullptr) {
+        image_size = ifile.size;
+    }
+#if CONFIG_VFS_SRV
+    if (image_size == 0 && exec_task != nullptr) {
+        const int64_t ffd = vfs_channel_client::open(
+            *exec_task, path_buf, static_cast<uint64_t>(vfs::O_RDONLY));
+        if (ffd >= 0) {
+            auto *fd = exec_task->fd_table.get(static_cast<int>(ffd));
+            vfs::VfsStat st{};
+            if (fd != nullptr && vfs_channel_client::fstat(*fd, st)) {
+                image_size = st.st_size;
+            }
+            exec_task->fd_table.free(static_cast<int>(ffd));
+        }
+    }
+#endif
+    if (image_size == 0 || image_size > 512_KiB) {
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
-    const uint64_t vn_size = vfs_client::local_size(vn);
-    if (vn_size == 0 || vn_size > 512_KiB) {
-        vfs_client::local_release(vn); // issue #268
-        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-    }
-    size_t file_pages = (static_cast<size_t>(vn_size) + 4095) / 4096;
+    size_t file_pages = (static_cast<size_t>(image_size) + 4095) / 4096;
     uint64_t file_phys = PMM::alloc_contiguous(file_pages);
     if (!file_phys) {
-        vfs_client::local_release(vn); // issue #268
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     uint8_t *file_buf =
         reinterpret_cast<uint8_t *>(arch::HHDM_OFFSET + file_phys);
-    uint64_t want_size = vn_size; // capture before release below
-    int64_t r = vfs_client::local_read(vn, file_buf, want_size, 0);
-    vfs_client::local_release(vn); // issue #268: image is buffered, vnode unneeded below
-    if (r <= 0 || static_cast<uint64_t>(r) != want_size) {
+    bool image_ok = false;
+    if (ifile.data != nullptr) {
+        const uint64_t off = static_cast<uint64_t>(
+            ifile.data - boot_image::initrd_start());
+        image_ok = boot_image::copy_initrd(off, file_buf, image_size);
+    }
+#if CONFIG_VFS_SRV
+    if (!image_ok && exec_task != nullptr) {
+        const int64_t ffd = vfs_channel_client::open(
+            *exec_task, path_buf, static_cast<uint64_t>(vfs::O_RDONLY));
+        if (ffd >= 0) {
+            auto *fd = exec_task->fd_table.get(static_cast<int>(ffd));
+            uint64_t done = 0;
+            bool ok = fd != nullptr;
+            while (ok && done < image_size) {
+                const int64_t got = vfs_channel_client::read(
+                    *fd, *exec_task, file_buf + done, image_size - done);
+                if (got <= 0) {
+                    ok = false;
+                    break;
+                }
+                done += static_cast<uint64_t>(got);
+            }
+            exec_task->fd_table.free(static_cast<int>(ffd));
+            image_ok = ok && done == image_size;
+        }
+    }
+#endif
+    if (!image_ok) {
         for (size_t i = 0; i < file_pages; ++i)
             PMM::free_page(file_phys + i * 4096);
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
@@ -583,7 +624,7 @@ uint64_t ProcSvc::exec(uint64_t arg0, uint64_t arg1, uint64_t arg2,
     // VULN-H2: pass the actual bytes read so validate_segment bounds
     // phdr->offset+filesz against the real file, not a constant.
     if (!elf::exec_into_current(hdr, file_buf, argv, envp, regs,
-                                static_cast<uint64_t>(r))) {
+                                image_size)) {
         for (size_t i = 0; i < file_pages; ++i)
             PMM::free_page(file_phys + i * 4096);
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
@@ -762,6 +803,437 @@ ProcSvc::handle_decision(const ProcMgrRpc &decision) noexcept {
         return errors::PROC_ERR_STOP_REFUSED;
     }
     return errors::PROC_ERR_BAD_REQUEST;
+}
+
+
+// ---------------------------------------------------------------------------
+// Vnode-free procfs renderer (#476 S5-A): the Vnode engine is retired;
+// these bounded helpers preserve the /proc content/lookup/readdir contract.
+// ---------------------------------------------------------------------------
+namespace {
+
+void u64_dec(char *out, size_t cap, size_t &len, uint64_t v) noexcept {
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+    } while (v != 0);
+    while (n > 0 && len + 1 < cap) {
+        out[len++] = tmp[--n];
+    }
+}
+
+void append_str(char *out, size_t cap, size_t &len, const char *s) noexcept {
+    while (*s != '\0' && len + 1 < cap) {
+        out[len++] = *s++;
+    }
+}
+
+bool normalize_proc_path(const char *path, const char **rel) noexcept {
+    if (path == nullptr || rel == nullptr) {
+        return false;
+    }
+    const char *p = path;
+    while (*p == '/') {
+        ++p;
+    }
+    if (p[0] != 'p' || p[1] != 'r' || p[2] != 'o' || p[3] != 'c') {
+        return false;
+    }
+    p += 4;
+    if (*p == '\0') {
+        *rel = p;
+        return true;
+    }
+    if (*p != '/') {
+        return false;
+    }
+    while (*p == '/') {
+        ++p;
+    }
+    *rel = p;
+    return true;
+}
+
+void render_meminfo(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+    size_t len = 0;
+    append_str(out, cap, len, "MemTotal: ");
+    u64_dec(out, cap, len, PMM::total_memory() / 1024ULL);
+    append_str(out, cap, len, " kB\nMemFree: ");
+    u64_dec(out, cap, len, PMM::free_memory() / 1024ULL);
+    append_str(out, cap, len, " kB\nMemHandover: ");
+    u64_dec(out, cap, len, PMM::handover_bytes() / 1024ULL);
+    append_str(out, cap, len, " kB\n");
+    out[len] = '\0';
+    out_len = len;
+}
+
+void render_pci(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+    out[0] = '\0';
+    out_len = 0;
+#if defined(CONFIG_ARCH_X86_64)
+    arch::pci_print_tree(out, static_cast<size_t>(cap));
+    size_t len = 0;
+    while (len + 1 < cap && out[len] != '\0') {
+        ++len;
+    }
+    out[len] = '\0';
+    out_len = len;
+#else
+    (void)cap;
+#endif
+}
+
+void render_health(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+    size_t len = 0;
+    (void)health::format_text(out, static_cast<size_t>(cap), len);
+    out_len = len;
+}
+
+bool render_stat(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+    size_t len = 0;
+    append_str(out, cap, len, "cpu 0 0 0 0\n");
+    out[len] = '\0';
+    out_len = len;
+    return true;
+}
+
+bool parse_task_stat(const char *rel, uint64_t &pid, bool &watchdog) noexcept {
+    // rel is "<pid>" or "<pid>/stat" or "<pid>/watchdog" (self handled
+    // by caller).  Parse bounded decimal pid, then optional child name.
+    uint64_t id = 0;
+    const char *p = rel;
+    bool digits = false;
+    while (*p >= '0' && *p <= '9') {
+        id = id * 10 + static_cast<uint64_t>(*p - '0');
+        digits = true;
+        ++p;
+    }
+    if (!digits || id == 0) {
+        return false;
+    }
+    if (*p == '\0') {
+        pid = id;
+        watchdog = false;
+        return true;
+    }
+    if (*p != '/') {
+        return false;
+    }
+    ++p;
+    if (p[0] == 's' && p[1] == 't' && p[2] == 'a' && p[3] == 't' &&
+        p[4] == '\0') {
+        pid = id;
+        watchdog = false;
+        return true;
+    }
+    if (p[0] == 'w' && p[1] == 'a' && p[2] == 't' && p[3] == 'c' &&
+        p[4] == 'h' && p[5] == 'd' && p[6] == 'o' && p[7] == 'g' &&
+        p[8] == '\0') {
+        pid = id;
+        watchdog = true;
+        return true;
+    }
+    return false;
+}
+
+bool render_task_stat(TaskControlBlock &t, char *out, uint64_t cap,
+                      uint64_t &out_len) noexcept {
+    size_t len = 0;
+    append_str(out, cap, len, "pid=");
+    u64_dec(out, cap, len, t.id);
+    append_str(out, cap, len, " state=");
+    const char *state = "?";
+    switch (t.state) {
+    case TaskState::READY:
+    case TaskState::RUNNING:
+        state = "R";
+        break;
+    case TaskState::BLOCKED:
+        state = "B";
+        break;
+    case TaskState::WAITING:
+        state = "W";
+        break;
+    case TaskState::TERMINATED:
+        state = "T";
+        break;
+    case TaskState::REAPED:
+        state = "Z";
+        break;
+    }
+    append_str(out, cap, len, state);
+    append_str(out, cap, len, " priority=");
+    u64_dec(out, cap, len, t.priority);
+    append_str(out, cap, len, " ticks=");
+    u64_dec(out, cap, len, t.executed_ticks);
+    append_str(out, cap, len, "\n");
+    out[len] = '\0';
+    out_len = len;
+    return true;
+}
+
+bool render_task_watchdog(TaskControlBlock &t, char *out, uint64_t cap,
+                          uint64_t &out_len) noexcept {
+    size_t len = 0;
+    append_str(out, cap, len, "armed=");
+    u64_dec(out, cap, len, t.wdog_armed ? 1ULL : 0ULL);
+    append_str(out, cap, len, " period=");
+    u64_dec(out, cap, len, t.wdog_period_ticks);
+    append_str(out, cap, len, " last_kick=");
+    u64_dec(out, cap, len, t.wdog_last_kick_tick);
+    append_str(out, cap, len, " expires=");
+    u64_dec(out, cap, len, t.wdog_expiry_tick);
+    append_str(out, cap, len, "\n");
+    out[len] = '\0';
+    out_len = len;
+    return true;
+}
+
+TaskControlBlock *find_proc_task(uint64_t pid) noexcept {
+    const uint64_t n = Scheduler::task_count();
+    for (uint64_t i = 0; i < n; ++i) {
+        TaskControlBlock *t = Scheduler::task_at(i);
+        if (t != nullptr && t->id == pid) {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool procfs_lookup(const char *path, ProcfsNode &out) noexcept {
+    __builtin_memset(&out, 0, sizeof(out));
+    const char *rel = nullptr;
+    if (!normalize_proc_path(path, &rel)) {
+        return false;
+    }
+    char scratch[256];
+    uint64_t len = 0;
+    if (*rel == '\0') {
+        out.ino = 0;
+        out.mode = static_cast<uint16_t>(vfs::S_IFDIR | 0555U);
+        out.is_dir = 1;
+        return true;
+    }
+    if (strcmp(rel, "meminfo") == 0) {
+        render_meminfo(scratch, sizeof(scratch), len);
+        out.ino = 0;
+        out.mode = static_cast<uint16_t>(vfs::S_IFREG | 0444U);
+        out.size = len;
+        return true;
+    }
+    if (strcmp(rel, "stat") == 0) {
+        render_stat(scratch, sizeof(scratch), len);
+        out.ino = 4;
+        out.mode = static_cast<uint16_t>(vfs::S_IFREG | 0444U);
+        out.size = len;
+        return true;
+    }
+    if (strcmp(rel, "self") == 0) {
+        out.ino = 1;
+        out.mode = static_cast<uint16_t>(vfs::S_IFDIR | 0555U);
+        out.is_dir = 1;
+        return true;
+    }
+    if (strcmp(rel, "pci") == 0) {
+        render_pci(scratch, sizeof(scratch), len);
+        out.ino = 2;
+        out.mode = static_cast<uint16_t>(vfs::S_IFREG | 0444U);
+        out.size = len;
+        return true;
+    }
+    if (strcmp(rel, "health") == 0) {
+        render_health(scratch, sizeof(scratch), len);
+        out.ino = 3;
+        out.mode = static_cast<uint16_t>(vfs::S_IFREG | 0444U);
+        out.size = len;
+        return true;
+    }
+    if (strncmp(rel, "self/", 5) == 0) {
+        TaskControlBlock *cur = Scheduler::current_task();
+        if (cur == nullptr) {
+            return false;
+        }
+        const char *child = rel + 5;
+        const bool wdog = strcmp(child, "watchdog") == 0;
+        if (!wdog && strcmp(child, "stat") != 0) {
+            return false;
+        }
+        if (wdog) {
+            render_task_watchdog(*cur, scratch, sizeof(scratch), len);
+        } else {
+            render_task_stat(*cur, scratch, sizeof(scratch), len);
+        }
+        out.ino = cur->id;
+        out.mode = static_cast<uint16_t>(vfs::S_IFREG | 0444U);
+        out.size = len;
+        out.pid = cur->id;
+        return true;
+    }
+    // Numeric PID directory or one of its stat/watchdog files.
+    uint64_t pid = 0;
+    const char *p = rel;
+    bool digits = false;
+    while (*p >= '0' && *p <= '9') {
+        pid = pid * 10 + static_cast<uint64_t>(*p - '0');
+        digits = true;
+        ++p;
+    }
+    if (!digits || pid == 0) {
+        return false;
+    }
+    if (*p == '/' && p[1] == '\0') {
+        return false;
+    }
+    TaskControlBlock *t = find_proc_task(pid);
+    if (t == nullptr) {
+        return false;
+    }
+    if (*p == '\0') {
+        out.ino = pid;
+        out.mode = static_cast<uint16_t>(vfs::S_IFDIR | 0555U);
+        out.is_dir = 1;
+        out.pid = pid;
+        return true;
+    }
+    if (*p != '/') {
+        return false;
+    }
+    ++p;
+    const bool wdog = strcmp(p, "watchdog") == 0;
+    if (!wdog && strcmp(p, "stat") != 0) {
+        return false;
+    }
+    if (wdog) {
+        render_task_watchdog(*t, scratch, sizeof(scratch), len);
+    } else {
+        render_task_stat(*t, scratch, sizeof(scratch), len);
+    }
+    out.ino = pid;
+    out.mode = static_cast<uint16_t>(vfs::S_IFREG | 0444U);
+    out.size = len;
+    out.pid = pid;
+    return true;
+}
+
+bool procfs_readdir(uint64_t &pos, vfs::Dirent &dent) noexcept {
+    static const char *const kStatic[] = {"meminfo", "self", "pci",
+                                          "health"};
+    if (pos < 4) {
+        const char *n = kStatic[pos];
+        size_t i = 0;
+        while (n[i] != '\0' && i < sizeof(dent.d_name) - 1) {
+            dent.d_name[i] = n[i];
+            ++i;
+        }
+        dent.d_name[i] = '\0';
+        dent.d_ino = pos;
+        ++pos;
+        return true;
+    }
+    const uint64_t task_count = Scheduler::task_count();
+    uint64_t pid_idx = pos - 4;
+    uint64_t found = 0;
+    for (uint64_t i = 0; i < task_count; ++i) {
+        TaskControlBlock *t = Scheduler::task_at(i);
+        if (t == nullptr) {
+            continue;
+        }
+        if (found == pid_idx) {
+            char pid_str[24];
+            size_t len = 0;
+            u64_dec(pid_str, sizeof(pid_str), len, t->id);
+            pid_str[len] = '\0';
+            for (size_t j = 0; j <= len && j < sizeof(dent.d_name); ++j) {
+                dent.d_name[j] = pid_str[j];
+            }
+            dent.d_ino = t->id;
+            ++pos;
+            return true;
+        }
+        ++found;
+    }
+    return false;
+}
+
+bool procfs_render_path(const char *path, uint8_t *buf, uint64_t cap,
+                        uint64_t &out_len) noexcept {
+    out_len = 0;
+    if (buf == nullptr || cap < 2) {
+        return false;
+    }
+    ProcfsNode node{};
+    if (!procfs_lookup(path, node) || node.is_dir != 0) {
+        return false;
+    }
+    char *out = reinterpret_cast<char *>(buf);
+    const char *rel = nullptr;
+    if (!normalize_proc_path(path, &rel)) {
+        return false;
+    }
+    if (rel[0] == 'h' && rel[1] == 'e' && rel[2] == 'a') {
+        TaskControlBlock *cur = Scheduler::current_task();
+        if (cur == nullptr || cur->magic != TaskControlBlock::TCB_MAGIC ||
+            !health::task_is_privileged(*cur)) {
+            return false;
+        }
+        render_health(out, cap, out_len);
+        return true;
+    }
+    if (node.size >= cap) {
+        return false;
+    }
+    if (rel[0] == 'm' && rel[1] == 'e') {
+        render_meminfo(out, cap, out_len);
+        return true;
+    }
+    if (rel[0] == 's' && rel[1] == 't') {
+        return render_stat(out, cap, out_len);
+    }
+    if (rel[0] == 'p' && rel[1] == 'c') {
+        render_pci(out, cap, out_len);
+        return true;
+    }
+    if (rel[0] == 's' && rel[1] == 'e') {
+        TaskControlBlock *cur = Scheduler::current_task();
+        if (cur == nullptr) {
+            return false;
+        }
+        const char *child = rel + 4;
+        if (child[0] != '/') {
+            return false;
+        }
+        ++child;
+        if (child[0] == 'w') {
+            return render_task_watchdog(*cur, out, cap, out_len);
+        }
+        return render_task_stat(*cur, out, cap, out_len);
+    }
+    uint64_t pid = 0;
+    bool wdog = false;
+    if (!parse_task_stat(rel, pid, wdog)) {
+        return false;
+    }
+    TaskControlBlock *t = find_proc_task(pid);
+    if (t == nullptr) {
+        return false;
+    }
+    const char *slash = nullptr;
+    for (const char *q = rel; *q != '\0'; ++q) {
+        if (*q == '/') {
+            slash = q;
+        }
+    }
+    if (slash == nullptr) {
+        return false;
+    }
+    if (wdog) {
+        return render_task_watchdog(*t, out, cap, out_len);
+    }
+    return render_task_stat(*t, out, cap, out_len);
 }
 
 } // namespace kernel::proc

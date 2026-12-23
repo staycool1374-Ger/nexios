@@ -1532,3 +1532,31 @@ keeping the shipped defaults until the S4 QE gate:
   in those retained dirs, tests and userspace. S5 migrates the 62-entry
   test scan and removes `src/kernel/vfs/**` + `src/kernel/driver/**`
   (keeping only the new client/header homes and `ipc/pd_registry.cpp`).
+
+## #476 S5-A — legacy directory closure and VFSD LOCAL ownership (landed; defaults OFF)
+
+S5-A closes the legacy production directories: `src/kernel/vfs/`,
+`src/kernel/driver/`, `src/kernel/term/`, `src/kernel/console/` and
+`src/services/terminal/` are deleted together with the retired userspace
+legacy PDs/parity tooling and `src/programs/demo/`.  Retained client/protocol
+homes are the S4 headers plus `ipc/ipc.cpp`, `ipc/pd_registry.cpp`,
+`cap/cap.cpp`, `proc/proc_svc.cpp`, `task/boot_sdf.cpp`,
+`log/console_tx.cpp`, `input/serial_input.cpp` and
+`arch/x86_64/keyboard.cpp`; boot-time read-only Virtio/fw_cfg discovery
+lives in `arch/boot_discovery.cpp` (honest `fw_cfg_*` probe names, no
+`fw_cfg_dma_write`/device programming).  VFSD owns INITRD/FAT32/RAMDISK/PROCFS
+validation/DEVFS metadata/PIPE data reads; kernel keeps boot initrd parsing,
+the bounded procfs renderer, capability/fd semantics and raw panic/debug
+paths.  The footprint gate (`tools/meson/check_footprint.py` +
+`tools/meson/footprint-manifest.txt`) pins 501 files / 155,081-line ceiling (canonical production `.cpp` 155)
+and rejects `.inl`/`.inc` absorption; legacy driver/terminal/console
+identities are denied except the named read-only discovery probe symbols.  **Defaults remain OFF in S5-A**
+(`CONFIG_VFS_SRV=0`, `CONFIG_BLOCK_SRV=0`, driver-PD knobs 0; frame-map 8,
+SHM rings 8, thread base 0x64000000); ON-override builddirs exercise VFSD/PD
+paths.  Driver-PD idle blocking/wake and default flips remain S5-B/S5-C (#750);
+the full ON loader/shell/ui/ipc/capability/core/proc_elf/testrunner runtime
+matrix, off-x86 ON runtime and ON release runtime are deferred to #750
+(S5-A requires build/link all arches/builds plus the targeted ON x86_64
+debug runtime subset and the independent VFS_ON/BLOCK_OFF bind probe).
+The compile-time `kernel_footprint_no_vfs_driver_terminal` test and host
+`host/test_footprint_gate` pin the closure.

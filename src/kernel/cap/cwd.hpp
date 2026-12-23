@@ -21,8 +21,7 @@
 /// @file cwd.hpp
 /// @brief Per-task working-directory state (issue #476 S4): cached
 ///        canonical path + packed VFSD handle/epoch.  VFSD owns path
-///        resolution/policy; the legacy kernel-VFS vnode is kept in a
-///        TU-local side table until S5 so TCB size stays unchanged.
+///        resolution/policy; no kernel-VFS vnode state exists.
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
@@ -48,21 +47,15 @@ inline void cwd_pack_handle(CwdState &s, uint64_t ino, uint32_t epoch) noexcept 
                (ino & 0x0000FFFFFFFFFFFFULL);
 }
 
-/// @brief Initialise a task's cwd to "/" (root vnode pinned for fallback).
+/// @brief Initialise a task's cwd to "/".
 void cwd_init(CwdState &state) noexcept;
-/// @brief Copy cwd state (fork/clone) with a vnode reference bump.
+/// @brief Copy cwd state (fork/clone).
 void cwd_copy(const CwdState &src, CwdState &dst) noexcept;
-/// @brief Clear cwd state and drop the legacy vnode reference.
+/// @brief Clear cwd state.
 void cwd_clear(CwdState &state) noexcept;
-/// @brief Set cwd path + legacy vnode (sys_chdir); bumps new, drops old.
-void cwd_set(CwdState &state, const char *path, void *vnode) noexcept;
-/// @brief Update only the cached path + handle/epoch.
+/// @brief Update the cached path + handle/epoch.
 void cwd_set_handle(CwdState &state, const char *path,
                     uint64_t ino, uint32_t epoch) noexcept;
-/// @brief Legacy kernel-VFS cwd vnode for a state (nullptr when none).
-void *cwd_legacy_vnode(const CwdState &state) noexcept;
-/// @brief Replace the legacy cwd vnode pointer without touching refs.
-void cwd_legacy_set(CwdState &state, void *vnode) noexcept;
 
 } // namespace cap
 } // namespace kernel
