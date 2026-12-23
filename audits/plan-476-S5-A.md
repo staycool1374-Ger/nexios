@@ -473,3 +473,55 @@ Therefore S5-A's runtime gate is revised to:
 - Docs s3: `docs/specs/term-srv.md` matches `#error` on explicit
   `CONFIG_TERM_SRV`; `configuration.md` MAX_CAPS restored to 16; PROCFS
   stale `/proc/stat` comment removed/replaced by tested behavior.
+
+---
+
+# REVISION r7 — plan-audit r6 corrections
+
+Addresses `audits/report-20261223T183045Z-476-S5-A-plan-r6.md` S2 findings
+(both corrections are already present in commit `b43f9ff48`; r7 records
+them as approved plan scope + adds the named tests/assertions).
+
+## R7-1 — Control-header publication at `send_service_wake` (audit S2 #4)
+
+- Mechanism (already in `src/kernel/ipc/ipc.cpp` `send_service_wake`):
+  acquire the VFS claim via `vfs_srv::claim_acquire(busy)` around
+  `vfs_route::vfs_srv_publish_header()` + `IPC::send(..., NONBLOCK)` and
+  release on every exit (`vfs_srv::claim_release()`), including the
+  publish-failure path. Claim busy => bounded fail-closed: count
+  `wake_send_failures` + `pending_wakes`, set `pending_wake_needed=1`,
+  return false (caller retries later; no unbounded wait, no lock across
+  send without claim).
+- `docs/specs/vfs-srv.md` updated to state the actual mechanism (claim
+  acquired around publish+send in `send_service_wake`; busy => bounded
+  fail-closed; header publication serialized with all VFS direct sends).
+- Named test: `vfsd_live_chan_concurrent_header_publication` in
+  `test_vfsd_live.cpp` — two concurrent tasks drive REMOTE TMPFS channel
+  I/O/wake while claimed VFS RPC publication runs; asserts all ops
+  succeed with typed results and zero malformed/revoked replies (header
+  integrity under concurrent publication).
+
+## R7-2 — Flag-parity gate scoping (audit S2 #5)
+
+- File approved in AFFECTED FILES: `tools/meson/tests/test_flag_parity.py`.
+  Rule restored to scoped exemption: load the builddir's explicit
+  `config_defs` from `meson-private/cmd_line.txt`; an extra `-DCONFIG_*`
+  flag is accepted ONLY when it is one of the declared `config_defs`
+  tokens. Any undeclared CONFIG flag (normal or ON builddir) still fails.
+  Normal builddirs have empty config_defs => strict parity unchanged.
+- Host-test assertion: add a self-check in `test_flag_parity.py` (or
+  dedicated host test) that `extra_flags` accepts a declared token and
+  rejects an undeclared `-DCONFIG_*` token and a non-CONFIG extra flag;
+  print PASS so `host/test_flag_parity` proves teeth on every run.
+
+## R7-3 — S3 clarifications from r6 audit
+
+- Footprint allowlist exact entries in `check_footprint.py`:
+  `RETAINED_DISCOVERY = {"src/kernel/arch/boot_discovery.cpp"}` with
+  allowed symbols `fw_cfg_probe`, `fw_cfg_find_file`, `fw_cfg_virt`,
+  `fw_cfg_be16`, `fw_cfg_be32`, `fw_cfg_be64` (plus declarations in
+  `arch/hal/fw_cfg.hpp` excluded from the identity ban only for those
+  exact function names — gate/comment enumerates them; `fw_cfg_dma_` and
+  `virtio_map_mmio` always banned). Host synthetic tests match this list.
+- `nexios_config.h` adds an explicit `#error` when `CONFIG_TERM_SRV` is
+  defined (already in b43f9ff48), matching `docs/specs/term-srv.md`.
