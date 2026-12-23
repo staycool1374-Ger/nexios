@@ -276,3 +276,200 @@ python3 tools/meson/qemu_test.py --arch x86_64 --build debug --builddir build/me
 ## OPEN QUESTIONS
 
 - None (owner decisions recorded: B1 option a approved; B2 defaults OFF + ON-override matrix approved; B3 S4-client relocation approved). Implementation blockers remain only if audit/review finds a missing tracked ABI mirror or a test-class gate violation.
+
+---
+
+# REVISION r6 — post-code-audit rework (2026-12-23)
+
+Input: code audit `audits/report-20261223T164014Z-476-S5-A-code.md` (REJECTED).
+This revision amends r5 only where the audit found S2/S3 deviations; all r5
+contracts not amended below remain in force.
+
+## RETRIEVAL ARTIFACTS (r6 addendum)
+
+- `graphify query "virtio_find_device_topology fw_cfg display_topology boot_sdf discovery VFSD tests"` — 445 nodes; USED: confirmed `fw_cfg.hpp`/`virtio.hpp` declarations and `boot_sdf.cpp` as the only callers of the discovery finder; scheduler/test-isolate neighborhoods reviewed for history rows.
+- Vault `jarvis`, `obsidian_search_vault("footprint")` — matches `audits/plan-476.md:13,60,108,114,129,132,142,150`; USED: parent r8 footprint/minimality contract (`audits/plan-476.md`), no newer S5-A overlay. (Narrow `"476 S5-A"` query returned 0 matches.)
+- Tree reads at HEAD `b43f9ff48`: `src/kernel/task/boot_sdf.cpp`, `src/kernel/arch/hal/fw_cfg.hpp`, `src/kernel/arch/virtio.hpp`, `src/kernel/arch/pci.cpp`, `src/meson.build` (arch base .cpp auto-glob), `tools/meson/check_footprint.py`, `tools/meson/tests/test_footprint_gate.py`, `userspace/vfsd.c`, `userspace/serial-pd.c`, `src/kernel/ipc/ipc.cpp`, `src/kernel/log/console_tx.cpp`, `src/kernel/test/test_vfsd_live.cpp`, `src/kernel/test/test_registry.cpp`, `src/kernel/test/test_expected_counts.hpp`, `src/kernel/test/test_shell_interaction.cpp`, `src/kernel/test/test_isolate.cpp`.
+
+## R6-1 — Retained boot discovery home and honest gate
+
+- New production file `src/kernel/arch/boot_discovery.cpp` (arch base dir,
+  auto-globbed by `src/meson.build` for every arch): move ONLY the boot
+  discovery code currently embedded in `src/kernel/task/boot_sdf.cpp`:
+  - `arch::virtio_find_device_topology` / `arch::virtio_find_device`
+    (x86 PCI capability scan; off-x86 DTB + MMIO slot probe) — identical
+    discovery semantics used by display topology and BLOCK_SRV/NET SDF rows.
+  - `kernel::fwcfg::fw_cfg_probe` / `fw_cfg_find_file` (read-only fw_cfg
+    signature + file-directory discovery for `etc/ramfb` only).
+- **Drop `fw_cfg_dma_write` entirely from the kernel**: no kernel caller
+  exists after `driver/fw_cfg.cpp` deletion; the console PD owns device
+  programming/DMA (`userspace/console.c`). Remove its declaration from
+  `src/kernel/arch/hal/fw_cfg.hpp` and restore the honest unprefixed names
+  (`fw_cfg_virt`, `fw_cfg_be16/32/64`, `fw_cfg_probe`, `fw_cfg_find_file`);
+  no `fwcfg_*` identity evasion.
+- `boot_sdf.cpp` keeps only `display_topology::capture()` / rows / SDF compose
+  and calls the discovery functions; its line count drops back below its
+  existing 1,793 ceiling (cap unchanged, no budget increase used).
+- Footprint gate (`tools/meson/check_footprint.py`):
+  - manifest gains one file entry `src/kernel/arch/boot_discovery.cpp`
+    (baseline 0, approved delta 350, ceiling 350); counts become
+    `POST_DELETION_FILES = 501`; `ALLOWANCE_LINES = 9350`;
+    `TOTAL_CEILING = 155081`; `EXPECTED_DELTAS` adds the discovery file 350
+    (pinned named delta); canonical production `.cpp` remains 155 (arch
+    files excluded).
+  - `LEGACY_IDENTITIES` keeps `fw_cfg_` and adds explicit
+    `fw_cfg_dma_` + `virtio_map_mmio` bans (no device programming/DMA in
+    kernel); adds a single-file scope `RETAINED_DISCOVERY_HOME =
+    "src/kernel/arch/boot_discovery.cpp"` whose sole allowed legacy
+    identifiers are the four `fw_cfg_*` discovery symbols above. The gate
+    rejects legacy identities anywhere else and rejects any
+    `fw_cfg_dma_`/`virtio_map_mmio` occurrence in the discovery file.
+  - `tools/meson/tests/test_footprint_gate.py`: extend synthetic tests to
+    prove `fw_cfg_probe` outside `boot_discovery.cpp` is rejected,
+    `fw_cfg_dma_write`/`virtio_map_mmio` inside it are rejected, and update
+    the relocation-budget arithmetic assertions to the r6 numbers.
+- Docs: `docs/specs/console-pd.md`, `docs/specs/microkernel-transition.md`
+  reference the retained discovery home `arch/boot_discovery.cpp` (no
+  driver/DMA in kernel); docs/specs/configuration.md restore
+  `CONFIG_DRIVER_PD_MAX_CAPS` future S5 value to 16 (r5 default unchanged).
+
+## R6-2 — Revert unapproved production behavior changes
+
+- `userspace/serial-pd.c`: revert the MCR loopback RX-skip early return
+  (driver-PD poll behavior excluded from S5-A). Shell/console TX-path
+  assertions are fixed in tests (R6-3), not in the serial PD.
+- `userspace/vfsd.c`: revert the legacy `VFS_LEGACY_OPEN`/`VFS_LEGACY_STAT`
+  bare `/tmp/<leaf>` policy widening (restore r5/main behavior: only
+  known `/dev` nodes + fixed dirs); revert `VFS_OP_UNLINK` empty-directory
+  removal (restore `-EISDIR` for UNLINK on dir; RMDIR keeps directory
+  semantics); revert `VFS_OP_READ` directory-read acceptance (restore
+  `-EISDIR`). Migrated tests are corrected accordingly (use RMDIR for
+  directory removal; no test depends on widened legacy policy).
+- No production behavior change outside the approved r5 plan + R6-1.
+
+## R6-3 — Test strategy rework (per-contract, no duplicates, real assertions)
+
+- **Retire duplicate class aliases** (no class re-registers another class's
+  set): remove from `test_registry.cpp` and `test_expected_counts.hpp`:
+  `vfs_core`, `vfs_tmpfs`, `vfs_fat32`, `vfs_fat32_integration`,
+  `vfs_initrd_fs`, `vfs_tmpfs_corrupt`, `ramdisk_fs`, `drivers_block`,
+  `drivers_virtio`, `drivers_dma`, `drivers_virtio_blk_req`,
+  `drivers_ahci_deep`. Replacement coverage: VFSD contracts in
+  `vfsd_live` + `servers_vfsd`/`servers_vfsd_auth`; block/controller
+  contracts in `block_srv_live`, `ahci_live`, `iommu_live`, `network_core`;
+  retire declarations/registration rows with named replacement comments.
+  `storage` and `drivers` aggregates are recomposed from surviving distinct
+  groups only (no duplicated `register_*` calls). Expected counts for every
+  affected class/aggregate are regenerated from actual `--dump-counts`
+  per arch/build (including `ahci_live` 3, `vfs_devfs`, `ui_framebuffer`,
+  `configuration_build`, `storage`, `drivers`, `ui`).
+- **`test_vfsd_live.cpp` named per-contract matrix** (all registered; no
+  unregistered test functions left):
+  - bind/header/peer/block: `vfsd_live_peer_absent_failfast`,
+    `vfsd_live_peer_timeout_bounded` (bounded <=1000-tick deadline),
+    `vfsd_live_peer_restart_failclosed`, `vfsd_live_block_srv_restart_rebind`,
+    `vfsd_live_peer_reply_type_high_bit` (real block-srv reply accepted),
+    `vfsd_live_peer_unexpected_type_inbox`,
+    `vfsd_live_peer_timeout_no_reply`,
+    `vfsd_live_degraded_block_no_device_bind`,
+    `vfsd_live_block_backing_absent_bind`,
+    `vfsd_live_bind_failure_clears_bound_cache`,
+    `vfsd_live_block_bind_failure_header_zero`,
+    `vfsd_live_block_window_boundary` (digest header/status/IRQ-stats
+    0x1200..0x14FF + queue page 0x0000..0x0FFF unchanged across FAT32 ops).
+  - FAT32 negative/positive:
+    `vfsd_live_fat32_mbr_bpb_valid`,
+    `vfsd_live_fat32_bpb_malformed_rejected`,
+    `vfsd_live_fat32_chain_loop_rejected`,
+    `vfsd_live_fat32_chain_eof_missing_rejected`,
+    `vfsd_live_fat32_lba_out_of_range_rejected`,
+    `vfsd_live_fat32_write_rejected_erofs`,
+    `vfsd_live_fat32_subdir_rejected`. Implementation: negative sectors
+    are injected by save/overwrite/restore of the specific disk sector
+    through the existing live `block_srv_write_sector` (saving original
+    bytes, restoring before asserting) + VFSD epoch/rebind cache purge;
+    no production seam or disk format change.
+  - INITRD negative/positive:
+    `vfsd_live_initrd_open_stat`,
+    `vfsd_live_initrd_trailer_missing_rejected`,
+    `vfsd_live_initrd_oversize_rejected`,
+    `vfsd_live_initrd_bad_field_rejected`,
+    `vfsd_live_initrd_missing_chunk_rejected`. Malformed bytes are injected
+    test-side into the mapped initrd chunk (saved/restored) + epoch purge;
+    missing-chunk case uses the block-off/no-initrd-chunk expectation.
+  - RAMDISK: `vfsd_live_ramdisk_failclosed` (NOGRANT/stale/no-grant
+    fail-closed), `vfsd_live_ramdisk_stale_pid_failclosed`,
+    `vfsd_live_ramdisk_malformed_reply_rejected` (peer state via
+    test-controlled kernel-side header/peer identity or fault injection;
+    restore in teardown).
+  - PROCFS: register `vfsd_live_procfs_meminfo_format`; `g_proc_files`
+    stat probe matches kernel renderer (`/proc/meminfo`; resolve the stale
+    `/proc/stat` comment by testing the real renderer path and removing
+    the known-defect comment; add real `/proc/stat` lookup if renderer
+    lacks it or assert its documented status).
+  - Register every defined test in exactly one owner group (`vfsd_live` or
+    `s5a_procfs_render`/`s5a_devfs`), no dead test definitions.
+- **Devfs 10-test contract matrix** (`s5a_devfs_special_fd_semantics` split
+  into named tests, registered under `vfs_devfs` with distinct counts):
+  root stable directory/byte-op rejection/readdir enumeration/lookup device
+  contracts via VFSD DEVFS metadata API + special-fd open matrix for null
+  sink, console write-only, tty raw/cooked/nonblock, kbd read-only, random
+  fill, init flush keyboard; no Vnode.
+- **Shell TX-path assertions restored** (`test_shell_interaction.cpp` x86
+  path): every former COM1 loopback test again exercises the live TX path
+  by holding the serial TX ring (`serial_client::tx_test_hold(true)`),
+  writing through `console_client`/`Shell::execute`, asserting
+  `serial_client::tx_sequence()` advance (or raw wire fallback count) and
+  decoding the live ring elements/digest when the ring is bound, then
+  releasing hold. Capture assertions remain as the additional observation
+  channel, not the only assertion. Fix duplicated `"BEFORE"` write/indent
+  noise in `shell_heap_delete` while restoring assertions.
+- **Counts** regenerated from `--dump-counts` on every leg; no hand
+  guesses; expected-count comments list replacement mapping.
+
+## R6-4 — Verification matrix and history-row correction (scope decision)
+
+Owner scope decision recorded on #476 (comment 8000363504) and #750: the
+driver-PD 1-tick poller starvation of prio-15 work (`shell_*`, `ui`,
+`ipc`, `capability`, `core_syscall`, `proc_elf`, `testrunner`, daemon
+restart/loader-heavy classes) is out of S5-A and tracked in #750 S5-B/C.
+Therefore S5-A's runtime gate is revised to:
+
+- **Build/link (required, all arches)**: default-OFF debug+release for
+  x86_64/aarch64/riscv64; ON-override debug+release all arches;
+  `VFS_SRV=1,BLOCK_SRV=0` debug all arches; footprint/style/sched-lock/host
+  suite on all configured builddirs.
+- **Runtime ON-override x86_64 debug (required)**: `vfsd_live`,
+  `servers_vfsd`, `servers_vfsd_auth`, `block_srv_live`, `servers_iocd`,
+  `storage`, `drivers`, `hal`, `logging_debug`, `random`,
+  `configuration_build`, `vfs_procfs`, `vfs_devfs`, `ui_framebuffer`,
+  `ahci_live`, `iommu_live`, plus `vfsd_live` on the VFS_SRV=1/BLOCK_SRV=0
+  builddir. Every scheduled class must PASS (no `|| true`); per-class logs
+  attached on #476. Any class that still hits a #750 starvation hang is
+  removed from the S5-A runtime list only via documented root-cause in
+  #476/#750 and is not claimed as S5-A evidence.
+- **Deferred to #750 (not claimed as S5-A evidence)**: ON-override loader/
+  shell/ui/ipc/capability/core/proc_elf/testrunner runtime classes,
+  off-x86 ON runtime classes, and ON release runtime matrix. Cross-arch
+  compile/link remains required above.
+- **History rows**: remove the 2026-12-23 FAILED/TIMEOUT rows produced by
+  the out-of-scope blocked runs (ipc, capability, core_syscall, testrunner,
+  servers_daemon_restart, shell_commands, ui, storage, servers_vfsd_auth,
+  drivers, vfs_procfs, vfsd_live failed intermediates) after root-cause
+  documentation; re-run required classes after final code and append
+  green rows only. No failed/TIMEOUT/NO_SUMMARY row from S5-A work remains
+  in `src/kernel/test/*-testhistory.txt`. Investigation notes for each
+  removed row are posted on #476 (root cause: driver-PD poller starvation
+  #750, or fixed test/expected-count issue in this revision).
+
+## R6-5 — Remaining S3 corrections
+
+- `test_isolate.cpp` IOPB baseline re-grant loop records baseline grants
+  via `arch::iopb_ledger_add()` (or documents them non-revocable) and
+  clears/reinitializes TCB `iopb_slot_` on snapshot reset; no production
+  iopb API change.
+- `test_config_checks.cpp` comment aligned with the 8-header `__has_include`
+  probe + host gate split.
+- Docs s3: `docs/specs/term-srv.md` matches `#error` on explicit
+  `CONFIG_TERM_SRV`; `configuration.md` MAX_CAPS restored to 16; PROCFS
+  stale `/proc/stat` comment removed/replaced by tested behavior.
