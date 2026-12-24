@@ -60,7 +60,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"scheduler_sporadic",   25,   25,      25      },  // sporadic server policy
     {"scheduler_idle",       40,   40,      40      },  // idle task, cleanup, monitor, mem accounting
     {"scheduler_zombie",      8,    8,       8      },  // zombie cleanup + wcet cleanup + #593 refusal guard + #672 late/reaped legs
-    {"scheduler_preemption", 14,   14,      14      },  // preemption, under-syscall, block-arm + #722 discard save word
+    {"scheduler_preemption", 18,   18,      18      },  // preemption, under-syscall, block-arm + #722 discard save word + #735 apply-gate vectors x4
     {"scheduler_budget",      9,    9,       9      },  // task budget accounting + #649 window-capacity x3 (#677: run green both arches)
     {"scheduler_cpu_load",    5,    5,       5      },  // idle/CPU load metrics
     {"scheduler_starvation",  3,    3,       3      },  // starvation, inversion chain, nested-mutex deadlock load
@@ -99,6 +99,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"cap_syscall",          15,    0,       0      },  // cap syscall dispatch + handle roundtrip + F2 #555 x3 (row was stale at 9 since #171 P3/P4)
     {"cap_vspace",           16,    0,       0      },  // F5 N4 link/validate/teardown + F11 103/104 guards + carve registry contract
     {"cap_tcb",               6,    0,       0      },  // F4 #557 cap-side TCB authority/config/surface (stubs)
+    {"cap_schedctx",          5,    5,       5      },  // #190 M13 SchedContext carved page, bind errors, birth metadata, ABI, stats
     {"cap_sdf",               5,    0,       0      },  // F10 #563 sdf_check_bounds negatives + 13-row sweep; #634 failsafe undeclared-row + compose-refusal; #655 knob-OFF metadata + compose-fails-closed (TF_RELEASE)
     {"cap_ipc",               6,    0,       0      },  // cap-gated IPC + frame mapping
     {"cap_untyped",          18,    0,       0      },  // Untyped allocator, sub-range carve, child split
@@ -313,7 +314,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
     {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
     {"ipc",                114,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
-    {"capability",          212,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured; #665 cap_death x3 added)
+    {"capability",          217,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured; #665 cap_death x3 added)
     {"proc_elf",            148,  86,      86     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (3 real + 2 stubs) + aggregate lag fixed to dump-counts
     {"libc_verify",          8,    0,       0      },  // hosted Ring-3 verify (x86_64 only)
     {"libc_stdio",            5,   0,       0      },  // fmt/snprintf/sscanf/fprintf-to-fd/full-run (x86_64 only)

@@ -1369,7 +1369,7 @@ JARVIS_TEST(mk_vspace_map_ownership_mismatch, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: F5 syscall face end-to-end — a user-flagged task with a
 //        VSpace+PageTable pair observes 0 from 102; the surface test
-//        pins MAX_SYSCALL == 107 with R-MEM (#575) additions.
+//        pins MAX_SYSCALL == 111 with #190 SchedContext syscalls 108-110.
 // Input: Synthetic-user task (is_user_ set, mirroring the tls tests)
 //        with a retyped pair; Syscall::handle(102, len 1).
 // Expect: Return 0 in-task; live_count 1 after; MAX == 107.
@@ -1440,7 +1440,7 @@ JARVIS_TEST(sys_vspace_map_dispatch_end_to_end, "PRE: none | POST: none") {
     JARVIS_ASSERT(t != nullptr);
     JARVIS_ASSERT_EQ(0ULL, g_ret);
     JARVIS_ASSERT_EQ(1ULL, g_live);
-    JARVIS_ASSERT_EQ(108ULL,
+    JARVIS_ASSERT_EQ(111ULL,
                      static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_TEST_PASS();
 }

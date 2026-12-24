@@ -809,8 +809,11 @@ JARVIS_TEST(syscall_user_unmapped_fault, "PRE: none | POST: none") {
 // Expect: Probe reaches EXIT; both fds >= 0 and distinct (fixture death
 //         closes them via fd-table drain).
 // Depends: strncpy_from_user, sys_open user path, vfsd OPEN auth
+// Doc-block extension (#476 S5-A): sys_open routes through VFSD only when
+// CONFIG_VFS_SRV=1; OFF builds fail closed with GENERIC_FAIL (-1), so the
+// positive open assertion is gated on VFSD availability.
 JARVIS_TEST(syscall_user_open_devnull, "PRE: vfsd, iocd | POST: none") {
-#if defined(CONFIG_ARCH_X86_64)
+#if defined(CONFIG_ARCH_X86_64) && CONFIG_VFS_SRV
     static const uint8_t path[] = "/dev/null";
     constexpr uint64_t k_path_off = 64;
     const uint32_t path_lo =
@@ -826,6 +829,8 @@ JARVIS_TEST(syscall_user_open_devnull, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT(static_cast<int64_t>(ret_b) >= 0);
     JARVIS_ASSERT(ret_a != ret_b);
 #else
+    /* PENDING: #476 S5-A retired kernel VFS; sys_open requires VFSD
+       (CONFIG_VFS_SRV=1); Refs: #476 */
     JARVIS_TEST_PASS();
 #endif
     JARVIS_TEST_PASS();

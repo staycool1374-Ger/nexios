@@ -2038,13 +2038,15 @@ JARVIS_TEST(tcb_config_priority_and_affinity, "PRE: none | POST: none") {
 
 // Runmode: kernel
 // Testidea: F4 N1 mask gate — mask 0 and bits >= 4 fail INVALID_ARGS;
-//        bit2/bit3 fail UNSUPPORTED; priority over
-//        CONFIG_PRIORITY_CEILING fails INVALID_ARGS.
-// Input: 99 with mask 0, mask 0x10, mask bit2, mask bit3, priority
-//        over ceiling.
-// Expect: INVALID_ARGS, INVALID_ARGS, UNSUPPORTED, UNSUPPORTED,
-//         INVALID_ARGS.
-// Depends: sys_tcb_configure mask gate (no silent ignore)
+//        #190 M13 activates TCB_CONFIGURE bit2 (SchedContext handle) and
+//        bit3 (fault endpoint handle), so a zero handle now returns the
+//        typed SchedContext error 1302 BAD_HANDLE for a zero SC handle,
+//        while bit3 with arg3=0 clears the fault endpoint (OK); priority
+//        over CONFIG_PRIORITY_CEILING still fails INVALID_ARGS.
+// Input: 99 with mask 0, mask 0x10, mask bit2 (arg2=0), mask bit3
+//        (arg3=0), priority over ceiling.
+// Expect: INVALID_ARGS, INVALID_ARGS, -1302, 0, INVALID_ARGS.
+// Depends: sys_tcb_configure mask gate, #190 SchedContext field validation
 // Pseudocode: build an authorized child target (as in
 // tcb_config_priority_and_affinity); each malformed call returns its
 // typed code; teardown.
@@ -2104,23 +2106,22 @@ JARVIS_TEST(tcb_config_unsupported_and_bad_mask, "PRE: none | POST: none") {
     JARVIS_ASSERT(t != nullptr);
     JARVIS_ASSERT_EQ(tcb_err(1), g_m0);
     JARVIS_ASSERT_EQ(tcb_err(1), g_mhigh);
-    JARVIS_ASSERT_EQ(tcb_err(12), g_bit2);
-    JARVIS_ASSERT_EQ(tcb_err(12), g_bit3);
+    JARVIS_ASSERT_EQ(0ULL - 1302ULL, g_bit2);
+    JARVIS_ASSERT_EQ(0ULL, g_bit3);
     JARVIS_ASSERT_EQ(tcb_err(1), g_over);
     JARVIS_TEST_PASS();
 }
 
 // Runmode: kernel
 // Testidea: F4 syscall surface — 99/100/101 dispatch through
-//        Syscall::handle; MAX_SYSCALL == 107 with R-MEM (#575)
-//        MEM_PRESSURE_WATCH (105) + MEM_PRESSURE_RECV (106); 107
-//        rejected past-MAX; ABI unchanged.
-// Input: handle(99/100/101, ...) reachable; MAX pin; 107 probe.
-// Expect: Dispatch works with typed codes; MAX == 107; 107 ->
+//        Syscall::handle; MAX_SYSCALL == 111 with #190 SchedContext
+//        syscalls 108-110; 111 rejected past-MAX; ABI unchanged.
+// Input: handle(99/100/101, ...) reachable; MAX pin; 111 probe.
+// Expect: Dispatch works with typed codes; MAX == 111; 111 ->
 //        GENERIC_FAIL; ABI 0x10000.
 // Depends: syscall table wiring, ABI_VERSION stability
 // Pseudocode: call 99/100/101 (typed outcomes, no crash); assert
-// MAX == 107; call 107 (GENERIC_FAIL); ABI_VERSION == 0x10000.
+// MAX == 111; call 111 (GENERIC_FAIL); ABI_VERSION == 0x10000.
 JARVIS_TEST(sys_tcb_surface_and_numbering, "PRE: none | POST: none") {
     static uint64_t g_99 = 0;
     static uint64_t g_100 = 0;
@@ -2159,7 +2160,7 @@ JARVIS_TEST(sys_tcb_surface_and_numbering, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(tcb_err(2), g_101);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_102);
     JARVIS_ASSERT_EQ(0x10000ULL, g_abi);
-    JARVIS_ASSERT_EQ(108ULL,
+    JARVIS_ASSERT_EQ(111ULL,
                      static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_TEST_PASS();
 }

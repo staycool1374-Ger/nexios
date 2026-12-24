@@ -188,6 +188,8 @@ void register_ipc_lock_free_tests();
 void register_locking_tests();
 void register_locking_stress_tests();
 void register_preemption_tests();
+void register_apply_gate_vectors_tests(); // issue #735
+void register_cap_schedctx_tests(); // issue #190 M13
 void register_ipc_extended_tests();
 void register_daemon_restart_crash_tests();
 void register_mk_death_tests(); // M1 #545/#516 death funnel + daemon cells
@@ -407,6 +409,7 @@ static void run_scheduler_zombie_group() {
 static void run_scheduler_preemption_group() {
     register_preemption_tests();
     register_preemption_under_syscall_tests();
+    register_apply_gate_vectors_tests();
 }
 static void run_scheduler_budget_group() { register_budget_tests(); }
 static void run_scheduler_cpu_load_group() { register_cpu_load_tests(); }
@@ -414,6 +417,7 @@ static void run_scheduler_starvation_group() {
     register_starvation_deadlock_tests();
 }
 static void run_scheduler_hrt_group() { register_scheduler_hrt_tests(); }
+static void run_cap_schedctx_group() { register_cap_schedctx_tests(); }
 static void run_task_core_group() { register_task_tests(); }
 static void run_task_lifecycle_group() { register_task_lifecycle_tests(); }
 static void run_task_init_group() { register_init_tests(); }
@@ -822,6 +826,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"cap_vspace", []() { run_cap_vspace_group(); }},
     {"cap_sdf", []() { run_sdf_bounds_group(); }},
     {"cap_tcb", []() { run_cap_tcb_group(); }},
+    {"cap_schedctx", []() { run_cap_schedctx_group(); }},
     {"debug_syscall", []() { run_debug_syscall_group(); }},
     {"cap_ipc", []() { run_cap_ipc_group(); }},
     {"cap_untyped", []() { run_cap_untyped_group(); }},
@@ -1252,6 +1257,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
          run_cap_broker_group();
          run_cap_vspace_group();
          run_cap_tcb_group();
+         run_cap_schedctx_group();
          run_sdf_bounds_group();
      }},
     // proc_elf: process lifecycle + ELF loading (issue #173).  Named

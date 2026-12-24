@@ -27,6 +27,7 @@
 #include <kernel/memory/mempool.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/sched_context.hpp>
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/ipc/buffer_pool.hpp>
 #include <kernel/ipc/vfs_types.hpp>
@@ -1389,6 +1390,10 @@ bool snapshot_create() {
     // nested guard that silently re-enabled IRQs panics at the source.
     ENSURE(!arch::interrupts_enabled());
 #endif
+    // #190 M13: zero the SchedContext sidecar counters before capturing the
+    // baseline so per-test assertions never see a previous test's overrun or
+    // fault tally; snapshot_restore calls sched_context_snapshot_reset().
+    sched_context_snapshot_drain();
     // ---- Harness CSpace pre-creation (issue #360) ----
     // The harness (PID 1 test runner) installs caps during tests.  Its
     // root CNode must pre-date EVERY snapshot capture (MemPool bitmap
@@ -2071,6 +2076,9 @@ void snapshot_restore(const char *test_name) {
     // fails while a capture is armed must never leave the stale buffer
     // pointer armed for the next dump (S1 in the #717 plan).
     kernel::GcovHandler::instance().snapshot_reset();
+    // #190 M13: rewind the SchedContext sidecar (bindings, donation chains,
+    // birth metadata, counters) so no carved-object or chain state leaks.
+    sched_context_snapshot_reset();
     if (corr > 0) {
         Logger::raw_write("[SCHED] corruption_count=");
         Logger::print_dec(corr);
