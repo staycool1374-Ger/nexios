@@ -190,6 +190,7 @@ void register_locking_stress_tests();
 void register_preemption_tests();
 void register_apply_gate_vectors_tests(); // issue #735
 void register_cap_schedctx_tests(); // issue #190 M13
+void register_sched_model_tests(); // issue #748 QE model driver
 void register_ipc_extended_tests();
 void register_daemon_restart_crash_tests();
 void register_mk_death_tests(); // M1 #545/#516 death funnel + daemon cells
@@ -389,6 +390,7 @@ static void run_scheduler_core_group() {
     register_sched_slot_safety_tests(); // issue #513 QE
     register_tick_watchdog_tests();     // M2 #546 tick watchdog
     register_resched_park_tests();      // #545 Cycle D reschedule park
+    register_sched_model_tests();       // #748 model-based invariants
 }
 static void run_scheduler_o1_group() { register_o1_scheduler_tests(); }
 static void run_scheduler_atomic_group() {
@@ -741,6 +743,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
 
     // -- scheduler: policy, queueing, preemption, budgets --
     {"scheduler_core", []() { run_scheduler_core_group(); }},
+    {"sched_model", []() { register_sched_model_tests(); }},
     {"scheduler_o1", []() { run_scheduler_o1_group(); }},
     {"scheduler_atomic", []() { run_scheduler_atomic_group(); }},
     {"scheduler_sporadic", []() { run_scheduler_sporadic_group(); }},

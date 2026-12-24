@@ -2729,6 +2729,18 @@ void snapshot_restore(const char *test_name) {
         }
 #endif
     }
+    // #748: after the byte-exact MemPool rewind, any zombie still on the
+    // list (spared by drain_zombie_list's live/pinned/wait-collect legs)
+    // points into a block that is free again and can be reallocated by the
+    // next test as a live TCB — a stale zombie pointer would then alias a
+    // READY/BLOCKED task and fail INV-ZOMBIE.  The baseline zombie list is
+    // empty by snapshot_create(), so reset it unconditionally here.
+    Scheduler::reset_zombie_list();
+    // #748: a deferred kill intent from the prior test (task, generation,
+    // cause) survives the MemPool rewind; on the next tick its generation
+    // re-check can match a recycled TCB block and release the new live task
+    // into the zombie list.  Clear deferred kill intents at the boundary.
+    Scheduler::reset_deferred_kills_for_test();
 
 #if defined(CONFIG_DEBUG)
     // Issue #321 diagnostic: after the byte-exact MemPool restore, report any

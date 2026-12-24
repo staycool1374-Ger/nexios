@@ -50,8 +50,6 @@
 2026-12-07 12:18:44 scheduler_zombie PASSED: 6 FAILED: 0 TIME: 3979ms
 2026-12-07 17:21:20 scheduler_zombie PASSED: 8 FAILED: 0 TIME: 83896ms
 2026-12-08 13:41:47 scheduler_sporadic PASSED: 25 FAILED: 0 TIME: 288ms
-2026-12-21 01:02:03 scheduler_preemption PASSED: 14 FAILED: 0 TIME: 845ms
-2026-12-21 01:15:54 scheduler_preemption PASSED: 14 FAILED: 0 TIME: 1552ms
 2026-12-21 01:16:48 scheduler_preemption PASSED: 14 FAILED: 0 TIME: 825ms
 2026-12-21 01:17:05 scheduler_preemption PASSED: 14 FAILED: 0 TIME: 849ms
 2026-12-21 00:54:28 scheduler_preemption PASSED: 14 FAILED: 0 TIME: 1549ms
@@ -60,3 +58,5 @@
 2026-12-21 17:12:10 scheduler_core PASSED: 52 FAILED: 0 TIME: 9201ms
 2026-12-21 17:20:57 scheduler_core PASSED: 52 FAILED: 0 TIME: 8655ms
 2026-12-21 17:24:02 scheduler_core PASSED: 52 FAILED: 0 TIME: 9130ms
+2026-12-24 14:53:01 scheduler_preemption PASSED: 18 FAILED: 0 TIME: 964ms
+2026-12-24 14:53:21 scheduler_preemption PASSED: 18 FAILED: 0 TIME: 1000ms

@@ -50,7 +50,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"synchronization_pi_donation",  5, 0,   0      },  // PI donation mutex + semaphore
 
     // scheduler
-    {"scheduler_core",       52,    51,      51     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624) + #556 F4 direct_seam_waiver_requires_marked + #718 snapshot identity-match x2 + #722 contract x6 (x86_64 only for sched_tss_rsp0_contract)
+    {"scheduler_core",       56,    55,      55     },  // reschedule/remove/reap/quantum/waitpid/FIFO/loadavg/rescue/evict/breaker + #513 slot-safety x2 + M2 tick-watchdog x5 + #545 Cycle D resched-park x8 + #578 depth-0 park x3 + 12-oracle family/must-zero gates x2 + validate_switch x2 (#623/#624) + #556 F4 direct_seam_waiver_requires_marked + #718 snapshot identity-match x2 + #722 contract x6 (x86_64 only for sched_tss_rsp0_contract) + #748 sched_model x4
+    {"sched_model",           4,     4,       4      },  // #748 seeded state/transition model + adversarial kill + quiesce observation
     // Columns verified via `--class dump-counts` on the station (KVM/TCG),
     // schema 2026-12-08 (#677): every row below registers the full x86
     // count on aarch64 and riscv64 too; `sched_affinity` is the only
