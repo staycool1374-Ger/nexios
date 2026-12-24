@@ -1099,7 +1099,9 @@ JARVIS_TEST(scheduler_validate_switch_double_magic, "PRE: none | POST: none") {
     JARVIS_ASSERT(nxt.get() != nullptr);
     bool ok_valid = sched_verify::validate_switch(cur, nxt.get(), "test_valid");
     JARVIS_ASSERT(ok_valid);
-    uint32_t saved_magic = nxt->magic;
+    // #755: TCB_MAGIC is 64-bit; saving into uint32_t truncated it and leaked
+    // a corrupted TCB that tripped the next snapshot_restore SNAP-MATCH panic.
+    uint64_t saved_magic = nxt->magic;
     nxt->magic = 0xDEADBEEF;
     bool ok_bad = sched_verify::validate_switch(cur, nxt.get(), "test_bad");
     nxt->magic = saved_magic;
