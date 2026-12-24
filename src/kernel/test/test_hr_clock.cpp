@@ -25,6 +25,28 @@
 #include <kernel/arch/cpuid.hpp>
 #include <kernel/arch/io.hpp>
 #include <kernel/nexios_config.h>
+
+// #755: strong override of the #718 weak snapshot-match fail seam.
+// Deliberately in a TU that does NOT include scheduler.hpp: GCC propagates
+// __attribute__((weak)) from the header declaration to any definition in a
+// TU that sees it, which made GNU ld pick the production weak default.
+extern bool g_qe_snapshot_fail_accept;
+
+namespace kernel {
+// Minimal class scope to name the nested failure record in the mangled
+// signature; no Scheduler layout or object is used in this TU.  The real
+// definition lives in kernel/task/scheduler.hpp (not included here on
+// purpose: its __attribute__((weak)) declaration would taint this override).
+class Scheduler {
+public:
+    struct SnapshotMatchFailure;
+};
+bool snapshot_match_fail_hook(
+    const Scheduler::SnapshotMatchFailure &failure) noexcept {
+    (void)failure;
+    return g_qe_snapshot_fail_accept;
+}
+} // namespace kernel
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/apic.hpp>
 #include <kernel/bootparams.hpp>

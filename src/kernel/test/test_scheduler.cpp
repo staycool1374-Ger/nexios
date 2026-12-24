@@ -1113,16 +1113,13 @@ JARVIS_TEST(scheduler_validate_switch_double_magic, "PRE: none | POST: none") {
 // scheduler.hpp): the two tests below make the identity matcher reject on
 // purpose and must observe the zero-write outcome instead of halting the
 // kernel.  The flag is only true around the intentional call.
-namespace kernel {
-namespace {
-bool g_snapshot_fail_accept = false;
-}
-bool snapshot_match_fail_hook(
-    const Scheduler::SnapshotMatchFailure &failure) noexcept {
-    (void)failure;
-    return g_snapshot_fail_accept;
-}
-} // namespace kernel
+//
+// #755: scheduler.hpp marks the declaration __attribute__((weak)); GCC
+// propagates that attribute to a C++ definition in any TU that includes the
+// header, so GNU ld resolves two weak definitions in link order and picks
+// the production default.  The strong definition lives in test_hr_clock.cpp
+// (which does not include scheduler.hpp); this TU only owns the flag.
+bool g_qe_snapshot_fail_accept = false;
 
 // Runmode: kernel
 // Testidea: #718 INV-RESTORE-MATCH-1 - an entry at a task's own index whose
@@ -1162,8 +1159,8 @@ JARVIS_TEST(snapshot_restore_rejects_positional_context_cross_copy,
     const uint64_t fails_before = Scheduler::snapshot_match_failure_count();
     {
         auto guard =
-            ScopeGuard([&]() { g_snapshot_fail_accept = false; });
-        g_snapshot_fail_accept = true;
+            ScopeGuard([&]() { g_qe_snapshot_fail_accept = false; });
+        g_qe_snapshot_fail_accept = true;
         Scheduler::restore_task_fields(saved);
     }
     JARVIS_ASSERT_EQ(fails_before + 1,
@@ -1214,8 +1211,8 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
     uint64_t fails_before = Scheduler::snapshot_match_failure_count();
     {
         auto guard =
-            ScopeGuard([&]() { g_snapshot_fail_accept = false; });
-        g_snapshot_fail_accept = true;
+            ScopeGuard([&]() { g_qe_snapshot_fail_accept = false; });
+        g_qe_snapshot_fail_accept = true;
         Scheduler::restore_task_fields(saved);
     }
     JARVIS_ASSERT_EQ(fails_before + 1,
@@ -1228,8 +1225,8 @@ JARVIS_TEST(snapshot_restore_requires_id_and_generation,
     fails_before = Scheduler::snapshot_match_failure_count();
     {
         auto guard =
-            ScopeGuard([&]() { g_snapshot_fail_accept = false; });
-        g_snapshot_fail_accept = true;
+            ScopeGuard([&]() { g_qe_snapshot_fail_accept = false; });
+        g_qe_snapshot_fail_accept = true;
         Scheduler::restore_task_fields(saved);
     }
     JARVIS_ASSERT_EQ(fails_before + 1,
