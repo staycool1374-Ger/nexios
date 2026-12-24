@@ -2,7 +2,7 @@
 name: dev_coder
 description: Primary implementation agent for NexIOS RTOS kernel changes and collaborative QE problem solving
 mode: subagent
-model: opencode-go/muse-spark-1.3-contributor
+model: opencode-go/deepseek-v4.1-flash
 reasoning_effort: high
 temperature: 0.0
 ---
