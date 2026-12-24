@@ -27,6 +27,7 @@
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/shm_ring.hpp>
 #include <kernel/arch/cpu_context.hpp>
+#include <kernel/arch/timer.hpp>
 #include <kernel/arch/hal/io.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/qemu_debugcon.hpp>
@@ -327,6 +328,9 @@ bool s_serial_rx_bound = false;
 uint8_t s_serial_rx_pending[sdf::kSerialTxRingElemSize] = {};
 uint8_t s_serial_rx_pending_len = 0;
 uint8_t s_serial_rx_pending_idx = 0;
+uint32_t s_rx_wake_epoch = 0;
+uint64_t s_rx_wake_tick = 0;
+bool s_rx_wake_valid = false;
 
 bool serial_isr_or_invalid_context() noexcept {
     if (Scheduler::current_task() == nullptr) {
@@ -424,6 +428,8 @@ void serial_tx_notify_pd() noexcept {
     if (srv != nullptr) {
         srv->notify.notify(driver_client::kSerialTxNotify);
     }
+    // #750: task-context wake message (bounded idle wait is the backstop).
+    (void)driver_client::pd_wake(sdf::PdRole::SERIAL);
 }
 
 bool serial_tx_push_bytes(const char *data, uint64_t len,
@@ -450,7 +456,6 @@ bool serial_tx_push_bytes(const char *data, uint64_t len,
     }
     uint8_t *data_base = reinterpret_cast<uint8_t *>(
         arch::HHDM_OFFSET + s_serial_tx_phys + arch::PAGE_SIZE);
-    const bool was_empty = !shm::shm_ring_has_data(hdr);
     uint64_t off = 0;
     while (off < len) {
         uint8_t elem[sdf::kSerialTxRingElemSize] = {};
@@ -471,8 +476,13 @@ bool serial_tx_push_bytes(const char *data, uint64_t len,
     }
     if (off > 0) {
         __atomic_fetch_add(&s_serial_tx_seq, off, __ATOMIC_RELAXED);
-        if (was_empty && allow_notify) {
-            serial_tx_notify_pd();
+        // #750: arm the wake latch only from allowed task context; a
+        // 0->1 transition posts the wake message (bounded idle wait is
+        // the liveness backstop if posting fails).
+        if (allow_notify && driver_client::wake_allowed()) {
+            if (shm::shm_ring_wake_arm(hdr) == 0ULL) {
+                serial_tx_notify_pd();
+            }
         }
     }
     return true;
@@ -572,6 +582,65 @@ bool rx_poll_byte(char &out) noexcept {
     s_serial_rx_pending_idx = 0;
     out = static_cast<char>(s_serial_rx_pending[s_serial_rx_pending_idx++]);
     return true;
+}
+
+void request_rx_poll() noexcept {
+    if (!sdf::pd_owns_device(sdf::PdRole::SERIAL)) {
+        return;
+    }
+    // #750: task-context only; leave state untouched in ISR/lock contexts.
+    if (!driver_client::wake_allowed()) {
+        return;
+    }
+    constexpr uint64_t kRxPollWindowTicks = 10;
+    const uint32_t epoch = pd_registry::epoch();
+    if (!s_rx_wake_valid || s_rx_wake_epoch != epoch) {
+        s_rx_wake_epoch = epoch;
+        s_rx_wake_valid = true;
+        s_rx_wake_tick = 0;
+    }
+    const uint64_t now = arch::Timer::ticks();
+    if (s_rx_wake_tick != 0 && now - s_rx_wake_tick < kRxPollWindowTicks) {
+        return;
+    }
+    s_rx_wake_tick = now;
+    (void)driver_client::pd_wake(sdf::PdRole::SERIAL);
+}
+
+void snapshot_reset() noexcept {
+    auto reset_ring = [](uint64_t phys) {
+        if (phys == 0) {
+            return;
+        }
+        auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+            arch::HHDM_OFFSET + phys);
+        if (!shm::shm_ring_valid(hdr)) {
+            return;
+        }
+        __atomic_store_n(&hdr->head, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->tail, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->wake_flag, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->drain_hold, 0ULL, __ATOMIC_RELEASE);
+    };
+    reset_ring(s_serial_tx_phys);
+    reset_ring(s_serial_rx_phys);
+    s_serial_tx_phys = 0;
+    s_serial_tx_pages = 0;
+    s_serial_tx_epoch = 0;
+    s_serial_tx_bound_epoch = 0;
+    s_serial_tx_bound = false;
+    s_serial_rx_phys = 0;
+    s_serial_rx_pages = 0;
+    s_serial_rx_epoch = 0;
+    s_serial_rx_bound_epoch = 0;
+    s_serial_rx_bound = false;
+    s_serial_rx_pending_len = 0;
+    s_serial_rx_pending_idx = 0;
+    s_serial_bound = false;
+    s_serial_bind_epoch = 0;
+    s_rx_wake_epoch = 0;
+    s_rx_wake_tick = 0;
+    s_rx_wake_valid = false;
 }
 
 bool tx_live() noexcept {
@@ -702,6 +771,8 @@ uint64_t s_epoch_rejects = 0;
 bool s_bound = false;
 bool s_ring_ok = false;
 uint64_t s_dropped = 0;
+uint64_t s_wake_sent = 0;
+uint64_t s_wake_failed = 0;
 uint32_t s_fg = 0xC0C0C0;
 uint32_t s_bg = 0x000000;
 bool s_fb_enabled = true;
@@ -916,10 +987,37 @@ bool ring_push_elem(const uint8_t elem[kRingElemSize]) noexcept {
     return shm::shm_ring_push(hdr, data_base, elem);
 }
 
+void arm_console_wake() noexcept;
+
 bool push_control(uint8_t cmd, uint8_t a = 0, uint8_t b = 0,
                   uint8_t c = 0, uint8_t d = 0, uint8_t e = 0) noexcept {
     uint8_t elem[kRingElemSize] = {0, cmd, a, b, c, d, e, 0};
-    return ring_push_elem(elem);
+    const bool pushed = ring_push_elem(elem);
+    if (pushed) {
+        arm_console_wake();
+    }
+    return pushed;
+}
+
+void arm_console_wake() noexcept {
+    if (s_ring_phys == 0) {
+        return;
+    }
+    if (!driver_client::wake_allowed()) {
+        return;
+    }
+    auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+        arch::HHDM_OFFSET + s_ring_phys);
+    if (!shm::shm_ring_valid(hdr)) {
+        return;
+    }
+    if (shm::shm_ring_wake_arm(hdr) == 0ULL) {
+        if (driver_client::pd_wake(sdf::PdRole::FB)) {
+            __atomic_fetch_add(&s_wake_sent, 1ULL, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&s_wake_failed, 1ULL, __ATOMIC_RELAXED);
+        }
+    }
 }
 
 uint64_t push_text(const char *data, uint64_t len) noexcept {
@@ -946,6 +1044,9 @@ uint64_t push_text(const char *data, uint64_t len) noexcept {
             break;
         }
         off += chunk;
+    }
+    if (off > 0) {
+        arm_console_wake();
     }
     return off;
 }
@@ -1589,6 +1690,40 @@ void async_reset_for_test() noexcept {
     s_async_dropped_seen = 0;
     s_async_truncated = 0;
     s_async_rejected = 0;
+}
+
+void snapshot_reset() noexcept {
+    s_capture_buf = nullptr;
+    s_capture_size = 0;
+    s_capture_pos = 0;
+    if (s_ring_phys != 0) {
+        auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+            arch::HHDM_OFFSET + s_ring_phys);
+        if (shm::shm_ring_valid(hdr)) {
+            __atomic_store_n(&hdr->head, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&hdr->tail, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&hdr->wake_flag, 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&hdr->drain_hold, 0ULL, __ATOMIC_RELEASE);
+        }
+    }
+    s_ring_phys = 0;
+    s_ring_pages = 0;
+    s_status_phys = 0;
+    s_status_pages = 0;
+    s_ring_bound_epoch = 0;
+    s_bind_epoch = 0;
+    s_failed_epoch = 0;
+    s_failed_pid = 0;
+    s_bound = false;
+    s_ring_ok = false;
+}
+
+uint64_t wake_sent() noexcept {
+    return __atomic_load_n(&s_wake_sent, __ATOMIC_RELAXED);
+}
+
+uint64_t wake_failed() noexcept {
+    return __atomic_load_n(&s_wake_failed, __ATOMIC_RELAXED);
 }
 
 } // namespace kernel::console_client

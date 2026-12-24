@@ -61,14 +61,17 @@ a privilege hole).  `MAX_SYSCALL` 63 → 66.
 
 - `SharedRingHeader` lives at the **start of page 0** of the `FrameCap`:
   magic (`0x4E455852494E47`), version, `capacity`, `element_size`, `epoch`
-  (v3, issue #567 F14 — bind epoch at offset 32, cache line 0; single
+  (v3, issue #567 F14 — bind epoch at offset 32, cache line 0), `wake_flag`
+  (offset 40, #750 driver-PD wake latch; v3 wire unchanged; producer arms
+  0→1 only from allowed task context after push, consumer clears store-0
+  RELEASE before draining; single
   writer = the kernel `shm_mgr`; 0 = unmanaged ring; the v2
   `drain_hold` line layout is unchanged), plus cache-line-aligned
   (`alignas(64)`) `head` (producer-write-only), `tail`
   (consumer-write-only), and `drain_hold` (v2; written only by the
   kernel test quiesce hook, read only by the consumer before draining —
   nonzero skips pops; zero = drain, the v1-compatible default).
-  Offsets pinned by `static_assert`: epoch == 32, head == 64,
+  Offsets pinned by `static_assert`: epoch == 32, wake_flag == 40, head == 64,
   tail == 128, drain_hold == 192, `sizeof == 256`.
 - Data lives in pages 1..N-1.  Ring capacity = `(frame_count - 1) * PAGE_SIZE`
   rounded down to a power of two (so the wrap mask works).
@@ -91,6 +94,7 @@ Byte offsets (pinned by `static_assert` in `shm_ring.hpp`):
 | 16 | capacity | `shm_ring_init` |
 | 24 | element_size | `shm_ring_init` |
 | 32 | epoch | kernel `shm_mgr` only (INV-SHM6) |
+| 40 | wake_flag | #750 wake latch (0↔1; producer task context / consumer clear-before-drain) |
 | 64 | head | producer |
 | 128 | tail | consumer |
 | 192 | drain_hold | kernel test quiesce hook |

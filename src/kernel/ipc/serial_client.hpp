@@ -35,33 +35,29 @@
 namespace kernel {
 namespace serial_client {
 
-/// @brief Push @p len bytes into the serial TX ring (packs 7 bytes per
-///        8 B element, drops counted past a full ring, never blocks).
-/// @return true when the live PD channel accepted/took the bytes (even
-///         with counted drops); false when no live channel (PD off /
-///         unbound / dead / emergency) so the caller uses raw UART.
+/// @brief Push into the serial TX ring (packs 7 B/element, drops counted).
 bool tx_write(const char *data, uint64_t len) noexcept;
 
-/// @brief Push one byte into the TX ring without any binding RPC (lock-
-///        free cached-ring push).  Used by lock-free debug/verdict sinks.
+/// @brief Lock-free one-byte TX ring push (debug/verdict sinks).
 bool try_tx_putc(char c) noexcept;
 
-/// @brief Task-context bind/rebind of the serial PD caps for the current
-///        proxy epoch (BIND_CAP descriptors).  Idempotent per epoch.
+/// @brief Task-context bind/rebind of serial PD caps (idempotent/epoch).
 bool ensure_bound() noexcept;
 
 /// @brief Consume one raw UART RX byte from the serial-pd RX ring.
-///        Task-context bind if not yet bound; fail closed when the PD
-///        owns the UART but no ring is live (never reads the raw port).
 bool rx_poll_byte(char &out) noexcept;
+
+/// @brief #750 RX demand wake (bounded 10-tick window, task context only).
+void request_rx_poll() noexcept;
+/// @brief #750 snapshot reset (call IF=0 after PMM rewind, before dispatch).
+void snapshot_reset() noexcept;
 
 /// @brief True when the TX ring channel is live for the current epoch.
 bool tx_live() noexcept;
 /// @brief True when the RX ring channel is live for the current epoch.
 bool rx_live() noexcept;
 
-/// @brief Bounded task-context flush + PD acknowledgement before
-///        qemu_debug_exit (serial-pd drains the ring before replying).
+/// @brief Bounded event wait + PD acknowledgement before qemu_debug_exit.
 bool tx_flush_ack(uint64_t timeout_ticks) noexcept;
 
 /// @brief Lifetime dropped-byte counter (backpressure evidence).
@@ -69,8 +65,7 @@ uint64_t tx_dropped() noexcept;
 /// @brief Lifetime ring-epoch reject counter (peer rebind diagnostics).
 uint64_t shm_epoch_rejects() noexcept;
 
-/// @brief Monotonic TX byte sequence for shell prompt-resync guards
-///        (replaces arch::Serial::write_count in migrated callers).
+/// @brief Monotonic TX byte sequence for shell prompt-resync guards.
 uint64_t tx_sequence() noexcept;
 /// @brief Count raw/emergency wire bytes emitted outside the PD ring.
 void note_wire_bytes(uint64_t count) noexcept;

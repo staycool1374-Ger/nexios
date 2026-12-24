@@ -1432,18 +1432,28 @@ int main(void) {
 
     static unsigned char rbuf[64];
     for (;;) {
+        /* #750: clear console ring wake latch before draining. */
+        if (g_ring_mapped && g_ring_va != 0) {
+            drv_ring_wake_clear(
+                (struct drv_ring_header *)g_ring_va);
+        }
         console_drain();
         if (g_backend == CONSOLE_BACKEND_VIRTIO_GPU) {
             (void)virtio_gpu_present();
         }
         if (g_virtio_irq_armed && g_virtio_irq_seen) {
             (void)nexios_cap_irq_wait_timeout(
-                (nexios_cap_t)g_virtio_irq_handle, 1);
+                (nexios_cap_t)g_virtio_irq_handle, DRV_IRQ_POLL_TICKS);
             g_virtio_irq_seen = 0;
         }
         int rc = drv_recv(rbuf, sizeof(rbuf),
-                          (g_ring_mapped || g_virtio_irq_armed) ? 1 : 0);
+                          (g_ring_mapped || g_virtio_irq_armed)
+                              ? DRV_RECV_IDLE_WAIT_TICKS
+                              : 0);
         if (rc < 0) {
+            continue;
+        }
+        if ((unsigned long)rc == MSG_TYPE_PD_WAKE) {
             continue;
         }
         struct DriverRpc req;

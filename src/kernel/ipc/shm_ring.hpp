@@ -17,13 +17,8 @@
  */
 
 /// @file shm_ring.hpp
-/// @brief Shared-memory ring protocol (issue #106 Part B).  A SPSC ring
-/// living in the physical frames of a FrameCap shared by two user tasks via
-/// SYS_FRAME_MAP.  Page 0 holds the SharedRingHeader (magic/version/capacity +
-/// cache-line-aligned head/tail); data pages 1..N-1 hold the ring payload.
-/// Zero-syscall after mapping: producer/consumer access the shared frames
-/// directly.  Head/tail follow the SPSCRing acquire/release protocol (single
-/// producer / single consumer — never written by the other side).
+/// @brief Shared-memory SPSC ring protocol (issue #106 Part B; v3 #750
+/// wake_flag): page 0 header, pages 1..N-1 payload, zero-syscall mapping.
 
 #pragma once
 
@@ -56,15 +51,10 @@ struct alignas(64) SharedRingHeader {
     uint64_t capacity = 0;
     /// @brief Element size in bytes (fixed-size elements).
     uint64_t element_size = 0;
-    /// @brief Bind epoch (issue #567 F14).  Single writer = the kernel
-    ///        (`shm::shm_mgr`: compose/registration + every bump); peers
-    ///        read it via `shm_ring_epoch_ok` at a batch boundary — never
-    ///        inside `push`/`pop`.  0 = unmanaged ring (no epoch authority).
-    ///        Written at compose/registration and on every bump; read by
-    ///        peers to detect rebind.  Offset 32: shares cache line 0 with
-    ///        the other read-mostly header words; `head`/`tail`/`drain_hold`
-    ///        keep offsets 64/128/192 and `sizeof` stays 256.
+    /// @brief Bind epoch (offset 32; writer = kernel shm_mgr; #567 F14).
     uint64_t epoch = 0;
+    /// @brief #750 wake latch (offset 40 padding; v3 wire unchanged).
+    uint64_t wake_flag = 0;
     /// @brief Producer index (bytes).  Written only by the producer.
     alignas(64) uint64_t head = 0;
     /// @brief Consumer index (bytes).  Written only by the consumer.
@@ -103,6 +93,7 @@ inline void shm_ring_init(SharedRingHeader *header, uint64_t frame_count,
     __atomic_store_n(&header->capacity, cap, __ATOMIC_RELEASE);
     __atomic_store_n(&header->element_size, element_size, __ATOMIC_RELEASE);
     __atomic_store_n(&header->epoch, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&header->wake_flag, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&header->head, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&header->tail, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&header->drain_hold, 0, __ATOMIC_RELEASE);
@@ -154,11 +145,19 @@ inline bool shm_ring_set_epoch(SharedRingHeader *header, uint64_t epoch) {
     return true;
 }
 
+/// @brief #750 wake-latch helpers (implemented in ipc.cpp).
+bool shm_ring_wake_is_set(const SharedRingHeader *header);
+uint64_t shm_ring_wake_arm(SharedRingHeader *header);
+void shm_ring_wake_clear(SharedRingHeader *header);
+
 static_assert(sizeof(SharedRingHeader) == 256,
               "SharedRingHeader must stay 256 bytes (v3 wire)");
 static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, epoch) ==
                   32,
               "epoch must sit at offset 32 (cache line 0)");
+static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, wake_flag) ==
+                  40,
+              "wake_flag must sit at offset 40 (v3 cache-line-0 padding)");
 static_assert(__builtin_offsetof(kernel::shm::SharedRingHeader, head) ==
                       64 &&
                   __builtin_offsetof(kernel::shm::SharedRingHeader, tail) ==

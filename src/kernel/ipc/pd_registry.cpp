@@ -31,6 +31,8 @@
 #include <kernel/cap/cap.hpp>
 #include <kernel/cap/cap_types.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
+#include <kernel/arch/hal/io.hpp>
+#include <kernel/arch/cpu_context.hpp>
 #include <kernel/sync/irq_spinlock_guard.hpp>
 #include <kernel/sync/spinlock.hpp>
 #include <kernel/sync/spinlock_order.hpp>
@@ -406,6 +408,73 @@ uint64_t get_pd_pid(sdf::PdRole role) {
 
 bool pd_alive(sdf::PdRole role) {
     return pd_registry::role_alive(role);
+}
+
+namespace {
+uint64_t s_pd_wake_sent = 0;
+uint64_t s_pd_wake_failed = 0;
+} // namespace
+
+bool wake_allowed() noexcept {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return false;
+    }
+    if (!arch::interrupts_enabled()) {
+        return false;
+    }
+    if (kernel::isr_nesting_own() != 0) {
+        return false;
+    }
+    if (Scheduler::scheduler_lock_held()) {
+        return false;
+    }
+    if (sync::spinlock_held_by_current_count() != 0) {
+        return false;
+    }
+    return true;
+}
+
+bool pd_wake(sdf::PdRole role) noexcept {
+    if (!wake_allowed()) {
+        __atomic_fetch_add(&s_pd_wake_failed, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    const uint64_t pid = get_pd_pid(role);
+    if (pid == 0 || !pd_alive(role)) {
+        __atomic_fetch_add(&s_pd_wake_failed, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    auto *srv = Scheduler::find_task(pid);
+    if (srv == nullptr || !TaskControlBlock::is_valid(srv) ||
+        srv->state == TaskState::TERMINATED ||
+        srv->state == TaskState::REAPED) {
+        __atomic_fetch_add(&s_pd_wake_failed, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    auto *cur = Scheduler::current_task();
+    Message msg{};
+    msg.type = driver_client::kPdWakeMessage;
+    uint64_t prio = cur != nullptr ? cur->priority : 0;
+    if (prio >= IPC_PRIORITY_LEVELS) {
+        prio = IPC_PRIORITY_LEVELS - 1;
+    }
+    msg.priority = prio;
+    msg.data_size = 0;
+    if (!IPC::send(pid, msg, IpcFlags::NONBLOCK)) {
+        __atomic_fetch_add(&s_pd_wake_failed, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    __atomic_fetch_add(&s_pd_wake_sent, 1ULL, __ATOMIC_RELAXED);
+    return true;
+}
+
+uint64_t wake_sent() noexcept {
+    return __atomic_load_n(&s_pd_wake_sent, __ATOMIC_RELAXED);
+}
+
+uint64_t wake_failed() noexcept {
+    return __atomic_load_n(&s_pd_wake_failed, __ATOMIC_RELAXED);
 }
 
 uint32_t pd_epoch() { return pd_registry::epoch(); }

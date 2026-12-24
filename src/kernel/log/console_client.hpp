@@ -19,15 +19,9 @@
  */
 
 /// @file console_client.hpp
-/// @brief Console client API (issue #476 S1 minimal sink + S2 full
-///        console-PD ring/status/capture client).
-///        Implementation lives in kernel/log/console_tx.cpp.
-///        Under CONFIG_DRIVER_PD_FB the console/terminal/framebuffer is
-///        owned by userspace/console.c on PdRole::FB: text, attributes,
-///        geometry, status counters and the capture seam are routed over
-///        the tagged BIND_CAP console ring.  With the PD knob off the same
-///        API forwards to the in-kernel Terminal/Framebuffer (default-off
-///        behavior unchanged).
+/// @brief Console client API (#476 S1/S2; impl in console_tx.cpp): under
+/// CONFIG_DRIVER_PD_FB console is owned by userspace/console.c on PdRole::FB;
+/// knob off forwards to in-kernel Terminal/Framebuffer (unchanged).
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>
@@ -213,6 +207,12 @@ void async_seal() noexcept;
 bool async_sealed() noexcept;
 void async_reset_for_test() noexcept;
 /// @}
+
+/// @brief #750 snapshot reset (call IF=0 after PMM rewind, before dispatch).
+void snapshot_reset() noexcept;
+/// @brief #750 wake-message counters.
+uint64_t wake_sent() noexcept;
+uint64_t wake_failed() noexcept;
 
 } // namespace console_client
 } // namespace kernel

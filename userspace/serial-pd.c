@@ -289,13 +289,21 @@ int main(void) {
 
     static unsigned char rbuf[64];
     for (;;) {
+        /* #750: consumer clears the wake latch BEFORE draining so a
+         * producer push after the clear re-arms the wake; bounded recv
+         * wait (9 ticks) is the liveness backstop. */
+        if (g_tx_mapped && tx_hdr() != 0) {
+            drv_ring_wake_clear(tx_hdr());
+        }
         tx_drain();
         rx_poll();
-        /* 1-tick poll once a ring is live; block forever before any
-         * mapping (zero idle overhead). */
         int rc = drv_recv(rbuf, sizeof(rbuf),
-                          (g_tx_mapped || g_rx_mapped) ? 1 : 0);
+                          (g_tx_mapped || g_rx_mapped)
+                              ? DRV_RECV_IDLE_WAIT_TICKS
+                              : 0);
         if (rc < 0)
+            continue;
+        if ((unsigned long)rc == MSG_TYPE_PD_WAKE)
             continue;
         struct DriverRpc req;
         memset(&req, 0, sizeof(req));

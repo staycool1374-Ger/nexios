@@ -225,12 +225,16 @@ int main(void) {
         kbd_drain_controller();
         if (g_irq_armed) {
             (void)nexios_cap_irq_wait_timeout((nexios_cap_t)g_irq_handle,
-                                              1);
+                                              DRV_IRQ_POLL_TICKS);
             kbd_drain_controller();
         }
         int rc = drv_recv(rbuf, sizeof(rbuf),
-                          (g_ring_mapped || g_kbd_mapped) ? 1 : 0);
+                          (g_ring_mapped || g_kbd_mapped)
+                              ? DRV_RECV_IDLE_WAIT_TICKS
+                              : 0);
         if (rc < 0)
+            continue;
+        if ((unsigned long)rc == MSG_TYPE_PD_WAKE)
             continue;
         struct DriverRpc req;
         memset(&req, 0, sizeof(req));

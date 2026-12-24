@@ -130,14 +130,31 @@ struct ConsoleStatus {
 
 /// @brief Empty→nonempty TX-ring notify value (issue #51 step-c-prime):
 /// the kernel producer signals the serial PD after pushing into an empty
-/// ring. The PD also polls with a 1-tick recv timeout, so a lost notify
-/// only costs latency, never liveness.
+/// ring. Kept as the legacy non-recv Notify poke; the bounded idle-wait
+/// backstop is the liveness guarantee (#750).
 inline constexpr uint64_t kSerialTxNotify = 0x5458;
+
+/// @brief Zero-payload driver-PD wake message type (#750): posted from
+/// task context on ring empty->nonempty so an idle PD wakes promptly;
+/// bounded idle timeout remains the liveness backstop.
+inline constexpr uint64_t kPdWakeMessage = 0x40000010ULL;
 
 /// @brief Record the PID of a driver PD role.
 void set_pd_pid(sdf::PdRole role, uint64_t pid);
 /// @brief Get the recorded PID (0 when unset).
 uint64_t get_pd_pid(sdf::PdRole role);
+/// @brief True when a wake may be posted from the current context (#750):
+///        current task != null, IF=1, not in ISR, scheduler lock not held,
+///        no spinlock held.  Mirrors the serial client context predicate.
+bool wake_allowed() noexcept;
+/// @brief Post the fixed zero-payload wake message to @p role's PD from
+///        task context (validates role_pid/role_alive/task identity and
+///        sets priority = current task priority).  Never blocks; sends
+///        via IPC::send NONBLOCK.  Returns true when accepted.
+bool pd_wake(sdf::PdRole role) noexcept;
+/// @brief Lifetime wake-message counters (#750 diagnostics).
+uint64_t wake_sent() noexcept;
+uint64_t wake_failed() noexcept;
 /// @brief True when the role's PD is live (present, not TERMINATED/REAPED).
 bool pd_alive(sdf::PdRole role);
 /// @brief Proxy epoch (bumped on restart / snapshot reset / boot table).

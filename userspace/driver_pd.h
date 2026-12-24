@@ -8,6 +8,13 @@
 
 #define MSG_DAEMON_READY 0xF0000001
 #define MSG_TYPE_REPLY 0xF0000002
+/* #750 driver-PD idle backoff + ring wake message (positive int so the
+ * PD's `rc != req.op` guard ignores it and the loop head drains the ring/
+ * device).  Distinct from RPC ops 0..13 and the 0xF000000x daemon types. */
+#define MSG_TYPE_PD_WAKE 0x40000010UL
+#define DRV_RECV_IDLE_WAIT_TICKS 9UL
+#define DRV_IRQ_POLL_TICKS 1UL
+#define DRV_IDLE_BOUND_TICKS 10UL
 
 typedef enum {
     DRV_OP_BIND = 0,
@@ -153,7 +160,8 @@ struct drv_ring_header {
     uint64_t capacity;
     uint64_t element_size;
     uint64_t epoch;
-    uint8_t pad0[24];
+    volatile uint64_t wake_flag;
+    uint8_t pad0[16];
     volatile uint64_t head;
     uint8_t pad1[56];
     volatile uint64_t tail;
@@ -164,6 +172,17 @@ struct drv_ring_header {
 
 typedef char drv_ring_header_size_check[
     sizeof(struct drv_ring_header) == 256 ? 1 : -1];
+
+static inline void drv_ring_wake_clear(struct drv_ring_header *h) {
+    if (h)
+        __atomic_store_n(&h->wake_flag, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t drv_ring_wake_arm(struct drv_ring_header *h) {
+    if (!h)
+        return 1;
+    return __atomic_exchange_n(&h->wake_flag, 1ULL, __ATOMIC_SEQ_CST);
+}
 
 static inline int drv_ring_valid(const struct drv_ring_header *h,
                                  uint64_t esz) {

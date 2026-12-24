@@ -1553,7 +1553,8 @@ and rejects `.inl`/`.inc` absorption; legacy driver/terminal/console
 identities are denied except the named read-only discovery probe symbols.  **Defaults remain OFF in S5-A**
 (`CONFIG_VFS_SRV=0`, `CONFIG_BLOCK_SRV=0`, driver-PD knobs 0; frame-map 8,
 SHM rings 8, thread base 0x64000000); ON-override builddirs exercise VFSD/PD
-paths.  Driver-PD idle blocking/wake and default flips remain S5-B/S5-C (#750);
+paths.  #750 S5-B/C (bounded idle backoff 9/10 ticks + task-context ring wake
+messages; defaults remain OFF until QE ON matrix) follows S5-A; default flips remain S5-C (#750);
 the full ON loader/shell/ui/ipc/capability/core/proc_elf/testrunner runtime
 matrix, off-x86 ON runtime and ON release runtime are deferred to #750
 (S5-A requires build/link all arches/builds plus the targeted ON x86_64

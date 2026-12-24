@@ -132,8 +132,12 @@ size_t pump() {
 #if CONFIG_DRIVER_PD_SERIAL
         // #476 S1: serial-pd owns the UART; consume its RX ring only
         // (raw UART polling is PD-off/emergency only).
-        if (!kernel::serial_client::rx_poll_byte(byte))
+        if (!kernel::serial_client::rx_poll_byte(byte)) {
+            // #750: ask the serial PD to poll UART RX (bounded/epoch
+            // window; no-op outside task context).
+            kernel::serial_client::request_rx_poll();
             break;
+        }
 #else
         if (!arch::Serial::poll_getchar(byte))
             break;

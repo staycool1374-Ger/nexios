@@ -68,10 +68,11 @@ the PD instead:
   fallback would duplicate bytes (the 51c garble).
 - Consumer (serial-pd drain loop): pops all → `uart_putc` per byte
   (reused bounded poll; stops fail-closed on stall, remainder next
-  round — no duplication, order preserved). 1-tick recv poll when the
-  ring is mapped (bounded drain latency for RPCs and TX), block-forever
-  before MAP (zero idle overhead). The NOTIFY is a latency
-  optimization; the poll is the liveness backstop. The drain loop
+  round — no duplication, order preserved). #750: clears the ring
+  `wake_flag` at loop head, drains, then waits bounded
+  `DRV_RECV_IDLE_WAIT_TICKS=9` once mapped (block-forever before MAP);
+  kernel task-context `MSG_TYPE_PD_WAKE` (0x40000010) posted on
+  wake_flag 0→1, with the bounded wait as liveness backstop. The drain loop
   skips entirely while the header `drain_hold` word is nonzero
   (kernel test quiesce hook — see below).
 - Quiesce hook (QE finding #51, exact producer tests): `SharedRingHeader`
@@ -271,5 +272,8 @@ parity artifacts are deleted.  Retained driver PDs are `serial-pd.c`,
 keeps only the SDF role registry/client wrappers in `ipc/pd_registry.cpp`,
 `ipc/driver_client.hpp`, `serial_client` and `console_client` raw/emergency
 paths.  Driver-PD knobs remain OFF by default in S5-A (ON-override builddirs
-enable them).  The 1-tick polling idle-wake behavior is unchanged in S5-A;
-event-driven idle blocking remains S5-B/S5-C (see #476 decision comment).
+enable them).  #750 S5-B/C implements bounded idle backoff (recv wait 9
+ticks; two-wait console/kbd loops 1-tick IRQ wait + 9-tick recv wait=
+<=10 ticks total) plus task-context ring wake messages (console TX,
+serial TX/RX demand, net TX); defaults remain OFF pending the QE ON
+matrix.

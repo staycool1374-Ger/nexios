@@ -93,14 +93,10 @@ static_assert(sizeof(NetSharedHeader) == 80,
 inline constexpr uint64_t kWindowMagic = 0x4E455457494E444FULL;
 inline constexpr uint64_t kWindowVersion = 1;
 
-/// @brief Task-context bind/rebind of the net-PD tagged caps for the
-///        current proxy epoch.  Validates all six NET caps and the live
-///        ring/window headers; never programs a device register.
+/// @brief Task-context bind/rebind of net-PD caps (never touches a device).
 bool ensure_bound() noexcept;
 
-/// @brief Enqueue one raw Ethernet frame for the net PD.  Bounded:
-///        rejects oversized frames, fails closed past the in-flight
-///        limit, never blocks.  Returns false when no live channel.
+/// @brief Enqueue one raw Ethernet frame (bounded, non-blocking).
 bool tx_send(const uint8_t *data, size_t len) noexcept;
 
 /// @brief Dequeue one received frame from the RX delivery ring.
@@ -113,6 +109,9 @@ bool mac(uint8_t out[6]) noexcept;
 /// @brief True when the TX/RX ring channel is live for the epoch.
 bool tx_live() noexcept;
 bool rx_live() noexcept;
+
+/// @brief #750 snapshot reset (call IF=0 after PMM rewind, before dispatch).
+void snapshot_reset() noexcept;
 
 /// @brief Lifetime dropped-frame / epoch-reject counters.
 uint64_t tx_dropped() noexcept;

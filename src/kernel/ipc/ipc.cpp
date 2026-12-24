@@ -56,6 +56,22 @@
 #include <kernel/task/task.hpp>
 #include <kernel/test/test_isolate.hpp>
 
+namespace kernel::shm {
+bool shm_ring_wake_is_set(const SharedRingHeader *header) {
+    return header &&
+           __atomic_load_n(&header->wake_flag, __ATOMIC_ACQUIRE) != 0;
+}
+uint64_t shm_ring_wake_arm(SharedRingHeader *header) {
+    if (!header)
+        return 1;
+    return __atomic_exchange_n(&header->wake_flag, 1ULL, __ATOMIC_SEQ_CST);
+}
+void shm_ring_wake_clear(SharedRingHeader *header) {
+    if (header)
+        __atomic_store_n(&header->wake_flag, 0ULL, __ATOMIC_RELEASE);
+}
+} // namespace kernel::shm
+
 namespace kernel {
 
 namespace {
@@ -2511,6 +2527,12 @@ bool tx_send(const uint8_t *data, size_t len) noexcept {
         __atomic_fetch_add(&s_tx_dropped, 1ULL, __ATOMIC_RELAXED);
         return false;
     }
+    // #750: task-context ring wake (bounded idle wait is the backstop).
+    if (driver_client::wake_allowed()) {
+        if (shm::shm_ring_wake_arm(hdr) == 0ULL) {
+            (void)driver_client::pd_wake(sdf::PdRole::NET);
+        }
+    }
     return true;
 }
 
@@ -2601,6 +2623,28 @@ bool rx_live() noexcept {
         return false;
     }
     return window_ready() && ring_ok(s_rx_phys, s_rx_bound_epoch);
+}
+
+void snapshot_reset() noexcept {
+    auto reset_ring = [](uint64_t phys) {
+        if (phys == 0) {
+            return;
+        }
+        auto *hdr = reinterpret_cast<shm::SharedRingHeader *>(
+            arch::HHDM_OFFSET + phys);
+        if (!shm::shm_ring_valid(hdr)) {
+            return;
+        }
+        __atomic_store_n(&hdr->head, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->tail, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->wake_flag, 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->drain_hold, 0ULL, __ATOMIC_RELEASE);
+    };
+    reset_ring(s_rx_phys);
+    reset_ring(s_tx_phys);
+    invalidate_bound();
+    s_failed_epoch = 0;
+    s_failed_pid = 0;
 }
 
 uint64_t tx_dropped() noexcept {

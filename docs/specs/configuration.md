@@ -382,4 +382,4 @@ other shipped default unchanged from S4: `CONFIG_VFS_SRV=0`,
 The ON-override matrix enables VFS_SRV/BLOCK_SRV/driver PDs/frame maps/SHM
 rings/thread base via `-Dconfig_defs=...`; default-OFF runtime remains
 compile/link only in S5-A.  Default flips (VFS_SRV/BLOCK_SRV/driver PDs/
-budget) land with S5-B/S5-C.
+budget) remain deferred; #750 S5-B/C implements bounded driver-PD idle backoff + wake messages with defaults OFF until the QE ON matrix passes.

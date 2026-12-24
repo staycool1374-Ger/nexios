@@ -618,14 +618,22 @@ int main(void) {
 
     static unsigned char rbuf[64];
     for (;;) {
+        /* #750: clear the TX ring wake latch BEFORE net_service drains. */
+        if (g_tx_ring.mapped && g_tx_ring.va != 0) {
+            drv_ring_wake_clear(
+                (struct drv_ring_header *)g_tx_ring.va);
+        }
         if (g_ready) {
             net_service();
         }
         int rc = drv_recv(rbuf, sizeof(rbuf),
                           (g_ready || g_rx_ring.mapped || g_tx_ring.mapped)
-                              ? 1
+                              ? DRV_RECV_IDLE_WAIT_TICKS
                               : 0);
         if (rc < 0) {
+            continue;
+        }
+        if ((unsigned long)rc == MSG_TYPE_PD_WAKE) {
             continue;
         }
         struct DriverRpc req;
