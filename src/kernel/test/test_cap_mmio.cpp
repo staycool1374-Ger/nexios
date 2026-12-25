@@ -495,6 +495,8 @@ JARVIS_TEST(ioport_task_cleanup_releases_slot_and_remasks, "PRE: none | POST: no
 // Input: claim every pool slot, then one more
 // Expect: the overflow claim fails; after teardown the pool is free
 // Depends: kernel::arch::iopb, CONFIG_IOPB_MAX_TASKS
+// #763: serial/kbd PDs claim IOPB slots before the suite in ON builds.
+#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD)
 JARVIS_TEST(ioport_pool_exhaustion_fails_closed, "PRE: none | POST: none") {
     enum { MAX = CONFIG_IOPB_MAX_TASKS };
     TaskPtr tasks[MAX];
@@ -515,6 +517,7 @@ JARVIS_TEST(ioport_pool_exhaustion_fails_closed, "PRE: none | POST: none") {
     JARVIS_ASSERT(arch::iopb_loaded_owner() == nullptr);
     JARVIS_TEST_PASS();
 }
+#endif // !CONFIG_DRIVER_PD_SERIAL && !CONFIG_DRIVER_PD_KBD
 
 // Runmode: kernel
 // Testidea: map_mmio_from_cap_err success path returns OK and resolves
@@ -1017,6 +1020,8 @@ JARVIS_TEST(ioport_revoke_other_cap_keeps_bits, "PRE: none | POST: none") {
 // Input: fill the ledger with MAX_GRANTS distinct caps; one more grant
 // Expect: the overflow grant returns -1; the installed grants still hold
 // Depends: kernel::arch::iopb, CONFIG_IOPB_MAX_GRANTS
+// #763: fixture needs free MMIO/IOPB cap slots owned by PDs in ON builds.
+#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD)
 JARVIS_TEST(ioport_ledger_full_fails_closed, "PRE: none | POST: none") {
     enum { MAX = CONFIG_IOPB_MAX_GRANTS };
     static uint64_t g_handles[MAX];
@@ -1102,6 +1107,7 @@ JARVIS_TEST(ioport_ledger_full_fails_closed, "PRE: none | POST: none") {
     JARVIS_ASSERT(g_worker != nullptr);
     JARVIS_TEST_PASS();
 }
+#endif // !CONFIG_DRIVER_PD_SERIAL && !CONFIG_DRIVER_PD_KBD
 
 // Runmode: kernel
 // Testidea: Task teardown drops the task's ledger entries; the bitmap slot is
@@ -1168,13 +1174,17 @@ void register_cap_mmio_tests() {
     // issue #528: same x86_64-only IOPB layer (see above).
     JARVIS_REGISTER_TEST(ioport_switch_applies_and_restores);
     JARVIS_REGISTER_TEST(ioport_task_cleanup_releases_slot_and_remasks);
+#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD)
     JARVIS_REGISTER_TEST(ioport_pool_exhaustion_fails_closed);
+#endif
 #endif
 #if defined(CONFIG_ARCH_X86_64)
     // issue #8 revocation-closure tests (ledger lives in the x86_64 IOPB layer).
     JARVIS_REGISTER_TEST(ioport_revoke_clears_live_bits);
     JARVIS_REGISTER_TEST(ioport_revoke_other_cap_keeps_bits);
+#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD)
     JARVIS_REGISTER_TEST(ioport_ledger_full_fails_closed);
+#endif
     JARVIS_REGISTER_TEST(ioport_ledger_dropped_at_cleanup);
 #endif
 }

@@ -503,12 +503,18 @@ void register_serial_logic_tests() {
     Logger::info("Registering serial logic tests");
     JARVIS_REGISTER_TEST(serial_init_register_state);
     JARVIS_REGISTER_TEST(serial_init_fifo_enabled);
+    // #763: 16550 loopback/TX tests assume kernel-owned serial hardware;
+    // under CONFIG_DRIVER_PD_SERIAL=1 the UART belongs to serial-pd.
+#if !CONFIG_DRIVER_PD_SERIAL
     JARVIS_REGISTER_TEST(serial_loopback_roundtrip);
     JARVIS_REGISTER_TEST(serial_loopback_newline_expansion);
     JARVIS_REGISTER_TEST(serial_puts_and_write_count);
+#endif
     JARVIS_REGISTER_TEST(serial_getchar_idle_returns_nul);
+#if !CONFIG_DRIVER_PD_SERIAL
     JARVIS_REGISTER_TEST(serial_poll_getchar_loopback); // issue #245
     JARVIS_REGISTER_TEST(rx_pump_loopback_delivers); // issue #407
+#endif
     register_serial_rx_tests();
 }
 #elif defined(CONFIG_ARCH_AARCH64)

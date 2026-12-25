@@ -33,6 +33,9 @@
 #include <kernel/ipc/vfs_types.hpp>
 #include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/ipc/vfs_client.hpp>
+#include <kernel/ipc/net_client.hpp>
+#include <kernel/log/console_client.hpp>
+#include <kernel/ipc/serial_client.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/task/boot_sdf.hpp>
 #include <kernel/log/dmesg.hpp>
@@ -3245,6 +3248,13 @@ void snapshot_restore(const char *test_name) {
         Scheduler::rebuild_ready_queue();
     }
     kernel::gs::mark_vfs_touched(false);
+
+    // #763 P4 handoff (#750): clear cached driver-PD producer state and any
+    // captured wake messages unconditionally after PMM/ring restore, before
+    // the next test dispatch (NOT inside the vfs_touched branch).
+    serial_client::snapshot_reset();
+    console_client::snapshot_reset();
+    net_client::snapshot_reset();
 
     // ---- Daemon ----
     {

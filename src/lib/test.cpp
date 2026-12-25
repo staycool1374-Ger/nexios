@@ -570,6 +570,9 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
     // we can restore it between individual tests (full isolation).
     bool snapshot_ok = false;
     if (use_isolation && n > 0) {
+        // #763 P4 handoff (#750): drain any in-flight verdict/serial-PD ring
+        // bytes before snapshot_create captures the baseline.
+        kernel::log::test_verdict::flush_before_exit();
         snapshot_ok = kernel::test::snapshot_create();
         if (!snapshot_ok) {
             Logger::warn("Test snapshot creation failed — isolation disabled");
@@ -635,6 +638,9 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
             s = tc.name;
             while (*s && pos < 126) test_buf[pos++] = *s++;
             test_buf[pos] = '\0';
+            // #763 P4 handoff (#750): flush before per-test restore so no
+            // driver-PD wake message is captured/duplicated across tests.
+            kernel::log::test_verdict::flush_before_exit();
             kernel::test::snapshot_restore(test_buf);
             // Defensive re-assert: run_filtered now sets the test context and
             // test_active BEFORE snapshot_create(), so the suite is already

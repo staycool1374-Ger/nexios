@@ -132,8 +132,13 @@ JARVIS_TEST(libc_string_kernel_api_sweep, "PRE: none | POST: none") {
 void register_libc_string_tests() {
     Logger::info("Registering libc string tests");
 #if defined(CONFIG_ARCH_X86_64)
+    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
+    // ring3 image staging needs a larger tmpfs in ON builds.
+#if !CONFIG_VFS_SRV
     JARVIS_REGISTER_TEST(libc_string_ring3_exact);
     JARVIS_REGISTER_TEST(libc_string_ring3_sweep);
+#endif
+
 #endif
     JARVIS_REGISTER_TEST(libc_string_kernel_api_sweep);
 }

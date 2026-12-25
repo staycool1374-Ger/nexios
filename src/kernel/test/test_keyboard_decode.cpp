@@ -270,6 +270,11 @@ JARVIS_TEST(kbd_flush_clears_ring, "PRE: iocd | POST: none") {
 
 void register_keyboard_decode_tests() {
     Logger::info("Registering keyboard decode tests");
+    // #763: these tests inject scancodes into the kernel's i8042 controller
+    // directly.  With CONFIG_DRIVER_PD_KBD=1 the keyboard is owned by kbd-pd
+    // and the kernel must not touch the controller; kbd-pd input ring is
+    // covered by cross_boundary / drivers instead.
+#if !CONFIG_DRIVER_PD_KBD
     JARVIS_REGISTER_TEST(kbd_lower_table_chars);
     JARVIS_REGISTER_TEST(kbd_shift_selects_upper_table);
     JARVIS_REGISTER_TEST(kbd_ctrl_modifier_latch);
@@ -280,6 +285,7 @@ void register_keyboard_decode_tests() {
     JARVIS_REGISTER_TEST(kbd_caps_xor_shift_semantics);
     JARVIS_REGISTER_TEST(kbd_read_drains_fifo);
     JARVIS_REGISTER_TEST(kbd_flush_clears_ring);
+#endif
 }
 #elif defined(CONFIG_ARCH_AARCH64) || defined(CONFIG_ARCH_RISCV64)
 #include <test.hpp>

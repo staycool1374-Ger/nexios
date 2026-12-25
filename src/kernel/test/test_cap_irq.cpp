@@ -57,6 +57,14 @@ namespace {
 /// @brief Test vector: RTC IRQ line (vector 40), periodic interrupts disabled.
 constexpr uint8_t kTestVector = 40;
 
+/// @brief #763: driver-PD IRQs are claimed before the suite in ON builds;
+///        record the live occupied-slot count so teardown asserts use a
+///        baseline delta instead of assuming an empty delivery table.
+size_t g_qe_occ_base = 0;
+void qe_capture_irq_baseline() {
+    g_qe_occ_base = IrqDelivery::occupied_count();
+}
+
 /// @brief Runs @p entry as a real task, waits for termination and drains
 ///        zombies (test_cap_mmio pattern).
 TaskControlBlock *run_irq_task(void (*entry)(), uint64_t prio = 11,
@@ -195,6 +203,7 @@ void irq_waiter_entry(bool wait_for_inject) {
 // Expect: fields match; cap_objects returns to baseline after release
 // Depends: kernel::cap::IrqCap
 JARVIS_TEST(irq_cap_create_fields, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto &rt = kernel::test::ResourceTracker::instance();
     kernel::test::ResourceCounters before{};
     rt.capture(before);
@@ -210,7 +219,7 @@ JARVIS_TEST(irq_cap_create_fields, "PRE: none | POST: none") {
     kernel::test::ResourceCounters after{};
     rt.capture(after);
     JARVIS_ASSERT_EQ(before.cap_objects, after.cap_objects);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -226,11 +235,23 @@ JARVIS_TEST(irq_cap_create_fields, "PRE: none | POST: none") {
 // Expect: all reserved/out-of-window fail; first claimable succeeds.
 // Depends: kernel::cap::IrqCap
 JARVIS_TEST(irq_cap_vector_bounds, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
 #if defined(CONFIG_ARCH_X86_64)
     JARVIS_ASSERT(cap::IrqCap::create(31) == nullptr);
     JARVIS_ASSERT(cap::IrqCap::create(48) == nullptr);
     JARVIS_ASSERT(cap::IrqCap::create(32) == nullptr); // timer reserved
-    auto *irq = cap::IrqCap::create(33);
+    uint8_t first = 0;
+    bool have_first = false;
+    for (uint8_t v = 33; v <= 47 && !have_first; ++v) {
+        auto *probe = cap::IrqCap::create(v);
+        if (probe != nullptr) {
+            first = v;
+            have_first = true;
+            probe->release();
+        }
+    }
+    JARVIS_ASSERT_FMT(have_first, "no claimable vector in x86 PIC window");
+    auto *irq = cap::IrqCap::create(first);
     JARVIS_ASSERT(irq != nullptr);
     irq->release();
 #else
@@ -266,7 +287,7 @@ JARVIS_TEST(irq_cap_vector_bounds, "PRE: none | POST: none") {
     auto *irq = cap::IrqCap::create(first);
     JARVIS_ASSERT(irq != nullptr);
     irq->release();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
 #endif
     JARVIS_TEST_PASS();
 }
@@ -279,6 +300,7 @@ JARVIS_TEST(irq_cap_vector_bounds, "PRE: none | POST: none") {
 //         again after release
 // Depends: kernel::cap::IrqCap
 JARVIS_TEST(irq_cap_single_owner_vector, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto *a = cap::IrqCap::create(kTestVector);
     JARVIS_ASSERT(a != nullptr);
     JARVIS_ASSERT(cap::IrqCap::create(kTestVector) == nullptr);
@@ -288,7 +310,7 @@ JARVIS_TEST(irq_cap_single_owner_vector, "PRE: none | POST: none") {
     auto *b = cap::IrqCap::create(kTestVector);
     JARVIS_ASSERT(b != nullptr);
     b->release();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -306,18 +328,21 @@ JARVIS_TEST(irq_cap_single_owner_vector, "PRE: none | POST: none") {
 //         succeeds; final occupied count 0.
 // Depends: kernel::cap::IrqCap, kernel::IrqDelivery
 JARVIS_TEST(irq_cap_live_bound_exhaustion, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
 #if defined(CONFIG_ARCH_X86_64)
     enum { FIRST = 33, LAST = 47 };
     cap::IrqCap *caps[LAST - FIRST + 1];
     size_t n = 0;
+    // #763: PD-owned vectors are already occupied in ON builds; claim every
+    // remaining free vector and assert exhaustion relative to the baseline.
     for (uint8_t v = FIRST; v <= LAST; ++v) {
         auto *c = cap::IrqCap::create(v);
-        JARVIS_ASSERT(c != nullptr);
-        caps[n++] = c;
+        if (c != nullptr)
+            caps[n++] = c;
     }
     // Table + vector space exhausted.
     JARVIS_ASSERT(cap::IrqCap::create(FIRST) == nullptr);
-    JARVIS_ASSERT_EQ(n, IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base + n, IrqDelivery::occupied_count());
 
     for (size_t i = 0; i < n; ++i)
         caps[i]->release();
@@ -358,7 +383,7 @@ JARVIS_TEST(irq_cap_live_bound_exhaustion, "PRE: none | POST: none") {
     for (size_t i = 1; i < CONFIG_CAP_MAX_IRQ; ++i)
         caps[i]->release();
 #endif
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -370,6 +395,7 @@ JARVIS_TEST(irq_cap_live_bound_exhaustion, "PRE: none | POST: none") {
 // Expect: lookup honors type/rights/gen; revoke invalidates
 // Depends: kernel::cap, kernel::TaskControlBlock
 JARVIS_TEST(irq_cap_install_lookup_revoke, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto *cur = Scheduler::current_task();
     JARVIS_ASSERT(cur != nullptr);
     cur->ensure_cspace();
@@ -414,7 +440,7 @@ JARVIS_TEST(irq_cap_install_lookup_revoke, "PRE: none | POST: none") {
     rt.capture(after);
     JARVIS_ASSERT_EQ(before.cap_objects, after.cap_objects);
     JARVIS_ASSERT_EQ(before.cap_slots, after.cap_slots);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -426,6 +452,7 @@ JARVIS_TEST(irq_cap_install_lookup_revoke, "PRE: none | POST: none") {
 // Expect: ret 0; delivery slot armed; recipient == task
 // Depends: kernel::Syscall, kernel::IrqDelivery
 JARVIS_TEST(irq_register_dispatch_happy, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_reg_ret = 0;
     g_armed = false;
     g_wait_ret = 0;
@@ -478,7 +505,7 @@ JARVIS_TEST(irq_register_dispatch_happy, "PRE: none | POST: none") {
 
     // Slot released at task teardown: table empty, line masks restored
     // (x86_64: 8259A PIC masks; other architectures have no PIC state).
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
 #if defined(CONFIG_ARCH_X86_64)
     JARVIS_ASSERT_EQ(static_cast<uint16_t>(pic.pic1_mask),
                      static_cast<uint16_t>(arch::ArchInterruptController::snapshot().pic1_mask));
@@ -496,6 +523,7 @@ JARVIS_TEST(irq_register_dispatch_happy, "PRE: none | POST: none") {
 // Expect: every attempt returns -1; delivery slot stays unclaimed
 // Depends: kernel::Syscall, kernel::cap
 JARVIS_TEST(irq_register_validation_matrix, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto *t = run_irq_task([]() {
         auto *cur = Scheduler::current_task();
         // Non-EDF driver (F4 lesson): an EDF driver with an earlier
@@ -581,7 +609,7 @@ JARVIS_TEST(irq_register_validation_matrix, "PRE: none | POST: none") {
         Scheduler::terminate(*cur, 0);
     });
     JARVIS_ASSERT(t != nullptr);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -592,6 +620,7 @@ JARVIS_TEST(irq_register_validation_matrix, "PRE: none | POST: none") {
 // Expect: wait returns the vector without blocking
 // Depends: kernel::IrqDelivery, kernel::Syscall
 JARVIS_TEST(irq_wait_pending_immediate, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_armed = false;
     g_inject_done = false;
     g_wait_ret = 0;
@@ -613,7 +642,7 @@ JARVIS_TEST(irq_wait_pending_immediate, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(kTestVector), g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -624,6 +653,7 @@ JARVIS_TEST(irq_wait_pending_immediate, "PRE: none | POST: none") {
 // Expect: waiter wakes with the vector, terminates cleanly
 // Depends: kernel::IrqDelivery, kernel::Syscall, kernel::Scheduler
 JARVIS_TEST(irq_wait_blocking_wakeup, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_armed = false;
     g_inject_done = false;
     g_wait_ret = 0;
@@ -645,7 +675,7 @@ JARVIS_TEST(irq_wait_blocking_wakeup, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(kTestVector), g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -656,6 +686,7 @@ JARVIS_TEST(irq_wait_blocking_wakeup, "PRE: none | POST: none") {
 // Expect: waiter wakes, returns -1, terminates cleanly
 // Depends: kernel::cap, kernel::IrqDelivery, kernel::Syscall
 JARVIS_TEST(irq_wait_revoked_mid_wait, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     static uint64_t g_handle = 0;
     static TaskControlBlock *g_waiter = nullptr;
     g_handle = 0;
@@ -723,7 +754,7 @@ JARVIS_TEST(irq_wait_revoked_mid_wait, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -735,6 +766,7 @@ JARVIS_TEST(irq_wait_revoked_mid_wait, "PRE: none | POST: none") {
 // Expect: delivery slot drained; recipient cleared; table returns to baseline
 // Depends: kernel::IrqDelivery, TaskControlBlock::cleanup
 JARVIS_TEST(irq_wait_task_died_drain, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_armed = false;
     g_inject_done = false;
     g_wait_ret = 0;
@@ -758,7 +790,7 @@ JARVIS_TEST(irq_wait_task_died_drain, "PRE: none | POST: none") {
     Scheduler::drain_zombie_list();
 
     JARVIS_ASSERT(IrqDelivery::find(kTestVector) == nullptr);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -780,6 +812,7 @@ JARVIS_TEST(irq_wait_task_died_drain, "PRE: none | POST: none") {
 // Depends: arch::APIC::ioapic_masked, IrqDelivery::arm/release
 #if defined(CONFIG_ARCH_X86_64)
 JARVIS_TEST(irq_delivery_ack_ioapic_state, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto &rt = kernel::test::ResourceTracker::instance();
     kernel::test::ResourceCounters before{};
     rt.capture(before);
@@ -809,6 +842,7 @@ JARVIS_TEST(irq_delivery_ack_ioapic_state, "PRE: none | POST: none") {
 
 #if defined(CONFIG_ARCH_X86_64)
 JARVIS_TEST(irq_delivery_ack_pic_state, "PRE: none | POST: none") {    auto &rt = kernel::test::ResourceTracker::instance();
+    qe_capture_irq_baseline();
     kernel::test::ResourceCounters before{};
     rt.capture(before);
     arch::IrqState pic = arch::ArchInterruptController::snapshot();
@@ -842,6 +876,7 @@ JARVIS_TEST(irq_delivery_ack_pic_state, "PRE: none | POST: none") {    auto &rt 
 // Expect: 0, 0, GENERIC_FAIL; table empty at teardown
 // Depends: IrqDelivery::arm idempotent WAIT_ACK path, Syscall dispatch
 JARVIS_TEST(irq_wait_ack_idempotent_reregister, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     static uint64_t r_first = 0;
     static uint64_t r_second = 0;
     static uint64_t r_mode_change = 0;
@@ -888,7 +923,7 @@ JARVIS_TEST(irq_wait_ack_idempotent_reregister, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, r_second);
     // SYS_ERR_GENERIC_FAIL is the all-ones ABI failure (issue #257 H6).
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), r_mode_change);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -899,6 +934,7 @@ JARVIS_TEST(irq_wait_ack_idempotent_reregister, "PRE: none | POST: none") {
 // Expect: wait returns GENERIC_FAIL; wheel arm dead; table drains clean
 // Depends: wait_timeout_arm, scheduler_tick IRQ-wait apply, resume path
 JARVIS_TEST(irq_wait_ack_timeout_fires, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_wait_ret = 0;
     g_reg_ret = 0;
     g_armed = false;
@@ -919,7 +955,7 @@ JARVIS_TEST(irq_wait_ack_timeout_fires, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     // SYS_ERR_GENERIC_FAIL is the all-ones ABI failure (issue #257 H6).
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -930,6 +966,7 @@ JARVIS_TEST(irq_wait_ack_timeout_fires, "PRE: none | POST: none") {
 // Expect: vector returned; no live wheel arm on the waiter
 // Depends: isr_entry WAIT_ACK accounting, wait_timeout_cancel
 JARVIS_TEST(irq_wait_ack_irq_cancels_timeout, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_wait_ret = 0;
     g_reg_ret = 0;
     g_armed = false;
@@ -953,7 +990,7 @@ JARVIS_TEST(irq_wait_ack_irq_cancels_timeout, "PRE: none | POST: none") {
     JARVIS_ASSERT(
         !time::TimerWheel::is_live(t->irq_wait_handle));
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -964,6 +1001,7 @@ JARVIS_TEST(irq_wait_ack_irq_cancels_timeout, "PRE: none | POST: none") {
 // Expect: flag untouched by the fire; live_count stays 0
 // Depends: IrqDelivery::wait_timeout_fire generation guard
 JARVIS_TEST(irq_wait_ack_stale_fire_noop, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     time::TimerWheel::snapshot_reset();
     auto *self = Scheduler::current_task();
     const uint32_t real_gen = self->generation;
@@ -994,6 +1032,7 @@ JARVIS_TEST(irq_wait_ack_stale_fire_noop, "PRE: none | POST: none") {
 // Pseudocode: arm via syscall; plant MAX-1; isr (MAX,0); isr x3
 // (MAX,3); teardown (zero, release, occupied 0).
 JARVIS_TEST(cap_irq_pending_saturates, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     static uint64_t g_p1 = 0;
     static uint64_t g_o1 = 0;
     static uint64_t g_p4 = 0;
@@ -1063,7 +1102,7 @@ JARVIS_TEST(cap_irq_pending_saturates, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_o1);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(kernel::kIrqPendingMax), g_p4);
     JARVIS_ASSERT_EQ(3ULL, g_o4);
-    JARVIS_ASSERT_EQ(0ULL, g_occ);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(g_qe_occ_base), g_occ);
     JARVIS_TEST_PASS();
 }
 
@@ -1083,6 +1122,7 @@ JARVIS_TEST(cap_irq_pending_saturates, "PRE: none | POST: none") {
 // driver wait (ALREADY_WAITING, masked, occupied same);
 // teardown (clear waiter, reap peer, release, occupied 0).
 JARVIS_TEST(cap_irq_waiter_second_refused, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     static uint64_t g_foreign = 0;
     static uint64_t g_second = 0;
     static uint64_t g_masked = 0;
@@ -1211,7 +1251,7 @@ JARVIS_TEST(cap_irq_waiter_second_refused, "PRE: none | POST: none") {
         g_second);
     JARVIS_ASSERT_EQ(1ULL, g_masked);
     JARVIS_ASSERT_EQ(g_occ0, g_occ1);
-    JARVIS_ASSERT_EQ(0ULL, g_occ_end);
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(g_qe_occ_base), g_occ_end);
     JARVIS_TEST_PASS();
 }
 

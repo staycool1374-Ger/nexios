@@ -46,8 +46,16 @@ using namespace kernel;
 
 namespace {
 
-/// @brief Test vector: RTC IRQ line (vector 40), periodic interrupts disabled.
+/// @brief RTC vector 40: periodic interrupt is disabled, so synthetic
+///        isr_entry injection is deterministic.  #763: driver PDs claim other
+///        PIC vectors in the ON config; use the live occupied-slot count as
+///        the teardown baseline instead of assuming an empty IRQ table.
 constexpr uint8_t kTestVector = 40;
+size_t g_qe_occ_base = 0;
+
+void qe_capture_irq_baseline() {
+    g_qe_occ_base = IrqDelivery::occupied_count();
+}
 
 // -- shared result flags for blocking/delivery tasks --
 uint64_t g_wait_ret = 0;
@@ -161,6 +169,7 @@ void irq_notify_waiter_entry(bool wait_for_inject) {
 //         0xFF/0x101 ret -1; table returns to baseline
 // Depends: kernel::Syscall, kernel::IrqDelivery
 JARVIS_TEST(irq_notify_mode_validation, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_reg_ret = 0;
     g_armed = false;
     g_wait_ret = 0;
@@ -217,7 +226,7 @@ JARVIS_TEST(irq_notify_mode_validation, "PRE: none | POST: none") {
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -229,6 +238,7 @@ JARVIS_TEST(irq_notify_mode_validation, "PRE: none | POST: none") {
 // Expect: try_wait true; value == vector; no block, clean teardown
 // Depends: kernel::IrqDelivery, kernel::sync::Notify
 JARVIS_TEST(irq_notify_pending_immediate, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_armed = false;
     g_inject_done = false;
     g_wait_ret = 0;
@@ -286,7 +296,7 @@ JARVIS_TEST(irq_notify_pending_immediate, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(1ULL, g_wait_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(kTestVector), g_notify_val);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -298,6 +308,7 @@ JARVIS_TEST(irq_notify_pending_immediate, "PRE: none | POST: none") {
 // Expect: waiter wakes with the vector value, terminates cleanly
 // Depends: kernel::IrqDelivery, kernel::Syscall, kernel::Scheduler
 JARVIS_TEST(irq_notify_blocking_wakeup, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_armed = false;
     g_inject_done = false;
     g_wait_ret = 0;
@@ -322,7 +333,7 @@ JARVIS_TEST(irq_notify_blocking_wakeup, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(0ULL, g_wait_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(kTestVector), g_notify_val);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -334,6 +345,7 @@ JARVIS_TEST(irq_notify_blocking_wakeup, "PRE: none | POST: none") {
 // Expect: wait returns -1; slot stays armed; clean teardown
 // Depends: kernel::Syscall, kernel::IrqDelivery
 JARVIS_TEST(irq_notify_wait_syscall_refused, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     g_armed = false;
     g_wait_ret = 0;
 
@@ -384,7 +396,7 @@ JARVIS_TEST(irq_notify_wait_syscall_refused, "PRE: none | POST: none") {
     Scheduler::drain_zombie_list();
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -396,6 +408,7 @@ JARVIS_TEST(irq_notify_wait_syscall_refused, "PRE: none | POST: none") {
 // Expect: waiter wakes with value 0, terminates cleanly
 // Depends: kernel::cap, kernel::IrqDelivery, kernel::Syscall
 JARVIS_TEST(irq_notify_revoke_wakes_waiter, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     static uint64_t g_handle = 0;
     static TaskControlBlock *g_waiter = nullptr;
     g_handle = 0;
@@ -482,7 +495,7 @@ JARVIS_TEST(irq_notify_revoke_wakes_waiter, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(0ULL, g_wait_ret);
     JARVIS_ASSERT_EQ(0ULL, g_notify_val);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -495,6 +508,7 @@ JARVIS_TEST(irq_notify_revoke_wakes_waiter, "PRE: none | POST: none") {
 // Expect: delivery slot drained; ResourceTracker deltas zero
 // Depends: kernel::IrqDelivery, TaskControlBlock::cleanup
 JARVIS_TEST(irq_notify_task_died_drain, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto &rt = kernel::test::ResourceTracker::instance();
     kernel::test::ResourceCounters before{};
     rt.capture(before);
@@ -521,7 +535,7 @@ JARVIS_TEST(irq_notify_task_died_drain, "PRE: none | POST: none") {
     Scheduler::drain_zombie_list();
 
     JARVIS_ASSERT(IrqDelivery::find(kTestVector) == nullptr);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
     kernel::test::ResourceCounters after{};
     rt.capture(after);
     JARVIS_ASSERT_EQ(before.cap_objects, after.cap_objects);
@@ -540,6 +554,7 @@ JARVIS_TEST(irq_notify_task_died_drain, "PRE: none | POST: none") {
 // Depends: kernel::arch::ArchInterruptController, kernel::IrqDelivery
 #if defined(CONFIG_ARCH_X86_64)
 JARVIS_TEST(irq_notify_ack_pic_state, "PRE: none | POST: none") {
+    qe_capture_irq_baseline();
     auto &rt = kernel::test::ResourceTracker::instance();
     kernel::test::ResourceCounters before{};
     rt.capture(before);

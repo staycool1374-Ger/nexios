@@ -43,7 +43,7 @@ using namespace kernel;
 
 namespace {
 
-#if CONFIG_SERIAL_TX_SHM
+#if CONFIG_SERIAL_TX_SHM && !CONFIG_DRIVER_PD_SERIAL
 uint64_t g_epoch_first_write_ok = 0;
 uint64_t g_epoch_rebind_write_ok = 0;
 uint64_t g_epoch_rejected_write_ok = 0;
@@ -103,7 +103,9 @@ JARVIS_TEST(mk_ring_epoch_reject, "PRE: none | POST: none") {
 //         next write true with ring data present; tracker neutral.
 // Depends: serial_tx_write/resolve, shm_epoch_rejects, pd_bump_epoch,
 //          sdf_compose/sdf_shm_tx_phys (needs SERIAL PD + TX SHM)
-#if CONFIG_SERIAL_TX_SHM
+#if CONFIG_SERIAL_TX_SHM && !CONFIG_DRIVER_PD_SERIAL
+// #763: real serial-pd owns the serial TX SHM ring in ON builds; the
+// synthetic sdf_compose(SERIAL) fixture cannot resolve+write as producer.
 JARVIS_TEST(shm_epoch_reject_counter_serial_tx,
             "PRE: none | POST: none") {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
@@ -225,7 +227,7 @@ JARVIS_TEST(shm_epoch_reject_counter_serial_tx,
 void register_shm_mgr_tests() {
     Logger::info("Registering shm_mgr tests");
     JARVIS_REGISTER_TEST(mk_ring_epoch_reject);
-#if CONFIG_SERIAL_TX_SHM
+#if CONFIG_SERIAL_TX_SHM && !CONFIG_DRIVER_PD_SERIAL
     JARVIS_REGISTER_TEST(shm_epoch_reject_counter_serial_tx);
 #endif
 }

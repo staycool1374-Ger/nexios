@@ -429,10 +429,16 @@ void register_cap_mmio_user_tests() {
     JARVIS_REGISTER_TEST(mmio_user_map_dispatch_returns_user_va);
     JARVIS_REGISTER_TEST(mmio_user_syscall_dispatch);
     JARVIS_REGISTER_TEST(mmio_user_map_rejects_io_and_revoked);
+    // #763: driver-PD MMIO caps consume CONFIG_CAP_MAX_MMIO_MAPS (8) in
+    // ON builds; these 6 tests assume a free MMIO map pool and run in the
+    // default OFF configuration (driver-PD MMIO ownership is covered by
+    // drivers / capability's PD-owned tests).
+#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD || CONFIG_DRIVER_PD_FB)
     JARVIS_REGISTER_TEST(mmio_user_map_pool_exhaustion);
     JARVIS_REGISTER_TEST(mmio_user_unmap_wrong_owner);
     JARVIS_REGISTER_TEST(mmio_user_revoke_invalidates_mapping);
     JARVIS_REGISTER_TEST(mmio_user_cleanup_drains_maps);
     JARVIS_REGISTER_TEST(mmio_user_map_unmap_zero_delta);
     JARVIS_REGISTER_TEST(mmio_user_fork_child_not_inherited);
+#endif
 }

@@ -50,6 +50,13 @@ using namespace kernel;
 
 #if defined(CONFIG_ARCH_X86_64)
 
+// #763: driver-PD IRQs occupy delivery slots before the suite in ON builds;
+// assert teardown against the live baseline instead of assuming zero.
+size_t g_qe_occ_base_msix = 0;
+void qe_capture_msix_irq_baseline() {
+    g_qe_occ_base_msix = IrqDelivery::occupied_count();
+}
+
 namespace {
 
 /// @brief QEMU virtio-net modern device (exposes MSI-X).
@@ -101,6 +108,7 @@ arch::PciBdf g_bdf{};
 //         pool-backed); entry starts masked; release restores baseline
 // Depends: kernel::cap::MsixCap
 JARVIS_TEST(msix_cap_create_fields, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -126,7 +134,7 @@ JARVIS_TEST(msix_cap_create_fields, "PRE: none | POST: none") {
     kernel::test::ResourceCounters after{};
     rt.capture(after);
     JARVIS_ASSERT_EQ(before.cap_objects, after.cap_objects);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -137,6 +145,7 @@ JARVIS_TEST(msix_cap_create_fields, "PRE: none | POST: none") {
 // Expect: nullptr in both cases; no slot claimed
 // Depends: kernel::cap::MsixCap
 JARVIS_TEST(msix_cap_no_msix_capability_fails, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf host{};
     host.bus = 0;
     host.device = 0;
@@ -149,7 +158,7 @@ JARVIS_TEST(msix_cap_no_msix_capability_fails, "PRE: none | POST: none") {
     invalid.function = 7;
     JARVIS_ASSERT(cap::MsixCap::create(invalid, 0) == nullptr);
 
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -160,6 +169,7 @@ JARVIS_TEST(msix_cap_no_msix_capability_fails, "PRE: none | POST: none") {
 // Expect: valid create succeeds; invalid fails; release restores baseline
 // Depends: kernel::cap::MsixCap
 JARVIS_TEST(msix_cap_entry_bounds_and_table, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -180,7 +190,7 @@ JARVIS_TEST(msix_cap_entry_bounds_and_table, "PRE: none | POST: none") {
 
     // Out-of-range entry index fails closed.
     JARVIS_ASSERT(cap::MsixCap::create(bdf, tbl.entry_count) == nullptr);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -193,6 +203,7 @@ JARVIS_TEST(msix_cap_entry_bounds_and_table, "PRE: none | POST: none") {
 //         again after release
 // Depends: kernel::cap::MsixCap
 JARVIS_TEST(msix_cap_single_owner_vector, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -206,7 +217,7 @@ JARVIS_TEST(msix_cap_single_owner_vector, "PRE: none | POST: none") {
     auto *b = cap::MsixCap::create(bdf, 0);
     JARVIS_ASSERT(b != nullptr);
     b->release();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -221,13 +232,14 @@ JARVIS_TEST(msix_cap_single_owner_vector, "PRE: none | POST: none") {
 // Depends: kernel::IrqDelivery
 #if defined(CONFIG_ARCH_X86_64)
 JARVIS_TEST(msix_kernel_reserved_vectors_rejected, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     JARVIS_ASSERT(IrqDelivery::claim_slot(
                       arch::APIC::APIC_TIMER_VECTOR) < 0);
     JARVIS_ASSERT(IrqDelivery::claim_slot(0xFF) < 0);
     int16_t idx = IrqDelivery::claim_slot(48);
     JARVIS_ASSERT(idx >= 0);
     JARVIS_ASSERT(IrqDelivery::release_slot_idx(idx, nullptr));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 #endif
@@ -240,6 +252,7 @@ JARVIS_TEST(msix_kernel_reserved_vectors_rejected, "PRE: none | POST: none") {
 // Expect: lookup honors type/rights/gen; revoke invalidates + re-masks
 // Depends: kernel::cap, kernel::TaskControlBlock
 JARVIS_TEST(msix_cap_install_lookup_revoke, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -293,7 +306,7 @@ JARVIS_TEST(msix_cap_install_lookup_revoke, "PRE: none | POST: none") {
     rt.capture(after);
     JARVIS_ASSERT_EQ(before.cap_objects, after.cap_objects);
     JARVIS_ASSERT_EQ(before.cap_slots, after.cap_slots);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -305,6 +318,7 @@ JARVIS_TEST(msix_cap_install_lookup_revoke, "PRE: none | POST: none") {
 // Expect: ret 0; delivery slot armed; recipient == task; entry unmasked
 // Depends: kernel::Syscall, kernel::IrqDelivery
 JARVIS_TEST(msix_register_dispatch_happy, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -354,7 +368,7 @@ JARVIS_TEST(msix_register_dispatch_happy, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT(g_armed);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -366,6 +380,7 @@ JARVIS_TEST(msix_register_dispatch_happy, "PRE: none | POST: none") {
 // Expect: every attempt returns -1; delivery slot stays unclaimed
 // Depends: kernel::Syscall, kernel::cap
 JARVIS_TEST(msix_register_validation_matrix, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -435,7 +450,7 @@ JARVIS_TEST(msix_register_validation_matrix, "PRE: none | POST: none") {
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     Scheduler::drain_zombie_list();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -446,6 +461,7 @@ JARVIS_TEST(msix_register_validation_matrix, "PRE: none | POST: none") {
 // Expect: wait returns the vector without blocking
 // Depends: kernel::IrqDelivery, kernel::Syscall
 JARVIS_TEST(msix_wait_pending_immediate, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -508,7 +524,7 @@ JARVIS_TEST(msix_wait_pending_immediate, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(s_vector, g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -519,6 +535,7 @@ JARVIS_TEST(msix_wait_pending_immediate, "PRE: none | POST: none") {
 // Expect: waiter wakes with the vector, terminates cleanly
 // Depends: kernel::IrqDelivery, kernel::Syscall, kernel::Scheduler
 JARVIS_TEST(msix_wait_blocking_wakeup, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -585,7 +602,7 @@ JARVIS_TEST(msix_wait_blocking_wakeup, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(s_vector, g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -597,6 +614,7 @@ JARVIS_TEST(msix_wait_blocking_wakeup, "PRE: none | POST: none") {
 // Expect: waiter wakes, returns -1, entry re-masked, terminates cleanly
 // Depends: kernel::cap, kernel::IrqDelivery, kernel::Syscall
 JARVIS_TEST(msix_wait_revoked_mid_wait, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -681,7 +699,7 @@ JARVIS_TEST(msix_wait_revoked_mid_wait, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_wait_ret);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -692,6 +710,7 @@ JARVIS_TEST(msix_wait_revoked_mid_wait, "PRE: none | POST: none") {
 // Expect: Notify value == vector on inject; == 0 (revoked) on release
 // Depends: kernel::IrqDelivery, kernel::sync::Notify
 JARVIS_TEST(msix_notify_delivery, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -775,7 +794,7 @@ JARVIS_TEST(msix_notify_delivery, "PRE: none | POST: none") {
 
     JARVIS_ASSERT_EQ(0ULL, g_reg_ret);
     JARVIS_ASSERT_EQ(s_vector, g_notify_val);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     JARVIS_TEST_PASS();
 }
 
@@ -786,6 +805,7 @@ JARVIS_TEST(msix_notify_delivery, "PRE: none | POST: none") {
 // Expect: delivery slot drained; entry re-masked; table empty
 // Depends: kernel::IrqDelivery, TaskControlBlock::cleanup
 JARVIS_TEST(msix_task_died_drain, "PRE: none | POST: none") {
+    qe_capture_msix_irq_baseline();
     arch::PciBdf bdf{};
     if (!find_msix_device(bdf)) {
         Logger::info("msix: no MSI-X-capable virtio-net device; skipping");
@@ -855,7 +875,7 @@ JARVIS_TEST(msix_task_died_drain, "PRE: none | POST: none") {
     Scheduler::drain_zombie_list();
 
     JARVIS_ASSERT(IrqDelivery::find(static_cast<uint8_t>(s_vector)) == nullptr);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), IrqDelivery::occupied_count());
+    JARVIS_ASSERT_EQ(g_qe_occ_base_msix, IrqDelivery::occupied_count());
     // drain_task re-masked the entry (fail-closed) — read straight from the
     // device table (the cap block was freed at task teardown).
     JARVIS_ASSERT(arch::pci_msix_entry_masked(s_tbl, 0));
