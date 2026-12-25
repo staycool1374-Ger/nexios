@@ -147,15 +147,12 @@ JARVIS_TEST(libc_malloc_cycle_no_leak, "PRE: vfsd | POST: none") {
 void register_libc_malloc_tests() {
     Logger::info("Registering libc malloc tests");
 #if defined(CONFIG_ARCH_X86_64)
-    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
-    // ring3 image staging needs a larger tmpfs in ON builds.
-#if !CONFIG_VFS_SRV
+    // #767: VFSD tmpfs 12 x 48 KiB supports ring3 image staging in ON builds.
     JARVIS_REGISTER_TEST(libc_malloc_zero_and_null_free);
     JARVIS_REGISTER_TEST(libc_malloc_aligned_non_overlapping);
     JARVIS_REGISTER_TEST(libc_malloc_calloc_zeroed);
     JARVIS_REGISTER_TEST(libc_malloc_realloc_preserves_and_oom_null);
     JARVIS_REGISTER_TEST(libc_malloc_cycle_no_leak);
-#endif
 
 #endif
 }

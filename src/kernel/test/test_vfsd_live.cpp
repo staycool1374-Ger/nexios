@@ -1210,7 +1210,8 @@ JARVIS_TEST(s5a_procfs_meminfo_content_format, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: procfs pci node is readable.
 // Input: procfs_lookup + render /proc/pci.
-// Expect: regular file, render succeeds with bounded length.
+// Expect: regular file, render succeeds with bounded length; non-empty in
+//         ON config (driver PDs enumerate PCI), empty in default-OFF config.
 // Depends: kernel/proc/proc_svc.hpp procfs renderer
 JARVIS_TEST(s5a_procfs_pci_node_readable, "PRE: none | POST: none") {
     proc::ProcfsNode n{};
@@ -1220,7 +1221,13 @@ JARVIS_TEST(s5a_procfs_pci_node_readable, "PRE: none | POST: none") {
     uint64_t len = 0;
     JARVIS_ASSERT(proc::procfs_render_path("/proc/pci", buf, sizeof(buf),
                                            len));
+#if CONFIG_VFS_SRV
     JARVIS_ASSERT(len > 0);
+#else
+    // #476: PCI enumeration lives in driver PDs (ON config only); default-OFF
+    // kernel leaves g_device_count==0, so /proc/pci renders an empty tree.
+    JARVIS_ASSERT(len == 0);
+#endif
     JARVIS_TEST_PASS();
 }
 

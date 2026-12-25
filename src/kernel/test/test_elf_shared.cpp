@@ -957,11 +957,8 @@ void register_elf_shared_tests() {
     JARVIS_REGISTER_TEST(elf_shared_dedup_two_execs_same_soname);
     JARVIS_REGISTER_TEST(elf_shared_missing_lib_fails_cleanly);
     JARVIS_REGISTER_TEST(elf_shared_cycle_detected);
-    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
-    // ring3 image staging needs a larger tmpfs in ON builds.
-#if !CONFIG_VFS_SRV
+    // #767: VFSD tmpfs 12 x 48 KiB supports ring3 image staging in ON builds.
     JARVIS_REGISTER_TEST(elf_shared_depth_cap);
-#endif
 
     JARVIS_REGISTER_TEST(elf_shared_cancel_during_deps);
     JARVIS_REGISTER_TEST(elf_shared_wx_restored_after_reloc);

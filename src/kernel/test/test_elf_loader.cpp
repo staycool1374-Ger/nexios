@@ -1770,10 +1770,7 @@ void register_elf_loader_tests() {
     JARVIS_REGISTER_TEST(loader_stub_roundtrip_generated_stubs); // #171 P2
     JARVIS_REGISTER_TEST(loader_cap_smoke_fail_closed); // #171 P3
     JARVIS_REGISTER_TEST(loader_initarray_ctors_run_once); // #455 item 3
-    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
-    // ring3 image staging needs a larger tmpfs in ON builds.
-#if !CONFIG_VFS_SRV
+    // #767: VFSD tmpfs 12 x 48 KiB supports ring3 image staging in ON builds.
     JARVIS_REGISTER_TEST(loader_stub_mismatch_fail_closed);
-#endif
  // #431 forged-mismatch fail-closed
 }

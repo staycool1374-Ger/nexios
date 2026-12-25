@@ -154,15 +154,12 @@ JARVIS_TEST(libc_stdio_full_run_clean, "PRE: vfsd | POST: none") {
 void register_libc_stdio_tests() {
     Logger::info("Registering libc stdio tests");
 #if defined(CONFIG_ARCH_X86_64)
-    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
-    // ring3 image staging needs a larger tmpfs in ON builds.
-#if !CONFIG_VFS_SRV
+    // #767: VFSD tmpfs 12 x 48 KiB supports ring3 image staging in ON builds.
     JARVIS_REGISTER_TEST(libc_stdio_format_specifiers);
     JARVIS_REGISTER_TEST(libc_stdio_snprintf_bounds);
     JARVIS_REGISTER_TEST(libc_stdio_sscanf);
     JARVIS_REGISTER_TEST(libc_stdio_fprintf_to_fd);
     JARVIS_REGISTER_TEST(libc_stdio_full_run_clean);
-#endif
 
 #endif
 }

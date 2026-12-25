@@ -174,14 +174,11 @@ JARVIS_TEST(libc_thread_errno_fresh_per_dispatch,
 void register_libc_thread_tests() {
     Logger::info("Registering libc thread tests");
 #if defined(CONFIG_ARCH_X86_64)
-    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
-    // ring3 image staging needs a larger tmpfs in ON builds.
-#if !CONFIG_VFS_SRV
+    // #767: VFSD tmpfs 12 x 48 KiB supports ring3 image staging in ON builds.
     JARVIS_REGISTER_TEST(libc_thread_atomic_exact);
     JARVIS_REGISTER_TEST(libc_thread_atomic_sweep);
     JARVIS_REGISTER_TEST(libc_thread_errno_mapping);
     JARVIS_REGISTER_TEST(libc_thread_errno_fresh_per_dispatch);
-#endif
 
 #endif
 }

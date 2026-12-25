@@ -485,9 +485,7 @@ JARVIS_TEST(libc_verify_wired_denied, "PRE: vfsd | POST: none") {
 void register_libc_verify_tests() {
     Logger::info("Registering libc_verify tests");
 #if defined(CONFIG_ARCH_X86_64)
-    // #763 PENDING: VFSD tmpfs is 8 x 16 KiB (userspace/vfsd.c:279);
-    // ring3 image staging needs a larger tmpfs in ON builds.
-#if !CONFIG_VFS_SRV
+    // #767: VFSD tmpfs 12 x 48 KiB supports ring3 image staging in ON builds.
     JARVIS_REGISTER_TEST(libc_verify_printf_write);
     JARVIS_REGISTER_TEST(libc_verify_malloc_growth);
     JARVIS_REGISTER_TEST(libc_verify_malloc_reuse);
@@ -496,7 +494,6 @@ void register_libc_verify_tests() {
     JARVIS_REGISTER_TEST(libc_verify_exit_clean_zero_delta);
     JARVIS_REGISTER_TEST(libc_verify_wired_activation); // issue #77
     JARVIS_REGISTER_TEST(libc_verify_wired_denied);
-#endif
-      // issue #77
+    // issue #77
 #endif
 }

@@ -1503,7 +1503,9 @@ JARVIS_TEST(waitpid_zombie_claim_is_atomic, "PRE: none | POST: none") {
 // 400 ticks: ~0.4 s nominal, inside the 30 s guest watchdog even under
 // heavy TCG dilation) with a TSC ns backstop (8 s); the former bare
 // pause-spin could starve TCG ticks under host load and wedge the suite
-// with no FAIL line.
+// with no FAIL line. The terminal parent join is bounded as well (#768):
+// a station-KVM-only wake stall must surface as a named [WAIT-BOUND]
+// failure with live task/CPU state instead of a silent host TIMEOUT.
 JARVIS_TEST(waitpid_kill_self_wakes_parent, "PRE: none | POST: none") {
     static WaitContext g_ctx;
     g_ctx.child_id_ = 0;
@@ -1578,7 +1580,8 @@ JARVIS_TEST(waitpid_kill_self_wakes_parent, "PRE: none | POST: none") {
                               task_row_count(log::kDmesgBase_TASK + 21));
         }
     }
-    kernel::test::wait_for_termination_safe(parent);
+    JARVIS_ASSERT(kernel::test::wait_for_termination_bounded(
+        parent, 5000, "waitpid_kill_self_wakes_parent"));
     JARVIS_ASSERT(Scheduler::find_task(g_ctx.child_id_) == nullptr);
     Scheduler::drain_zombie_list();
     JARVIS_ASSERT_EQ(1ULL, g_ctx.result_);
