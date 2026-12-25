@@ -250,7 +250,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"shell_commands",       35,    0,       0      },  // shell command surface
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
     {"ui_framebuffer",        1,    0,       0      },  // console PD capture/async queue replacement
-    {"path_tracer",           7,    0,       0      },  // PathTracer core primitive
+    {"path_tracer",          20,    0,       0      },  // PathTracer core primitive + hardware-isolation channels
     {"scheduler_dispatch_path", 4, 4,      4      },  // dispatch segments (#677: registers fully off-x86)
     {"task_path",             6,    0,       0      },  // task create/cleanup segments + teardown chain
     {"vmm_path",              7,    0,       0      },  // VMM map/rollback segments + injector
@@ -313,7 +313,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"core_task",           66,   0,       0      },  // task_*, fpu_invariants, kernel_top, per_cpu + F4 #557 x13 + F10 #563 x1 stubs
     {"core_memory",         159,  0,       0      },  // memory_* incl. NX/W^X pins + F10 #563 x7 stubs + #640 seam/sink + #635 RECV-face + #654 snapshot/byte-domain (measured)
     {"core_syscall",        89,   0,       0      },  // syscall_*, debug_syscall, tls (x86 bridge pins via user probe + synthetic-frame rejection)
-    {"core_tracing",        25,   0,       0      },  // path_tracer + dispatch/task/vmm segments
+    {"core_tracing",        38,   0,       0      },  // path_tracer + dispatch/task/vmm + hardware-isolation segments
     {"ipc",                114,   0,       0      },  // ipc_* incl. fastpath + pipe_blocking + #545 Cycle D INV-4b x4 + #579 soak hammer + M3 reply x10 + 12-oracle wake-rescue gate + #556 parity/drop/next_cap x3
     {"capability",          217,  0,       0      },  // cap_* excl. iommu_live (measured 209: 155 + 6 broker + F2 #555 x8 + #171 P3/P4 x9 + F5 #558 x13 + F4 #557 x6 + F10 #563 x1 + F8 #561 x2 + F11 103/104 guards + carve registry x3 + #655 sdf knob-OFF x2 + #567 shm_mgr x1; prior row was stale at 205 vs 208 measured; #665 cap_death x3 added)
     {"proc_elf",            148,  86,      86     },  // process_*, elf_*, pt_merge, libc_* (off-x86 native-EM) + F2 cap-smoke migration + F11 carve parity/hold (3 real + 2 stubs) + aggregate lag fixed to dump-counts
