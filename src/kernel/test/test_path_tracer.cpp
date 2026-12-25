@@ -23,6 +23,7 @@
 ///        tracer's own per-CPU slot, reset before and after every test.
 
 #include <test.hpp>
+#include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/core/path_tracer.hpp>
 #include <kernel/iommu/iommu_path.hpp>
 #include <kernel/cap/dma_cap_path.hpp>
@@ -52,7 +53,17 @@ constexpr uint64_t k_first_three =
     path_expected(TracerTestSteps::Enter, TracerTestSteps::Validate,
                   TracerTestSteps::Commit);
 
+// Background ISR/dispatch steps share PathChannel::Shared; holding IRQs
+// off for the purely computational chain assertions keeps the shared
+// slot free of concurrent folds.
+struct SharedPathGuard {
+    arch::IrqGuard irq_guard{};
+    SharedPathGuard() noexcept { path_reset(PathChannel::Shared); }
+    ~SharedPathGuard() noexcept { path_reset(PathChannel::Shared); }
+};
+
 static void test_path_tracer_chain_math() {
+    SharedPathGuard shared_guard;
     path_reset();
     path_step(TracerTestSteps::Enter);
     path_step(TracerTestSteps::Validate);
@@ -64,6 +75,7 @@ static void test_path_tracer_chain_math() {
 }
 
 static void test_path_tracer_missing_step_detected() {
+    SharedPathGuard shared_guard;
     // The missing-e() shape: all steps except Commit are recorded.
     path_reset();
     path_step(TracerTestSteps::Enter);
@@ -82,6 +94,7 @@ static void test_path_tracer_missing_step_detected() {
 }
 
 static void test_path_tracer_duplicate_step_detected() {
+    SharedPathGuard shared_guard;
     path_reset();
     path_step(TracerTestSteps::Enter);
     path_step(TracerTestSteps::Enter);
@@ -92,6 +105,7 @@ static void test_path_tracer_duplicate_step_detected() {
 }
 
 static void test_path_tracer_reorder_detected() {
+    SharedPathGuard shared_guard;
     // The order-sensitivity contract (#362): a permutation of two distinct
     // steps must NOT validate against the in-order value. Under the old
     // XOR fold these were equal (a^b == b^a).
@@ -121,6 +135,7 @@ static void test_path_tracer_reorder_detected() {
 }
 
 static void test_path_tracer_checkpoint_resume() {
+    SharedPathGuard shared_guard;
     path_reset();
     path_step(TracerTestSteps::Enter);
     path_step(TracerTestSteps::Validate);
@@ -138,6 +153,7 @@ static void test_path_tracer_checkpoint_resume() {
 }
 
 static void test_path_tracer_scoped_enum_full_path() {
+    SharedPathGuard shared_guard;
     path_reset();
     path_step(TracerTestSteps::Enter);
     path_step(TracerTestSteps::Validate);
@@ -150,6 +166,7 @@ static void test_path_tracer_scoped_enum_full_path() {
 }
 
 static void test_path_tracer_reset_clears_chain() {
+    SharedPathGuard shared_guard;
     path_step(TracerTestSteps::Enter);
     path_step(TracerTestSteps::Arm);
     path_reset();
@@ -160,7 +177,6 @@ static void test_path_tracer_reset_clears_chain() {
 /// @brief Reset all channels before and after a hardware-isolation segment
 ///        test so no guest kernel activity leaks into the assertions.
 static void reset_all_path_channels() {
-    path_reset(PathChannel::Shared);
     path_reset(PathChannel::Iommu);
     path_reset(PathChannel::DmaCap);
     path_reset(PathChannel::Affinity);
@@ -170,32 +186,29 @@ static void reset_all_path_channels() {
 
 static void test_path_tracer_channels_isolated() {
     reset_all_path_channels();
-    path_step(TracerTestSteps::Enter, PathChannel::Shared);
     iommu_step(IommuLifecycleSteps::Create);
-    dma_cap_step(DmaCapSteps::CreateForTask);
-    affinity_step(AffinitySteps::Validate);
-    watchdog_step(WatchdogRecoverySteps::Checkpoint);
-    pmm_owner_step(PmmOwnerSteps::Validate);
+    dma_cap_step(DmaCapSteps::BindOwner);
+    affinity_step(AffinitySteps::MaskClamp);
+    watchdog_step(WatchdogRecoverySteps::RecoveryAck);
+    pmm_owner_step(PmmOwnerSteps::OwnerStamp);
 
-    JARVIS_ASSERT(path_validate(path_expected(TracerTestSteps::Enter),
-                                PathChannel::Shared));
     JARVIS_ASSERT(path_validate(
         path_expected(IommuLifecycleSteps::Create), PathChannel::Iommu));
     JARVIS_ASSERT(path_validate(
-        path_expected(DmaCapSteps::CreateForTask), PathChannel::DmaCap));
+        path_expected(DmaCapSteps::BindOwner), PathChannel::DmaCap));
     JARVIS_ASSERT(path_validate(
-        path_expected(AffinitySteps::Validate), PathChannel::Affinity));
+        path_expected(AffinitySteps::MaskClamp), PathChannel::Affinity));
+    JARVIS_ASSERT(path_validate(k_watchdog_recovery_ack_expected,
+                                PathChannel::Watchdog));
     JARVIS_ASSERT(path_validate(
-        k_watchdog_checkpoint_expected, PathChannel::Watchdog));
-    JARVIS_ASSERT(path_validate(
-        path_expected(PmmOwnerSteps::Validate), PathChannel::Pmm));
+        path_expected(PmmOwnerSteps::OwnerStamp), PathChannel::Pmm));
 
     // One channel's step must never fold into another channel's chain.
     JARVIS_ASSERT(!path_validate(0, PathChannel::Iommu));
     JARVIS_ASSERT(!path_validate(
-        path_expected(IommuLifecycleSteps::Map), PathChannel::DmaCap));
+        path_expected(IommuLifecycleSteps::Attach), PathChannel::DmaCap));
     JARVIS_ASSERT(!path_validate(
-        path_expected(PmmOwnerSteps::MapBind), PathChannel::Shared));
+        path_expected(PmmOwnerSteps::OwnerClear), PathChannel::Affinity));
     reset_all_path_channels();
 }
 

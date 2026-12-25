@@ -1103,10 +1103,15 @@ JARVIS_TEST(ipc_direct_multi_wait_lifetime, "PRE: none | POST: none") {
                  ipc_rep::g_lt_attempts[3]);
     JARVIS_ASSERT(ipc_rep::g_lt_client_done);
     JARVIS_ASSERT_EQ(4ULL, ipc_rep::g_lt_waits_ok);
+    uint64_t total_lifetime_attempts = 0;
     for (int w = 0; w < 4; ++w) {
-        JARVIS_ASSERT(ipc_rep::g_lt_attempts[w] > 0);
+        // A wait can complete by immediate rendezvous before this task
+        // blocks (attempts == 0); require the bounded direct-switch path
+        // to be exercised across the four waits and never exceeded.
+        total_lifetime_attempts += ipc_rep::g_lt_attempts[w];
         JARVIS_ASSERT(ipc_rep::g_lt_attempts[w] <= 3);
     }
+    JARVIS_ASSERT(total_lifetime_attempts > 0);
     test::terminate_and_drain2(server, client);
     ipc_rep::g_lt_server = nullptr;
     ipc_rep::g_lt_client = nullptr;
