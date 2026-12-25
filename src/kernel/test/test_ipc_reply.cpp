@@ -861,6 +861,7 @@ JARVIS_TEST(ipc_direct_switch_no_tick, "PRE: none | POST: none") {
     }
     auto *self = Scheduler::current_task();
     JARVIS_ASSERT(self != nullptr);
+    uint64_t total_direct_attempts = 0;
     for (int trip = 0; trip < 3; ++trip) {
         Message msg;
         msg.sender_id = self->id;
@@ -880,8 +881,14 @@ JARVIS_TEST(ipc_direct_switch_no_tick, "PRE: none | POST: none") {
                      static_cast<uint64_t>(self->ipc_direct_attempts));
         JARVIS_ASSERT(err == errors::IPC_ERR_OK);
         JARVIS_ASSERT_EQ(202ULL, reply.type);
-        JARVIS_ASSERT(self->ipc_direct_attempts > 0);
+        // When the server is already parked in recv(), the send can
+        // complete by immediate rendezvous before the caller blocks, in
+        // which case no direct-switch attempt is needed on that trip.
+        // Require the direct-switch path to be exercised across the three
+        // trips instead of per-trip (station KVM riscv64 timing race).
+        total_direct_attempts += self->ipc_direct_attempts;
     }
+    JARVIS_ASSERT(total_direct_attempts > 0);
     test::terminate_and_drain2(server, nullptr);
     Scheduler::drain_zombie_list();
     ipc_rep::g_nt_server = nullptr;
