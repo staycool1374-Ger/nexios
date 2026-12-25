@@ -159,14 +159,14 @@ int64_t read_loader_fd(cap::FileDescription *fd, TaskControlBlock &task,
 LoadResult ElfLoader::request_load(const char *path) {
     if (!path)
         return LoadResult::FILE_NOT_FOUND;
-    // Validate existence + size OUTSIDE the spinlock (fs I/O may block)
-    // with an open/stat/close probe: the fd lifecycle owns every vnode
-    // reference symmetrically on every filesystem.  A bare vfs::resolve
-    // cannot be released safely here — filesystems disagree on whether
-    // lookup results are owned (initrd: fresh refcount-1 nodes) or
-    // borrowed (tmpfs canonical nodes, mount roots), so neither a bare
-    // dec (corrupts borrowed counts) nor no dec (leaks fresh nodes) is
-    // correct for all paths (audit S3 on the first fix attempt).
+    if (state_ != LoadState::IDLE)
+        return LoadResult::ALREADY_LOADING;
+    // Validate existence + size OUTSIDE the spinlock (fs I/O may block) with
+    // an open/stat/close probe: the fd lifecycle owns every vnode reference
+    // symmetrically per filesystem. A bare vfs::resolve cannot be released
+    // safely here — ownership differs (initrd fresh refcount-1 nodes vs
+    // tmpfs borrowed nodes/mount roots), so neither a bare dec (corrupts
+    // borrowed counts) nor no dec (leaks fresh nodes) fits all paths.
     int probe = syscall_path_open(path, vfs::O_RDONLY);
     if (probe < 0)
         return LoadResult::FILE_NOT_FOUND;

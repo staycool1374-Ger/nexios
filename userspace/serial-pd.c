@@ -291,7 +291,7 @@ int main(void) {
     for (;;) {
         /* #750: consumer clears the wake latch BEFORE draining so a
          * producer push after the clear re-arms the wake; bounded recv
-         * wait (9 ticks) is the liveness backstop. */
+         * wait (99 ticks) is the liveness backstop. */
         if (g_tx_mapped && tx_hdr() != 0) {
             drv_ring_wake_clear(tx_hdr());
         }

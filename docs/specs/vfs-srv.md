@@ -45,7 +45,7 @@ namespace, handles and policy:
   chains the PD length-checks.
 - RAMDISK: kernel stages super + full dir region; the PD parses extents
   and packs (start_block, size); data reads are kernel-staged spans.
-- TMPFS/PIPE: PD-owned bounded stores (8×16 KiB TMPFS files, 4×1 KiB rings);
+- TMPFS/PIPE: PD-owned bounded stores (12×48 KiB TMPFS files, 4×1 KiB rings);
   no staging, behavioral parity only.
 - DEVFS: static metadata table; data ops are `-ENOSYS` (device authority
   stays kernel-side — D3).

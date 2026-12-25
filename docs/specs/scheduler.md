@@ -388,6 +388,12 @@ counter-only observer forces progress:
   identical debug/release control flow.
 - EDF keeps precedence: a tick with an EDF candidate takes the EDF path and
   resets the count (a non-strict dispatch breaks the pattern).
+- Test-harness shield (#764): while `is_test_active()` and the harness task
+  is READY/RUNNING with effective priority strictly above the victim band,
+  forced dispatch of that lower victim is suppressed (count reset), so a
+  slow serial-flush window cannot preempt the harness for a lower-band test
+  task.  The harness-as-victim case (victim band == harness priority) is
+  unchanged, preserving `scheduler_breaker_lower_progress` relief.
 - Breaker state is policy-runtime: reset on `init()` and snapshot restore,
   never preserved across tests.
 - Schedulability re-characterization: Liu–Leyland admission is unchanged for

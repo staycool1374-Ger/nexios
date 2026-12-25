@@ -274,9 +274,10 @@ static struct {
 } g_open[VFS_MAX_OPEN];
 static uint32_t g_open_gen;
 
-/* TMPFS arena: 8 entries x 16 KiB (4 x 4 KiB ring chunks; flat paths). */
-#define VFS_TMPFS_ENTRIES 8
-#define VFS_TMPFS_SIZE 16384
+/* TMPFS arena: 12 entries x 48 KiB (covers 42 KiB ring3 libc images and
+ * multi-file ELF staging; flat paths). */
+#define VFS_TMPFS_ENTRIES 12
+#define VFS_TMPFS_SIZE 49152
 static struct {
     int used;
     int is_dir;

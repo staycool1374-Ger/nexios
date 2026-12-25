@@ -3,7 +3,7 @@
 `userspace/console.c` (+ `font8x16.h`, `driver_pd.h` console section; the
 legacy `userspace/fb-pd.c` is retired and pending S5 deletion) is
 the framebuffer **emulation** PD: #48 owns the device cap, #51 owns
-what the pixels mean. Zero IRQ on x86 (bounded 9-tick recv wait + 1-tick
+what the pixels mean. Zero IRQ on x86 (bounded 99-tick recv wait + 1-tick
 IRQ poll on off-x86 virtio-gpu; #750 clear wake_flag before console_drain)
 ring is mapped, block-forever before MAP).
 

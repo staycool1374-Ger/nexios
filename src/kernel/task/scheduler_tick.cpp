@@ -1487,16 +1487,25 @@ void Scheduler::rate_monotonic_schedule() noexcept {
         uint64_t cpu = sched_cpu() % CONFIG_MAX_CPUS;
         uint64_t top = rq_own().highest_ready_priority();
         uint64_t victim = rq_own().bitmap().lowest_starvable_below(top);
-        // Issue #667 INV-EDF-4: EDF denial relief shares the single 1-in-20
-        // budget with the bitmap breaker. No bitmap victim + no strict
-        // preemption + a releasable EDF head means an EDF task is denied by
-        // deadline order, not by contention: count the denial; at the shared
-        // bound force one dispatch of the head. Any other outcome resets the
-        // denial count (fail-closed: no stale accumulation across windows).
+        auto *h = Scheduler::is_test_active()
+                      ? Scheduler::get_harness_task()
+                      : nullptr;
+        const bool h_run =
+            h != nullptr && h->magic == TaskControlBlock::TCB_MAGIC &&
+            (h->state == TaskState::READY ||
+             h->state == TaskState::RUNNING);
+        // #764: harness protection must not be displaced by a lower victim.
+        if (h_run && victim != PriorityMap::STARVABLE_NONE &&
+            effective_priority(h) > victim)
+            victim = PriorityMap::STARVABLE_NONE;
+        // Issue #667 INV-EDF-4: shared 1-in-20 EDF denial relief budget.
         TaskControlBlock *edf_relief = nullptr;
         if (victim == PriorityMap::STARVABLE_NONE &&
             edf_preempt_candidate() == nullptr) {
             edf_relief = sched_queue::edf_release_candidate();
+            if (h_run && edf_relief != nullptr &&
+                effective_priority(h) > effective_priority(edf_relief))
+                edf_relief = nullptr;
         }
         if (edf_relief == nullptr) {
             edf_deny_ticks_[cpu] = 0;
@@ -1516,16 +1525,8 @@ void Scheduler::rate_monotonic_schedule() noexcept {
             ++starve_ticks_[cpu];
         }
         if (starve_ticks_[cpu] >= kStarvationBreakerTicks) {
-            // R-RELIEF (issue #546-D): single shared forced-dispatch
-            // budget — one forced dispatch per 20 denied ticks TOTAL
-            // across the plain victim pick and the EDF relief pick.
-            // The EDF candidate no longer stands the window down: at
-            // expiry with an EDF candidate strictly above the victim
-            // band, the forced pick targets the victim band (counted);
-            // otherwise status quo applies (counted as deferred). With
-            // no EDF candidate the existing victim pick is unchanged.
-            // edf_preempt_candidate() is safe here: next_task()
-            // evaluates it in this same lock/IRQ context.
+            // R-RELIEF (issue #546-D): single shared 1-in-20 budget; when an
+            // EDF candidate is strictly above the victim band it is displaced.
             auto *edf_next = edf_preempt_candidate();
             if (edf_next != nullptr) {
                 if (effective_priority(edf_next) > victim) {
@@ -1558,12 +1559,7 @@ void Scheduler::rate_monotonic_schedule() noexcept {
                         r6 ? (uint64_t)r6->in_ready_queue_ : 9u);
     }
 #endif
-    // Defense-in-depth (H2 residual): never iretq the physically-running test
-    // harness into the idle loop.  If the harness were left READY (INV-4) and
-    // skipped by next_task(), the guard below would fall through to idle and
-    // strand it; the harness must continue as the current task instead.  The
-    // state-restore symmetry in the CLR paths above keeps it RUNNING, so this
-    // is belt-and-braces for any residual path that still leaves it READY.
+    // Defense-in-depth (H2): never iretq the running harness into idle.
     bool harness_current =
         (is_test_active() && harness_task_ptr_ != nullptr &&
          current == harness_task_ptr_);

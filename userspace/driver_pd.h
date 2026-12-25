@@ -12,9 +12,9 @@
  * PD's `rc != req.op` guard ignores it and the loop head drains the ring/
  * device).  Distinct from RPC ops 0..13 and the 0xF000000x daemon types. */
 #define MSG_TYPE_PD_WAKE 0x40000010UL
-#define DRV_RECV_IDLE_WAIT_TICKS 9UL
+#define DRV_RECV_IDLE_WAIT_TICKS 99UL
 #define DRV_IRQ_POLL_TICKS 1UL
-#define DRV_IDLE_BOUND_TICKS 10UL
+#define DRV_IDLE_BOUND_TICKS 100UL
 
 typedef enum {
     DRV_OP_BIND = 0,

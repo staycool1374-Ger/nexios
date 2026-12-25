@@ -534,8 +534,9 @@ bool try_tx_putc(char c) noexcept {
     if (!s_serial_bound || s_serial_bind_epoch != pd_registry::epoch()) {
         return false;
     }
-    // Lock-free debug/verdict push: no Notify here (PD polls 1-tick
-    // latency backstop), safe from scheduler-lock/ISR contexts.
+    // Lock-free debug/verdict push: no Notify here (PD wakes via ring
+    // wake message, bounded 99/100-tick recv backstop), safe from
+    // scheduler-lock/ISR contexts.
     return serial_tx_push_bytes(&c, 1, false);
 }
 
@@ -1777,6 +1778,12 @@ void flush_before_exit() noexcept {
     // Task context, interrupts enabled: drain deferred console bytes, then
     // bounded flush/ack the serial-pd ring before qemu_debug_exit.
     console_flush_safe_point();
+    // A test may intentionally disable preemption (set_preemptible(false));
+    // the tick then skips dispatch, so the serial PD can never run and a
+    // blocking flush/ack would deadlock until snapshot_restore restores the
+    // scheduler mode (#766).  Skip the RPC in that state.
+    if (!Scheduler::is_preemptible())
+        return;
     if (sdf::pd_owns_device(sdf::PdRole::SERIAL)) {
         (void)serial_client::tx_flush_ack(5000);
     }

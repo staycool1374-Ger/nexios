@@ -121,6 +121,23 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
         while (!(ok = (cur->state != TaskState::BLOCKED)
                            ? IPC::recv(msg)
                            : false)) {
+            // #766: consume timeout before re-blocking (top-hlt wake).
+            if (__atomic_load_n(&cur->recv_timed_out, __ATOMIC_ACQUIRE)) {
+                cur->blocked_in_recv = false;
+                IPC::recv_wait_cancel(*cur);
+                // Wait is over: restore RUNNING (the trapper resumes running;
+                // a stale BLOCKED marking would mislead the next scheduler
+                // decision — issue #513 follow-up).
+                arch::sti();
+                cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            }
             if (cur->state == TaskState::BLOCKED) {
                 // INV-4b: a BLOCKED task takes no locks (F1 gate-denied
                 // zombie window).  A denied reschedule returns with the
@@ -221,25 +238,6 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
                     continue;
                 }
                 break;
-            }
-            if (__atomic_load_n(&cur->recv_timed_out, __ATOMIC_ACQUIRE)) {
-                cur->blocked_in_recv = false;
-                IPC::recv_wait_cancel(*cur);
-                // Wait is over: restore RUNNING (the trapper resumes running;
-                // a stale BLOCKED marking would mislead the next scheduler
-                // decision — issue #513 follow-up).
-                // sti: the hlt wake below parked with IF=0 (cli); the wait
-                // is over so interrupts go back on (idempotent when already
-                // enabled; trap iret restores entry state regardless).
-                arch::sti();
-                cur->state = TaskState::RUNNING;
-                if ((sched_context_is_explicit_loan(cur) ||
-                     sched_context_return_pending(cur)) &&
-                    sched_context_return_on_running_exit(*cur, false)) {
-                    sc_exit_park_loop(*cur);
-                    continue;
-                }
-                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
             }
         }
         arch::sti(); // wait over via delivery-break: same IF restore.
@@ -420,6 +418,21 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
         while (!(ok = (cur->state != TaskState::BLOCKED)
                            ? cur->msg_queue.pop_clamped(msg, clamp)
                            : false)) {
+            // #766: consume timeout before re-blocking (top-hlt wake).
+            if (__atomic_load_n(&cur->recv_timed_out, __ATOMIC_ACQUIRE)) {
+                cur->blocked_in_recv = false;
+                IPC::recv_wait_cancel(*cur);
+                // Wait is over: restore RUNNING (see sys_receive above).
+                arch::sti(); // wait-loop exit restores IF (see sys_receive).
+                cur->state = TaskState::RUNNING;
+                if ((sched_context_is_explicit_loan(cur) ||
+                     sched_context_return_pending(cur)) &&
+                    sched_context_return_on_running_exit(*cur, false)) {
+                    sc_exit_park_loop(*cur);
+                    continue;
+                }
+                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+            }
             if (cur->state == TaskState::BLOCKED) {
                 // INV-4b: a BLOCKED task takes no locks (F1 gate-denied
                 // zombie window).  Go straight back to reschedule +
@@ -561,20 +574,6 @@ uint64_t Syscall::sys_recv_fast(uint64_t, uint64_t, uint64_t arg2,
                 break;
             }
             if (!cur->msg_queue.is_empty()) {
-                cur->blocked_in_recv = false;
-                IPC::recv_wait_cancel(*cur);
-                // Wait is over: restore RUNNING (see sys_receive above).
-                arch::sti(); // wait-loop exit restores IF (see sys_receive).
-                cur->state = TaskState::RUNNING;
-                if ((sched_context_is_explicit_loan(cur) ||
-                     sched_context_return_pending(cur)) &&
-                    sched_context_return_on_running_exit(*cur, false)) {
-                    sc_exit_park_loop(*cur);
-                    continue;
-                }
-                return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-            }
-            if (__atomic_load_n(&cur->recv_timed_out, __ATOMIC_ACQUIRE)) {
                 cur->blocked_in_recv = false;
                 IPC::recv_wait_cancel(*cur);
                 // Wait is over: restore RUNNING (see sys_receive above).
