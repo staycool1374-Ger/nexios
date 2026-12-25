@@ -17,6 +17,7 @@
  */
 
 #include <kernel/memory/vmm.hpp>
+#include <kernel/memory/pmm_path.hpp>
 #include <kernel/memory/vmm_path.hpp> // issue #347 Slice D
 #include <kernel/memory/vmm_internal.hpp> // issue #363 shared TU internals
 #include <kernel/memory/pmm.hpp>
@@ -96,16 +97,26 @@ errors::VmmError VMM::map_frame_from_cap_err(cap::FrameCap *fc,
                                               uint64_t pml4_phys,
                                               bool executable) {
     if (!fc) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return errors::VMM_ERR_INVALID_ADDR;
     }
     if (fc->revoked()) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return errors::VMM_ERR_REVOKED;
     }
     if (fc->phys == 0 || fc->count == 0) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return errors::VMM_ERR_EMPTY_RANGE;
     }
-    return map_phys_range_try(virt_addr, fc->phys, fc->count, user, pml4_phys,
-                              executable);
+    pmm_owner_step(PmmOwnerSteps::Validate);
+    const errors::VmmError mapped = map_phys_range_try(
+        virt_addr, fc->phys, fc->count, user, pml4_phys, executable);
+    if (mapped == errors::VMM_ERR_OK) {
+        pmm_owner_step(PmmOwnerSteps::MapBind);
+    } else {
+        pmm_owner_step(PmmOwnerSteps::Reject);
+    }
+    return mapped;
 }
 
 /// @brief Unmaps one page previously mapped via map_frame_from_cap().
@@ -122,18 +133,23 @@ errors::VmmError VMM::unmap_frame_from_cap_err(cap::FrameCap *fc,
                                                uint64_t virt_addr,
                                                uint64_t pml4_phys) {
     if (fc == nullptr) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return errors::VMM_ERR_INVALID_ADDR;
     }
     if ((virt_addr & (arch::PAGE_SIZE - 1)) != 0) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return errors::VMM_ERR_INVALID_ADDR;
     }
     // No revoked check (issue #366 Q2b): unmap-after-revoke must work —
     // the revoke path itself unmaps revoked caps.  Zero-frame caps simply
     // have nothing mapped (NOT_MAPPED below).
     if (pte_leaf_in_pml4(virt_addr, pml4_phys) == nullptr) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return errors::VMM_ERR_NOT_MAPPED;
     }
+    pmm_owner_step(PmmOwnerSteps::Validate);
     unmap_frame_from_cap(virt_addr, pml4_phys);
+    pmm_owner_step(PmmOwnerSteps::Unmap);
     return errors::VMM_ERR_OK;
 }
 

@@ -32,6 +32,7 @@
 #include <kernel/cap/cap_types.hpp>
 #include <kernel/cap/frame.hpp>
 #include <kernel/cap/iommu.hpp>
+#include <kernel/cap/dma_cap_path.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/iommu/vtd.hpp>
 #include <kernel/nexios_config.h>
@@ -77,6 +78,9 @@ uint32_t validate_iommu_pair(cap::CNode *cs, uint64_t frame_handle,
         flags |= iommu::vtd::kSlEntryRead;
     if ((s.rights & cap::CapRights::WRITE) != cap::CapRights::NONE)
         flags |= iommu::vtd::kSlEntryWrite;
+    if (flags != 0) {
+        dma_cap_step(DmaCapSteps::Validate);
+    }
     return flags;
 }
 #endif // CONFIG_ARCH_X86_64

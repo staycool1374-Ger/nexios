@@ -125,6 +125,14 @@ ANNOTATIONS = {
     # hold the scheduler lock (on_tick); its only IO symbol is the
     # validate_task_ptr ENSURE failure diagnostic (never taken on green).
     'set_task_ready_locked': 'bounded',
+    # Reviewed 2026-12-25 (#770): order-sensitive path-tracer step helpers:
+    # one multiply-add fold into the own-CPU slot, lock-free, allocation-free,
+    # no nested call (bounded leaf).
+    'iommu_step': 'bounded',
+    'dma_cap_step': 'bounded',
+    'affinity_step': 'bounded',
+    'watchdog_step': 'bounded',
+    'pmm_owner_step': 'bounded',
 }
 
 # generic names that must never be followed transitively by bare name

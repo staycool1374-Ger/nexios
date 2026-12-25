@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/watchdog_path.hpp>
 #include <kernel/task/scheduler_watchdog_internal.hpp>
 #include <kernel/health/health_status.hpp> // issue #712 watchdog firing latch
 #include <kernel/ipc/death_notify.hpp>  // issue #516 KILL-arm death causes
@@ -218,6 +219,10 @@ __attribute__((weak)) void
 deadline_miss_handler(TaskControlBlock &task,
                       uint64_t missed_by_ticks) noexcept {
     bool budget_exhausted = budget_exhausted_on_miss(task);
+    if (budget_exhausted) {
+        watchdog_step(WatchdogRecoverySteps::BudgetExpired);
+    }
+    watchdog_step(WatchdogRecoverySteps::Fire);
 
 #if defined(CONFIG_DEBUG)
     // Issue #299/#280: one-shot stall-state beacon.  The pre-suite stall
@@ -477,6 +482,7 @@ watchdog_expiry_handler(TaskControlBlock &task,
     log::dmesg_push_sev(log::ErrorSubsystem::TIMING,
                         log::kDmesgBase_TIMING + 6, log::LogSeverity::ERROR,
                         task.name, overdue_by_ticks);
+    watchdog_step(WatchdogRecoverySteps::Fire);
 
 #if CONFIG_WATCHDOG_ACTION == 1
     Logger::error("[WDOG] Task %lu (%s) watchdog expired by %lu ticks "
@@ -517,6 +523,7 @@ watchdog_expiry_handler(TaskControlBlock &task,
         // under the global lock), so no guard is needed on this arm.
         Scheduler::dequeue_ready(task);
     }
+    watchdog_step(WatchdogRecoverySteps::QuarantineEscalate);
 #elif CONFIG_WATCHDOG_ACTION == 4
     Logger::info("[WDOG] Task %lu (%s) watchdog expired by %lu ticks "
                  "(action=NOTIFY_MONITOR)",

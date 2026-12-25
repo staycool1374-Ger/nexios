@@ -23,5 +23,6 @@
 #include <kernel/core/path_tracer.hpp>
 
 // Zero-initialized at boot (constinit: no dynamic init); written only via
-// path_reset()/path_step() on the owning CPU.
-constinit uint64_t kernel::g_path_chain[CONFIG_MAX_CPUS] = {};
+// path_reset()/path_step() on the owning CPU/channel.
+constinit uint64_t
+    kernel::g_path_chain[kernel::kPathChannelCount][CONFIG_MAX_CPUS] = {};

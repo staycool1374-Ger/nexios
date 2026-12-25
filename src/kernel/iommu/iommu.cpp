@@ -33,6 +33,7 @@
 /// never crosses a reschedule point.
 
 #include <kernel/iommu/iommu.hpp>
+#include <kernel/iommu/iommu_path.hpp>
 #include <kernel/iommu/vtd.hpp>
 #include <kernel/iommu/dmar.hpp>
 #include <kernel/memory/pmm.hpp>
@@ -44,6 +45,12 @@
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/acpi.hpp>
 #endif
+
+namespace kernel {
+#if defined(CONFIG_DEBUG)
+uint64_t g_test_skip_iommu_step = 0;
+#endif
+} // namespace kernel
 
 namespace kernel::iommu {
 
@@ -554,6 +561,7 @@ int16_t IoMmuManager::domain_create(uint32_t task_id) {
         g_domains[i].sl_root_phys = root;
         g_domains[i].owner_task_id = task_id;
         g_domains[i].occupied = true;
+        iommu_step(IommuLifecycleSteps::Create);
         return i;
     }
     return -1; // domain table exhausted — fail closed
@@ -591,6 +599,7 @@ void IoMmuManager::domain_destroy(int16_t idx) {
     // Live path: flush the IOTLB so a cached translation cannot reach the
     // now-freed SL pages (DMA into recycled frames would be a UAF).
     iotlb_invalidate();
+    iommu_step(IommuLifecycleSteps::Destroy);
 }
 
 bool IoMmuManager::map_frame(int16_t idx, const cap::FrameCap &fc,
@@ -655,11 +664,16 @@ bool IoMmuManager::map_frame(int16_t idx, const cap::FrameCap &fc,
     d.maps[rec].pages = fc.count;
     d.maps[rec].sl_flags = sl_flags;
     d.maps[rec].occupied = true;
+    iommu_step(IommuLifecycleSteps::Map);
     // Live path: flush the IOTLB so no stale translation for this IOVA
     // survives (spec §6.5).  A flush failure leaves the mapping already
     // programmed but reports false — the caller fails closed and tears the
     // domain down (revoke) rather than trusting an unflushed mapping.
-    return iotlb_invalidate();
+    const bool flushed = iotlb_invalidate();
+    if (flushed) {
+        iommu_step(IommuLifecycleSteps::Invalidate);
+    }
+    return flushed;
 }
 
 bool IoMmuManager::unmap_frame(int16_t idx, const cap::FrameCap &fc) {
@@ -688,9 +702,14 @@ bool IoMmuManager::unmap_frame(int16_t idx, const cap::FrameCap &fc) {
     d.maps[rec].phys = 0;
     d.maps[rec].pages = 0;
     d.maps[rec].sl_flags = 0;
+    iommu_step(IommuLifecycleSteps::Unmap);
     // Live path: flush the IOTLB so the removed mapping cannot be reached
     // through a cached translation.
-    return iotlb_invalidate();
+    const bool flushed = iotlb_invalidate();
+    if (flushed) {
+        iommu_step(IommuLifecycleSteps::Invalidate);
+    }
+    return flushed;
 }
 
 bool IoMmuManager::attach_device(int16_t idx, arch::PciBdf bdf) {
@@ -736,9 +755,14 @@ bool IoMmuManager::attach_device(int16_t idx, arch::PciBdf bdf) {
     cte->lo = vtd::kCtePresent | vtd::kCteTtTranslate |
               (d.sl_root_phys & vtd::kCteAsrMask);
     cte->hi = 0;
+    iommu_step(IommuLifecycleSteps::Attach);
     // Live path: flush the context cache so the device immediately sees the
     // new root (spec §6.5.2.2).
-    return ctx_cache_invalidate();
+    const bool flushed = ctx_cache_invalidate();
+    if (flushed) {
+        iommu_step(IommuLifecycleSteps::Invalidate);
+    }
+    return flushed;
 }
 
 void IoMmuManager::clear_attachment(int16_t idx, arch::PciBdf bdf) {
@@ -761,8 +785,12 @@ void IoMmuManager::clear_attachment(int16_t idx, arch::PciBdf bdf) {
             break;
         }
     }
+    iommu_step(IommuLifecycleSteps::Detach);
     // Live path: flush the context cache so the removal is visible.
-    ctx_cache_invalidate();
+    const bool flushed_ctx = ctx_cache_invalidate();
+    if (flushed_ctx) {
+        iommu_step(IommuLifecycleSteps::Invalidate);
+    }
 }
 
 uint64_t IoMmuManager::sl_root(int16_t idx) {

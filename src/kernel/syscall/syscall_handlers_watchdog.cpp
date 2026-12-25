@@ -30,6 +30,7 @@
 #include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/syscall/syscall_helpers.hpp>
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/watchdog_path.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/cap/cap.hpp>
 #include <kernel/cap/cap_types.hpp>
@@ -156,6 +157,7 @@ uint64_t Syscall::sys_watchdog_kick(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                                   ? static_cast<uint64_t>(-1)
                                   : now + t->wdog_period_ticks;
         t->wdog_last_kick_tick = now;
+        watchdog_step(WatchdogRecoverySteps::RecoveryAck);
     }
     return static_cast<uint64_t>(errors::SYS_ERR_OK);
 }

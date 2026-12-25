@@ -24,6 +24,7 @@
 /// removes the domain FIRST (fail-closed DMA teardown).
 
 #include <kernel/cap/iommu.hpp>
+#include <kernel/cap/dma_cap_path.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/memory/mempool.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -35,6 +36,12 @@
 inline void *operator new(unsigned long, void *placement) noexcept {
     return placement;
 }
+
+namespace kernel {
+#if defined(CONFIG_DEBUG)
+uint64_t g_test_skip_dma_cap_step = 0;
+#endif
+} // namespace kernel
 
 namespace kernel::cap {
 
@@ -53,6 +60,7 @@ IoMmuDmaCap *IoMmuDmaCap::create_for_task(uint32_t owner_task_id) {
     int16_t idx = iommu::IoMmuManager::domain_create(owner_task_id);
     if (idx < 0)
         return nullptr; // domain table exhausted — fail closed
+    dma_cap_step(DmaCapSteps::CreateForTask);
 
     auto *dma = static_cast<IoMmuDmaCap *>(MemPool::alloc(sizeof(IoMmuDmaCap)));
     if (!dma) {
@@ -64,6 +72,7 @@ IoMmuDmaCap *IoMmuDmaCap::create_for_task(uint32_t owner_task_id) {
     dma->mark_pool_backed();
     dma->domain_idx_ = idx;
     dma->owner_task_id_ = owner_task_id;
+    dma_cap_step(DmaCapSteps::BindOwner);
     __atomic_fetch_add(&g_live_iommus, 1U, __ATOMIC_RELAXED);
     kernel::test::ResourceTracker::instance().track_cap_object_add();
     return dma;
@@ -84,6 +93,7 @@ void IoMmuDmaCap::dispose() noexcept {
     if (__atomic_load_n(&g_live_iommus, __ATOMIC_RELAXED) > 0)
         __atomic_fetch_sub(&g_live_iommus, 1U, __ATOMIC_RELAXED);
     kernel::test::ResourceTracker::instance().track_cap_object_remove();
+    dma_cap_step(DmaCapSteps::Dispose);
     MemPool::free(this);
 }
 
@@ -96,6 +106,7 @@ void IoMmuDmaCap::revoke() noexcept {
         domain_idx_ = -1;
     }
     KernelObject::revoke();
+    dma_cap_step(DmaCapSteps::Revoke);
 }
 
 } // namespace kernel::cap

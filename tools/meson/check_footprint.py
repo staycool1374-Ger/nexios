@@ -32,11 +32,14 @@ FORBIDDEN_DIRS = (
 )
 
 # Pinned contract (see audits/plan-476-S5-A.md).
+# 501 pinned S5-A manifest files plus 5 #770 dedicated *_path.hpp
+# registries (baseline-0 rows); legacy 573-73 arithmetic was already off by
+# one against the anchored manifest and is kept for historical context.
 BASELINE_FILES = 573
 BASELINE_LINES = 168480
 DELETED_FILES = 73
 DELETED_LINES = 22749
-POST_DELETION_FILES = 501
+POST_DELETION_FILES = 506
 POST_DELETION_LINES = 145731
 ALLOWANCE_LINES = 9350
 TOTAL_CEILING = 155081

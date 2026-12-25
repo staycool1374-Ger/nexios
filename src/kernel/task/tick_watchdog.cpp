@@ -2,6 +2,7 @@
 /// @brief TSC-domain tick watchdog (M2, issue #546 §6.2 item 6).
 
 #include <kernel/task/tick_watchdog.hpp>
+#include <kernel/task/watchdog_path.hpp>
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/sync/irq_contract.hpp> // issue #546-C grace auto-derive
@@ -16,6 +17,9 @@
 #include <lib/assert.hpp>
 
 namespace kernel {
+#if defined(CONFIG_DEBUG)
+uint64_t g_test_skip_watchdog_step = 0;
+#endif
 namespace tick_watchdog {
 namespace {
 
@@ -88,6 +92,7 @@ inline void fire(const char *where, uint64_t elapsed) noexcept {
     ++g_fire_count;
     g_overrun_cycles = elapsed;
     g_fire_where = where;
+    watchdog_step(WatchdogRecoverySteps::Fire);
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     const uint64_t last_ticks =
         __atomic_load_n(&g_last_ticks[cpu], __ATOMIC_RELAXED);
@@ -150,11 +155,13 @@ void checkpoint(const char *where) noexcept {
     const uint64_t now = arch::Timer::raw_counter();
     const uint64_t ticks_now = arch::Timer::ticks();
     if (ticks_now != last_ticks) {
+        watchdog_step(WatchdogRecoverySteps::Checkpoint);
         return; // Tick advanced since the last note — alive.
     }
     const uint64_t elapsed =
         now >= last_counter ? now - last_counter : 0;
     if (elapsed > g_grace_cycles && !g_fired) {
+        watchdog_step(WatchdogRecoverySteps::BudgetExpired);
         fire(where, elapsed);
     }
 }

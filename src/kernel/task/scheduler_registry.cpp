@@ -21,6 +21,7 @@
 ///        Pure move out of scheduler.cpp: no logic changes.
 
 #include <kernel/task/scheduler.hpp>
+#include <kernel/task/affinity_path.hpp>
 #include <kernel/task/sched_context.hpp>
 #include <kernel/task/sched_context_internal.hpp>
 #include <kernel/task/liveness_ledger.hpp> // issue #546-D reset wiring
@@ -74,6 +75,9 @@ constinit TaskControlBlock *Scheduler::id_table_[ID_TABLE_SIZE] = {};
 constinit uint64_t Scheduler::next_task_id_ = 0;
 constinit uint64_t Scheduler::sporadic_task_count_ = 0;
 constinit bool Scheduler::preempt_enabled_ = false;
+#if defined(CONFIG_DEBUG)
+uint64_t g_test_skip_affinity_step = 0;
+#endif
 constinit bool Scheduler::suppress_terminated_log_ = false;
 
 // Issue #598: breaker observation is the victim band under watch
@@ -217,7 +221,9 @@ Scheduler::set_affinity_err(TaskControlBlock &task, uint64_t mask) noexcept {
     // §3.4.5): with arms cancelled and AP dispatch parked, the running
     // check below is stable across the dequeue+enqueue.
     arch::IrqGuard irq_guard{};
+    affinity_step(AffinitySteps::Validate);
     quiesce_enter();
+    affinity_step(AffinitySteps::QuiesceEnter);
     SchedulerLockGuard guard(scheduler_lock_);
     uint64_t up = sched_up_cpus();
     uint64_t allowed = affinity_allowed_mask(up);
@@ -239,9 +245,12 @@ Scheduler::set_affinity_err(TaskControlBlock &task, uint64_t mask) noexcept {
         }
         mask = 1;
     }
+    affinity_step(AffinitySteps::MaskClamp);
     if (is_current_on_any_cpu(&task) && &task != current_task()) {
         Logger::warn("sched: set_affinity id=%u refused (running)", task.id);
+        affinity_step(AffinitySteps::Refuse);
         quiesce_exit();
+        affinity_step(AffinitySteps::QuiesceExit);
         return errors::SCHED_ERR_OK; // no-op refuse: legacy success contract
     }
     if (task.cpu_affinity != mask) {
@@ -270,7 +279,9 @@ Scheduler::set_affinity_err(TaskControlBlock &task, uint64_t mask) noexcept {
                                     log::kDmesgBase_TIMING + 3,
                                     log::LogSeverity::WARN, task.name,
                                     static_cast<uintptr_t>(adm));
+                affinity_step(AffinitySteps::Refuse);
                 quiesce_exit();
+                affinity_step(AffinitySteps::QuiesceExit);
                 return adm;
             }
         }
@@ -289,6 +300,7 @@ Scheduler::set_affinity_err(TaskControlBlock &task, uint64_t mask) noexcept {
         if (was_queued) {
             dequeue_ready(task);
         }
+        affinity_step(AffinitySteps::DequeueOld);
         task.cpu_affinity = mask;
         // Issue #25 C1: never enqueue a task the scheduler doesn't own.
         // create → set_affinity → add_task is the API pattern: at
@@ -304,8 +316,11 @@ Scheduler::set_affinity_err(TaskControlBlock &task, uint64_t mask) noexcept {
              !task.in_ready_queue_ && !task.in_edf_queue_)) {
             enqueue_ready(task);
         }
+        affinity_step(AffinitySteps::ReenqueueTarget);
+        affinity_step(AffinitySteps::PinUpdate);
     }
     quiesce_exit();
+    affinity_step(AffinitySteps::QuiesceExit);
     return errors::SCHED_ERR_OK;
 }
 

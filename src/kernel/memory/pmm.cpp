@@ -17,6 +17,7 @@
  */
 
 #include <kernel/memory/pmm.hpp>
+#include <kernel/memory/pmm_path.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/memory/mem_pressure.hpp>
 #include <kernel/test/test_isolate.hpp>
@@ -31,6 +32,9 @@
 #include <kernel/memory/pmm_errors.hpp>
 
 namespace kernel {
+#if defined(CONFIG_DEBUG)
+uint64_t g_test_skip_pmm_step = 0;
+#endif
 
 static sync::SpinLock pmm_lock_{};
 
@@ -275,8 +279,10 @@ void PMM::rebuild_free_list() noexcept {
 template <bool kUserOwned>
 uint64_t PMM::alloc_from_window_locked(size_t count) {
     if (count == 0) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return 0;
     }
+    pmm_owner_step(PmmOwnerSteps::Validate);
     if (count == 1) {
         // O(1) fast path: pop from free list (pages within the allocatable
         // window).
@@ -290,6 +296,7 @@ uint64_t PMM::alloc_from_window_locked(size_t count) {
                 owner_set_kernel(idx);
             }
             --free_pages_;
+            pmm_owner_step(PmmOwnerSteps::OwnerStamp);
             return idx * PAGE_SIZE;
         }
         // Fallback: bitmap scan within the allocatable window for pages not
@@ -304,9 +311,11 @@ uint64_t PMM::alloc_from_window_locked(size_t count) {
                     owner_set_kernel(idx);
                 }
                 --free_pages_;
+                pmm_owner_step(PmmOwnerSteps::OwnerStamp);
                 return idx * PAGE_SIZE;
             }
         }
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return 0;
     }
     for (uint64_t idx = window_base_page_;
@@ -329,9 +338,11 @@ uint64_t PMM::alloc_from_window_locked(size_t count) {
                 --free_pages_;
             }
             rebuild_free_list();
+            pmm_owner_step(PmmOwnerSteps::OwnerStamp);
             return idx * PAGE_SIZE;
         }
     }
+    pmm_owner_step(PmmOwnerSteps::Reject);
     return 0;
 }
 
@@ -371,8 +382,11 @@ static uint64_t first_congruent_from(uint64_t from, uint64_t color) {
 template <bool kUserOwned>
 uint64_t PMM::alloc_colored_locked(uint64_t color) {
     constexpr uint64_t k_num = cache::NUM_COLORS;
-    if (color >= k_num)
+    if (color >= k_num) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return 0;
+    }
+    pmm_owner_step(PmmOwnerSteps::Validate);
     uint64_t cur = color_cursor_[color];
     if (cur < window_base_page_ || cur >= window_end_page_)
         cur = window_base_page_;
@@ -393,11 +407,13 @@ uint64_t PMM::alloc_colored_locked(uint64_t color) {
                 --free_pages_;
                 color_cursor_[color] = idx + k_num;
                 rebuild_free_list();
+                pmm_owner_step(PmmOwnerSteps::OwnerStamp);
                 return idx * PAGE_SIZE;
             }
         }
         cur = window_base_page_;
     }
+    pmm_owner_step(PmmOwnerSteps::Reject);
     return 0;
 }
 
@@ -1075,13 +1091,16 @@ void PMM::free_page(uint64_t phys_addr) {
     // while a cap still names it (double ownership). Refuse with no state
     // change (the caller holds a stale reference — fail-closed, counted
     // by the M4 handover test via the unchanged bitmap).
+    pmm_owner_step(PmmOwnerSteps::Validate);
     if (handover_owns(index)) {
+        pmm_owner_step(PmmOwnerSteps::Reject);
         return;
     }
     if (bitmap_test(index)) {
         bitmap_clear(index);
         ++free_pages_;
         kernel::test::ResourceTracker::instance().track_pmm_free(1);
+        pmm_owner_step(PmmOwnerSteps::OwnerClear);
         auto *fl = reinterpret_cast<uint64_t *>(free_list_);
         // Pool pages must go back to the pool freelist, not the general
         // list.  But guard against uninitialized pool range (boot-time
@@ -1100,11 +1119,15 @@ void PMM::free_page(uint64_t phys_addr) {
                 uint64_t bit = index - ps;
                 s_post_snap_overlay_[bit / 8] &=
                     static_cast<uint8_t>(~(1U << (bit % 8)));
+                pmm_owner_step(PmmOwnerSteps::Free);
                 return;
             }
         }
         fl[index] = free_head_;
         free_head_ = index;
+        pmm_owner_step(PmmOwnerSteps::Free);
+    } else {
+        pmm_owner_step(PmmOwnerSteps::Reject);
     }
 }
 
