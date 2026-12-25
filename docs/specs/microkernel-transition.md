@@ -717,7 +717,8 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
 ### 8.5 VFS backends and block storage server (#517)
 
-1. **State.** Under `CONFIG_VFS_SRV=1` (#517 Option C) the vfs-srv PD
+1. **State.** Under `CONFIG_VFS_SRV=1` (default since #750 S5-C; explicit 0
+   override keeps legacy in-kernel VFS) the vfs-srv PD
    is the namespace/data authority: the kernel routes FS syscalls through
    a claim-serialized 48 B `VfsRpc` control plane (RESOLVE/OPEN/STAT/
    READDIR/CREATE/UNLINK/MKDIR/RMDIR/CHANNEL_BIND/CHANNEL_SERVICE) and
@@ -728,19 +729,20 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    stage into a kernel-private 4 KiB buffer, with writes/mutators
    `-EROFS`. `/dev` (DEVFS), ioctl, chdir, anonymous `sys_pipe`, PIPE
    proxy and timerfd/stdio stay kernel-local. OFF (`CONFIG_VFS_SRV=0`,
-   default) keeps the in-kernel VFS authoritative and emits zero new
-   symbols/fields. ON config guard: `13 <= CONFIG_CAP_MAX_FRAME_MAPS
-   <= 16` and `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
+   explicit override) keeps the in-kernel VFS authoritative and emits zero
+   new symbols/fields. ON config guard: `45 <= CONFIG_CAP_MAX_FRAME_MAPS
+   <= 64` (13 static + 2*16 channels) and
+   `CONFIG_USER_SHM_VA_BASE + CONFIG_CAP_MAX_FRAME_MAPS *
    CONFIG_USER_SHM_REGION_SIZE <= CONFIG_USER_THREAD_STACK_BASE`; the
    ON gate recipe is `meson setup build/meson-<arch>-vfssrv --cross-file
    cross/<arch>-elf.txt -Darch=<arch>
-   "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=16"`
-   (16 × 2 MiB ends at `0x64000000 ==` thread-stack base ≤
-   `mem::STACK_VADDR 0x70000000`; 4 channels + 1 staging + 8 ramdiskd
-   reserve = 13 minimum, 3 spares). `task.cpp` derives the block's
-   disjointness bound instead of hardcoding `0x63000000`. Block-srv has
-   a live path with IRQ delegation (`block-srv.md`). #47 is closed;
-   remaining scope is #517. Syscalls: moves 9–19, 25, 26, 41–43.
+   "-Dconfig_defs=-DCONFIG_VFS_SRV=1,-DCONFIG_CAP_MAX_FRAME_MAPS=64"`
+   (64 × 2 MiB ends at `0x6A000000 <= 0x6C000000` default thread-stack
+   base ≤ `mem::STACK_VADDR 0x70000000`; 13 minimum, 19 spares). `task.cpp`
+   derives the block's disjointness bound instead of hardcoding
+   `0x63000000`. Block-srv has a live path with IRQ delegation
+   (`block-srv.md`). #47 is closed; remaining scope is #517. Syscalls:
+   moves 9–19, 25, 26, 41–43.
 2. **Invariants.** Per-open channels are capabilities; `FrameCap::create
    (phys,4,true)` + PD `CNode::install(Frame,READ|WRITE)` with no outer
    `IrqGuard` around CNode/IPC/Notify/TimerWheel (short lock-free guard
@@ -1451,7 +1453,7 @@ S0 contract details (normative; implemented per slice):
   async and epoch invalidation wakes clients with typed errors; initrd is
   chunked (`≤3×2 MiB`, symbols `_binary_initrd_cpio_start/_end`); see §8.5.
 
-## #476 S3 — NET row/PD, HAL/virtio split, DMA policy (landed; default 0)
+## #476 S3 — NET row/PD, HAL/virtio split, DMA policy (landed; default 1 since #750 S5-C)
 
 S3 lands the NET SDF row (`NET_MMIO`, `NET_IRQ`, `NET_DMA`, `NET_RX_RING`,
 `NET_TX_RING`, `NET_SHARED_WINDOW`; zero caps = explicit degraded no-device
@@ -1461,9 +1463,10 @@ programming), `userspace/net-pd.c` real virtio-net PD + `userspace/driver_lib.h`
 static-inline helpers, `kernel/ipc/net_client.hpp` implementation in
 `kernel/ipc/ipc.cpp` (bounded RX/TX packet rings, epoch validation, no
 register access), and the temporary `src/kernel/net/net.cpp` consumer.
-`CONFIG_DRIVER_PD_NET` stays 0 pending QE migration (`net_pd_caps`,
-`net_degraded_no_device`, `net_aarch64_riscv_fail_closed_no_iommu`, plus
-`drivers`/`network_core`); the row/code builds with NET=1 on all three arches.
+`CONFIG_DRIVER_PD_NET` is 1 by default since #750 S5-C (explicit 0 override
+retained); QE owns the post-flip `net_pd_caps`/`net_degraded_no_device`/
+`net_aarch64_riscv_fail_closed_no_iommu` plus `drivers`/`network_core` matrix
+rows; the row/code builds with NET=1 on all three arches.
 `CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
 `drv-block` is not registered/spawned. DMA-owner policy is enforced by the
 row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
@@ -1472,10 +1475,12 @@ fail-closed. Legacy `driver/virtio_*` net programming is compiled out under
 the flip (old files remain for S5 deletion).
 
 
-## #476 S4 — VFSD/block externalization, mapping-budget code, compatibility (landed code; defaults pending QE gate)
+## #476 S4/S5-C — VFSD/block externalization, mapping budgets, final defaults (landed; #750 flipped defaults ON)
 
-S4 landed the VFSD/block ABI and budget code on all three arches while
-keeping the shipped defaults until the S4 QE gate:
+S4 landed the VFSD/block ABI and budget code on all three arches; S5-C
+(#750) flipped the final defaults ON (`VFS_SRV/BLOCK_SRV=1`, driver PDs
+`SERIAL/RTC/FB/NET=1`, `KBD` x86-only, `SERIAL_TX_SHM=1`, frame maps 64,
+SHM rings 64, thread base `0x6C000000`; `DRIVER_PD_MAX_CAPS` stays 8 pending the `test_sdf_bounds` migration):
 
 - **VFSD ABI/homes.** `ipc/vfs_types.hpp` publishes `VfsStat`, `Dirent`,
   `OpenChannelDesc`, `VfsRpc`, the 48 B wire layout, per-open channel
@@ -1548,16 +1553,15 @@ lives in `arch/boot_discovery.cpp` (honest `fw_cfg_*` probe names, no
 validation/DEVFS metadata/PIPE data reads; kernel keeps boot initrd parsing,
 the bounded procfs renderer, capability/fd semantics and raw panic/debug
 paths.  The footprint gate (`tools/meson/check_footprint.py` +
-`tools/meson/footprint-manifest.txt`) pins 501 files / 155,081-line ceiling (canonical production `.cpp` 155)
+`tools/meson/footprint-manifest.txt`) pins 506 files / 155,081-line ceiling (canonical production `.cpp` 155)
 and rejects `.inl`/`.inc` absorption; legacy driver/terminal/console
-identities are denied except the named read-only discovery probe symbols.  **Defaults remain OFF in S5-A**
-(`CONFIG_VFS_SRV=0`, `CONFIG_BLOCK_SRV=0`, driver-PD knobs 0; frame-map 8,
-SHM rings 8, thread base 0x64000000); ON-override builddirs exercise VFSD/PD
-paths.  #750 S5-B/C (bounded idle backoff 99/100 ticks + task-context ring wake
-messages; defaults remain OFF until QE ON matrix) follows S5-A; default flips remain S5-C (#750);
-the full ON loader/shell/ui/ipc/capability/core/proc_elf/testrunner runtime
-matrix, off-x86 ON runtime and ON release runtime are deferred to #750
-(S5-A requires build/link all arches/builds plus the targeted ON x86_64
-debug runtime subset and the independent VFS_ON/BLOCK_OFF bind probe).
+identities are denied except the named read-only discovery probe symbols.
+S5-A kept the S4 defaults OFF; **S5-C (#750) flipped the final defaults ON**
+(`CONFIG_VFS_SRV=1`, `CONFIG_BLOCK_SRV=1`, driver-PD `SERIAL/RTC/FB/NET=1`,
+`KBD=1` x86_64 / `0` off-x86, `SERIAL_TX_SHM=1`, frame maps 64, SHM rings 64,
+thread base `0x6C000000`; `DRIVER_PD_MAX_CAPS` stays 8).  #750 S5-B/C also landed
+the bounded idle backoff (99/100 ticks) + task-context ring wake messages.
+The full default 2x3 runtime matrix (loader/shell/ui/ipc/capability/core/
+proc_elf/testrunner, off-x86 defaults and release) is the post-flip QE gate.
 The compile-time `kernel_footprint_no_vfs_driver_terminal` test and host
 `host/test_footprint_gate` pin the closure.

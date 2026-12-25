@@ -851,9 +851,9 @@
 #endif
 
 /// Driver PD externalization (issue #48, strangler step a). One knob per
-/// role so each PD flips independently; 0 = in-kernel driver (shipped
-/// default, bit-identical behavior). All driver-PD kernel code is
-/// `#if`-guarded (empty TUs when 0); no runtime `if` on these knobs.
+/// role so each PD flips independently; 1 = driver PD owns the device
+/// (default since #750 S5-C; 0 = legacy in-kernel fallback). All driver-PD
+/// kernel code is `#if`-guarded (empty TUs when 0); no runtime `if` here.
 ///
 /// DMA-owner policy (#476 S3): only x86_64 has a probed IOMMU gate
 /// (VT-d, issues #4/#9).  aarch64 SMMU (#168) and riscv64 IOMMU (#577)
@@ -864,29 +864,33 @@
 /// returns zero caps (explicit degraded allowlist) when no device or DMA
 /// gate is captured.
 #ifndef CONFIG_DRIVER_PD_SERIAL
-#define CONFIG_DRIVER_PD_SERIAL 0
+#define CONFIG_DRIVER_PD_SERIAL 1
 #endif
 /// Serial TX via SHM SPSC ring to drv-serial PD (issue #51 step-c-prime).
 /// 1 = kernel console TX pushes into the SDF-composed SHM ring and the PD
 /// drains to UART (bounded, drop-on-full, empty-to-nonempty NOTIFY);
 /// 0 = 51c behavior (per-char WRITE RPC when CONFIG_DRIVER_PD_SERIAL, else
-/// raw UART). Default: 0 (reversibility; the ring path needs re-audit).
+/// raw UART). Default: 1 (#750 S5-C; explicit 0 keeps 51c reversibility).
 // #476 S5-A: legacy TERM_SRV retired; reject explicit enable loudly.
 #ifdef CONFIG_TERM_SRV
 #error "CONFIG_TERM_SRV retired in #476 S5-A (console PD owns display)"
 #endif
 
 #ifndef CONFIG_SERIAL_TX_SHM
-#define CONFIG_SERIAL_TX_SHM 0
+#define CONFIG_SERIAL_TX_SHM 1
 #endif
 #ifndef CONFIG_DRIVER_PD_KBD
+#if defined(CONFIG_ARCH_X86_64)
+#define CONFIG_DRIVER_PD_KBD 1
+#else
 #define CONFIG_DRIVER_PD_KBD 0
 #endif
+#endif
 #ifndef CONFIG_DRIVER_PD_RTC
-#define CONFIG_DRIVER_PD_RTC 0
+#define CONFIG_DRIVER_PD_RTC 1
 #endif
 #ifndef CONFIG_DRIVER_PD_FB
-#define CONFIG_DRIVER_PD_FB 0
+#define CONFIG_DRIVER_PD_FB 1
 #endif
 /// Retired (#476): block-srv is the sole block owner; enabling this
 /// build-errors below directing to CONFIG_BLOCK_SRV.  Kept defined only
@@ -895,11 +899,11 @@
 #define CONFIG_DRIVER_PD_BLOCK 0
 #endif
 /// NET PD externalization (issue #48 + #476 S3 real SDF row/PD).
-/// 0 = in-kernel virtio-net probe (shipped default pending QE migration);
+/// 0 = legacy in-kernel virtio-net probe (explicit override only);
 /// 1 = net-pd owns the NIC via tagged NET caps/rings; kernel keeps a
 /// net_client ring consumer and never probes/programs the device.
 #ifndef CONFIG_DRIVER_PD_NET
-#define CONFIG_DRIVER_PD_NET 0
+#define CONFIG_DRIVER_PD_NET 1
 #endif
 
 /// Driver-PD fault-injection surface (issue #48, strangler step c).
@@ -960,10 +964,10 @@
 /// registry (issue #106 Part B).  Each entry reserves one slot in a fixed
 /// user VA window (CONFIG_USER_SHM_VA_BASE + slot*CONFIG_USER_SHM_REGION_SIZE).
 /// Static bounded array — no dynamic allocation on real-time paths.
-/// #476 S4 plan: raise to 64 (2 MiB/slot; SHM VA window 0x62000000..0x6A000000)
-/// together with the SHM ring capacity and test migration; S0 keeps 8.
+/// #750 S5-C: 64 slots (2 MiB/slot; SHM VA window 0x62000000..0x6A000000)
+/// with the 64-slot SHM ring table; explicit override 8 keeps S0 budget.
 #ifndef CONFIG_CAP_MAX_FRAME_MAPS
-#define CONFIG_CAP_MAX_FRAME_MAPS 8
+#define CONFIG_CAP_MAX_FRAME_MAPS 64
 #endif
 
 /// Maximum number of concurrent death-watch slots in the DeathNotify registry
@@ -1045,10 +1049,10 @@
 /// the SHM window (0x62000000 + 8*2MiB = 0x63000000) and below
 /// mem::STACK_VADDR (0x70000000); a static_assert in task.cpp pins the
 /// window bounds (disjoint from HEAP/MMIO/SHM/STACK, no wrap).
-/// #476 S4 plan: raise to 0x6C000000 when frame maps become 64
-/// (0x62000000 + 64*2MiB = 0x6A000000); S0 keeps 0x64000000.
+/// #750 S5-C: 0x6C000000 with the 64-slot frame-map budget
+/// (0x62000000 + 64*2MiB = 0x6A000000); explicit override keeps old base.
 #ifndef CONFIG_USER_THREAD_STACK_BASE
-#define CONFIG_USER_THREAD_STACK_BASE 0x64000000ULL
+#define CONFIG_USER_THREAD_STACK_BASE 0x6C000000ULL
 #endif
 
 /// Maximum number of thread-stack slots in the window (issue #52).
@@ -1874,13 +1878,13 @@ extern "C" void panic(const char *msg);
 #error "CONFIG_TIMER_SRV_MAX_TIMERFDS must be >= 1 (default 32)"
 #endif
 #if CONFIG_DRIVER_PD_SERIAL != 0 && CONFIG_DRIVER_PD_SERIAL != 1
-#error "CONFIG_DRIVER_PD_SERIAL must be 0 or 1 (default 0)"
+#error "CONFIG_DRIVER_PD_SERIAL must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_SERIAL_TX_SHM != 0 && CONFIG_SERIAL_TX_SHM != 1
-#error "CONFIG_SERIAL_TX_SHM must be 0 or 1 (default 0)"
+#error "CONFIG_SERIAL_TX_SHM must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_DRIVER_PD_KBD != 0 && CONFIG_DRIVER_PD_KBD != 1
-#error "CONFIG_DRIVER_PD_KBD must be 0 or 1 (default 0)"
+#error "CONFIG_DRIVER_PD_KBD must be 0 or 1 (x86 default 1, off-x86 0)"
 #endif
 // #476: KBD PD ownership is x86_64-only (no PS/2-equivalent off-x86 hardware);
 // off-x86 input uses the all-arch serial RX/input client path.  Fail closed
@@ -1889,31 +1893,28 @@ extern "C" void panic(const char *msg);
 #error "CONFIG_DRIVER_PD_KBD requires CONFIG_ARCH_X86_64 (#476)"
 #endif
 #if CONFIG_DRIVER_PD_RTC != 0 && CONFIG_DRIVER_PD_RTC != 1
-#error "CONFIG_DRIVER_PD_RTC must be 0 or 1 (default 0)"
+#error "CONFIG_DRIVER_PD_RTC must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_DRIVER_PD_FB != 0 && CONFIG_DRIVER_PD_FB != 1
-#error "CONFIG_DRIVER_PD_FB must be 0 or 1 (default 0)"
+#error "CONFIG_DRIVER_PD_FB must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_DRIVER_PD_BLOCK != 0 && CONFIG_DRIVER_PD_BLOCK != 1
 #error "CONFIG_DRIVER_PD_BLOCK must be 0 or 1 (default 0)"
 #endif
 #if CONFIG_DRIVER_PD_NET != 0 && CONFIG_DRIVER_PD_NET != 1
-#error "CONFIG_DRIVER_PD_NET must be 0 or 1 (default 0)"
+#error "CONFIG_DRIVER_PD_NET must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_VFS_SRV != 0 && CONFIG_VFS_SRV != 1
-#error "CONFIG_VFS_SRV must be 0 or 1 (default 0)"
+#error "CONFIG_VFS_SRV must be 0 or 1 (default 1)"
 #endif
 #if CONFIG_BLOCK_SRV != 0 && CONFIG_BLOCK_SRV != 1
-#error "CONFIG_BLOCK_SRV must be 0 or 1 (default 0)"
+#error "CONFIG_BLOCK_SRV must be 0 or 1 (default 1)"
 #endif
 #ifndef CONFIG_BLOCK_SRV_AHCI_MSI
 #define CONFIG_BLOCK_SRV_AHCI_MSI 0
 #endif
 #if CONFIG_BLOCK_SRV_AHCI_MSI != 0 && CONFIG_BLOCK_SRV_AHCI_MSI != 1
 #error "CONFIG_BLOCK_SRV_AHCI_MSI must be 0 or 1 (default 0)"
-#endif
-#if CONFIG_BLOCK_SRV_AHCI_MSI && !CONFIG_BLOCK_SRV
-#error "CONFIG_BLOCK_SRV_AHCI_MSI requires CONFIG_BLOCK_SRV=1"
 #endif
 #if CONFIG_LOG_SRV != 0 && CONFIG_LOG_SRV != 1
 #error "CONFIG_LOG_SRV must be 0 or 1 (default 0)"
@@ -2232,20 +2233,14 @@ extern "C" void panic(const char *msg);
 #if CONFIG_BLOCK_SRV && CONFIG_DRIVER_PD_BLOCK
 #error "CONFIG_BLOCK_SRV and CONFIG_DRIVER_PD_BLOCK are mutually exclusive (one block owner: #47 block-srv)"
 #endif
-#if CONFIG_VFS_SRV_FAULT_INJECT && !CONFIG_VFS_SRV
-#error "CONFIG_VFS_SRV_FAULT_INJECT requires CONFIG_VFS_SRV=1"
-#endif
-#if CONFIG_BLOCK_SRV_FAULT_INJECT && !CONFIG_BLOCK_SRV
-#error "CONFIG_BLOCK_SRV_FAULT_INJECT requires CONFIG_BLOCK_SRV=1"
-#endif
 
 /// vfs-srv externalization master switch (issue #47, strangler step a).
-/// 0 = in-kernel VFS backends (shipped default, bit-identical behavior).
-/// 1 = vfs-srv PD serves backends; authorize stays kernel-side.
+/// 0 = legacy in-kernel VFS backends (explicit override).
+/// 1 = vfs-srv PD serves backends; authorize stays kernel-side (default).
 /// All vfs-srv kernel code is `#if CONFIG_VFS_SRV`-guarded (empty TU
-/// when 0); no runtime `if` on this knob. Default: 0.
+/// when 0); no runtime `if` on this knob. Default: 1 (#750 S5-C).
 #ifndef CONFIG_VFS_SRV
-#define CONFIG_VFS_SRV 0
+#define CONFIG_VFS_SRV 1
 #endif
 
 /// VFSD initrd handoff budget (issue #476 S4): up to 3 DMA_REGION chunks
@@ -2291,7 +2286,7 @@ extern "C" void panic(const char *msg);
 // console text/status/4 scanout=6, VFSD control+up-to-3 initrd chunks=4)
 // + 2 maps per per-open channel (CONFIG_VFS_MAX_CHANNELS=16 => 32) = 45
 // <= CONFIG_CAP_MAX_FRAME_MAPS <= 64 (19 spare).  S4 target override uses
-// CONFIG_CAP_MAX_FRAME_MAPS=64; the default build keeps CONFIG_VFS_SRV=0.
+// CONFIG_CAP_MAX_FRAME_MAPS=64; the default build keeps CONFIG_VFS_SRV=1.
 #if CONFIG_CAP_MAX_FRAME_MAPS < \
     (13 + 2 * CONFIG_VFS_MAX_CHANNELS)
 #error "CONFIG_VFS_SRV requires CONFIG_CAP_MAX_FRAME_MAPS >= 13 + 2*CONFIG_VFS_MAX_CHANNELS (45 for 16 channels)"
@@ -2307,13 +2302,13 @@ extern "C" void panic(const char *msg);
 #endif
 
 /// block-srv externalization master switch (issue #47, strangler step a).
-/// 0 = in-kernel block probing (shipped default, bit-identical behavior).
+/// 0 = legacy in-kernel block probing (explicit override).
 /// 1 = block-srv PD serves block I/O via SDF MMIO/DMA; the kernel skips
 /// AHCI/ATA + virtio-blk probing.  Sole block owner (#476): the retired
 /// CONFIG_DRIVER_PD_BLOCK knob hard-errors below directing here.
-/// Default: 0.
+/// Default: 1 (#750 S5-C; explicit 0 keeps legacy probing).
 #ifndef CONFIG_BLOCK_SRV
-#define CONFIG_BLOCK_SRV 0
+#define CONFIG_BLOCK_SRV 1
 #endif
 
 /// vfs-srv fault-injection surface (issue #47, strangler step c).
@@ -2326,6 +2321,15 @@ extern "C" void panic(const char *msg);
 /// 1 = compile the diagnostic `blockfault` shell command. Debug-only.
 #ifndef CONFIG_BLOCK_SRV_FAULT_INJECT
 #define CONFIG_BLOCK_SRV_FAULT_INJECT 0
+#endif
+#if CONFIG_BLOCK_SRV_AHCI_MSI && !CONFIG_BLOCK_SRV
+#error "CONFIG_BLOCK_SRV_AHCI_MSI requires CONFIG_BLOCK_SRV=1"
+#endif
+#if CONFIG_VFS_SRV_FAULT_INJECT && !CONFIG_VFS_SRV
+#error "CONFIG_VFS_SRV_FAULT_INJECT requires CONFIG_VFS_SRV=1"
+#endif
+#if CONFIG_BLOCK_SRV_FAULT_INJECT && !CONFIG_BLOCK_SRV
+#error "CONFIG_BLOCK_SRV_FAULT_INJECT requires CONFIG_BLOCK_SRV=1"
 #endif
 #if CONFIG_DRIVER_PD_FAULT_INJECT != 0 && CONFIG_DRIVER_PD_FAULT_INJECT != 1
 #error "CONFIG_DRIVER_PD_FAULT_INJECT must be 0 or 1 (default 0)"

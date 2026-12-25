@@ -351,11 +351,11 @@ uniform initrd linker-symbol access; `time/timerfd.hpp` (impl
 is a thin PID accessor forwarding to `pd_registry::role_pid(VFS_SRV)`
 (S5 deletes it).  `tools/vfsd-parity.sh` invokes `vfsd_live`;
 `tools/vfs-srv-parity.sh` is a compatibility stub; packaging no longer
-stages legacy `vfs-srv`/`vfs-srv-parity`/`block-pd` ELFs.  Pending at the
-S4 QE gate (not flipped in code yet): defaults `CONFIG_CAP_MAX_FRAME_MAPS
-8→64`, `CONFIG_SHM_MGR_MAX_RINGS 8→64`, `CONFIG_USER_THREAD_STACK_BASE
-0x64000000→0x6C000000`, `CONFIG_VFS_SRV`/`CONFIG_BLOCK_SRV` 0→1, plus
-the five legacy test migrations and `vfsd_live`/`block_srv_live` rows.
+stages legacy `vfs-srv`/`vfs-srv-parity`/`block-pd` ELFs.  S4 QE gate
+flips are applied by #750 S5-C: defaults `CONFIG_CAP_MAX_FRAME_MAPS 64`,
+`CONFIG_SHM_MGR_MAX_RINGS 64`, `CONFIG_USER_THREAD_STACK_BASE 0x6C000000`,
+`CONFIG_VFS_SRV`/`CONFIG_BLOCK_SRV` 1 (explicit overrides retained), plus
+the legacy test migrations and `vfsd_live`/`block_srv_live` rows.
 
 ## #476 S0 VFSD closure contract (historical planning note; superseded by S4)
 
@@ -372,7 +372,7 @@ SHM VA 0x62000000..0x6A000000, thread base 0x6C000000, 16 channels, chunked init
 caps ≤3×2 MiB via `_binary_initrd_cpio_start/_end`) with test migrations in the same
 slice; `vfs_srv_live` is replaced by `vfsd_live`, legacy `userspace/vfs-srv.c`/
 `vfs-srv-parity.c`/parity tooling are merged/retired, and S5 deletes kernel `vfs/`.
-S0 changes no knob (`CONFIG_VFS_SRV=0` unchanged).
+S0 changed no knob at the time; #750 S5-C later flipped `CONFIG_VFS_SRV=1`.
 Per-open channel/revoke ABI (S4): `ipc/vfs_types.hpp` publishes `VfsStat`,
 `Dirent`, `OpenChannelDesc`, and `VfsRpc`; `ipc/vfs_channel_client.hpp`
 carries the bounded 48 B `VfsRpc` control plus per-open SPSC map/read/write/

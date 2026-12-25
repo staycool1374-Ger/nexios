@@ -174,18 +174,18 @@ are reclaimed via `FrameUserMap::drain_task` (already in the dying task's
 - SMP multi-producer/multi-consumer rings — the protocol is SPSC; the cache-line
   alignment of head/tail prepares for a future SMP migration.
 
-## #476 S4 mapping-budget code (landed; default flips pending QE gate)
+## #476 S4 mapping-budget code (landed; default flips applied by #750 S5-C)
 
 Approved `audits/plan-476.md` (r8): S0 keeps `CONFIG_CAP_MAX_FRAME_MAPS=8`,
 `CONFIG_SHM_MGR_MAX_RINGS` derived from 8, and thread-stack base `0x64000000`.
-S4 flips, together with `test_shm_mgr_live.cpp` and capacity-test migration, to
+S4/S5-C flip (`#750`), together with test migration, to
 64 FrameUserMap slots (2 MiB per region; SHM VA window `0x62000000..0x6A000000`),
 64 SHM rings, 128 `FrameForeignMap` slots, thread-stack base `0x6C000000`, and
 `CONFIG_VFS_MAX_CHANNELS=16` (2 maps per per-open channel: 13 static maps + 32
 channel maps = 45 <= 64, 19 spare). Static assertions pin VA/thread disjointness;
 no DMA_REGION exceeds 2 MiB (VFSD initrd copy chunks `≤3×2 MiB`).
 
-### S4 landed code / pending default flip
+### S4 landed code / default flip (applied #750 S5-C)
 
 The S4 code is implemented and builds with the target override:
 `CONFIG_CAP_MAX_FRAME_MAPS` up to 64 (`frame_map.cpp` static asserts

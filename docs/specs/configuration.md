@@ -261,27 +261,28 @@ harness recovers a digit-free-suffixed summary block (F21 residuals,
    assert; `meson compile check-config` is unchanged and still not part of `tools/meson/build.sh`.
 
 ### 1.12 Server PD externalization (issues #47, #48, #241, strangler step a)
-`CONFIG_TIMER_SRV` (0) · `CONFIG_VFS_SRV` (0) · `CONFIG_BLOCK_SRV` (0) ·
-`CONFIG_DRIVER_PD_{SERIAL,KBD,RTC,FB,BLOCK,NET}` (0 each) ·
-`CONFIG_*_FAULT_INJECT` (0 each) · `CONFIG_DRIVER_PD_MAX_CAPS` (6).
-All default 0 = in-kernel behavior, bit-identical. Rules enforced by
+Defaults since #750 S5-C: `CONFIG_TIMER_SRV` (0) · `CONFIG_VFS_SRV` (1) ·
+`CONFIG_BLOCK_SRV` (1) · `CONFIG_DRIVER_PD_{SERIAL,KBD,RTC,FB,NET}` (1;
+`KBD` x86_64 only, 0 off-x86; retired `BLOCK` 0) ·
+`CONFIG_*_FAULT_INJECT` (0 each) · `CONFIG_DRIVER_PD_MAX_CAPS` (8).
+Explicit 0 overrides keep the legacy in-kernel behavior. Rules enforced by
 `#error` guards in `nexios_config.h`: every knob is 0|1; fault-inject
 requires its server knob; `CONFIG_DRIVER_PD_BLOCK` is retired (#476 — the
 sole block owner is `CONFIG_BLOCK_SRV`, and enabling the retired knob
 build-errors directing there); `CONFIG_DRIVER_PD_FB` and
 `CONFIG_DRIVER_PD_NET` now have real SDF rows (S2/S3) and are supported
-configurations (defaults stay 0 until their QE gates). See
+configurations (default ON since #750 S5-C). See
 `docs/specs/driver-pds.md`, `docs/specs/timer-srv.md`,
 `docs/specs/vfs-srv.md`, `docs/specs/block-srv.md`.
 
 ### 1.12.1 Serial TX via SHM ring (issue #51, step-c-prime)
-`CONFIG_SERIAL_TX_SHM` (0) · 0|1 `#error`-guarded.
+`CONFIG_SERIAL_TX_SHM` (1) · 0|1 `#error`-guarded.
 1 = kernel console TX pushes into the SDF-composed SHM SPSC ring and
 drv-serial drains to UART (bounded, drop-on-full with counter,
-empty-to-nonempty NOTIFY); 0 = 51c behavior (per-char WRITE RPC when
-`CONFIG_DRIVER_PD_SERIAL`, else raw UART). Reversibility knob: the ring
-path needs re-audit (rescope per operator DECISION A). Wire contract:
-`docs/specs/driver-pds.md` §Wire/Serial TX ring.
+empty-to-nonempty NOTIFY; default since #750 S5-C); 0 = 51c behavior
+(per-char WRITE RPC when `CONFIG_DRIVER_PD_SERIAL`, else raw UART).
+Reversibility knob: the ring path needs re-audit (rescope per operator
+DECISION A). Wire contract: `docs/specs/driver-pds.md` §Wire/Serial TX ring.
 
 `boot_sdf.cpp`'s row metadata and compose refusal contract are compiled in
 every configuration (issue #655): `taskdefs.cpp` runs the INV-MK-2
@@ -296,19 +297,18 @@ exactly as a knob-on build and can never install a cap.
 Same discipline as §1.12 (OFF = bit-identical in-kernel behavior;
 fault-inject requires its server knob).
 
-### 1.13a #476 S2 pending config gate
-`CONFIG_DRIVER_PD_MAX_CAPS` 8→16 with `test_sdf_bounds` migration and
-`CONFIG_DRIVER_PD_FB` 0→1 after QE console/capture migration; `CONFIG_TERM_SRV`
+### 1.13a #476 S2 config gate (FB flipped; MAX_CAPS pending)
+`CONFIG_DRIVER_PD_FB` is 1 by default since #750 S5-C; `CONFIG_DRIVER_PD_MAX_CAPS`
+remains 8 pending the QE `test_sdf_bounds` migration (8→16); `CONFIG_TERM_SRV`
 spawning/TaskDef/hooks are retired (legacy artifacts pending S5 deletion).
-Defaults remain 8/0 until the S2 gate lands.
 
 ### 1.13b #476 S3 NET row / DMA-owner config policy
-`CONFIG_DRIVER_PD_NET` keeps its shipped default 0 pending QE migration of the
-`drivers`/`network_core` classes and the new `net_pd_caps` /
-`net_degraded_no_device` / `net_aarch64_riscv_fail_closed_no_iommu` tests; the
-S3 NET SDF row, `capture_net_topology()` HAL discovery, `net_client` ring
-consumer and `userspace/net-pd.c` are compiled and verified with the OFF
-default and `-DCONFIG_DRIVER_PD_NET=1` on all three arches.
+`CONFIG_DRIVER_PD_NET` is 1 by default since #750 S5-C (explicit 0 override
+keeps the legacy in-kernel probe); the S3 NET SDF row,
+`capture_net_topology()` HAL discovery, `net_client` ring consumer and
+`userspace/net-pd.c` are compiled and verified on all three arches; QE owns
+the post-flip `net_pd_caps`/`net_degraded_no_device`/
+`net_aarch64_riscv_fail_closed_no_iommu` matrix rows.
 `CONFIG_DRIVER_PD_BLOCK` is retired (enabling it build-errors and directs to
 `CONFIG_BLOCK_SRV`). DMA-owner policy: only x86_64 has a probed IOMMU gate
 (VT-d, #4/#9); aarch64 SMMU (#168) and riscv64 IOMMU (#577) are pending, so
@@ -352,34 +352,32 @@ Mapping/SHM code and static asserts support 64 FrameUserMap slots /
 64 SHM rings / 128 foreign slots / SHM VA `0x62000000..0x6A000000` /
 thread base `0x6C000000`.
 
-**Pending default flips (exact hunks for the S4 QE gate; not applied in
-this slice):**
-- `src/kernel/nexios_config.h`: `CONFIG_CAP_MAX_FRAME_MAPS` `8 → 64`.
-- `src/kernel/nexios_config.h`: `CONFIG_SHM_MGR_MAX_RINGS` follows
-  `CONFIG_CAP_MAX_FRAME_MAPS` automatically (64 when SHM_MGR is enabled);
-  set `CONFIG_SHM_MGR_MAX_RINGS 64` explicitly if a non-derived default is
-  wanted.
-- `src/kernel/nexios_config.h`: `CONFIG_USER_THREAD_STACK_BASE`
+**Applied (#750 S5-C default flip):**
+- `CONFIG_CAP_MAX_FRAME_MAPS` `8 → 64`; `CONFIG_SHM_MGR_MAX_RINGS`
+  follows it (64); `CONFIG_USER_THREAD_STACK_BASE`
   `0x64000000ULL → 0x6C000000ULL`.
-- `src/kernel/nexios_config.h`: `CONFIG_VFS_SRV 0 → 1` and
-  `CONFIG_BLOCK_SRV 0 → 1` after their gate classes pass.
-- QE test migrations that land with those flips: `test_shm_mgr_live`
-  `pair[8]` → `CONFIG_SHM_MGR_MAX_RINGS+1` derivation, capacity tests,
-  `test_isolate`/`test_iocd`/`test_daemon_restart_crash`/`test_infra`/
-  `test_idle_monitor`/`test_vfsd`/`test_vfsd_auth`, `vfs_srv_live` →
-  `vfsd_live`, `block_srv_live` arch rows.
+- `CONFIG_VFS_SRV 1` and `CONFIG_BLOCK_SRV 1`; driver-PD knobs
+  `SERIAL/RTC/FB/NET=1`, `KBD=1` x86_64 / `0` off-x86,
+  `CONFIG_SERIAL_TX_SHM=1`.  `CONFIG_DRIVER_PD_MAX_CAPS` stays 8 until the
+  `test_sdf_bounds` migration (row-width fixtures assume 8).
+- QE test migrations: `test_shm_mgr_live` derives pairs from
+  `CONFIG_SHM_MGR_MAX_RINGS+1`; capacity/config-aware tests and the
+  un-gated `#763` ring3 tests run on the default build; ON and OFF
+  override builds remain available via `-Dconfig_defs=...`.
 
-## #476 S5-A configuration boundary (landed; defaults unchanged)
+## #476 S5-A configuration boundary (landed; S5-C flipped defaults)
 
-S5-A removes `CONFIG_TERM_SRV`/`CONFIG_TERM_SRV_FAULT_INJECT` and keeps every
-other shipped default unchanged from S4: `CONFIG_VFS_SRV=0`,
-`CONFIG_BLOCK_SRV=0`, `CONFIG_DRIVER_PD_SERIAL=0`, `CONFIG_DRIVER_PD_KBD=0`,
-`CONFIG_DRIVER_PD_RTC=0`, `CONFIG_DRIVER_PD_FB=0`, `CONFIG_DRIVER_PD_NET=0`,
-`CONFIG_SERIAL_TX_SHM=0`, `CONFIG_DRIVER_PD_MAX_CAPS=8`,
-`CONFIG_CAP_MAX_FRAME_MAPS=8`, `CONFIG_SHM_MGR_MAX_RINGS=8`,
-`CONFIG_USER_THREAD_STACK_BASE=0x64000000`, `CONFIG_VFS_MAX_CHANNELS=16`,
-`CONFIG_VFS_INITRD_MAX_BYTES=0x600000`, `CONFIG_VFS_INITRD_MAX_CHUNKS=3`.
-The ON-override matrix enables VFS_SRV/BLOCK_SRV/driver PDs/frame maps/SHM
-rings/thread base via `-Dconfig_defs=...`; default-OFF runtime remains
-compile/link only in S5-A.  Default flips (VFS_SRV/BLOCK_SRV/driver PDs/
-budget) remain deferred; #750 S5-B/C implements bounded driver-PD idle backoff + wake messages with defaults OFF until the QE ON matrix passes.
+S5-A removed `CONFIG_TERM_SRV`/`CONFIG_TERM_SRV_FAULT_INJECT` and kept the
+S4 defaults (`VFS_SRV/BLOCK_SRV/driver PDs/SERIAL_TX_SHM=0`, frame maps 8,
+SHM rings 8, thread base `0x64000000`, `DRIVER_PD_MAX_CAPS=8`).
+**#750 S5-C lands the final defaults ON**: `CONFIG_VFS_SRV=1`,
+`CONFIG_BLOCK_SRV=1`, `CONFIG_DRIVER_PD_SERIAL/RTC/FB/NET=1`,
+`CONFIG_DRIVER_PD_KBD=1` on x86_64 only (off-x86 0 via the compile
+guard), `CONFIG_SERIAL_TX_SHM=1`, `CONFIG_CAP_MAX_FRAME_MAPS=64`,
+`CONFIG_SHM_MGR_MAX_RINGS` 64 (derived),
+`CONFIG_USER_THREAD_STACK_BASE=0x6C000000`; `CONFIG_VFS_MAX_CHANNELS=16`,
+`CONFIG_VFS_INITRD_MAX_BYTES=0x600000`/`MAX_CHUNKS=3` unchanged;
+`CONFIG_DRIVER_PD_MAX_CAPS` stays 8 pending the `test_sdf_bounds`
+migration (row-width fixtures assume 8).
+Legacy behavior remains reachable with explicit `-Dconfig_defs=...`
+overrides; QE owns the post-flip 2x3 verification matrix.

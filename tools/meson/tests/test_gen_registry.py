@@ -53,6 +53,19 @@ def make_order_list():
             if line and Path(line).name not in FPU_EXCLUDED]
 
 
+def load_config_defs(builddir):
+    """Return explicit config_defs tokens from builddir meson cmd_line."""
+    cmd = Path(builddir) / "meson-private" / "cmd_line.txt"
+    if not cmd.exists():
+        return []
+    for line in cmd.read_text(encoding="utf-8").splitlines():
+        if line.startswith("config_defs"):
+            _, _, val = line.partition("=")
+            val = val.strip().strip("\"'")
+            return [t.strip() for t in val.split(",") if t.strip()]
+    return []
+
+
 def main():
     """Byte-compare the file list and the generated registry header."""
     if len(sys.argv) != 3:
@@ -104,6 +117,8 @@ def main():
                "--file-list", str(ref_list), "--arch", arch]
         if release:
             cmd.append("--release")
+        for cfg_def in load_config_defs(builddir):
+            cmd.append("--config-def=" + cfg_def)
         subprocess.run(cmd, check=True)
         built = meson_header.read_bytes()
         expected = ref_header.read_bytes()

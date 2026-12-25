@@ -85,7 +85,7 @@ executable, #325-D) with a guard page below each slot.
 - CR3-reload elision for same-root switches is a future optimization
   under a separate audit (v1 always reloads).
 
-## #476 S4 thread-window code (landed; default flip pending QE gate)
+## #476 S4 thread-window code (landed; default flip applied by #750 S5-C)
 
 The thread-stack window base stays `0x64000000` through S0-S3. In S4, with the
 mapping-budget flip to 64 FrameUserMap slots (SHM window ends `0x6A000000`), the
@@ -94,7 +94,7 @@ and static-assert updates; thread-stack sizing and disjointness from
 HEAP/MMIO/SHM/STACK remain pinned by `task.cpp`.
 
 
-### S4 landed assertions / pending default flip
+### S4 landed assertions / default flip (applied #750 S5-C)
 
 `task.cpp` now pins the S4 invariants (SHM base `0x62000000`, region
 page-divisible, thread base page-aligned, maps ≤64, SHM window end

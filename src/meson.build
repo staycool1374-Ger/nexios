@@ -64,9 +64,13 @@ registry_build_args = []
 if get_option('buildtype') == 'release'
   registry_build_args += ['--release']
 endif
+foreach cfg_def : get_option('config_defs')
+  registry_build_args += ['--config-def=' + cfg_def]
+endforeach
 
 test_registry_gen = custom_target('test_registry_gen',
-  input : test_src_files + [test_file_list],
+  input : test_src_files + [test_file_list,
+    files('kernel/nexios_config.h')],
   output : 'test_registry.gen.hpp',
   command : [py3, files('../tools/gen_test_registry.py'),
     test_src_dir, '@OUTPUT@',

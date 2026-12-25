@@ -13,9 +13,11 @@ Pattern B (legacy, no metadata):
 """
 
 import argparse
+import ast
 import os
 import re
 import sys
+from pathlib import Path
 
 RE_TEST = re.compile(
     r'JARVIS_TEST\s*\(\s*'
@@ -199,6 +201,268 @@ _DEBUG_DEFINED_RE = re.compile(
     r'defined\s*\(\s*CONFIG_DEBUG\s*\)|defined\s+CONFIG_DEBUG')
 
 
+# ---------------------------------------------------------------------------
+# Effective config macro evaluation (default header + Meson config_defs).
+#
+# Test registration guards use CONFIG_* expressions (`#if CONFIG_VFS_SRV`,
+# `#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD)`, `==`/`!=`
+# comparisons).  The registry must include exactly the tests the compiler
+# sees: a guard that compiles a test out but stays in the registry becomes
+# an undefined symbol at link (non-LTO release).  Values come from the
+# default header (`src/kernel/nexios_config.h`, relative to the test dir)
+# and are overridden by Meson `config_defs` (`-DCONFIG_X=V`).
+# ---------------------------------------------------------------------------
+
+_IDENT_RE = re.compile(r'\b[A-Za-z_][A-Za-z0-9_]*\b')
+_SUFFIX_RE = re.compile(r'\b(0[xX][0-9a-fA-F]+|\d+)(?:[uUlL]+)\b')
+
+
+def _clean_c_comment(text: str) -> str:
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    text = re.sub(r'//[^\n]*', ' ', text)
+    return text
+
+
+def _parse_c_int(raw: str) -> int | None:
+    v = raw.strip()
+    if not v:
+        return 0
+    while v.startswith('(') and v.endswith(')'):
+        inner = v[1:-1].strip()
+        # only strip when the parens match as a pair
+        depth = 0
+        matched = True
+        for i, ch in enumerate(v):
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0 and i != len(v) - 1:
+                    matched = False
+                    break
+        if not matched:
+            break
+        v = inner
+    v = _SUFFIX_RE.sub(r'\1', v).strip()
+    try:
+        return int(v, 0)
+    except ValueError:
+        return None
+
+
+def _eval_condition_exact(cond: str, values: dict[str, int],
+                          defined: set[str]) -> tuple[bool, bool]:
+    """Evaluate a C preprocessor condition exactly when it only references
+    known config/arch macros and integer/boolean operators."""
+    if not cond.strip():
+        return (False, False)
+    e = _clean_c_comment(cond).strip()
+
+    def repl_defined(m: re.Match) -> str:
+        if m.group(1) is not None:
+            name = m.group(1)
+        else:
+            name = m.group(2)
+        if not name.startswith('CONFIG_'):
+            # Non-config/predefined macros (compiler builtins, has_include)
+            # are unknown to this scanner: fail exact and use legacy fallback.
+            raise ValueError(name)
+        return '1' if name in defined else '0'
+
+    try:
+        e = re.sub(
+            r'\bdefined\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)'
+            r'|\bdefined\s+([A-Za-z_][A-Za-z0-9_]*)',
+            repl_defined, e)
+    except ValueError:
+        return (False, False)
+
+    # If the expression references unknown identifiers (not CONFIG_*), do
+    # not guess — fall back to the legacy handling.
+    def repl_ident(m: re.Match) -> str:
+        name = m.group(0)
+        if name in ('and', 'or', 'not'):
+            return name
+        if name.startswith('CONFIG_'):
+            if name in defined and name in values:
+                return str(values[name])
+            if name in defined:
+                return '1'
+            return '0'
+        raise ValueError(name)
+
+    # Replace C logical operators first (avoid touching !=).
+    e = e.replace('&&', ' and ').replace('||', ' or ')
+    e = re.sub(r'!(?!=)', ' not ', e)
+    e = _SUFFIX_RE.sub(r'\1', e)
+    try:
+        e = _IDENT_RE.sub(lambda m: repl_ident(m), e).strip()
+    except ValueError:
+        return (False, False)
+    try:
+        tree = ast.parse(e, mode='eval')
+    except SyntaxError:
+        return (False, False)
+    allowed = (
+        ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
+        ast.USub, ast.UAdd, ast.Invert, ast.BinOp, ast.Add, ast.Sub,
+        ast.Mult, ast.FloorDiv, ast.Mod, ast.Pow, ast.BitAnd, ast.BitOr,
+        ast.BitXor, ast.LShift, ast.RShift, ast.Compare, ast.Eq, ast.NotEq,
+        ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Constant, ast.Load,
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed):
+            return (False, False)
+        if isinstance(node, ast.Constant) and not isinstance(
+                node.value, (int, bool)):
+            return (False, False)
+    try:
+        result = eval(compile(tree, '<cond>', 'eval'), {'__builtins__': {}}, {})
+    except Exception:
+        return (False, False)
+    if not isinstance(result, (bool, int)):
+        return (False, False)
+    return (True, bool(result))
+
+
+def _eval_macro_value(raw: str, values: dict[str, int]) -> int:
+    v = raw.strip()
+    iv = _parse_c_int(v)
+    if iv is not None:
+        return iv
+    # Macro alias or simple arithmetic expression over known macros.
+    norm = _SUFFIX_RE.sub(r'\1', v)
+    norm = _IDENT_RE.sub(
+        lambda m: str(values.get(m.group(0), 0)), norm)
+    try:
+        tree = ast.parse(norm, mode='eval')
+        for node in ast.walk(tree):
+            if not isinstance(node, (
+                    ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant,
+                    ast.Add, ast.Sub, ast.Mult, ast.FloorDiv, ast.Mod,
+                    ast.Pow, ast.BitAnd, ast.BitOr, ast.BitXor,
+                    ast.LShift, ast.RShift, ast.USub, ast.UAdd, ast.Invert,
+                    ast.Load)):
+                return 0
+        res = eval(compile(tree, '<macro>', 'eval'),
+                   {'__builtins__': {}}, {})
+        return int(res)
+    except Exception:
+        return 0
+
+
+def load_config_macros(header_path: str, target_arch: str,
+                       release: bool,
+                       config_defs: list[str]) -> tuple[dict[str, int],
+                                                         set[str]]:
+    """Return (values, defined) for the effective config macro table."""
+    values: dict[str, int] = {}
+    defined: set[str] = set()
+    arch_name = 'CONFIG_ARCH_' + target_arch.upper()
+    values[arch_name] = 1
+    defined.add(arch_name)
+    if not release:
+        values['CONFIG_DEBUG'] = 1
+        defined.add('CONFIG_DEBUG')
+    for raw in config_defs:
+        d = raw.strip()
+        if not d.startswith('-D'):
+            continue
+        body = d[2:]
+        if '=' in body:
+            name, val = body.split('=', 1)
+            defined.add(name)
+            values[name] = _eval_macro_value(val, values)
+        else:
+            defined.add(body)
+            values[body] = 1
+    hp = Path(header_path)
+    if not hp.is_file():
+        return values, defined
+    try:
+        text = _clean_c_comment(hp.read_text(encoding='utf-8',
+                                             errors='replace'))
+    except OSError:
+        return values, defined
+    stack: list[tuple[bool, bool, bool]] = []
+    active = True
+    raw_defs: dict[str, str] = {}
+    for raw in _logical_directive_lines(text):
+        line = raw.strip()
+        if not line.startswith('#'):
+            continue
+        m = re.match(r'#\s*(\w+)(.*)$', line)
+        if not m:
+            continue
+        directive = m.group(1)
+        rest = m.group(2).strip()
+        if directive == 'if':
+            ok, val = _eval_condition_exact(rest, values, defined)
+            cond = bool(val) if ok else True
+            stack.append((active, cond, cond))
+            active = active and cond
+        elif directive == 'ifdef':
+            name = rest.split()[0] if rest else ''
+            cond = name in defined
+            stack.append((active, cond, cond))
+            active = active and cond
+        elif directive == 'ifndef':
+            name = rest.split()[0] if rest else ''
+            cond = name not in defined
+            stack.append((active, cond, cond))
+            active = active and cond
+        elif directive == 'elif':
+            if not stack:
+                continue
+            parent, taken, _cur = stack.pop()
+            if taken:
+                stack.append((parent, True, False))
+                active = False
+            else:
+                ok, val = _eval_condition_exact(rest, values, defined)
+                cond = bool(val) if ok else True
+                stack.append((parent, cond, cond))
+                active = parent and cond
+        elif directive == 'else':
+            if not stack:
+                continue
+            parent, taken, _cur = stack.pop()
+            cond = not taken
+            stack.append((parent, True, cond))
+            active = parent and cond
+        elif directive == 'endif':
+            if stack:
+                parent, _taken, _cur = stack.pop()
+                active = parent
+        elif directive == 'undef' and active:
+            name = rest.split()[0] if rest else ''
+            if name:
+                defined.discard(name)
+                values.pop(name, None)
+                raw_defs.pop(name, None)
+        elif directive == 'define' and active:
+            dm = re.match(r'([A-Za-z_][A-Za-z0-9_]*)(?:\s+(.*))?$', rest)
+            if not dm:
+                continue
+            name = dm.group(1)
+            if not name.startswith('CONFIG_') or name in defined:
+                continue
+            defined.add(name)
+            raw_defs[name] = (dm.group(2) or '').strip()
+    # Resolve alias/expression defaults after all raw definitions are known
+    # (e.g. CONFIG_SHM_MGR_MAX_RINGS = CONFIG_CAP_MAX_FRAME_MAPS).
+    for _ in range(8):
+        changed = False
+        for name, expr in raw_defs.items():
+            val = _eval_macro_value(expr, values)
+            if values.get(name) != val:
+                values[name] = val
+                changed = True
+        if not changed:
+            break
+    return values, defined
+
+
 def _eval_debug_condition(cond: str, target_arch: str,
                           release: bool) -> tuple[bool, bool]:
     """Evaluate a condition that references defined(CONFIG_DEBUG).
@@ -249,8 +513,26 @@ def _eval_debug_condition(cond: str, target_arch: str,
     return (True, result)
 
 
+def _logical_directive_lines(text: str):
+    """Yield physical lines, joining backslash-continued preprocessor
+    directives (#if/#elif chains) into one logical line."""
+    rows = text.splitlines(keepends=True)
+    i = 0
+    while i < len(rows):
+        line = rows[i]
+        if line.lstrip().startswith('#'):
+            while line.rstrip('\r\n').rstrip().endswith('\\') and \
+                    i + 1 < len(rows):
+                line = line.rstrip('\r\n').rstrip()[:-1] + ' ' + rows[i + 1]
+                i += 1
+        yield line
+        i += 1
+
+
 def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
-                          release: bool = False) -> str:
+                          release: bool = False,
+                          config_values: dict[str, int] | None = None,
+                          config_defined: set[str] | None = None) -> str:
     """Remove disabled preprocessor blocks (#if 0, #if CONFIG_0, foreign-arch
     #if defined(CONFIG_ARCH_*) blocks, etc.) from C++ source.
 
@@ -259,55 +541,70 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
     expressions (ARCH) against `target_arch`.
     """
     result: list[str] = []
-    # Stack of levels; each entry is a tuple (mode, active):
-    #   ("scan", True)        — legacy passthrough, content kept
-    #   ("drop", False)       — disabled, content dropped, never re-scanned
-    #   ("arch", bool)        — arch expr; True => this branch is live
+    # Stack of levels; each entry is (mode, active, taken):
+    #   ("scan", True, True)   — legacy passthrough, content kept
+    #   ("drop", False, True)  — disabled, content dropped, never re-scanned
+    #   ("arch", active, taken) — evaluated expr; taken latches the first
+    #                             true branch so later #elif/#else stay dead
     stack: list[tuple] = []
-    for line in text.splitlines(keepends=True):
+    for line in _logical_directive_lines(text):
         stripped = line.strip()
         if stripped.startswith("#if "):
             raw_cond = stripped[4:].strip()
             comment_pos = raw_cond.find("//")
             if comment_pos >= 0:
                 raw_cond = raw_cond[:comment_pos].strip()
-            if any(mode == "drop" for mode, _ in stack):
-                stack.append(("drop", False))
+            if any(mode == "drop" for mode, _, _ in stack):
+                stack.append(("drop", False, True))
                 continue
+            if config_values is not None:
+                ok_exact, val_exact = _eval_condition_exact(
+                    raw_cond, config_values, config_defined or set())
+                if ok_exact:
+                    stack.append(("arch", val_exact, val_exact))
+                    continue
             # Build-type-aware CONFIG_DEBUG handling: release builds do not
             # define CONFIG_DEBUG, so `#if defined(CONFIG_DEBUG)` blocks must
             # not emit tests whose definitions are compiled out.
             is_dbg, dbg_val = _eval_debug_condition(raw_cond, target_arch,
                                                     release)
             if is_dbg:
-                stack.append(("arch", dbg_val))
+                stack.append(("arch", dbg_val, dbg_val))
                 continue
             # Legacy disabled check first (matches original tool).
             if _is_config_disabled(raw_cond):
-                stack.append(("drop", False))
+                stack.append(("drop", False, True))
                 continue
             is_arch, arch_val = _eval_arch_condition(raw_cond, target_arch)
             if is_arch:
-                stack.append(("arch", arch_val))
+                stack.append(("arch", arch_val, arch_val))
             else:
-                stack.append(("scan", True))
+                stack.append(("scan", True, True))
             continue
         if stripped.startswith("#ifdef ") or stripped.startswith("#ifndef "):
-            if any(mode == "drop" for mode, _ in stack):
-                stack.append(("drop", False))
+            if any(mode == "drop" for mode, _, _ in stack):
+                stack.append(("drop", False, True))
                 continue
             # #ifdef CONFIG_ARCH_X is equivalent to the arch expression
             # defined(CONFIG_ARCH_X); #ifndef to !defined(...).  Treat them
             # as arch conditions when the macro is a CONFIG_ARCH_* macro.
             macro = stripped.split(None, 1)[1].strip()
+            macro = _clean_c_comment(macro).strip()
+            macro = macro.split()[0] if macro.split() else ''
+            if config_values is not None and macro.startswith('CONFIG_'):
+                is_defined = macro in (config_defined or set())
+                cond = is_defined if stripped.startswith("#ifdef") \
+                    else not is_defined
+                stack.append(("arch", cond, cond))
+                continue
             if macro == "CONFIG_DEBUG":
                 is_defined = stripped.startswith("#ifdef")
                 # Release has no CONFIG_DEBUG: #ifdef is dropped, #ifndef
                 # is active.  Debug keeps the legacy SCAN behavior.
                 if release:
-                    stack.append(("arch", not is_defined))
+                    stack.append(("arch", not is_defined, not is_defined))
                     continue
-                stack.append(("scan", True))
+                stack.append(("scan", True, True))
                 continue
             if macro.startswith("CONFIG_ARCH_"):
                 is_defined = stripped.startswith("#ifdef")
@@ -315,9 +612,9 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
                         else "!defined(" + macro + ")")
                 is_arch, arch_val = _eval_arch_condition(cond, target_arch)
                 if is_arch:
-                    stack.append(("arch", arch_val))
+                    stack.append(("arch", arch_val, arch_val))
                     continue
-            stack.append(("scan", True))
+            stack.append(("scan", True, True))
             continue
         if stripped.startswith("#elif"):
             if not stack:
@@ -325,28 +622,35 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
             if stack[-1][0] == "drop":
                 continue
             if stack[-1][0] == "arch":
-                if stack[-1][1]:
+                if stack[-1][2]:
                     # A prior branch was taken — this #elif branch is dead.
-                    stack[-1] = ("arch", False)
+                    stack[-1] = ("arch", False, True)
                 else:
                     raw_elif = stripped.lstrip("#elif").strip()
                     comment_pos = raw_elif.find("//")
                     if comment_pos >= 0:
                         raw_elif = raw_elif[:comment_pos].strip()
-                    is_arch, arch_val = _eval_arch_condition(
-                        raw_elif, target_arch)
-                    if is_arch:
-                        stack[-1] = ("arch", arch_val)
+                    ok_exact = False
+                    if config_values is not None:
+                        ok_exact, val_exact = _eval_condition_exact(
+                            raw_elif, config_values, config_defined or set())
+                    if ok_exact:
+                        stack[-1] = ("arch", val_exact, val_exact)
                     else:
-                        # Unknown arch expr in #elif — conservative keep.
-                        stack[-1] = ("arch", True)
+                        is_arch, arch_val = _eval_arch_condition(
+                            raw_elif, target_arch)
+                        if is_arch:
+                            stack[-1] = ("arch", arch_val, arch_val)
+                        else:
+                            # Unknown arch expr in #elif — conservative keep.
+                            stack[-1] = ("arch", True, True)
             # SCAN levels keep their pass-through behavior (#elif ignored).
             continue
         if stripped.startswith("#else"):
             if not stack:
                 continue
             if stack[-1][0] == "arch":
-                stack[-1] = ("arch", not stack[-1][1])
+                stack[-1] = ("arch", not stack[-1][2], True)
             elif stack[-1][0] == "drop":
                 continue
             # SCAN levels keep pass-through.
@@ -357,13 +661,15 @@ def strip_disabled_blocks(text: str, target_arch: str = "x86_64",
             continue
         # Content line: emit unless an enclosing level suppresses it.
         if all((mode == "scan") or (mode == "arch" and active)
-               for mode, active in stack):
+               for mode, active, _taken in stack):
             result.append(line)
     return "".join(result)
 
 
 def scan_tests(root_dir: str, file_list: list[str] | None = None,
-               target_arch: str = "x86_64", release: bool = False):
+               target_arch: str = "x86_64", release: bool = False,
+               config_values: dict[str, int] | None = None,
+               config_defined: set[str] | None = None):
     tests = []
     sources: list[str] = []
     if file_list:
@@ -388,7 +694,8 @@ def scan_tests(root_dir: str, file_list: list[str] | None = None,
             print(f"error: cannot read {path}: {e}", file=sys.stderr)
             continue
         content = strip_comments(content)
-        content = strip_disabled_blocks(content, target_arch, release)
+        content = strip_disabled_blocks(content, target_arch, release,
+                                        config_values, config_defined)
         for m in RE_TEST.finditer(content):
             name = m.group(1)
             meta_raw = m.group(2)
@@ -497,6 +804,14 @@ def main():
              "#if defined(CONFIG_DEBUG) / #ifdef CONFIG_DEBUG blocks are "
              "not emitted into the registry.",
     )
+    ap.add_argument(
+        "--config-def",
+        action="append",
+        default=[],
+        help="Extra Meson config_defs override (e.g. -DCONFIG_VFS_SRV=0); "
+             "defaults come from src/kernel/nexios_config.h relative to "
+             "the test source directory.",
+    )
     args = ap.parse_args()
 
     if not os.path.isdir(args.input_dir):
@@ -513,7 +828,11 @@ def main():
                   file=sys.stderr)
             sys.exit(1)
 
-    tests = scan_tests(args.input_dir, file_list, args.arch, args.release)
+    header = Path(args.input_dir).resolve().parent / 'nexios_config.h'
+    config_values, config_defined = load_config_macros(
+        str(header), args.arch, args.release, args.config_def)
+    tests = scan_tests(args.input_dir, file_list, args.arch, args.release,
+                       config_values, config_defined)
     tests.sort(key=lambda t: t[0])
     generate(tests, args.output_file)
 

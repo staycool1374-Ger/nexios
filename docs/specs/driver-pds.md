@@ -1,7 +1,8 @@
 # Driver PDs — Static SDF + Supervision Contract (issue #48)
 
-Strangler step a (no flip): userspace driver PDs behind per-role
-`CONFIG_DRIVER_PD_*` (default 0). Kernel keeps routing slots only.
+Strangler step a (flipped ON in #750 S5-C): userspace driver PDs behind
+per-role `CONFIG_DRIVER_PD_*` (default 1; `KBD` x86_64-only). Kernel keeps
+routing slots only.
 
 ## Roles and caps (SDF rows in `task/boot_sdf.cpp`)
 
@@ -94,8 +95,8 @@ the PD instead:
 - Epochs: PD restart bumps `pd_epoch`; the producer re-resolves phys
   per epoch, BIND+MAP re-run once per epoch. Panic/ISR keep the raw
   path (`Logger::raw_write` bypasses Terminal entirely).
-- Reversibility: `CONFIG_SERIAL_TX_SHM` (default 0). OFF = 51c
-  behavior (per-char WRITE RPC when `CONFIG_DRIVER_PD_SERIAL`, else
+- Reversibility: `CONFIG_SERIAL_TX_SHM` (default 1, #750 S5-C). OFF =
+  51c behavior (per-char WRITE RPC when `CONFIG_DRIVER_PD_SERIAL`, else
   raw). Zero new syscalls (NOTIFY + `SYS_FRAME_MAP` exist).
 
 ## Console PD flip (issue #51 items 2/4)
@@ -203,10 +204,10 @@ role. See `docs/specs/term-srv.md` for the wire/lifecycle contract.
 `TERM_SRV` TaskDef/hooks are retired; shell `termprobe`/`termfault` are
 console diagnostics (`CONFIG_DRIVER_PD_FB`); `fb-pd.c`/`term-srv.c` legacy
 artifacts are retired and pending S5 deletion. `CONFIG_DRIVER_PD_MAX_CAPS`
-raises 8→16 with `test_sdf_bounds` migration; `CONFIG_DRIVER_PD_FB` flips
-to 1 after QE migration.
+remains 8 pending the `test_sdf_bounds` 8→16 migration; `CONFIG_DRIVER_PD_FB`
+is 1 by default since #750 S5-C (explicit 0 override retained).
 
-## #476 S3 NET PD row/caps and net_client (#476 S3, default 0 pending QE)
+## #476 S3 NET PD row/caps and net_client (#476 S3, default 1 since #750 S5-C)
 
 `PdRole::NET` (role 5) row order/tags: `NET_MMIO`, `NET_IRQ`, `NET_DMA`,
 `NET_RX_RING`, `NET_TX_RING`, `NET_SHARED_WINDOW` (maximum 6 caps; parsed by
@@ -271,9 +272,9 @@ parity artifacts are deleted.  Retained driver PDs are `serial-pd.c`,
 `kbd-pd.c`, `rtc-pd.c`, `console.c`, `net-pd.c`, `block-srv.c`; the kernel
 keeps only the SDF role registry/client wrappers in `ipc/pd_registry.cpp`,
 `ipc/driver_client.hpp`, `serial_client` and `console_client` raw/emergency
-paths.  Driver-PD knobs remain OFF by default in S5-A (ON-override builddirs
-enable them).  #750 S5-B/C implements bounded idle backoff (recv wait 99
-ticks; two-wait console/kbd loops 1-tick IRQ wait + 99-tick recv wait=
-<=100 ticks total) plus task-context ring wake messages (console TX,
-serial TX/RX demand, net TX); defaults remain OFF pending the QE ON
-matrix.
+paths.  S5-A kept driver-PD knobs OFF by default; #750 S5-B/C implements
+bounded idle backoff (recv wait 99 ticks; two-wait console/kbd loops 1-tick
+IRQ wait + 99-tick recv wait = <=100 ticks total) plus task-context ring wake
+messages (console TX, serial TX/RX demand, net TX), and S5-C flips the final
+driver-PD defaults ON (`SERIAL/RTC/FB/NET=1`, `KBD=1` x86_64, `SERIAL_TX_SHM=1`).
+The post-flip 2x3 matrix is the QE gate.

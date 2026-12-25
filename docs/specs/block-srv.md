@@ -1,6 +1,6 @@
 # block-srv — Block Storage Server PD Contract (issue #47, strangler step a)
 
-Userspace block server behind `CONFIG_BLOCK_SRV` (default 0). Step-a
+Userspace block server behind `CONFIG_BLOCK_SRV` (default 1, #750 S5-C). Step-a
 scope: PD task + SDF row (captured PCI/virtio topology + optional DMA
 domain) + Kconfig OFF shim + loopback/parity + fault drill. No flip:
 kernel probing stays (gated off only when the PD owns the device).
@@ -119,7 +119,7 @@ retirement: `CONFIG_DRIVER_PD_BLOCK=1` build-errors directing to
 `userspace/block-pd.c`/`src/kernel/driver` files remain only for S5 deletion).
 
 
-## #476 S4 block closure (landed code; defaults pending QE gate)
+## #476 S4 block closure (landed code; default flipped ON by #750 S5-C)
 
 `kernel/ipc/block_client.hpp` is the S4 client header home (52-line
 wrapper; namespace `block_srv` retained with `block_client` alias). The
