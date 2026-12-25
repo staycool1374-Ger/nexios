@@ -341,7 +341,13 @@ Klog mirror stays lock-free and immediate. Draining happens only at safe
 points: `SchedulerLockGuard` release at per-CPU depth 0 after `unlock()`, the
 dmesg task loop, and a safe Logger call (drain ≤512 bytes, then enqueue new
 bytes behind any remaining backlog - never direct ahead of it). The module
-takes no lock and has no lock-rank ledger entry.
+takes no lock and has no lock-rank ledger entry.  The ordinary drainer holds
+a task-identified owner token (`(id<<32)|generation`, non-task sentinel
+otherwise); a TERMINATED/REAPED current task (self-termination funnel) never
+drains directly or takes wire output, and a token whose task is gone or
+terminal and not current on any CPU is reclaimed by one CAS winner at the
+next safe point so an abandoned drain cannot latch the console silent (#768);
+snapshot restore clears the token at the quiescent boundary.
 
 `panic()` latches emergency direct output **per CPU**
 (`kernel::log::begin_emergency()`): only the panicking CPU bypasses the

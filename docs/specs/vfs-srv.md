@@ -1,6 +1,6 @@
 # vfs-srv — VFS Server PD Contract (issue #47, strangler step-b3)
 
-Userspace VFS server behind `CONFIG_VFS_SRV` (default 0). Step-a scope
+Userspace VFS server behind `CONFIG_VFS_SRV` (default 1, #750 S5-C). Step-a scope
 (PD task + SDF row + Kconfig OFF shim + loopback/parity + fault drill)
 is superseded by step-b3: live backend serving for all seven backends
 (INITRD/FAT32/TMPFS/DEVFS/PIPE/RAMDISK/PROCFS). No flip: authorize
@@ -45,7 +45,7 @@ namespace, handles and policy:
   chains the PD length-checks.
 - RAMDISK: kernel stages super + full dir region; the PD parses extents
   and packs (start_block, size); data reads are kernel-staged spans.
-- TMPFS/PIPE: PD-owned bounded stores (12×48 KiB TMPFS files, 4×1 KiB rings);
+- TMPFS/PIPE: PD-owned bounded stores (12×64 KiB TMPFS files, 4×1 KiB rings);
   no staging, behavioral parity only.
 - DEVFS: static metadata table; data ops are `-ENOSYS` (device authority
   stays kernel-side — D3).
@@ -234,7 +234,13 @@ reply verification (TOCTOU). `open+O_CREAT` resolves/authorizes the
 parent (`VFS_OPEN_CREATE`), sends `OPEN` with OpenCreate preconditions
 and rolls back the PD handle via a task-context CLOSE on failure.
 `mkdir/unlink/rmdir` are TMPFS-only; virtual mount roots reject
-`-EEXIST` on mkdir and `-EBUSY` on rmdir/unlink. Each PD
+`-EEXIST` on mkdir and `-EBUSY` on rmdir/unlink.  The legacy authorization
+ABI (`VfsdMsg` 100..113) grants `VFS_OPEN`/`STAT`/`UNLINK`/`RMDIR` only for
+known `/dev` nodes or paths that resolve to an existing TMPFS entry (PD
+existence check, never policy-widening by bare leaf), plus the pre-existing
+virtual directory roots for `STAT`/`CHDIR`, and `VFS_OPEN_CREATE`/`MKDIR`
+only for a bare non-dot leaf directly under `/tmp`; all other paths are
+denied. Each PD
 `OpenDescription` has an exclusive `io_busy` token (concurrent ops
 fail-fast `-EAGAIN`); reads/writes move ≤ 4096 B chunks (≤ 1 MiB /
 256-chunk cap, short/EOF rules). `close` reclaims the channel slot
@@ -314,7 +320,7 @@ matrix. The legacy #47 contract above remains the base wire/backends
 description; this section supersedes its shadow-only/no-routing
 limitations.
 
-## #476 S4 VFSD closure (landed code; defaults pending QE gate)
+## #476 S4 VFSD closure (landed code; default flipped ON by #750 S5-C)
 
 S4 landed the contract below as code on all three arches (default and
 target-budget override builds compile): `userspace/vfsd.c` is the
@@ -399,6 +405,6 @@ send; the header is validated after every receive (acquire fence).  `VfsBackend:
 root-only in S5-A (documented feature narrowing); block-srv/ramdiskd peer
 absence, stale epoch, malformed reply and header mismatch fail closed with
 typed errors.  Client probe wrappers live in `ipc/vfs_client.hpp`; legacy
-`src/kernel/vfs/**` is deleted.  Defaults remain OFF in S5-A; `vfsd_live`
-supplies live evidence on ON-override builddirs.  `vfs_srv_live` is replaced
-by `vfsd_live`.
+`src/kernel/vfs/**` is deleted.  S5-A kept defaults OFF; #750 S5-C flipped
+`CONFIG_VFS_SRV=1` (override `-DCONFIG_VFS_SRV=0` remains for legacy legs).
+`vfs_srv_live` is replaced by `vfsd_live`.

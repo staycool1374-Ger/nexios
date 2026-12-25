@@ -56,7 +56,12 @@ uint64_t s_seq[kConsoleTxCapacity] = {};
 char s_data[kConsoleTxCapacity] = {};
 uint64_t s_write_pos = 0;
 uint64_t s_read_pos = 0;
-uint32_t s_drain_busy = 0;
+/// @brief Ordinary drain owner token (#768): 0 = free; a task owner encodes
+///        ((id << 32) | generation); non-task contexts use a sentinel that is
+///        never reclaimed.  A dead owner is reclaimable so a drainer killed
+///        or self-terminated mid-drain cannot latch the console silent.
+uint64_t s_drain_owner = 0;
+inline constexpr uint64_t kDrainOwnerNonTask = 0xFFFFFFFFFFFFFFFFULL;
 bool s_direct_emergency[CONFIG_MAX_CPUS] = {};
 uint64_t s_dropped = 0;
 uint64_t s_wire = 0;
@@ -169,20 +174,78 @@ bool drain_one() noexcept {
     return false;
 }
 
-/// @brief Ordinary bounded drain; single drainer via s_drain_busy (losing
+/// @brief True when the calling context may own a drain or write the wire
+///        directly: an absent current task (early boot) or a live TCB.  A
+///        TERMINATED/REAPED current task (self-termination funnel) never
+///        drains directly: it can be switched away and never resumed (#768).
+bool drain_context_safe() noexcept {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) return true;
+    if (__atomic_load_n(&cur->magic, __ATOMIC_ACQUIRE) !=
+        TaskControlBlock::TCB_MAGIC)
+        return false;
+    const auto st = __atomic_load_n(&cur->state, __ATOMIC_ACQUIRE);
+    return st != TaskState::TERMINATED && st != TaskState::REAPED;
+}
+
+/// @brief Ownership token for the calling context (#768).
+uint64_t drain_owner_token() noexcept {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr || cur->id == 0) return kDrainOwnerNonTask;
+    const uint64_t token =
+        (cur->id << 32) | static_cast<uint64_t>(cur->generation);
+    return token == 0 ? kDrainOwnerNonTask : token;
+}
+
+/// @brief True while the owner token still has a live task that can resume
+///        and release it.  Removed/terminal non-current owners are dead;
+///        a terminal task still current on a CPU finishes its bounded loop.
+bool drain_owner_live(uint64_t token) noexcept {
+    if (token == 0) return false;
+    if (token == kDrainOwnerNonTask) return true;
+    const uint64_t id = token >> 32;
+    const uint32_t gen = static_cast<uint32_t>(token & 0xFFFFFFFFULL);
+    // Lock-free table read (precedent: wait_collect_spared/kill_declined);
+    // identity is revalidated below, and a raced stale miss only delays a
+    // drain until the next safe point (per-byte CAS on s_read_pos keeps
+    // drain_one duplicate-free).
+    auto *t = Scheduler::find_task(id);
+    if (t == nullptr) return false;
+    if (__atomic_load_n(&t->magic, __ATOMIC_ACQUIRE) !=
+            TaskControlBlock::TCB_MAGIC ||
+        t->id != id || t->generation != gen) {
+        return false;
+    }
+    const auto st = __atomic_load_n(&t->state, __ATOMIC_ACQUIRE);
+    if (st != TaskState::TERMINATED && st != TaskState::REAPED) return true;
+    return Scheduler::is_current_on_any_cpu(t);
+}
+
+/// @brief Ordinary bounded drain; single drainer via s_drain_owner (losing
 ///        caller returns immediately, bytes stay for the next safe point).
+///        A dead owner token is reclaimed by one CAS winner (#768).
 void drain_bounded() noexcept {
-    uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&s_drain_busy, &expected, 1u, false,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
-        return;
+    if (!drain_context_safe()) return;
+    const uint64_t me = drain_owner_token();
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&s_drain_owner, &expected, me, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (expected == 0 || drain_owner_live(expected)) return;
+        if (!__atomic_compare_exchange_n(&s_drain_owner, &expected, me, false,
+                                         __ATOMIC_ACQUIRE,
+                                         __ATOMIC_RELAXED))
+            return;
+    }
     for (uint64_t n = 0; n < kConsoleTxDrainMaxBytes; ++n) {
         if (!drain_one()) break;
     }
-    __atomic_store_n(&s_drain_busy, 0u, __ATOMIC_RELEASE);
+    uint64_t expected_owner = me;
+    (void)__atomic_compare_exchange_n(&s_drain_owner, &expected_owner, 0ULL,
+                                      false, __ATOMIC_RELEASE,
+                                      __ATOMIC_RELAXED);
 }
 
-/// @brief Emergency reclaim (INV-CONS-4): ignores s_drain_busy, bounded by
+/// @brief Emergency reclaim (INV-CONS-4): ignores s_drain_owner, bounded by
 ///        the ring capacity.  Every unclaimed queued byte is emitted once.
 void emergency_drain_reclaim() noexcept {
     for (uint64_t n = 0; n < kConsoleTxCapacity; ++n) {
@@ -215,7 +278,7 @@ void emit_char(char c) noexcept {
         wire_putc(c);
         return;
     }
-    if (defer_required()) {
+    if (defer_required() || !drain_context_safe()) {
         (void)ring_push(c);
         return;
     }
@@ -234,7 +297,7 @@ void emit_str(const char *s) noexcept {
         wire_puts(s);
         return;
     }
-    if (defer_required()) {
+    if (defer_required() || !drain_context_safe()) {
         for (const char *p = s; *p; ++p)
             (void)ring_push(*p);
         return;
@@ -251,7 +314,7 @@ void emit_str(const char *s) noexcept {
 void console_flush_safe_point() noexcept {
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) return;
-    if (defer_required()) return;
+    if (defer_required() || !drain_context_safe()) return;
     if (pending_bytes() == 0) return;
     drain_bounded();
 }
@@ -291,12 +354,19 @@ bool emergency_direct() noexcept {
 void console_tx_test_reset() noexcept {
     __atomic_store_n(&s_write_pos, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s_read_pos, 0ULL, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_drain_busy, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_drain_owner, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&s_dropped, 0ULL, __ATOMIC_RELEASE);
     for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu)
         __atomic_store_n(&s_direct_emergency[cpu], false, __ATOMIC_RELEASE);
     for (uint64_t i = 0; i < kConsoleTxCapacity; ++i)
         __atomic_store_n(&s_seq[i], 0ULL, __ATOMIC_RELEASE);
+}
+
+/// @brief Test-isolate restore seam (#768): snapshot restore rewinds live
+///        tasks' kernel stacks, so a token captured mid-drain can no longer
+///        release it.  Call ONLY at the quiescent snapshot boundary.
+void console_drain_owner_reset() noexcept {
+    __atomic_store_n(&s_drain_owner, 0ULL, __ATOMIC_RELEASE);
 }
 
 } // namespace kernel::log
@@ -1717,6 +1787,7 @@ void snapshot_reset() noexcept {
     s_failed_pid = 0;
     s_bound = false;
     s_ring_ok = false;
+    kernel::log::console_drain_owner_reset();
 }
 
 uint64_t wake_sent() noexcept {

@@ -274,10 +274,10 @@ static struct {
 } g_open[VFS_MAX_OPEN];
 static uint32_t g_open_gen;
 
-/* TMPFS arena: 12 entries x 48 KiB (covers 42 KiB ring3 libc images and
- * multi-file ELF staging; flat paths). */
+/* TMPFS arena: 12 entries x 64 KiB (covers station-built ~50 KiB ring3
+ * libc images and multi-file ELF staging; flat paths). */
 #define VFS_TMPFS_ENTRIES 12
-#define VFS_TMPFS_SIZE 49152
+#define VFS_TMPFS_SIZE 65536
 static struct {
     int used;
     int is_dir;
@@ -2299,32 +2299,49 @@ static int legacy_dir_path(const char *p) {
     return 0;
 }
 
+/* Existing VFSD TMPFS path (root or flat /tmp/<leaf> entry). */
+static int legacy_tmpfs_path(const char *p, int *is_dir) {
+    if (p == 0 || p[0] != '/' || p[1] != 't' || p[2] != 'm' ||
+        p[3] != 'p' || (p[4] != '\0' && p[4] != '/'))
+        return 0;
+    struct vfs_resolved r;
+    char rel[64];
+    if (resolve_path(VFS_BACKEND_TMPFS, p, &r, rel, sizeof(rel)) != 0)
+        return 0;
+    if (is_dir != 0)
+        *is_dir = r.is_dir;
+    return 1;
+}
+
+/* Issue #341 scratch policy: bare non-dot leaf directly under /tmp/. */
+static int legacy_tmpfs_leaf_ok(const char *p) {
+    if (p == 0 || p[0] != '/' || p[1] != 't' || p[2] != 'm' ||
+        p[3] != 'p' || p[4] != '/' || p[5] == '\0' || p[5] == '.')
+        return 0;
+    for (int i = 6; p[i] != '\0'; ++i) {
+        if (p[i] == '/')
+            return 0;
+    }
+    return 1;
+}
+
 static void vfsd_legacy_dispatch(const struct VfsdMsg *msg,
                                  struct VfsdReply *reply) {
     reply->result = -1;
     switch (msg->type) {
     case VFS_LEGACY_OPEN:
-        /* Authorization-only: /dev nodes are kernel-local special fds. */
-        reply->result = legacy_known_dev(msg->path) ? 3 : -1;
-        break;
-    case VFS_LEGACY_OPEN_CREATE: {
-        /* Issue #341 scratch policy: bare leaf directly under /tmp/. */
-        const char *p = msg->path;
-        if (p[0] != '/' || p[1] != 't' || p[2] != 'm' || p[3] != 'p' ||
-            p[4] != '/' || p[5] == '\0' || p[5] == '.') {
-            reply->result = -1;
-            break;
+        /* /dev nodes are kernel-local special fds; existing TMPFS files
+         * (previously created through VFS_OPEN_CREATE) open read/write. */
+        if (legacy_known_dev(msg->path)) {
+            reply->result = 3;
+        } else {
+            reply->result = legacy_tmpfs_path(msg->path, 0) ? 0 : -1;
         }
-        int ok = 1;
-        for (int i = 6; p[i] != '\0'; ++i) {
-            if (p[i] == '/') {
-                ok = 0;
-                break;
-            }
-        }
-        reply->result = ok ? 0 : -1;
         break;
-    }
+    case VFS_LEGACY_OPEN_CREATE:
+    case VFS_LEGACY_MKDIR:
+        reply->result = legacy_tmpfs_leaf_ok(msg->path) ? 0 : -1;
+        break;
     case VFS_LEGACY_CLOSE:
     case VFS_LEGACY_FSTAT:
     case VFS_LEGACY_READ:
@@ -2337,8 +2354,19 @@ static void vfsd_legacy_dispatch(const struct VfsdMsg *msg,
             reply->data0 = 0;
             reply->data1 = legacy_dir_path(msg->path) ? S_IFDIR : S_IFCHR;
         } else {
-            reply->result = -1;
+            int is_dir = 0;
+            if (legacy_tmpfs_path(msg->path, &is_dir)) {
+                reply->result = 0;
+                reply->data0 = 0;
+                reply->data1 = is_dir ? S_IFDIR : S_IFREG;
+            } else {
+                reply->result = -1;
+            }
         }
+        break;
+    case VFS_LEGACY_UNLINK:
+    case VFS_LEGACY_RMDIR:
+        reply->result = legacy_tmpfs_path(msg->path, 0) ? 0 : -1;
         break;
     case VFS_LEGACY_MOUNT:
     case VFS_LEGACY_GETCWD:
