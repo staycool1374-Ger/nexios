@@ -8,8 +8,9 @@
  *   SCANOUT x1..4  scanout chunks (x86 LFB MMIO; off-x86 FRAME pins over
  *                  the SDF-minted contiguous PMM backing)
  *   x86_64 LFB: no transport caps.
- *   aarch64/riscv64 virtio-gpu: VIRTIO_MMIO (4KiB) + VIRTIO_IRQ +
- *                  DMA_REGION (2 pages, queue + command staging).
+ *   aarch64/riscv64 virtio-gpu: VIRTIO_MMIO (0x200 slot region, page
+ *                  mapped with intra-page offset) + DMA_REGION (2 pages,
+ *                  polled completion; no IRQ cap).
  *   aarch64/riscv64 ramfb: FWCFG_MMIO (0x09020000/0x10100000, 4KiB) +
  *                  DMA_REGION (2 pages, fw_cfg DMA staging).
  * The kernel only discovered topology and minted frames; this PD owns
@@ -961,16 +962,22 @@ static int vio_submit(const void *req, uint32_t req_len, uint32_t resp_len,
     uint8_t *avail = (uint8_t *)(g_dma_va + VIO_DMA_QUEUE_AVAIL_OFF);
     *(volatile uint16_t *)(avail + 0) = 0; /* flags */
     uint16_t *ring = (uint16_t *)(avail + 4);
-    ring[g_vq_avail_idx % VIO_QUEUE_SIZE] = 0;
+    volatile uint16_t *avail_idx = (volatile uint16_t *)(avail + 2);
+    /* #774: snapshot_restore rewinds the console PD .data while the shared
+     * DMA frame and QEMU queue keep their indices; read the live ring idx
+     * instead of a cached global so the queue never moves backwards. */
+    uint16_t cur_avail = *avail_idx;
+    ring[cur_avail % VIO_QUEUE_SIZE] = 0;
     fwcfg_barrier();
-    g_vq_avail_idx++;
-    *(volatile uint16_t *)(avail + 2) = (uint16_t)g_vq_avail_idx;
+    *avail_idx = (uint16_t)(cur_avail + 1);
+    g_vq_avail_idx = (uint32_t)(cur_avail + 1);
     fwcfg_barrier();
-    vwrite32(VIO_MMIO_QUEUE_NOTIFY, 0);
     volatile uint16_t *used_idx =
         (volatile uint16_t *)(g_dma_va + VIO_DMA_QUEUE_USED_OFF + 2);
+    uint16_t wait_last = *used_idx;
+    vwrite32(VIO_MMIO_QUEUE_NOTIFY, 0);
     int timeout = 1000000;
-    while (timeout-- > 0 && *used_idx == g_vq_used_last) {
+    while (timeout-- > 0 && *used_idx == wait_last) {
         cpu_relax();
     }
     if (timeout <= 0) {
@@ -1279,12 +1286,16 @@ static int bind_transport_cap(const struct DriverCapDesc *desc) {
         if (g_virtio_mapped) {
             return desc->handle == g_virtio_handle ? 0 : -16;
         }
+        if (desc->kind != DRV_CAP_KIND_MMIO || desc->phys == 0 ||
+            desc->size == 0) {
+            return -22;
+        }
         unsigned long va = 0;
         int rc = map_mmio((unsigned long)desc->handle, &va);
         if (rc != 0) {
             return rc;
         }
-        g_virtio_va = va;
+        g_virtio_va = va + ((unsigned long)desc->phys & (CONSOLE_PAGE - 1));
         g_virtio_phys = (unsigned long)desc->phys;
         g_virtio_size = (unsigned long)desc->size;
         g_virtio_handle = (unsigned long)desc->handle;
@@ -1307,12 +1318,16 @@ static int bind_transport_cap(const struct DriverCapDesc *desc) {
         if (g_fwcfg_mapped) {
             return desc->handle == g_fwcfg_handle ? 0 : -16;
         }
+        if (desc->kind != DRV_CAP_KIND_MMIO || desc->phys == 0 ||
+            desc->size == 0) {
+            return -22;
+        }
         unsigned long va = 0;
         int rc = map_mmio((unsigned long)desc->handle, &va);
         if (rc != 0) {
             return rc;
         }
-        g_fwcfg_va = va;
+        g_fwcfg_va = va + ((unsigned long)desc->phys & (CONSOLE_PAGE - 1));
         g_fwcfg_phys = (unsigned long)desc->phys;
         g_fwcfg_size = (unsigned long)desc->size;
         g_fwcfg_handle = (unsigned long)desc->handle;
@@ -1414,6 +1429,12 @@ static int console_mode(uint32_t pitch, uint32_t width, uint32_t height,
         publish_geometry();
         publish_map_state();
         g_dirty = 0;
+    } else if (g_backend == CONSOLE_BACKEND_VIRTIO_GPU) {
+        /* #774: snapshot_restore/handle-rebind may rewind host ring state
+         * while QEMU keeps its queue; re-reset/reprogram before reuse. */
+        if (virtio_gpu_setup() != 0) {
+            return -5;
+        }
     } else if (width != 0 && height != 0 && g_backend == CONSOLE_BACKEND_LFB) {
         /* idempotent re-bind truth check */
         if (pitch != g_pitch || width != g_width || height != g_height ||

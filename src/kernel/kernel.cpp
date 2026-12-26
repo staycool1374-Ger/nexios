@@ -668,12 +668,44 @@ void init_task_main() {
         // rtc-pd leaves the server (and the anchor cell) DEGRADED.
         (void)kernel::time::rtc_client::ensure_bound();
 #endif
+        // #774: console GPU warm-bind can take long enough for daemon
+        // startup/ack messages to land in init's inbox after the settle
+        // drain above; drain them again so the baseline snapshot is empty.
+        {
+            kernel::Message drain{};
+            while (kernel::IPC::recv(drain)) {
+            }
+        }
+#if !defined(CONFIG_ARCH_X86_64)
+        // Off-x86 FB output stays off through boot/daemon wait (lazy GPU
+        // bind must not sit inside the daemon-ready window); enable it
+        // only after the warm bind above.
+        if (kernel::console_client::display_available()) {
+            kernel::console_client::set_fb_enabled(true);
+        }
+#endif
         kernel::test::run_registered(0);
 #else
         kernel::test::set_class_auto_shutdown(false);
+#if !defined(CONFIG_ARCH_X86_64)
+        // #774: non-debug runs skip the debug warm-bind block; enable
+        // off-x86 FB push once the daemon-ready wait is over, before the
+        // release test class runs.
+        if (kernel::console_client::display_available()) {
+            kernel::console_client::set_fb_enabled(true);
+        }
+#endif
         kernel::test::run_filtered(kernel::test::TF_RELEASE, false);
 #endif
     }
+
+#if !defined(CONFIG_ARCH_X86_64)
+    // #774: interactive/none-class boots bypass the test-runner branch;
+    // enable off-x86 FB push once daemon startup has completed.
+    if (kernel::console_client::display_available()) {
+        kernel::console_client::set_fb_enabled(true);
+    }
+#endif
 
     // ── Create shell task ───────────────────────────────────────
     {
@@ -1686,9 +1718,11 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
         g_run_tests = true;
     }
 
+#if defined(CONFIG_ARCH_X86_64)
     if (kernel::console_client::display_available()) {
         kernel::console_client::set_fb_enabled(true);
     }
+#endif
 
     // Register shell commands before the shell task starts
     service::Shell::init();

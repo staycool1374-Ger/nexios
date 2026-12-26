@@ -12,7 +12,7 @@ routing slots only.
 | serial | serial-pd.c.elf | Mmio COM1 (io_port) | TX+RX owned (#51 step-c); kernel keeps panic raw_write fallback only |
 | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
 | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |
-| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ on x86; off-x86 virtio-gpu IRQ + DMA_REGION or ramfb FWCFG_MMIO; emulation = #51/#476 |
+| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ all arches; off-x86 discovery-gated virtio-gpu VIRTIO_MMIO (0x200) + DMA_REGION or ramfb FWCFG_MMIO + DMA_REGION (polled, #774); emulation = #51/#476 |
 | block | block-pd.c.elf (retired) | — (sole owner: `block-srv.c.elf` on `PdRole::BLOCK_SRV`) | `CONFIG_DRIVER_PD_BLOCK`/`drv-block` retired (#476 S3); legacy files pending S5 deletion |
 | net | net-pd.c.elf | tagged `NET_MMIO` + `NET_IRQ` + `NET_DMA` + `NET_RX_RING` + `NET_TX_RING` + `NET_SHARED_WINDOW` (#476 S3) | real virtio-net PD on x86_64; zero caps explicit degraded/no-device row; off-x86 no caps until SMMU #168 / IOMMU #577 |
 
@@ -256,7 +256,8 @@ accessed via `ipc/driver_client.hpp` facade and retires in S5.
 DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
 RISC-V IOMMU (#577), except block-srv which emits its captured virtio-blk
 MMIO+IRQ pair under the documented BLOCK_SRV-only trusted-QEMU exception
-(#773). S0 changes no runtime knob/default.
+(#773), and the discovery-gated FB display row (#774 owner-approved
+display-DMA exception; page-granular MMIO). S0 changes no runtime knob/default.
 Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;
 mirrored tags (`DRV_CAP_TAG_*`, values 0..26): NONE, SERIAL_UART/SERIAL_TX/
 SERIAL_RX, KBD_IRQ/KBD_MMIO/KBD_INPUT, RTC_MMIO/RTC_IRQ, CONSOLE_RING/

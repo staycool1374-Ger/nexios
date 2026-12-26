@@ -1,315 +1,484 @@
-diff --git a/docs/specs/irq-early-init.md b/docs/specs/irq-early-init.md
-index d0d180cba..c34acc968 100644
---- a/docs/specs/irq-early-init.md
-+++ b/docs/specs/irq-early-init.md
-@@ -89,6 +89,18 @@ source, which is a success).
-   (mtimecmp parked at maximum — S-mode cannot clear a pending STIP).
- - AArch64 `oneshot(0)`/`periodic(0)` disarm via CTL disable (was a
-   divide-by-zero on `period_ticks == 0`).
-+- `arch::Timer::system_tick_armed()` (#777): x86_64 returns true
-+  (`oneshot`/`periodic(0)` only clear the software deadline; APIC/PIT
-+  periodic tick continues); aarch64 reads `CNTP_CTL_EL0.ENABLE`; riscv64
-+  uses a software latch stored after `sbi_set_timer`. Single-hart race
-+  direction is only ever "disarmed" (self-heals on the next tick), never
-+  "armed while parked"; cross-hart SMP interleaving (an AP `handle_irq`
-+  clearing the shared latch while the BSP is parked) is an accepted
-+  residual — console flush is BSP-only.
-+- Console TX tick-disarmed contract (#777): `serial_client::ensure_bound()`
-+  (epoch-miss path) and `tx_flush_ack()` fail closed instead of issuing a
-+  tick-bounded `send_sync_bounded` RPC while the system tick is disarmed;
-+  raw-UART/ring-push fallbacks are unchanged.
+diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
+index 21fedf832..8b13e8dbb 100644
+--- a/docs/specs/configuration.md
++++ b/docs/specs/configuration.md
+@@ -312,11 +312,13 @@ the post-flip `net_pd_caps`/`net_degraded_no_device`/
+ `CONFIG_DRIVER_PD_BLOCK` is retired (enabling it build-errors and directs to
+ `CONFIG_BLOCK_SRV`). DMA-owner policy: only x86_64 has a probed IOMMU gate
+ (VT-d, #4/#9); aarch64 SMMU (#168) and riscv64 IOMMU (#577) are pending, so
+-DMA-owning PDs net-pd and console virtio-gpu/ramfb get no DMA/IRQ/MMIO
+-device caps on those arches and run degraded/fail-closed (the NET row
+-composes zero caps via the explicit allowlist) until those land.  block-srv
+-is the single documented BLOCK_SRV-only exception (#773): captured virtio-blk
+-MMIO+IRQ caps are emitted off-x86 under the trusted-QEMU-device assumption;
++DMA-owning PD net-pd gets no DMA/IRQ/MMIO device caps on those arches and
++runs degraded/fail-closed (the NET row composes zero caps via the explicit
++allowlist) until those land.  Documented exceptions: block-srv emits its
++captured virtio-blk MMIO+IRQ pair (#773 BLOCK_SRV-only trusted-QEMU
++exception), and the FB display row is discovery-gated off-x86 (#774
++owner-approved display-DMA exception: VIRTIO_MMIO 0x200 page-granular
++covering co-located virtio-mmio slots + DMA_REGION, polled, no VIRTIO_IRQ);
+ #168/#577 remain tracked.
  
- ## 5. Non-goals
+ ### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)
+diff --git a/docs/specs/console-pd.md b/docs/specs/console-pd.md
+index 5b1a47268..177d2abe8 100644
+--- a/docs/specs/console-pd.md
++++ b/docs/specs/console-pd.md
+@@ -3,9 +3,9 @@
+ `userspace/console.c` (+ `font8x16.h`, `driver_pd.h` console section; the
+ legacy `userspace/fb-pd.c` is retired and pending S5 deletion) is
+ the framebuffer **emulation** PD: #48 owns the device cap, #51 owns
+-what the pixels mean. Zero IRQ on x86 (bounded 99-tick recv wait + 1-tick
+-IRQ poll on off-x86 virtio-gpu; #750 clear wake_flag before console_drain)
+-ring is mapped, block-forever before MAP).
++what the pixels mean. Zero IRQ on all arches (bounded 99-tick recv wait +
++ring wake; polled virtio-gpu transport; #750 clear wake_flag before
++console_drain) ring is mapped, block-forever before MAP).
  
-diff --git a/src/kernel/arch/aarch64/timer.cpp b/src/kernel/arch/aarch64/timer.cpp
-index 7e196c977..a7b00b29f 100644
---- a/src/kernel/arch/aarch64/timer.cpp
-+++ b/src/kernel/arch/aarch64/timer.cpp
-@@ -175,12 +175,8 @@ void Timer::set_ticks_for_test(uint64_t value) {
-     ticks_ = value;
- }
+ ## Wire (`DriverRpc`, same 48 B budget as the serial PD)
  
--/// @brief Arm the timer for a one-shot interrupt after a number of ticks.
-+/// @brief Arm one-shot timer (0 disarms CTL=0; saturating CVAL deadline).
- /// @param[in] ticks_from_now Number of scheduler ticks from now.
--/// Converts coarse ticks (BootParams::timer_hz, fallback CONFIG_TICK_HZ)
--/// to counter ticks and arms an absolute CVAL deadline. Saturating math:
--/// oversized requests clamp to the maximum deadline, never wrap.
--/// 0 disarms (CTL=0); remaining() then reads 0.
- void Timer::oneshot(uint64_t ticks_from_now) {
-     if (ticks_from_now == 0) {
-         // Disarm: clear the countdown and disable the physical timer so
-@@ -215,10 +211,8 @@ void Timer::oneshot(uint64_t ticks_from_now) {
-     isb();
- }
+@@ -80,16 +80,19 @@ retired after console gates (S2/S5).
+ Owner is `userspace/console.c` on `PdRole::FB` (`bin/console.c.elf`).
+ FB SDF row tagged caps: `CONSOLE_RING`, `CONSOLE_STATUS`, `SCANOUT`
+ chunks 1..4 (slots 2..5). x86_64: scanout LFB MMIO only. aarch64/riscv64:
+-virtio-gpu `VIRTIO_MMIO` (4 KiB) + `VIRTIO_IRQ` + `DMA_REGION` (2 pages)
+-or ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
+-`DMA_REGION`, only behind the DMA/IOMMU gate; no fw_cfg I/O-port caps and
+-no x86 fw_cfg/ramfb. SDF mint allocates contiguous PMM scanout backing;
+-kernel `console_client` provides ring text/control (`len==0`, byte1
+-command, bytes2..7 payload), geometry/status and test capture seam.
+-No-SMMU aarch64/riscv64 degrades to serial-only console text. Legacy
+-`Framebuffer`/`Terminal` path stays only when `CONFIG_DRIVER_PD_FB=0`;
+-pending config flip raises `CONFIG_DRIVER_PD_MAX_CAPS=16` and sets
+-`CONFIG_DRIVER_PD_FB=1` after QE migration.
++virtio-gpu `VIRTIO_MMIO` (0x200 region, page-mapped with intra-page
++offset applied by the PD) + `DMA_REGION` (2 pages), or ramfb `FWCFG_MMIO`
++(0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) + `DMA_REGION`; no
++`VIRTIO_IRQ` cap off-x86 (polled transport; keeps off-x86 IRQ-delivery
++baseline empty), no fw_cfg I/O-port caps, no x86 fw_cfg/ramfb.  The FB row
++is discovery-gated off-x86 (#774 owner-approved policy delta: no-SMMU
++display device DMA accepted; MMIO cap is page-granular covering
++co-located virtio-mmio slots; #168/#577 tracked). SDF mint allocates
++contiguous PMM scanout backing; kernel `console_client` provides ring
++text/control (`len==0`, byte1 command, bytes2..7 payload),
++geometry/status and test capture seam. Undiscovered backends degrade to
++serial-only console text. Legacy `Framebuffer`/`Terminal` path stays only
++when `CONFIG_DRIVER_PD_FB=0`; `CONFIG_DRIVER_PD_FB=1` default since #750.
  
--/// @brief Arm the timer for periodic interrupts.
--/// @param[in] period_ticks Period in scheduler ticks (not Hz). Converts to
--/// counter ticks at BootParams::timer_hz and latches the interval so the
--/// ISR re-arms the same period. 0 disarms (CTL=0).
-+/// @brief Arm periodic timer (0 disarms CTL=0); latches interval.
-+/// @param[in] period_ticks Period in scheduler ticks (not Hz).
- void Timer::periodic(uint64_t period_ticks) {
-     if (period_ticks == 0) {
-         // Disarm: clear the countdown and disable the physical timer so
-@@ -255,9 +249,7 @@ void Timer::periodic(uint64_t period_ticks) {
-     isb();
- }
+ ## #476 S5-A console closure (landed; defaults OFF)
  
--/// @brief Counter ticks remaining until the armed deadline (0 when the
--/// timer is disabled or expired). Shared by remaining()/remaining_ns().
--/// @return Remaining counter ticks (clamped, never wraps).
-+/// @brief Counter ticks remaining until armed deadline (0 disabled).
- static uint64_t counter_remaining() {
-     uint64_t ctl{};
-     asm volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
-@@ -291,4 +283,10 @@ uint64_t Timer::remaining() {
-     return rem / per_coarse + (rem % per_coarse != 0 ? 1 : 0);
- }
+diff --git a/docs/specs/driver-pds.md b/docs/specs/driver-pds.md
+index 3bacc8bf2..56b579f0e 100644
+--- a/docs/specs/driver-pds.md
++++ b/docs/specs/driver-pds.md
+@@ -12,7 +12,7 @@ routing slots only.
+ | serial | serial-pd.c.elf | Mmio COM1 (io_port) | TX+RX owned (#51 step-c); kernel keeps panic raw_write fallback only |
+ | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
+ | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |
+-| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ on x86; off-x86 virtio-gpu IRQ + DMA_REGION or ramfb FWCFG_MMIO; emulation = #51/#476 |
++| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ all arches; off-x86 discovery-gated virtio-gpu VIRTIO_MMIO (0x200) + DMA_REGION or ramfb FWCFG_MMIO + DMA_REGION (polled, #774); emulation = #51/#476 |
+ | block | block-pd.c.elf (retired) | — (sole owner: `block-srv.c.elf` on `PdRole::BLOCK_SRV`) | `CONFIG_DRIVER_PD_BLOCK`/`drv-block` retired (#476 S3); legacy files pending S5 deletion |
+ | net | net-pd.c.elf | tagged `NET_MMIO` + `NET_IRQ` + `NET_DMA` + `NET_RX_RING` + `NET_TX_RING` + `NET_SHARED_WINDOW` (#476 S3) | real virtio-net PD on x86_64; zero caps explicit degraded/no-device row; off-x86 no caps until SMMU #168 / IOMMU #577 |
  
-+bool Timer::system_tick_armed() {
-+    uint64_t ctl{};
-+    asm volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
-+    return (ctl & 1ULL) != 0;
-+}
-+
- } // namespace arch
-diff --git a/src/kernel/arch/hal/timer.hpp b/src/kernel/arch/hal/timer.hpp
-index a01405fad..23c703c0d 100644
---- a/src/kernel/arch/hal/timer.hpp
-+++ b/src/kernel/arch/hal/timer.hpp
-@@ -121,14 +121,14 @@ class Timer {
-     /// @brief Return the calibrated TSC frequency in Hz.
-     static uint64_t tsc_freq_hz();
-     /// @brief Raw hardware counter, no init dependency (issue #45):
--    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable
--    /// with IF=0 from the earliest entry code.
-+    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable with IF=0.
-     static uint64_t raw_counter();
-     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
--    /// x86 = calibrated TSC frequency (0 until calibrate()); aarch64 reads
--    /// cntfrq_el0 live; riscv returns the mtime constant. Zero means
--    /// "unusable yet" — callers fail closed, never divide by zero.
-+    /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
-     static uint64_t raw_counter_freq_hz();
-+    /// @brief x86_64: always true (disarm clears only deadline_tsc_;
-+    ///        APIC/PIT periodic system tick keeps firing).
-+    static bool system_tick_armed();
+@@ -256,7 +256,8 @@ accessed via `ipc/driver_client.hpp` facade and retires in S5.
+ DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
+ RISC-V IOMMU (#577), except block-srv which emits its captured virtio-blk
+ MMIO+IRQ pair under the documented BLOCK_SRV-only trusted-QEMU exception
+-(#773). S0 changes no runtime knob/default.
++(#773), and the discovery-gated FB display row (#774 owner-approved
++display-DMA exception; page-granular MMIO). S0 changes no runtime knob/default.
+ Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;
+ mirrored tags (`DRV_CAP_TAG_*`, values 0..26): NONE, SERIAL_UART/SERIAL_TX/
+ SERIAL_RX, KBD_IRQ/KBD_MMIO/KBD_INPUT, RTC_MMIO/RTC_IRQ, CONSOLE_RING/
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index 0b5542851..55ad72d6e 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -1437,16 +1437,17 @@ S0 contract details (normative; implemented per slice):
+   final-exit paths only, never runtime ownership.
+ - **FB tags:** `CONSOLE_RING`, `CONSOLE_STATUS`, up to four `SCANOUT` chunks
+   (row slots 2..5); x86 scanout MMIO only, no transport caps; aarch64/riscv
+-  virtio-gpu `VIRTIO_MMIO` + `VIRTIO_IRQ` + `DMA_REGION` or ramfb
+-  `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, size 0x1000) +
+-  `DMA_REGION`; no fw_cfg I/O-port caps and no x86 fw_cfg/ramfb.
++  discovery-gated virtio-gpu `VIRTIO_MMIO` (0x200 region) + `DMA_REGION` or
++  ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
++  `DMA_REGION` (polled; no `VIRTIO_IRQ`, #774); no fw_cfg I/O-port caps and
++  no x86 fw_cfg/ramfb.
+ - **DMA / no-SMMU:** x86_64 VT-d is the only probed DMA gate; aarch64 SMMU
+-  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd and console
+-  virtio-gpu/ramfb receive no DMA/IRQ/MMIO device caps and run
+-  degraded/fail-closed (serial console text/no device) until those land.
+-  block-srv is the single documented BLOCK_SRV-only exception (#773):
+-  captured virtio-blk MMIO+IRQ caps emit off-x86 (trusted QEMU virt device;
+-  #168/#577 tracked).
++  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd receives no DMA/IRQ/MMIO
++  device caps and runs degraded/fail-closed until those land.  Exceptions:
++  block-srv emits its captured virtio-blk MMIO+IRQ pair (#773 BLOCK_SRV-only
++  trusted-QEMU exception) and the FB display row is discovery-gated (#774
++  owner-approved display-DMA exception; page-granular MMIO cap covers
++  co-located virtio-mmio slots); #168/#577 tracked.
+ - **#517/VFSD ABI:** `VFS_SRV` TaskDef entry remains `"vfsd"`; kernel
+   `cap/fd_table` owns per-task fd→channel cap/ref/flags/offset, local
+   lseek/fstat/fcntl/dup/fork and special kinds `PIPE_CHANNEL`,
+@@ -1473,9 +1474,10 @@ rows; the row/code builds with NET=1 on all three arches.
+ `CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
+ `drv-block` is not registered/spawned. DMA-owner policy is enforced by the
+ row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
+-riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd/console and
+-run degraded fail-closed; block-srv emits its captured virtio-blk pair as the
+-documented BLOCK_SRV-only exception (#773). Legacy `driver/virtio_*` net programming is compiled out under
++riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd and run
++degraded fail-closed; block-srv emits its captured virtio-blk pair (#773)
++and the FB display row is discovery-gated (#774) as documented exceptions.
++Legacy `driver/virtio_*` net programming is compiled out under
+ the flip (old files remain for S5 deletion).
  
-   private:
-     /// @brief Calibrate the TSC frequency using the PIT as a reference.
-@@ -201,14 +201,13 @@ class Timer {
-     /// @brief Return the calibrated counter frequency in Hz (x86 TSC alias).
-     static uint64_t tsc_freq_hz();
-     /// @brief Raw hardware counter, no init dependency (issue #45):
--    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable
--    /// with IF=0 from the earliest entry code.
-+    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable with IF=0.
-     static uint64_t raw_counter();
-     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
--    /// x86 = calibrated TSC frequency (0 until calibrate()); aarch64 reads
--    /// cntfrq_el0 live; riscv returns the mtime constant. Zero means
--    /// "unusable yet" — callers fail closed, never divide by zero.
-+    /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
-     static uint64_t raw_counter_freq_hz();
-+    /// @brief True when CNTP_CTL_EL0.ENABLE is set (aarch64 timer armed).
-+    static bool system_tick_armed();
  
-   private:
-     static constinit uint64_t ticks_;
-@@ -268,14 +267,13 @@ class Timer {
-     /// @brief Return the calibrated counter frequency in Hz (x86 TSC alias).
-     static uint64_t tsc_freq_hz();
-     /// @brief Raw hardware counter, no init dependency (issue #45):
--    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable
--    /// with IF=0 from the earliest entry code.
-+    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable with IF=0.
-     static uint64_t raw_counter();
-     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
--    /// x86 = calibrated TSC frequency (0 until calibrate()); aarch64 reads
--    /// cntfrq_el0 live; riscv returns the mtime constant. Zero means
--    /// "unusable yet" — callers fail closed, never divide by zero.
-+    /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
-     static uint64_t raw_counter_freq_hz();
-+    /// @brief True until disarmed; stores strictly follow sbi_set_timer.
-+    static bool system_tick_armed();
+diff --git a/src/kernel/arch/hal/display_topology.hpp b/src/kernel/arch/hal/display_topology.hpp
+index 943714e81..00f082e12 100644
+--- a/src/kernel/arch/hal/display_topology.hpp
++++ b/src/kernel/arch/hal/display_topology.hpp
+@@ -25,8 +25,8 @@
+ ///        Device programming, queues and render belong to the console PD
+ ///        (`userspace/console.c`) through SDF-conveyed caps.  The SDF
+ ///        compose path mints the scanout PMM backing for RAM-backed
+-///        backends (cooling-off/no-SMMU policy degrades off-x86 to
+-///        serial-only text by emitting no scanout/transport caps).
++///        backends; off-x86 caps are discovery-gated (#774 page-granular
++///        MMIO; NET/BLOCK gates stay fail-closed until #168/#577).
  
-   private:
-     static constinit uint64_t ticks_;
-@@ -288,6 +286,7 @@ class Timer {
-     static constinit TickSource active_source_;
-     static constinit uint64_t last_ns_;
-     static constinit bool calibrated_;
-+    static constinit bool tick_disarmed_;
+ #include <types.hpp>
+ 
+@@ -37,7 +37,7 @@ namespace display_topology {
+ enum class Backend : uint8_t {
+     None = 0,          ///< No display transport discovered.
+     Multiboot2Lfb = 1, ///< x86_64 multiboot2 linear framebuffer (MMIO).
+-    VirtioGpu = 2,     ///< aarch64/riscv64 virtio-gpu MMIO + IRQ.
++    VirtioGpu = 2,     ///< aarch64/riscv64 virtio-gpu MMIO (polled).
+     Ramfb = 3,         ///< aarch64/riscv64 fw_cfg MMIO ramfb.
  };
  
- /// @cond
-diff --git a/src/kernel/arch/riscv64/timer.cpp b/src/kernel/arch/riscv64/timer.cpp
-index ab5f1a4f1..9531330a5 100644
---- a/src/kernel/arch/riscv64/timer.cpp
-+++ b/src/kernel/arch/riscv64/timer.cpp
-@@ -34,6 +34,7 @@ constinit uint64_t Timer::timer_interval_ = 0;
- constinit TickSource Timer::active_source_ = TickSource::MTIME;
- constinit uint64_t Timer::last_ns_ = 0;
- constinit bool Timer::calibrated_ = false;
-+constinit bool Timer::tick_disarmed_ = true;
+@@ -83,8 +83,8 @@ bool capture() noexcept;
+ /// @brief Last captured topology (default None before capture).
+ const Topology &get() noexcept;
  
- /// @brief QEMU virt mtime input frequency (issue #198: was a bare 10000000
- ///        literal in two places). Real hardware fills this from the
-@@ -79,15 +80,14 @@ void Timer::set_frequency(uint32_t frequency_hz) {
-     timer_freq_hz_ = RISCV_MTIME_FREQ_HZ;
-     const uint64_t interval = timer_freq_hz_ / frequency_hz;
-     timer_interval_ = (interval == 0) ? 1 : interval;
--    // Absolute deadline (now + interval): the old code passed the bare
--    // interval as the deadline, firing immediately whenever boot mtime
--    // exceeded it (issue #349).
-+    // Absolute deadline (now + interval), #349.
-     uint64_t now{};
-     asm volatile("csrr %0, time" : "=r"(now));
-     const uint64_t deadline = (now > ~0ULL - timer_interval_)
-                                   ? ~0ULL
-                                   : now + timer_interval_;
-     sbi_set_timer(deadline);
-+    __atomic_store_n(&tick_disarmed_, false, __ATOMIC_RELEASE);
-     // Enable STIP in sie
-     uint64_t sie{};
-     asm volatile("csrr %0, sie" : "=r"(sie));
-@@ -113,14 +113,10 @@ uint64_t Timer::ns() {
-     return sec * 1000000000ULL + (rem * 1000000000ULL) / timer_freq_hz_;
- }
+-/// @brief True when the current arch carries a DMA gate (always true on
+-///        x86_64 LFB; off-x86 requires a probed IOMMU/SMMU — #168/#577).
++/// @brief True when display caps are allowed (x86_64 LFB; off-x86
++///        discovery-gated VirtioGpu/Ramfb; page-granular MMIO, #774).
+ bool dma_allowed() noexcept;
  
--/// @brief Handle a timer interrupt: increment tick count and re-arm via SBI.
--/// @param ip Instruction pointer from interrupt frame (unused on riscv64 —
--///        no sampler hook; kept for the shared Timer interface).
-+/// @brief Handle timer interrupt: increment ticks and re-arm via SBI.
- void Timer::handle_irq([[maybe_unused]] uint64_t ip) {
-     ticks_ = ticks_ + 1;
--    // Re-arm relative (now + latched interval): self-correcting under handler
--    // delay, unlike the old absolute ticks_ * interval product which drifted
--    // and could arm a deadline already in the past.
-+    // Re-arm relative (now + latched interval), self-correcting.
-     uint64_t interval = timer_interval_;
-     if (interval == 0) {
-         interval = 1;
-@@ -130,6 +126,7 @@ void Timer::handle_irq([[maybe_unused]] uint64_t ip) {
-     const uint64_t deadline =
-         (now > ~0ULL - interval) ? ~0ULL : now + interval;
-     sbi_set_timer(deadline);
-+    __atomic_store_n(&tick_disarmed_, false, __ATOMIC_RELEASE);
- }
- 
- /// @brief Override the tick counter for testing.
-@@ -183,10 +180,7 @@ uint64_t Timer::remaining_ns() {
-     return 0;
- }
- 
--/// @brief Arm a one-shot timer via SBI.
--/// @param ticks_from_now Coarse scheduler ticks from now (0 = disarm:
--///        mtimecmp is parked at the maximum — S-mode cannot clear a pending
--///        STIP, only push its deadline out).
-+/// @brief Arm a one-shot timer via SBI (0 disarms: mtimecmp parked at max).
- void Timer::oneshot(uint64_t ticks_from_now) {
-     uint64_t now{};
-     asm volatile("csrr %0, time" : "=r"(now));
-@@ -210,11 +204,10 @@ void Timer::oneshot(uint64_t ticks_from_now) {
-         deadline = (now > ~0ULL - interval) ? ~0ULL : now + interval;
+ /// @brief Mint path: allocate the single contiguous user PMM scanout
+diff --git a/src/kernel/kernel.cpp b/src/kernel/kernel.cpp
+index 700c49164..61281b560 100644
+--- a/src/kernel/kernel.cpp
++++ b/src/kernel/kernel.cpp
+@@ -667,14 +667,46 @@ void init_task_main() {
+         // PD). Best-effort like the console bind above: a dead or absent
+         // rtc-pd leaves the server (and the anchor cell) DEGRADED.
+         (void)kernel::time::rtc_client::ensure_bound();
++#endif
++        // #774: console GPU warm-bind can take long enough for daemon
++        // startup/ack messages to land in init's inbox after the settle
++        // drain above; drain them again so the baseline snapshot is empty.
++        {
++            kernel::Message drain{};
++            while (kernel::IPC::recv(drain)) {
++            }
++        }
++#if !defined(CONFIG_ARCH_X86_64)
++        // Off-x86 FB output stays off through boot/daemon wait (lazy GPU
++        // bind must not sit inside the daemon-ready window); enable it
++        // only after the warm bind above.
++        if (kernel::console_client::display_available()) {
++            kernel::console_client::set_fb_enabled(true);
++        }
+ #endif
+         kernel::test::run_registered(0);
+ #else
+         kernel::test::set_class_auto_shutdown(false);
++#if !defined(CONFIG_ARCH_X86_64)
++        // #774: non-debug runs skip the debug warm-bind block; enable
++        // off-x86 FB push once the daemon-ready wait is over, before the
++        // release test class runs.
++        if (kernel::console_client::display_available()) {
++            kernel::console_client::set_fb_enabled(true);
++        }
++#endif
+         kernel::test::run_filtered(kernel::test::TF_RELEASE, false);
+ #endif
      }
-     sbi_set_timer(deadline);
-+    __atomic_store_n(&tick_disarmed_, ticks_from_now == 0, __ATOMIC_RELEASE);
- }
  
--/// @brief Arm a periodic timer via SBI.
--/// @param period_ticks Period in coarse scheduler ticks (0 = disarm).
--/// Latches the converted interval so handle_irq() persists the period.
-+/// @brief Arm a periodic timer via SBI (0 disarms); latches interval.
- void Timer::periodic(uint64_t period_ticks) {
-     uint64_t now{};
-     asm volatile("csrr %0, time" : "=r"(now));
-@@ -239,13 +232,16 @@ void Timer::periodic(uint64_t period_ticks) {
-         deadline = (now > ~0ULL - interval) ? ~0ULL : now + interval;
-     }
-     sbi_set_timer(deadline);
-+    __atomic_store_n(&tick_disarmed_, period_ticks == 0, __ATOMIC_RELEASE);
- }
- 
--/// @brief Return time remaining on the current timer.
--/// @return Always 0 (mtimecmp is not readable from S-mode).
--/// @note This is a known limitation of S-mode on RISC-V.
-+/// @brief Return time remaining (always 0: mtimecmp unreadable in S-mode).
- uint64_t Timer::remaining() {
-     return 0;
- }
- 
-+bool Timer::system_tick_armed() {
-+    return !__atomic_load_n(&tick_disarmed_, __ATOMIC_ACQUIRE);
-+}
++#if !defined(CONFIG_ARCH_X86_64)
++    // #774: interactive/none-class boots bypass the test-runner branch;
++    // enable off-x86 FB push once daemon startup has completed.
++    if (kernel::console_client::display_available()) {
++        kernel::console_client::set_fb_enabled(true);
++    }
++#endif
 +
- } // namespace arch
-diff --git a/src/kernel/arch/x86_64/hal/timer.cpp b/src/kernel/arch/x86_64/hal/timer.cpp
-index 8364c5a5c..4c67c839a 100644
---- a/src/kernel/arch/x86_64/hal/timer.cpp
-+++ b/src/kernel/arch/x86_64/hal/timer.cpp
-@@ -382,7 +382,6 @@ uint64_t Timer::ns_monotonic() {
+     // ── Create shell task ───────────────────────────────────────
+     {
+         auto *shell = kernel::TaskControlBlock::create(
+@@ -1686,9 +1718,11 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
+         g_run_tests = true;
      }
-     return detail::monotonic_commit(&last_ns_, sample);
- }
--
- void Timer::oneshot(uint64_t ticks_from_now) {
-     const uint64_t boot_hz = kernel::BootParams::instance().timer_hz;
-     if (boot_hz == 0 || ticks_from_now == 0) {
-@@ -464,4 +463,5 @@ void Timer::set_ticks_for_test(uint64_t value) {
-     __atomic_store_n(&ticks_, value, __ATOMIC_RELEASE);
- }
  
-+bool Timer::system_tick_armed() { return true; }
- } // namespace arch
-diff --git a/src/kernel/ipc/serial_client.hpp b/src/kernel/ipc/serial_client.hpp
-index 64291fee5..20255449e 100644
---- a/src/kernel/ipc/serial_client.hpp
-+++ b/src/kernel/ipc/serial_client.hpp
-@@ -58,6 +58,8 @@ bool tx_live() noexcept;
- bool rx_live() noexcept;
++#if defined(CONFIG_ARCH_X86_64)
+     if (kernel::console_client::display_available()) {
+         kernel::console_client::set_fb_enabled(true);
+     }
++#endif
  
- /// @brief Bounded event wait + PD acknowledgement before qemu_debug_exit.
-+/// Bound is tick-driven kRpcGuardTicks; returns false fail-closed when the
-+/// system tick is disarmed (#777).
- bool tx_flush_ack(uint64_t timeout_ticks) noexcept;
- 
- /// @brief Lifetime dropped-byte counter (backpressure evidence).
+     // Register shell commands before the shell task starts
+     service::Shell::init();
 diff --git a/src/kernel/log/console_tx.cpp b/src/kernel/log/console_tx.cpp
-index a924b3e4a..69cd9abd3 100644
+index 69cd9abd3..7192808ce 100644
 --- a/src/kernel/log/console_tx.cpp
 +++ b/src/kernel/log/console_tx.cpp
-@@ -581,6 +581,10 @@ bool ensure_bound() noexcept {
-     if (serial_isr_or_invalid_context()) {
-         return false;
+@@ -1183,6 +1183,12 @@ uint32_t color_byte(uint32_t color, unsigned shift) noexcept {
+ 
+ void init() noexcept {
+     (void)display_topology::capture();
++#if !defined(CONFIG_ARCH_X86_64)
++    // #774: keep off-x86 FB push disabled until the post-daemon-wait
++    // warm bind/set_fb_enabled(true); lazy bind during early boot logs
++    // would otherwise run GPU setup inside the daemon-wait window.
++    s_fb_enabled = false;
++#endif
+ }
+ 
+ bool available() noexcept { return true; }
+diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
+index d2ca24240..f882fe4e2 100644
+--- a/src/kernel/nexios_config.h
++++ b/src/kernel/nexios_config.h
+@@ -857,12 +857,12 @@
+ ///
+ /// DMA-owner policy (#476 S3): only x86_64 has a probed IOMMU gate
+ /// (VT-d, issues #4/#9).  aarch64 SMMU (#168) and riscv64 IOMMU (#577)
+-/// are pending: DMA-owning PDs — block-srv, net-pd, and console
+-/// virtio-gpu/ramfb — receive no DMA/IRQ/MMIO device caps on those
+-/// arches and run fail-closed/degraded (serial console text / no NIC)
+-/// until those issues land.  x86_64 is the DMA gate; the SDF NET row
+-/// returns zero caps (explicit degraded allowlist) when no device or DMA
+-/// gate is captured.
++/// are pending: net-pd receives no DMA/IRQ/MMIO device caps off-x86 and
++/// runs fail-closed/degraded until those land.  block-srv emits its
++/// captured virtio-blk pair (#773 BLOCK_SRV-only exception); the display
++/// row is discovery-gated (#774 owner-approved FB exception; 0x200 MMIO
++/// page-granular).  x86_64 is the DMA gate; the SDF NET row returns zero
++/// caps (explicit degraded allowlist) when no device or DMA gate exists.
+ #ifndef CONFIG_DRIVER_PD_SERIAL
+ #define CONFIG_DRIVER_PD_SERIAL 1
+ #endif
+diff --git a/src/kernel/task/boot_sdf.cpp b/src/kernel/task/boot_sdf.cpp
+index 9a505ceb7..a2f6d8ae4 100644
+--- a/src/kernel/task/boot_sdf.cpp
++++ b/src/kernel/task/boot_sdf.cpp
+@@ -139,13 +139,17 @@ bool dma_allowed() noexcept {
+     // x86_64 has the VT-d gate; the LFB path itself needs no DMA.
+     return true;
+ #else
+-    // aarch64 SMMU (#168) / riscv IOMMU (#577) pending: without a probed
+-    // IOMMU no DMA/IRQ/MMIO device caps are emitted (serial-only
+-    // degraded console text).
+-    return kernel::iommu::IoMmuManager::probe();
++    // #774 display-row discovery exception (owner-approved): VirtioGpu/
++    // Ramfb caps are emitted when the backend was discovered, even though
++    // SMMU (#168) / RISC-V IOMMU (#577) remain unimplemented.  NET/BLOCK
++    // IoMmuManager::probe() gates are unchanged (fail-closed).
++    return g_topology.backend == Backend::VirtioGpu ||
++           g_topology.backend == Backend::Ramfb;
+ #endif
+ }
+ bool capture() noexcept {
++    const uint64_t keep_phys = g_topology.scanout_phys;
++    const uint64_t keep_bytes = g_topology.scanout_bytes;
+     g_topology = Topology{};
+ #if defined(CONFIG_ARCH_X86_64)
+     const uint64_t tag_addr = mb2_find_tag(8);
+@@ -183,7 +187,7 @@ bool capture() noexcept {
+         g_topology.ram_backed = true;
+         g_topology.needs_dma = true;
+         g_topology.virtio_mmio_phys = transport.mmio_base_phys;
+-        g_topology.virtio_mmio_size = 0x1000U;
++        g_topology.virtio_mmio_size = arch::VIRTIO_MMIO_REGION_SIZE;
+         g_topology.virtio_irq = transport.mmio_irq;
+     } else {
+         if (kernel::fwcfg::discovery_ramfb_present()) {
+@@ -201,6 +205,12 @@ bool capture() noexcept {
+         }
      }
-+    // #777: BIND_CAP is tick-bounded; fail closed when no tick can expire it.
-+    if (!arch::Timer::system_tick_armed()) {
-+        return false;
+ #endif
++    if (keep_phys != 0 && g_topology.scanout_phys == 0) {
++        g_topology.scanout_phys = keep_phys;
++        if (g_topology.scanout_bytes == 0) {
++            g_topology.scanout_bytes = keep_bytes;
++        }
 +    }
-     if (!driver_client::pd_bind_caps(sdf::PdRole::SERIAL)) {
-         return false;
+     return g_topology.backend != Backend::None;
+ }
+ bool ensure_scanout_backing() noexcept {
+@@ -676,11 +686,13 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+         //   CONSOLE_STATUS DMA_REGION render/status counters;
+         //   SCANOUT x1..4  scanout chunks (x86_64 LFB MMIO; off-x86
+         //                  FRAME pins over the SDF-minted PMM backing);
+-        //   off-x86 transport caps (only with a DMA gate): virtio-gpu
+-        //                  VIRTIO_MMIO (4 KiB) + VIRTIO_IRQ + DMA_REGION
+-        //                  (2 pages), or ramfb FWCFG_MMIO (4 KiB) +
+-        //                  DMA_REGION (2 pages). No fw_cfg I/O-port caps
+-        //                  and no x86 fw_cfg/ramfb.
++        //   off-x86 transport caps (discovery-gated, #774): virtio-gpu
++        //                  VIRTIO_MMIO (0x200 region) + DMA_REGION (2
++        //                  pages), or ramfb FWCFG_MMIO (4 KiB) +
++        //                  DMA_REGION (2 pages). No VIRTIO_IRQ (polled
++        //                  transport), no fw_cfg I/O-port caps, no x86
++        //                  fw_cfg/ramfb.  The MMIO cap is page-granular
++        //                  (covers co-located virtio-mmio slots).
+         // A truncated/undiscovered display row returns only the two
+         // channel caps; the client refuses to bind (serial-only fallback).
+         uint64_t n = 0;
+@@ -717,11 +729,11 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+         uint64_t transport = 0;
+ #if !defined(CONFIG_ARCH_X86_64)
+         if (topo.backend == display_topology::Backend::VirtioGpu) {
+-            if (topo.virtio_mmio_phys == 0 || topo.virtio_irq == 0 ||
++            if (topo.virtio_mmio_phys == 0 ||
+                 topo.virtio_mmio_size == 0) {
+                 return n;
+             }
+-            transport = 3;
++            transport = 2;
+         } else if (topo.backend == display_topology::Backend::Ramfb) {
+             if (topo.fwcfg_mmio_phys == 0 || topo.fwcfg_mmio_size == 0) {
+                 return n;
+@@ -751,8 +763,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+             out[n++] = CapSpec{CapKind::MMIO, topo.virtio_mmio_phys,
+                                topo.virtio_mmio_size, 0, 0, 0, 0,
+                                CapTag::VIRTIO_MMIO};
+-            out[n++] = CapSpec{CapKind::IRQ, 0, 0, topo.virtio_irq, 0, 0, 0,
+-                               CapTag::VIRTIO_IRQ};
+             out[n++] = CapSpec{CapKind::DMA_REGION, 0,
+                                2 * arch::PAGE_SIZE, 0, 0, 0, 0,
+                                CapTag::DMA_REGION};
+@@ -765,7 +775,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+                                CapTag::DMA_REGION};
+         }
+ #endif
+-        (void)transport;
+         return n;
      }
-@@ -752,6 +756,11 @@ bool tx_flush_ack(uint64_t timeout_ticks) noexcept {
-     if (!pd_registry::role_alive(sdf::PdRole::SERIAL)) {
-         return true; // PD dead: no ring owner, raw path already used
+     case PdRole::BLOCK:
+diff --git a/src/kernel/task/boot_sdf.hpp b/src/kernel/task/boot_sdf.hpp
+index 98dcc8102..193389e68 100644
+--- a/src/kernel/task/boot_sdf.hpp
++++ b/src/kernel/task/boot_sdf.hpp
+@@ -99,9 +99,9 @@ enum class CapTag : uint8_t {
+ ///        KBD (x86_64 only): [KBD_IRQ, KBD_MMIO, KBD_INPUT] (3 caps);
+ ///        RTC: [RTC_MMIO, RTC_IRQ?]; FB (S2): [CONSOLE_RING,
+ ///        CONSOLE_STATUS, SCANOUT x1..4, transport caps: none on x86_64
+-///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 4KiB, VIRTIO_IRQ,
+-///        DMA_REGION 2 pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION
+-///        2 pages), only when the DMA/IOMMU gate allows device caps];
++///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 0x200, DMA_REGION 2
++///        pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION 2 pages),
++///        discovery-gated off-x86 (#774; polled, no VIRTIO_IRQ)];
+ ///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3,
+ ///                  VFS_BLOCK_SHARED?] (the trailing FRAME alias is
+ ///                  emitted only when CONFIG_BLOCK_SRV=1 and the shared
+diff --git a/userspace/console.c b/userspace/console.c
+index 5048aaed9..30ab31325 100644
+--- a/userspace/console.c
++++ b/userspace/console.c
+@@ -8,8 +8,9 @@
+  *   SCANOUT x1..4  scanout chunks (x86 LFB MMIO; off-x86 FRAME pins over
+  *                  the SDF-minted contiguous PMM backing)
+  *   x86_64 LFB: no transport caps.
+- *   aarch64/riscv64 virtio-gpu: VIRTIO_MMIO (4KiB) + VIRTIO_IRQ +
+- *                  DMA_REGION (2 pages, queue + command staging).
++ *   aarch64/riscv64 virtio-gpu: VIRTIO_MMIO (0x200 slot region, page
++ *                  mapped with intra-page offset) + DMA_REGION (2 pages,
++ *                  polled completion; no IRQ cap).
+  *   aarch64/riscv64 ramfb: FWCFG_MMIO (0x09020000/0x10100000, 4KiB) +
+  *                  DMA_REGION (2 pages, fw_cfg DMA staging).
+  * The kernel only discovered topology and minted frames; this PD owns
+@@ -961,16 +962,22 @@ static int vio_submit(const void *req, uint32_t req_len, uint32_t resp_len,
+     uint8_t *avail = (uint8_t *)(g_dma_va + VIO_DMA_QUEUE_AVAIL_OFF);
+     *(volatile uint16_t *)(avail + 0) = 0; /* flags */
+     uint16_t *ring = (uint16_t *)(avail + 4);
+-    ring[g_vq_avail_idx % VIO_QUEUE_SIZE] = 0;
++    volatile uint16_t *avail_idx = (volatile uint16_t *)(avail + 2);
++    /* #774: snapshot_restore rewinds the console PD .data while the shared
++     * DMA frame and QEMU queue keep their indices; read the live ring idx
++     * instead of a cached global so the queue never moves backwards. */
++    uint16_t cur_avail = *avail_idx;
++    ring[cur_avail % VIO_QUEUE_SIZE] = 0;
+     fwcfg_barrier();
+-    g_vq_avail_idx++;
+-    *(volatile uint16_t *)(avail + 2) = (uint16_t)g_vq_avail_idx;
++    *avail_idx = (uint16_t)(cur_avail + 1);
++    g_vq_avail_idx = (uint32_t)(cur_avail + 1);
+     fwcfg_barrier();
+-    vwrite32(VIO_MMIO_QUEUE_NOTIFY, 0);
+     volatile uint16_t *used_idx =
+         (volatile uint16_t *)(g_dma_va + VIO_DMA_QUEUE_USED_OFF + 2);
++    uint16_t wait_last = *used_idx;
++    vwrite32(VIO_MMIO_QUEUE_NOTIFY, 0);
+     int timeout = 1000000;
+-    while (timeout-- > 0 && *used_idx == g_vq_used_last) {
++    while (timeout-- > 0 && *used_idx == wait_last) {
+         cpu_relax();
      }
-+    // #777: the flush bound is tick-driven (TimerWheel expiry from timer IRQ);
-+    // fail closed while the system tick is disarmed (raw UART fallback).
-+    if (!arch::Timer::system_tick_armed()) {
-+        return false;
-+    }
-     if (serial_isr_or_invalid_context()) {
-         return false;
-     }
-@@ -1862,7 +1871,8 @@ void flush_before_exit() noexcept {
-     // A test may intentionally disable preemption (set_preemptible(false));
-     // the tick then skips dispatch, so the serial PD can never run and a
-     // blocking flush/ack would deadlock until snapshot_restore restores the
--    // scheduler mode (#766).  Skip the RPC in that state.
-+    // scheduler mode (#766).  Skip the RPC in that state.  A disarmed arch
-+    // timer (#777) also fails closed inside tx_flush_ack().
-     if (!Scheduler::is_preemptible())
-         return;
-     if (sdf::pd_owns_device(sdf::PdRole::SERIAL)) {
+     if (timeout <= 0) {
+@@ -1279,12 +1286,16 @@ static int bind_transport_cap(const struct DriverCapDesc *desc) {
+         if (g_virtio_mapped) {
+             return desc->handle == g_virtio_handle ? 0 : -16;
+         }
++        if (desc->kind != DRV_CAP_KIND_MMIO || desc->phys == 0 ||
++            desc->size == 0) {
++            return -22;
++        }
+         unsigned long va = 0;
+         int rc = map_mmio((unsigned long)desc->handle, &va);
+         if (rc != 0) {
+             return rc;
+         }
+-        g_virtio_va = va;
++        g_virtio_va = va + ((unsigned long)desc->phys & (CONSOLE_PAGE - 1));
+         g_virtio_phys = (unsigned long)desc->phys;
+         g_virtio_size = (unsigned long)desc->size;
+         g_virtio_handle = (unsigned long)desc->handle;
+@@ -1307,12 +1318,16 @@ static int bind_transport_cap(const struct DriverCapDesc *desc) {
+         if (g_fwcfg_mapped) {
+             return desc->handle == g_fwcfg_handle ? 0 : -16;
+         }
++        if (desc->kind != DRV_CAP_KIND_MMIO || desc->phys == 0 ||
++            desc->size == 0) {
++            return -22;
++        }
+         unsigned long va = 0;
+         int rc = map_mmio((unsigned long)desc->handle, &va);
+         if (rc != 0) {
+             return rc;
+         }
+-        g_fwcfg_va = va;
++        g_fwcfg_va = va + ((unsigned long)desc->phys & (CONSOLE_PAGE - 1));
+         g_fwcfg_phys = (unsigned long)desc->phys;
+         g_fwcfg_size = (unsigned long)desc->size;
+         g_fwcfg_handle = (unsigned long)desc->handle;
+@@ -1414,6 +1429,12 @@ static int console_mode(uint32_t pitch, uint32_t width, uint32_t height,
+         publish_geometry();
+         publish_map_state();
+         g_dirty = 0;
++    } else if (g_backend == CONSOLE_BACKEND_VIRTIO_GPU) {
++        /* #774: snapshot_restore/handle-rebind may rewind host ring state
++         * while QEMU keeps its queue; re-reset/reprogram before reuse. */
++        if (virtio_gpu_setup() != 0) {
++            return -5;
++        }
+     } else if (width != 0 && height != 0 && g_backend == CONSOLE_BACKEND_LFB) {
+         /* idempotent re-bind truth check */
+         if (pitch != g_pitch || width != g_width || height != g_height ||

@@ -25,8 +25,8 @@
 ///        Device programming, queues and render belong to the console PD
 ///        (`userspace/console.c`) through SDF-conveyed caps.  The SDF
 ///        compose path mints the scanout PMM backing for RAM-backed
-///        backends (cooling-off/no-SMMU policy degrades off-x86 to
-///        serial-only text by emitting no scanout/transport caps).
+///        backends; off-x86 caps are discovery-gated (#774 page-granular
+///        MMIO; NET/BLOCK gates stay fail-closed until #168/#577).
 
 #include <types.hpp>
 
@@ -37,7 +37,7 @@ namespace display_topology {
 enum class Backend : uint8_t {
     None = 0,          ///< No display transport discovered.
     Multiboot2Lfb = 1, ///< x86_64 multiboot2 linear framebuffer (MMIO).
-    VirtioGpu = 2,     ///< aarch64/riscv64 virtio-gpu MMIO + IRQ.
+    VirtioGpu = 2,     ///< aarch64/riscv64 virtio-gpu MMIO (polled).
     Ramfb = 3,         ///< aarch64/riscv64 fw_cfg MMIO ramfb.
 };
 
@@ -83,8 +83,8 @@ bool capture() noexcept;
 /// @brief Last captured topology (default None before capture).
 const Topology &get() noexcept;
 
-/// @brief True when the current arch carries a DMA gate (always true on
-///        x86_64 LFB; off-x86 requires a probed IOMMU/SMMU — #168/#577).
+/// @brief True when display caps are allowed (x86_64 LFB; off-x86
+///        discovery-gated VirtioGpu/Ramfb; page-granular MMIO, #774).
 bool dma_allowed() noexcept;
 
 /// @brief Mint path: allocate the single contiguous user PMM scanout

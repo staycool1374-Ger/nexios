@@ -1183,6 +1183,12 @@ uint32_t color_byte(uint32_t color, unsigned shift) noexcept {
 
 void init() noexcept {
     (void)display_topology::capture();
+#if !defined(CONFIG_ARCH_X86_64)
+    // #774: keep off-x86 FB push disabled until the post-daemon-wait
+    // warm bind/set_fb_enabled(true); lazy bind during early boot logs
+    // would otherwise run GPU setup inside the daemon-wait window.
+    s_fb_enabled = false;
+#endif
 }
 
 bool available() noexcept { return true; }

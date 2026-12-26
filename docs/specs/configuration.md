@@ -312,11 +312,13 @@ the post-flip `net_pd_caps`/`net_degraded_no_device`/
 `CONFIG_DRIVER_PD_BLOCK` is retired (enabling it build-errors and directs to
 `CONFIG_BLOCK_SRV`). DMA-owner policy: only x86_64 has a probed IOMMU gate
 (VT-d, #4/#9); aarch64 SMMU (#168) and riscv64 IOMMU (#577) are pending, so
-DMA-owning PDs net-pd and console virtio-gpu/ramfb get no DMA/IRQ/MMIO
-device caps on those arches and run degraded/fail-closed (the NET row
-composes zero caps via the explicit allowlist) until those land.  block-srv
-is the single documented BLOCK_SRV-only exception (#773): captured virtio-blk
-MMIO+IRQ caps are emitted off-x86 under the trusted-QEMU-device assumption;
+DMA-owning PD net-pd gets no DMA/IRQ/MMIO device caps on those arches and
+runs degraded/fail-closed (the NET row composes zero caps via the explicit
+allowlist) until those land.  Documented exceptions: block-srv emits its
+captured virtio-blk MMIO+IRQ pair (#773 BLOCK_SRV-only trusted-QEMU
+exception), and the FB display row is discovery-gated off-x86 (#774
+owner-approved display-DMA exception: VIRTIO_MMIO 0x200 page-granular
+covering co-located virtio-mmio slots + DMA_REGION, polled, no VIRTIO_IRQ);
 #168/#577 remain tracked.
 
 ### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)

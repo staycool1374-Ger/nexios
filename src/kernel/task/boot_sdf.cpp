@@ -139,13 +139,17 @@ bool dma_allowed() noexcept {
     // x86_64 has the VT-d gate; the LFB path itself needs no DMA.
     return true;
 #else
-    // aarch64 SMMU (#168) / riscv IOMMU (#577) pending: without a probed
-    // IOMMU no DMA/IRQ/MMIO device caps are emitted (serial-only
-    // degraded console text).
-    return kernel::iommu::IoMmuManager::probe();
+    // #774 display-row discovery exception (owner-approved): VirtioGpu/
+    // Ramfb caps are emitted when the backend was discovered, even though
+    // SMMU (#168) / RISC-V IOMMU (#577) remain unimplemented.  NET/BLOCK
+    // IoMmuManager::probe() gates are unchanged (fail-closed).
+    return g_topology.backend == Backend::VirtioGpu ||
+           g_topology.backend == Backend::Ramfb;
 #endif
 }
 bool capture() noexcept {
+    const uint64_t keep_phys = g_topology.scanout_phys;
+    const uint64_t keep_bytes = g_topology.scanout_bytes;
     g_topology = Topology{};
 #if defined(CONFIG_ARCH_X86_64)
     const uint64_t tag_addr = mb2_find_tag(8);
@@ -183,7 +187,7 @@ bool capture() noexcept {
         g_topology.ram_backed = true;
         g_topology.needs_dma = true;
         g_topology.virtio_mmio_phys = transport.mmio_base_phys;
-        g_topology.virtio_mmio_size = 0x1000U;
+        g_topology.virtio_mmio_size = arch::VIRTIO_MMIO_REGION_SIZE;
         g_topology.virtio_irq = transport.mmio_irq;
     } else {
         if (kernel::fwcfg::discovery_ramfb_present()) {
@@ -201,6 +205,12 @@ bool capture() noexcept {
         }
     }
 #endif
+    if (keep_phys != 0 && g_topology.scanout_phys == 0) {
+        g_topology.scanout_phys = keep_phys;
+        if (g_topology.scanout_bytes == 0) {
+            g_topology.scanout_bytes = keep_bytes;
+        }
+    }
     return g_topology.backend != Backend::None;
 }
 bool ensure_scanout_backing() noexcept {
@@ -676,11 +686,13 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         //   CONSOLE_STATUS DMA_REGION render/status counters;
         //   SCANOUT x1..4  scanout chunks (x86_64 LFB MMIO; off-x86
         //                  FRAME pins over the SDF-minted PMM backing);
-        //   off-x86 transport caps (only with a DMA gate): virtio-gpu
-        //                  VIRTIO_MMIO (4 KiB) + VIRTIO_IRQ + DMA_REGION
-        //                  (2 pages), or ramfb FWCFG_MMIO (4 KiB) +
-        //                  DMA_REGION (2 pages). No fw_cfg I/O-port caps
-        //                  and no x86 fw_cfg/ramfb.
+        //   off-x86 transport caps (discovery-gated, #774): virtio-gpu
+        //                  VIRTIO_MMIO (0x200 region) + DMA_REGION (2
+        //                  pages), or ramfb FWCFG_MMIO (4 KiB) +
+        //                  DMA_REGION (2 pages). No VIRTIO_IRQ (polled
+        //                  transport), no fw_cfg I/O-port caps, no x86
+        //                  fw_cfg/ramfb.  The MMIO cap is page-granular
+        //                  (covers co-located virtio-mmio slots).
         // A truncated/undiscovered display row returns only the two
         // channel caps; the client refuses to bind (serial-only fallback).
         uint64_t n = 0;
@@ -717,11 +729,11 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         uint64_t transport = 0;
 #if !defined(CONFIG_ARCH_X86_64)
         if (topo.backend == display_topology::Backend::VirtioGpu) {
-            if (topo.virtio_mmio_phys == 0 || topo.virtio_irq == 0 ||
+            if (topo.virtio_mmio_phys == 0 ||
                 topo.virtio_mmio_size == 0) {
                 return n;
             }
-            transport = 3;
+            transport = 2;
         } else if (topo.backend == display_topology::Backend::Ramfb) {
             if (topo.fwcfg_mmio_phys == 0 || topo.fwcfg_mmio_size == 0) {
                 return n;
@@ -751,8 +763,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
             out[n++] = CapSpec{CapKind::MMIO, topo.virtio_mmio_phys,
                                topo.virtio_mmio_size, 0, 0, 0, 0,
                                CapTag::VIRTIO_MMIO};
-            out[n++] = CapSpec{CapKind::IRQ, 0, 0, topo.virtio_irq, 0, 0, 0,
-                               CapTag::VIRTIO_IRQ};
             out[n++] = CapSpec{CapKind::DMA_REGION, 0,
                                2 * arch::PAGE_SIZE, 0, 0, 0, 0,
                                CapTag::DMA_REGION};
@@ -765,7 +775,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
                                CapTag::DMA_REGION};
         }
 #endif
-        (void)transport;
         return n;
     }
     case PdRole::BLOCK:

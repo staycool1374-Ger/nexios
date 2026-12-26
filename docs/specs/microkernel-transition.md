@@ -1437,16 +1437,17 @@ S0 contract details (normative; implemented per slice):
   final-exit paths only, never runtime ownership.
 - **FB tags:** `CONSOLE_RING`, `CONSOLE_STATUS`, up to four `SCANOUT` chunks
   (row slots 2..5); x86 scanout MMIO only, no transport caps; aarch64/riscv
-  virtio-gpu `VIRTIO_MMIO` + `VIRTIO_IRQ` + `DMA_REGION` or ramfb
-  `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, size 0x1000) +
-  `DMA_REGION`; no fw_cfg I/O-port caps and no x86 fw_cfg/ramfb.
+  discovery-gated virtio-gpu `VIRTIO_MMIO` (0x200 region) + `DMA_REGION` or
+  ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
+  `DMA_REGION` (polled; no `VIRTIO_IRQ`, #774); no fw_cfg I/O-port caps and
+  no x86 fw_cfg/ramfb.
 - **DMA / no-SMMU:** x86_64 VT-d is the only probed DMA gate; aarch64 SMMU
-  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd and console
-  virtio-gpu/ramfb receive no DMA/IRQ/MMIO device caps and run
-  degraded/fail-closed (serial console text/no device) until those land.
-  block-srv is the single documented BLOCK_SRV-only exception (#773):
-  captured virtio-blk MMIO+IRQ caps emit off-x86 (trusted QEMU virt device;
-  #168/#577 tracked).
+  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd receives no DMA/IRQ/MMIO
+  device caps and runs degraded/fail-closed until those land.  Exceptions:
+  block-srv emits its captured virtio-blk MMIO+IRQ pair (#773 BLOCK_SRV-only
+  trusted-QEMU exception) and the FB display row is discovery-gated (#774
+  owner-approved display-DMA exception; page-granular MMIO cap covers
+  co-located virtio-mmio slots); #168/#577 tracked.
 - **#517/VFSD ABI:** `VFS_SRV` TaskDef entry remains `"vfsd"`; kernel
   `cap/fd_table` owns per-task fd→channel cap/ref/flags/offset, local
   lseek/fstat/fcntl/dup/fork and special kinds `PIPE_CHANNEL`,
@@ -1473,9 +1474,10 @@ rows; the row/code builds with NET=1 on all three arches.
 `CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
 `drv-block` is not registered/spawned. DMA-owner policy is enforced by the
 row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
-riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd/console and
-run degraded fail-closed; block-srv emits its captured virtio-blk pair as the
-documented BLOCK_SRV-only exception (#773). Legacy `driver/virtio_*` net programming is compiled out under
+riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd and run
+degraded fail-closed; block-srv emits its captured virtio-blk pair (#773)
+and the FB display row is discovery-gated (#774) as documented exceptions.
+Legacy `driver/virtio_*` net programming is compiled out under
 the flip (old files remain for S5 deletion).
 
 
