@@ -1,484 +1,892 @@
-diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
-index 21fedf832..8b13e8dbb 100644
---- a/docs/specs/configuration.md
-+++ b/docs/specs/configuration.md
-@@ -312,11 +312,13 @@ the post-flip `net_pd_caps`/`net_degraded_no_device`/
- `CONFIG_DRIVER_PD_BLOCK` is retired (enabling it build-errors and directs to
- `CONFIG_BLOCK_SRV`). DMA-owner policy: only x86_64 has a probed IOMMU gate
- (VT-d, #4/#9); aarch64 SMMU (#168) and riscv64 IOMMU (#577) are pending, so
--DMA-owning PDs net-pd and console virtio-gpu/ramfb get no DMA/IRQ/MMIO
--device caps on those arches and run degraded/fail-closed (the NET row
--composes zero caps via the explicit allowlist) until those land.  block-srv
--is the single documented BLOCK_SRV-only exception (#773): captured virtio-blk
--MMIO+IRQ caps are emitted off-x86 under the trusted-QEMU-device assumption;
-+DMA-owning PD net-pd gets no DMA/IRQ/MMIO device caps on those arches and
-+runs degraded/fail-closed (the NET row composes zero caps via the explicit
-+allowlist) until those land.  Documented exceptions: block-srv emits its
-+captured virtio-blk MMIO+IRQ pair (#773 BLOCK_SRV-only trusted-QEMU
-+exception), and the FB display row is discovery-gated off-x86 (#774
-+owner-approved display-DMA exception: VIRTIO_MMIO 0x200 page-granular
-+covering co-located virtio-mmio slots + DMA_REGION, polled, no VIRTIO_IRQ);
- #168/#577 remain tracked.
+diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
+index b7343bd46..6cc0fc4fb 100644
+--- a/docs/specs/irq-preemption-contract.md
++++ b/docs/specs/irq-preemption-contract.md
+@@ -27,7 +27,7 @@ Outer → inner: `Sched(1)` → `Queue(2)` → `Leaf(3)`. Unranked locks are inv
+ | `g_iopb_lock` | Leaf | `arch/x86_64/hal/iopb.cpp:53` (order already documented there) |
+ | `wake_mailbox_lock_[]`, `zombie_lock_`, pager/registry locks | Unranked | Deliberately unchecked in M2; re-audited by M8 x86 IRQ hardening |
  
- ### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)
-diff --git a/docs/specs/console-pd.md b/docs/specs/console-pd.md
-index 5b1a47268..177d2abe8 100644
---- a/docs/specs/console-pd.md
-+++ b/docs/specs/console-pd.md
-@@ -3,9 +3,9 @@
- `userspace/console.c` (+ `font8x16.h`, `driver_pd.h` console section; the
- legacy `userspace/fb-pd.c` is retired and pending S5 deletion) is
- the framebuffer **emulation** PD: #48 owns the device cap, #51 owns
--what the pixels mean. Zero IRQ on x86 (bounded 99-tick recv wait + 1-tick
--IRQ poll on off-x86 virtio-gpu; #750 clear wake_flag before console_drain)
--ring is mapped, block-forever before MAP).
-+what the pixels mean. Zero IRQ on all arches (bounded 99-tick recv wait +
-+ring wake; polled virtio-gpu transport; #750 clear wake_flag before
-+console_drain) ring is mapped, block-forever before MAP).
+-Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on depth counter (`spinlock_held_by_current_count`). DEBUG stack access is local-CPU interrupt-atomic: a short save/cli/restore scope on the runtime paths (#716), and the test-only reset keeps its `arch::IrqGuard` - so a same-CPU ISR can never tear a record or fabricate a holder. Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
++Enforcement: `sync::spinlock_order` records global owner-table acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on owner-table census (`spinlock_held_by_current_count`). DEBUG stack access is local-CPU interrupt-atomic: a short save/cli/restore scope on the runtime paths (#716), and the test-only reset keeps its `arch::IrqGuard` - so a same-CPU ISR can never tear a record or fabricate a holder. Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
  
- ## Wire (`DriverRpc`, same 48 B budget as the serial PD)
+ ## 3. INV-C1: no spinlock across a blocking point
  
-@@ -80,16 +80,19 @@ retired after console gates (S2/S5).
- Owner is `userspace/console.c` on `PdRole::FB` (`bin/console.c.elf`).
- FB SDF row tagged caps: `CONSOLE_RING`, `CONSOLE_STATUS`, `SCANOUT`
- chunks 1..4 (slots 2..5). x86_64: scanout LFB MMIO only. aarch64/riscv64:
--virtio-gpu `VIRTIO_MMIO` (4 KiB) + `VIRTIO_IRQ` + `DMA_REGION` (2 pages)
--or ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
--`DMA_REGION`, only behind the DMA/IOMMU gate; no fw_cfg I/O-port caps and
--no x86 fw_cfg/ramfb. SDF mint allocates contiguous PMM scanout backing;
--kernel `console_client` provides ring text/control (`len==0`, byte1
--command, bytes2..7 payload), geometry/status and test capture seam.
--No-SMMU aarch64/riscv64 degrades to serial-only console text. Legacy
--`Framebuffer`/`Terminal` path stays only when `CONFIG_DRIVER_PD_FB=0`;
--pending config flip raises `CONFIG_DRIVER_PD_MAX_CAPS=16` and sets
--`CONFIG_DRIVER_PD_FB=1` after QE migration.
-+virtio-gpu `VIRTIO_MMIO` (0x200 region, page-mapped with intra-page
-+offset applied by the PD) + `DMA_REGION` (2 pages), or ramfb `FWCFG_MMIO`
-+(0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) + `DMA_REGION`; no
-+`VIRTIO_IRQ` cap off-x86 (polled transport; keeps off-x86 IRQ-delivery
-+baseline empty), no fw_cfg I/O-port caps, no x86 fw_cfg/ramfb.  The FB row
-+is discovery-gated off-x86 (#774 owner-approved policy delta: no-SMMU
-+display device DMA accepted; MMIO cap is page-granular covering
-+co-located virtio-mmio slots; #168/#577 tracked). SDF mint allocates
-+contiguous PMM scanout backing; kernel `console_client` provides ring
-+text/control (`len==0`, byte1 command, bytes2..7 payload),
-+geometry/status and test capture seam. Undiscovered backends degrade to
-+serial-only console text. Legacy `Framebuffer`/`Terminal` path stays only
-+when `CONFIG_DRIVER_PD_FB=0`; `CONFIG_DRIVER_PD_FB=1` default since #750.
- 
- ## #476 S5-A console closure (landed; defaults OFF)
- 
-diff --git a/docs/specs/driver-pds.md b/docs/specs/driver-pds.md
-index 3bacc8bf2..56b579f0e 100644
---- a/docs/specs/driver-pds.md
-+++ b/docs/specs/driver-pds.md
-@@ -12,7 +12,7 @@ routing slots only.
- | serial | serial-pd.c.elf | Mmio COM1 (io_port) | TX+RX owned (#51 step-c); kernel keeps panic raw_write fallback only |
- | kbd | kbd-pd.c.elf | IRQ 33 + IOPORT 0x60–0x64 (x86) | arch stub off-x86 (decoder stays UART) |
- | rtc | rtc-pd.c.elf | CMOS ports / PL031 / Goldfish (per arch) | no IRQ; feeds timer-srv (#241) |
--| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ on x86; off-x86 virtio-gpu IRQ + DMA_REGION or ramfb FWCFG_MMIO; emulation = #51/#476 |
-+| fb | console.c.elf | tagged SHM text ring + status page + 1..4 scanout chunks (sole console PD; § #476 S2) | zero IRQ all arches; off-x86 discovery-gated virtio-gpu VIRTIO_MMIO (0x200) + DMA_REGION or ramfb FWCFG_MMIO + DMA_REGION (polled, #774); emulation = #51/#476 |
- | block | block-pd.c.elf (retired) | — (sole owner: `block-srv.c.elf` on `PdRole::BLOCK_SRV`) | `CONFIG_DRIVER_PD_BLOCK`/`drv-block` retired (#476 S3); legacy files pending S5 deletion |
- | net | net-pd.c.elf | tagged `NET_MMIO` + `NET_IRQ` + `NET_DMA` + `NET_RX_RING` + `NET_TX_RING` + `NET_SHARED_WINDOW` (#476 S3) | real virtio-net PD on x86_64; zero caps explicit degraded/no-device row; off-x86 no caps until SMMU #168 / IOMMU #577 |
- 
-@@ -256,7 +256,8 @@ accessed via `ipc/driver_client.hpp` facade and retires in S5.
- DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
- RISC-V IOMMU (#577), except block-srv which emits its captured virtio-blk
- MMIO+IRQ pair under the documented BLOCK_SRV-only trusted-QEMU exception
--(#773). S0 changes no runtime knob/default.
-+(#773), and the discovery-gated FB display row (#774 owner-approved
-+display-DMA exception; page-granular MMIO). S0 changes no runtime knob/default.
- Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;
- mirrored tags (`DRV_CAP_TAG_*`, values 0..26): NONE, SERIAL_UART/SERIAL_TX/
- SERIAL_RX, KBD_IRQ/KBD_MMIO/KBD_INPUT, RTC_MMIO/RTC_IRQ, CONSOLE_RING/
-diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
-index 0b5542851..55ad72d6e 100644
---- a/docs/specs/microkernel-transition.md
-+++ b/docs/specs/microkernel-transition.md
-@@ -1437,16 +1437,17 @@ S0 contract details (normative; implemented per slice):
-   final-exit paths only, never runtime ownership.
- - **FB tags:** `CONSOLE_RING`, `CONSOLE_STATUS`, up to four `SCANOUT` chunks
-   (row slots 2..5); x86 scanout MMIO only, no transport caps; aarch64/riscv
--  virtio-gpu `VIRTIO_MMIO` + `VIRTIO_IRQ` + `DMA_REGION` or ramfb
--  `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, size 0x1000) +
--  `DMA_REGION`; no fw_cfg I/O-port caps and no x86 fw_cfg/ramfb.
-+  discovery-gated virtio-gpu `VIRTIO_MMIO` (0x200 region) + `DMA_REGION` or
-+  ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
-+  `DMA_REGION` (polled; no `VIRTIO_IRQ`, #774); no fw_cfg I/O-port caps and
-+  no x86 fw_cfg/ramfb.
- - **DMA / no-SMMU:** x86_64 VT-d is the only probed DMA gate; aarch64 SMMU
--  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd and console
--  virtio-gpu/ramfb receive no DMA/IRQ/MMIO device caps and run
--  degraded/fail-closed (serial console text/no device) until those land.
--  block-srv is the single documented BLOCK_SRV-only exception (#773):
--  captured virtio-blk MMIO+IRQ caps emit off-x86 (trusted QEMU virt device;
--  #168/#577 tracked).
-+  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd receives no DMA/IRQ/MMIO
-+  device caps and runs degraded/fail-closed until those land.  Exceptions:
-+  block-srv emits its captured virtio-blk MMIO+IRQ pair (#773 BLOCK_SRV-only
-+  trusted-QEMU exception) and the FB display row is discovery-gated (#774
-+  owner-approved display-DMA exception; page-granular MMIO cap covers
-+  co-located virtio-mmio slots); #168/#577 tracked.
- - **#517/VFSD ABI:** `VFS_SRV` TaskDef entry remains `"vfsd"`; kernel
-   `cap/fd_table` owns per-task fd→channel cap/ref/flags/offset, local
-   lseek/fstat/fcntl/dup/fork and special kinds `PIPE_CHANNEL`,
-@@ -1473,9 +1474,10 @@ rows; the row/code builds with NET=1 on all three arches.
- `CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
- `drv-block` is not registered/spawned. DMA-owner policy is enforced by the
- row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
--riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd/console and
--run degraded fail-closed; block-srv emits its captured virtio-blk pair as the
--documented BLOCK_SRV-only exception (#773). Legacy `driver/virtio_*` net programming is compiled out under
-+riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd and run
-+degraded fail-closed; block-srv emits its captured virtio-blk pair (#773)
-+and the FB display row is discovery-gated (#774) as documented exceptions.
-+Legacy `driver/virtio_*` net programming is compiled out under
- the flip (old files remain for S5 deletion).
- 
- 
-diff --git a/src/kernel/arch/hal/display_topology.hpp b/src/kernel/arch/hal/display_topology.hpp
-index 943714e81..00f082e12 100644
---- a/src/kernel/arch/hal/display_topology.hpp
-+++ b/src/kernel/arch/hal/display_topology.hpp
-@@ -25,8 +25,8 @@
- ///        Device programming, queues and render belong to the console PD
- ///        (`userspace/console.c`) through SDF-conveyed caps.  The SDF
- ///        compose path mints the scanout PMM backing for RAM-backed
--///        backends (cooling-off/no-SMMU policy degrades off-x86 to
--///        serial-only text by emitting no scanout/transport caps).
-+///        backends; off-x86 caps are discovery-gated (#774 page-granular
-+///        MMIO; NET/BLOCK gates stay fail-closed until #168/#577).
- 
- #include <types.hpp>
- 
-@@ -37,7 +37,7 @@ namespace display_topology {
- enum class Backend : uint8_t {
-     None = 0,          ///< No display transport discovered.
-     Multiboot2Lfb = 1, ///< x86_64 multiboot2 linear framebuffer (MMIO).
--    VirtioGpu = 2,     ///< aarch64/riscv64 virtio-gpu MMIO + IRQ.
-+    VirtioGpu = 2,     ///< aarch64/riscv64 virtio-gpu MMIO (polled).
-     Ramfb = 3,         ///< aarch64/riscv64 fw_cfg MMIO ramfb.
- };
- 
-@@ -83,8 +83,8 @@ bool capture() noexcept;
- /// @brief Last captured topology (default None before capture).
- const Topology &get() noexcept;
- 
--/// @brief True when the current arch carries a DMA gate (always true on
--///        x86_64 LFB; off-x86 requires a probed IOMMU/SMMU — #168/#577).
-+/// @brief True when display caps are allowed (x86_64 LFB; off-x86
-+///        discovery-gated VirtioGpu/Ramfb; page-granular MMIO, #774).
- bool dma_allowed() noexcept;
- 
- /// @brief Mint path: allocate the single contiguous user PMM scanout
-diff --git a/src/kernel/kernel.cpp b/src/kernel/kernel.cpp
-index 700c49164..61281b560 100644
---- a/src/kernel/kernel.cpp
-+++ b/src/kernel/kernel.cpp
-@@ -667,14 +667,46 @@ void init_task_main() {
-         // PD). Best-effort like the console bind above: a dead or absent
-         // rtc-pd leaves the server (and the anchor cell) DEGRADED.
-         (void)kernel::time::rtc_client::ensure_bound();
-+#endif
-+        // #774: console GPU warm-bind can take long enough for daemon
-+        // startup/ack messages to land in init's inbox after the settle
-+        // drain above; drain them again so the baseline snapshot is empty.
-+        {
-+            kernel::Message drain{};
-+            while (kernel::IPC::recv(drain)) {
-+            }
-+        }
-+#if !defined(CONFIG_ARCH_X86_64)
-+        // Off-x86 FB output stays off through boot/daemon wait (lazy GPU
-+        // bind must not sit inside the daemon-ready window); enable it
-+        // only after the warm bind above.
-+        if (kernel::console_client::display_available()) {
-+            kernel::console_client::set_fb_enabled(true);
-+        }
- #endif
-         kernel::test::run_registered(0);
- #else
-         kernel::test::set_class_auto_shutdown(false);
-+#if !defined(CONFIG_ARCH_X86_64)
-+        // #774: non-debug runs skip the debug warm-bind block; enable
-+        // off-x86 FB push once the daemon-ready wait is over, before the
-+        // release test class runs.
-+        if (kernel::console_client::display_available()) {
-+            kernel::console_client::set_fb_enabled(true);
-+        }
-+#endif
-         kernel::test::run_filtered(kernel::test::TF_RELEASE, false);
- #endif
-     }
- 
-+#if !defined(CONFIG_ARCH_X86_64)
-+    // #774: interactive/none-class boots bypass the test-runner branch;
-+    // enable off-x86 FB push once daemon startup has completed.
-+    if (kernel::console_client::display_available()) {
-+        kernel::console_client::set_fb_enabled(true);
-+    }
-+#endif
-+
-     // ── Create shell task ───────────────────────────────────────
-     {
-         auto *shell = kernel::TaskControlBlock::create(
-@@ -1686,9 +1718,11 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
-         g_run_tests = true;
-     }
- 
-+#if defined(CONFIG_ARCH_X86_64)
-     if (kernel::console_client::display_available()) {
-         kernel::console_client::set_fb_enabled(true);
-     }
-+#endif
- 
-     // Register shell commands before the shell task starts
-     service::Shell::init();
+diff --git a/docs/specs/test-harness.md b/docs/specs/test-harness.md
+index c44cf9670..3ac4c9e16 100644
+--- a/docs/specs/test-harness.md
++++ b/docs/specs/test-harness.md
+@@ -403,6 +403,23 @@ AP-allocating test must join before returning or it voids this assumption.
+   timeout (table-driven: `tools/test-policy.tsv`, default 120 s, heavy
+   aggregates 250 s, riscv64 400 s; outer 600 s / 1200 s riscv64) → TIMEOUT;
+   eof → QEMU_EXIT; host stall-watchdog 220s of no serial growth → pkill.
++  Guest serial/verdict output is file-backed into `serial.log` on all arches
++  (x86_64 debugcon/COM1; off-x86 `-serial file:serial.log -monitor none`, no
++  stdio mux); `recover_summary_from_serial` applies to all arches.  On a
++  stall trip the watchdog matches `qemu-system*` tag-anchored argv
++  (`[ -]name[ =]jarvis-<tag>` with trailing delimiter, no `nexios-rtos`
++  requirement), reads `/proc/<pid>/cmdline` (ps fallback), kills only the
++  matched QEMU PID(s), and logs `pid=<n>|none|error=<e>` on the
++  `[HOST-WATCHDOG]` line.  `/proc/<pid>/cmdline` (or ps) is read, but only
++  processes whose argv[0] basename starts with `qemu-system` qualify, so
++  `expect` and the `qemu-file-log.sh` wrapper (whose argv embeds the QEMU
++  command line) are never signalled.  `tools/qemu-file-log.sh` runs QEMU in its own
++  session via `setsid` when available, so the guarded isolated-pgid fallback
++  (`pgid==pid>1 && pgid!=runner pgid`) never targets expect's session;
++  expect survives QEMU death, hits its eof arm and writes `RESULT:
++  QEMU_EXIT` (a `stall_signatures` token), so stall-retry classification is
++  unchanged and a trip ends the attempt in ~220s (+2 s grace), not the outer
++  timeout.
+   Zero-test registry with `expected_empty=1` → `RESULT: NONE
+   (NO_TESTS_REGISTERED)` decided on sight (no retry; row
+   `STATUS: NO_TESTS_REGISTERED`, verdict OK) — accepted only when the log
 diff --git a/src/kernel/log/console_tx.cpp b/src/kernel/log/console_tx.cpp
-index 69cd9abd3..7192808ce 100644
+index 7192808ce..0323effc6 100644
 --- a/src/kernel/log/console_tx.cpp
 +++ b/src/kernel/log/console_tx.cpp
-@@ -1183,6 +1183,12 @@ uint32_t color_byte(uint32_t color, unsigned shift) noexcept {
+@@ -266,8 +266,8 @@ bool defer_required() noexcept {
+     if (!arch::interrupts_enabled()) return true;
+     if (arch::irq_guard_depth_own() != 0) return true;
+     if (kernel::isr_nesting_own() != 0) return true;
+-    // Cross-build held-lock census (#771): DEBUG owner-matched HeldLock
+-    // count (ceiling kMaxHeldLocks=8), release per-CPU depth counter.
++    // Cross-build held-lock census (#771/#778 r6): owner-matched; DEBUG
++    // g_held stack (8-entry ceiling), release global owner table.
+     if (sync::spinlock_held_by_current_count() != 0) return true;
+     if (kernel::scheduler_lock_depth_own() != 0) return true;
+     if (kernel::Scheduler::scheduler_lock_held()) return true;
+diff --git a/src/kernel/log/console_tx.hpp b/src/kernel/log/console_tx.hpp
+index 31e950268..a496d304d 100644
+--- a/src/kernel/log/console_tx.hpp
++++ b/src/kernel/log/console_tx.hpp
+@@ -61,18 +61,14 @@ void emit_char(char c) noexcept;
+ ///        A null pointer is treated as an empty string.
+ void emit_str(const char *s) noexcept;
  
- void init() noexcept {
-     (void)display_topology::capture();
-+#if !defined(CONFIG_ARCH_X86_64)
-+    // #774: keep off-x86 FB push disabled until the post-daemon-wait
-+    // warm bind/set_fb_enabled(true); lazy bind during early boot logs
-+    // would otherwise run GPU setup inside the daemon-wait window.
-+    s_fb_enabled = false;
-+#endif
- }
+-/// @brief Drain at most kConsoleTxDrainMaxBytes deferred bytes if this is a
+-///        safe point (predicate false, ring non-empty, no emergency latch).
+-///        No-op otherwise.  Takes no lock.
+-/// @param skip_if_arm_pending When true (release-hook call sites only), skip
+-///        the drain while a deferred switch arm is published so a BLOCKED
+-///        zombie context cannot synchronously emit wire bytes; the next
+-///        post-apply safe point or explicit flush (default false) drains.
++/// @brief Drain <= kConsoleTxDrainMaxBytes deferred bytes if predicate
++///        false, ring non-empty, no emergency latch; else no-op; lock-free.
++/// @param skip_if_arm_pending Release hooks only: skip while a deferred
++///        switch arm is published (explicit flush/default false drains).
+ void console_flush_safe_point(bool skip_if_arm_pending = false) noexcept;
  
- bool available() noexcept { return true; }
-diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
-index d2ca24240..f882fe4e2 100644
---- a/src/kernel/nexios_config.h
-+++ b/src/kernel/nexios_config.h
-@@ -857,12 +857,12 @@
- ///
- /// DMA-owner policy (#476 S3): only x86_64 has a probed IOMMU gate
- /// (VT-d, issues #4/#9).  aarch64 SMMU (#168) and riscv64 IOMMU (#577)
--/// are pending: DMA-owning PDs — block-srv, net-pd, and console
--/// virtio-gpu/ramfb — receive no DMA/IRQ/MMIO device caps on those
--/// arches and run fail-closed/degraded (serial console text / no NIC)
--/// until those issues land.  x86_64 is the DMA gate; the SDF NET row
--/// returns zero caps (explicit degraded allowlist) when no device or DMA
--/// gate is captured.
-+/// are pending: net-pd receives no DMA/IRQ/MMIO device caps off-x86 and
-+/// runs fail-closed/degraded until those land.  block-srv emits its
-+/// captured virtio-blk pair (#773 BLOCK_SRV-only exception); the display
-+/// row is discovery-gated (#774 owner-approved FB exception; 0x200 MMIO
-+/// page-granular).  x86_64 is the DMA gate; the SDF NET row returns zero
-+/// caps (explicit degraded allowlist) when no device or DMA gate exists.
- #ifndef CONFIG_DRIVER_PD_SERIAL
- #define CONFIG_DRIVER_PD_SERIAL 1
- #endif
-diff --git a/src/kernel/task/boot_sdf.cpp b/src/kernel/task/boot_sdf.cpp
-index 9a505ceb7..a2f6d8ae4 100644
---- a/src/kernel/task/boot_sdf.cpp
-+++ b/src/kernel/task/boot_sdf.cpp
-@@ -139,13 +139,17 @@ bool dma_allowed() noexcept {
-     // x86_64 has the VT-d gate; the LFB path itself needs no DMA.
-     return true;
- #else
--    // aarch64 SMMU (#168) / riscv IOMMU (#577) pending: without a probed
--    // IOMMU no DMA/IRQ/MMIO device caps are emitted (serial-only
--    // degraded console text).
--    return kernel::iommu::IoMmuManager::probe();
-+    // #774 display-row discovery exception (owner-approved): VirtioGpu/
-+    // Ramfb caps are emitted when the backend was discovered, even though
-+    // SMMU (#168) / RISC-V IOMMU (#577) remain unimplemented.  NET/BLOCK
-+    // IoMmuManager::probe() gates are unchanged (fail-closed).
-+    return g_topology.backend == Backend::VirtioGpu ||
-+           g_topology.backend == Backend::Ramfb;
- #endif
- }
- bool capture() noexcept {
-+    const uint64_t keep_phys = g_topology.scanout_phys;
-+    const uint64_t keep_bytes = g_topology.scanout_bytes;
-     g_topology = Topology{};
- #if defined(CONFIG_ARCH_X86_64)
-     const uint64_t tag_addr = mb2_find_tag(8);
-@@ -183,7 +187,7 @@ bool capture() noexcept {
-         g_topology.ram_backed = true;
-         g_topology.needs_dma = true;
-         g_topology.virtio_mmio_phys = transport.mmio_base_phys;
--        g_topology.virtio_mmio_size = 0x1000U;
-+        g_topology.virtio_mmio_size = arch::VIRTIO_MMIO_REGION_SIZE;
-         g_topology.virtio_irq = transport.mmio_irq;
-     } else {
-         if (kernel::fwcfg::discovery_ramfb_present()) {
-@@ -201,6 +205,12 @@ bool capture() noexcept {
-         }
-     }
- #endif
-+    if (keep_phys != 0 && g_topology.scanout_phys == 0) {
-+        g_topology.scanout_phys = keep_phys;
-+        if (g_topology.scanout_bytes == 0) {
-+            g_topology.scanout_bytes = keep_bytes;
+-/// @brief Bounded task-context pre-exit flush (#476 S1): drains the
+-///        deferred ring and flushes/acks the serial-pd TX ring; must run
+-///        with interrupts enabled before qemu_debug_exit/arch::cli().
++/// @brief Bounded task-context pre-exit flush (#476 S1): drain deferred
++///        ring and flush/ack serial-pd TX ring before qemu_debug_exit/cli.
+ void console_flush_before_exit() noexcept;
+ 
+ /// @brief Panic/halt path (calling CPU only): latch direct output for this
+diff --git a/src/kernel/sync/spinlock_order.cpp b/src/kernel/sync/spinlock_order.cpp
+index fcaabdce2..5fbaef427 100644
+--- a/src/kernel/sync/spinlock_order.cpp
++++ b/src/kernel/sync/spinlock_order.cpp
+@@ -1,7 +1,5 @@
+ /// @file spinlock_order.cpp
+-/// @brief Lock-rank table + per-CPU held-lock bookkeeping (M2, #546).
+-/// The only TU that may resolve lock owners (needs Scheduler/task types).
+-
++/// @brief Lock-rank table + global owner-keyed held-lock bookkeeping (#546/#778 r6).
+ #include <kernel/sync/spinlock_order.hpp>
+ #include <kernel/arch/cpu_context.hpp>
+ #include <kernel/arch/io.hpp>
+@@ -11,44 +9,98 @@
+ #include <kernel/task/task.hpp>
+ #include <kernel/log/dmesg.hpp>      // report-only inversion goes to dmesg
+ #include <lib/logger.hpp>
+-
+ namespace kernel {
+ namespace sync {
+ namespace {
+ 
+-// Always-on per-CPU take depth (both builds).  See header.
+-uint64_t g_held_depth[CONFIG_MAX_CPUS] = {};
++// Always-on global owner-keyed table (#778 r6): key = owner id + 1, 0 free.
++struct OwnerHold {
++    uint64_t key = 0;
++    uint64_t count = 0;
++};
++inline constexpr uint64_t kOwnerSlots = CONFIG_MAX_TASKS + 2;
++OwnerHold g_owner[kOwnerSlots] = {};
++uint64_t g_owner_overflow = 0;
++uint64_t g_owner_unpaired = 0;
++
++inline OwnerHold *owner_slot(uint64_t key, bool claim) noexcept {
++    for (uint64_t pass = 0; pass < 2; ++pass) {
++        for (uint64_t i = 0; i < kOwnerSlots; ++i) {
++            OwnerHold &h = g_owner[i];
++            if (__atomic_load_n(&h.key, __ATOMIC_ACQUIRE) == key)
++                return &h;
++        }
++        if (!claim)
++            return nullptr;
++        for (uint64_t i = 0; i < kOwnerSlots; ++i) {
++            OwnerHold &h = g_owner[i];
++            if (__atomic_load_n(&h.key, __ATOMIC_ACQUIRE) != 0)
++                continue;
++            uint64_t expected = 0;
++            if (__atomic_compare_exchange_n(&h.key, &expected, key, false,
++                                            __ATOMIC_ACQ_REL,
++                                            __ATOMIC_ACQUIRE))
++                return &h;
++            if (expected == key)
++                return &h;
 +        }
 +    }
-     return g_topology.backend != Backend::None;
++    return nullptr;
++}
++
++inline void owner_reset() noexcept {
++    for (uint64_t i = 0; i < kOwnerSlots; ++i)
++        g_owner[i] = OwnerHold{};
++    __atomic_store_n(&g_owner_overflow, 0ULL, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_owner_unpaired, 0ULL, __ATOMIC_RELAXED);
++}
++// @brief Issue #716: raw local-CPU IRQ mask (entry IF sampled, maskable IRQs cli'd, only sampled IF restored; never IrqGuard: its ctor writes irq_guard state and would
++// perturb the park predicate). Maskable IRQs only: NMI/MCE ceiling unchanged (no ranked lock).
++
++class [[nodiscard]] HeldLockIrqSave {
++  public:
++    HeldLockIrqSave() noexcept : irq_was_(arch::interrupts_enabled()) {
++        arch::cli();
++    }
++    ~HeldLockIrqSave() noexcept {
++        if (irq_was_)
++            arch::sti();
++    }
++    HeldLockIrqSave(const HeldLockIrqSave &) = delete;
++    HeldLockIrqSave &operator=(const HeldLockIrqSave &) = delete;
++    HeldLockIrqSave(HeldLockIrqSave &&) = delete;
++    HeldLockIrqSave &operator=(HeldLockIrqSave &&) = delete;
++    // @brief The caller's IF sampled before cli() (diagnostic field source: take_if/rel_if must describe the take, not the masked window).
++    bool entry_irq_enabled() const noexcept { return irq_was_; }
++  private:
++    bool irq_was_ = false;
++};
++
++inline uint64_t resolve_owner_id() noexcept {
++    // Owner is always the current task (0 when none, e.g. early boot); independent of isr_nesting/IF so take/check stay owner-identical. Note: live BSP idle also has id 0;
++    // single-owner post-boot (INV-R5-3).
++    auto *cur = Scheduler::current_task();
++    return cur != nullptr ? cur->id : 0;
++}
+ 
+ #if defined(CONFIG_DEBUG)
+-// Per-CPU held-lock stack.  Only the own CPU slot is touched, and every
+-// access to it (push, pop, read, annotate, dump) runs inside
+-// HeldLockIrqSave - a local IRQ mask - so a same-CPU ISR can never
+-// interleave with the field stores (#716; before that, a timer ISR taking
+-// a ranked lock mid-push tore an entry and fabricated an INV-C1 holder).
++// Per-CPU held-lock stack.  Only the own CPU slot is touched, and every access to it (push, pop, read, annotate, dump) runs inside HeldLockIrqSave - a local IRQ mask - so a
++// same-CPU ISR can never interleave with the field stores (#716; before that, a timer ISR taking a ranked lock mid-push tore an entry and fabricated an INV-C1 holder).
+ struct CpuHeldLocks {
+     HeldLock entries[kMaxHeldLocks] = {};
+     uint64_t depth = 0;
+     uint64_t overflow = 0;
+     uint64_t unpaired = 0;
+ };
+-
+ CpuHeldLocks g_held[CONFIG_MAX_CPUS] = {};
+-// Report-once per (outer,inner) rank pair + event counters (diagnostic;
+-// monotonic, atomics for ISR/task shared increments).
++// Report-once per (outer,inner) rank pair + event counters (diagnostic; monotonic, atomics for ISR/task shared increments).
+ uint64_t g_violations[4][4] = {};
+ bool g_violation_reported[4][4] = {};
+-
+-// Wedge hunt (#545): last-take / last-release record per lock.  Answers
+-// "who took this lock last, and did a release run after" without trusting
+-// the order stack (unreliable for one contended queue lock) and without
+-// depending on global event recency.  32 hash slots, each holding the LAST
+-// take and the LAST release for its address; collisions reset the slot
+-// (addr-tagged, so a foreign record is never mistaken for this lock's).
+-// Lock-free: writers only touch their hashed slot.  DEBUG-only, static
+-// storage, no alloc.  Same-CPU writers are now serialized by the caller's
+-// HeldLockIrqSave scope (#716); a cross-CPU hash collision can still tear a
+-// slot - pre-existing, addr-tagged, diagnostic-only (spinlock_lock_last
+-// scans all slots and never mis-attributes a foreign record).
++// Wedge hunt (#545): last-take / last-release record per lock.  Answers "who took this lock last, and did a release run after" without trusting the order stack (unreliable
++// for one contended queue lock) and without depending on global event recency.  32 hash slots, each holding the LAST take and the LAST release for its address; collisions
++// reset the slot (addr-tagged, so a foreign record is never mistaken for this lock's). Lock-free: writers only touch their hashed slot.  DEBUG-only, static storage, no
++// alloc. Same-CPU writers are now serialized by the caller's HeldLockIrqSave scope (#716); a cross-CPU hash collision can still tear a slot - pre-existing, addr-tagged,
++// diagnostic-only (spinlock_lock_last scans all slots and never mis-attributes a foreign record).
+ struct LockLastEvent {
+     uint64_t addr = 0;
+     uint64_t take_ord = 0;
+@@ -64,19 +116,14 @@ struct LockLastEvent {
+     uint8_t rel_cpu = 0;
+     uint8_t rel_if = 0;
+ };
+-
+ inline constexpr uint64_t kLockLastSlots = 512;
+-
+ LockLastEvent g_lock_last[kLockLastSlots] = {};
+ uint64_t g_lock_last_ord = 0;
+-
+ inline LockLastEvent &lock_last_slot(const void *addr) noexcept {
+-    // Spread by bits 8..16: TCB-pool stride aligns the low bits, so a
+-    // >>4 hash collides systematically for per-task queue locks.
++    // Spread by bits 8..16: TCB-pool stride aligns the low bits, so a >>4 hash collides systematically for per-task queue locks.
+     return g_lock_last[(reinterpret_cast<uint64_t>(addr) >> 8) %
+                        kLockLastSlots];
  }
- bool ensure_scanout_backing() noexcept {
-@@ -676,11 +686,13 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
-         //   CONSOLE_STATUS DMA_REGION render/status counters;
-         //   SCANOUT x1..4  scanout chunks (x86_64 LFB MMIO; off-x86
-         //                  FRAME pins over the SDF-minted PMM backing);
--        //   off-x86 transport caps (only with a DMA gate): virtio-gpu
--        //                  VIRTIO_MMIO (4 KiB) + VIRTIO_IRQ + DMA_REGION
--        //                  (2 pages), or ramfb FWCFG_MMIO (4 KiB) +
--        //                  DMA_REGION (2 pages). No fw_cfg I/O-port caps
--        //                  and no x86 fw_cfg/ramfb.
-+        //   off-x86 transport caps (discovery-gated, #774): virtio-gpu
-+        //                  VIRTIO_MMIO (0x200 region) + DMA_REGION (2
-+        //                  pages), or ramfb FWCFG_MMIO (4 KiB) +
-+        //                  DMA_REGION (2 pages). No VIRTIO_IRQ (polled
-+        //                  transport), no fw_cfg I/O-port caps, no x86
-+        //                  fw_cfg/ramfb.  The MMIO cap is page-granular
-+        //                  (covers co-located virtio-mmio slots).
-         // A truncated/undiscovered display row returns only the two
-         // channel caps; the client refuses to bind (serial-only fallback).
-         uint64_t n = 0;
-@@ -717,11 +729,11 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
-         uint64_t transport = 0;
- #if !defined(CONFIG_ARCH_X86_64)
-         if (topo.backend == display_topology::Backend::VirtioGpu) {
--            if (topo.virtio_mmio_phys == 0 || topo.virtio_irq == 0 ||
-+            if (topo.virtio_mmio_phys == 0 ||
-                 topo.virtio_mmio_size == 0) {
-                 return n;
+-
+ inline void lock_last_take(const void *addr, uint64_t owner,
+                            uint8_t rank, uint8_t take_if) noexcept {
+     LockLastEvent &slot = lock_last_slot(addr);
+@@ -92,11 +139,9 @@ inline void lock_last_take(const void *addr, uint64_t owner,
+     slot.take_tick = arch::Timer::ticks();
+     slot.take_cpu =
+         static_cast<uint8_t>(arch::cpu_index() % CONFIG_MAX_CPUS);
+-    // Issue #716: the caller samples IF before masking IRQs and passes it in
+-    // (reading it here would always see the masked window's IF=0).
++    // Issue #716: the caller samples IF before masking IRQs and passes it in (reading it here would always see the masked window's IF=0).
+     slot.take_if = take_if;
+ }
+-
+ inline void lock_last_release(const void *addr, uint64_t owner,
+                               uint8_t rank, uint8_t rel_if) noexcept {
+     LockLastEvent &slot = lock_last_slot(addr);
+@@ -114,84 +159,46 @@ inline void lock_last_release(const void *addr, uint64_t owner,
+         static_cast<uint8_t>(arch::cpu_index() % CONFIG_MAX_CPUS);
+     slot.rel_if = rel_if;
+ }
+-
+ inline CpuHeldLocks &own_held() noexcept {
+     return g_held[arch::cpu_index() % CONFIG_MAX_CPUS];
+ }
+ 
+-/// @brief Issue #716: local-CPU interrupt mask for the DEBUG held-lock
+-///        bookkeeping.  The stack is per-CPU and the push/pop/read paths run
+-///        in task context after a lock word was taken - often with IF=1 - so
+-///        a same-CPU ISR that takes/releases any ranked lock could interleave
+-///        with the field stores (torn entry, lost take, phantom holder).
+-///        Samples the entry IF, masks maskable IRQs, and restores the exact
+-///        sampled state on exit (never an unconditional sti: ISR and
+-///        bare-cli contexts keep IF=0).
+-///        Deliberately NOT arch::IrqGuard: its ctor writes the per-CPU
+-///        depth/owner and the 32-entry evidence ring BEFORE cli() (itself
+-///        non-atomic at IF=1), it would flood that ring from every lock
+-///        take/release, and it perturbs the lock-park predicate
+-///        (irq_guard_depth_own()/owner).  This scope touches none of it.
+-///        Maskable IRQs only: an NMI/MCE can still interleave (documented
+-///        ceiling; those handlers take no ranked lock).
+-class [[nodiscard]] HeldLockIrqSave {
+-  public:
+-    HeldLockIrqSave() noexcept : irq_was_(arch::interrupts_enabled()) {
+-        arch::cli();
+-    }
+-    ~HeldLockIrqSave() noexcept {
+-        if (irq_was_)
+-            arch::sti();
+-    }
+-    HeldLockIrqSave(const HeldLockIrqSave &) = delete;
+-    HeldLockIrqSave &operator=(const HeldLockIrqSave &) = delete;
+-    HeldLockIrqSave(HeldLockIrqSave &&) = delete;
+-    HeldLockIrqSave &operator=(HeldLockIrqSave &&) = delete;
+-
+-    /// @brief The caller's IF sampled before cli() (diagnostic field source:
+-    ///        take_if/rel_if must describe the take, not the masked window).
+-    bool entry_irq_enabled() const noexcept { return irq_was_; }
+-
+-  private:
+-    bool irq_was_ = false;
+-};
+-
+-inline uint64_t resolve_owner_id() noexcept {
+-    // Owner is always the current task (0 when there is none, e.g. early
+-    // boot).  Deliberately independent of isr_nesting/IF: the id is
+-    // recorded at take time and matched at check time, and IF always flips
+-    // in between (that is what a guard does), so any IF- or
+-    // nesting-dependent rule mismatches itself across the pair.
+-    auto *cur = Scheduler::current_task();
+-    // Live task ids start at 1 (PID 1 = init); 0 means "no task context"
+-    // only when cur is null (early boot) — a taken lock then attributes
+-    // to 0, which the contract check treats as owned, never clean.
+-    return cur != nullptr ? cur->id : 0;
+-}
+ #endif // CONFIG_DEBUG
+-
+ } // namespace
+-
+ uint64_t spinlock_held_depth_own() noexcept {
+-    return g_held_depth[arch::cpu_index() % CONFIG_MAX_CPUS];
++    uint64_t total = 0;
++    for (uint64_t i = 0; i < kOwnerSlots; ++i)
++        total += __atomic_load_n(&g_owner[i].count, __ATOMIC_RELAXED);
++    return total;
+ }
+ 
+ void spinlock_held_bump() noexcept {
+-    ++g_held_depth[arch::cpu_index() % CONFIG_MAX_CPUS];
++    HeldLockIrqSave irq_save{};
++    const uint64_t key = resolve_owner_id() + 1;
++    OwnerHold *h = owner_slot(key, true);
++    if (h == nullptr) {
++        __atomic_fetch_add(&g_owner_overflow, 1ULL, __ATOMIC_RELAXED);
++        return;
++    }
++    __atomic_fetch_add(&h->count, 1ULL, __ATOMIC_RELAXED);
+ }
+ 
+ void spinlock_held_drop() noexcept {
+-    uint64_t &slot = g_held_depth[arch::cpu_index() % CONFIG_MAX_CPUS];
+-    if (slot != 0)
+-        --slot; // Unpaired release is a no-op (never negative).
++    HeldLockIrqSave irq_save{};
++    const uint64_t key = resolve_owner_id() + 1;
++    OwnerHold *h = owner_slot(key, false);
++    if (h == nullptr) {
++        __atomic_fetch_add(&g_owner_unpaired, 1ULL, __ATOMIC_RELAXED);
++        return;
++    }
++    if (__atomic_sub_fetch(&h->count, 1ULL, __ATOMIC_ACQ_REL) == 0)
++        __atomic_store_n(&h->key, 0ULL, __ATOMIC_RELEASE);
+ }
+ 
+ #if defined(CONFIG_DEBUG)
+-
+ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
+-    // Issue #716: mask same-CPU IRQs for the whole push (see
+-    // HeldLockIrqSave).  Rank-inversion diagnostics are collected here and
+-    // emitted after the scope (dmesg must not run inside it).
++    // Issue #716: mask same-CPU IRQs for the whole push (see HeldLockIrqSave).  Rank-inversion diagnostics are collected here and emitted after the scope (dmesg must not run
++    // inside it).
+     uint8_t report_outer_ranks[4] = {};
+     uint64_t report_outer_count = 0;
+     {
+@@ -199,10 +206,8 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
+         CpuHeldLocks &held = own_held();
+         const uint64_t owner = resolve_owner_id();
+         const uint8_t entry_if = irq_save.entry_irq_enabled() ? 1U : 0U;
+-        // Report-only order check over the locks already held (outer → inner
+-        // must be strictly increasing rank numbers: Sched(1) → Queue(2) →
+-        // Leaf(3); Unranked locks are invisible).  Runs BEFORE the push so a
+-        // take never flags itself; on overflow the full stack is scanned.
++        // Report-only order check over the locks already held (outer → inner must be strictly increasing rank numbers: Sched(1) → Queue(2) → Leaf(3); Unranked locks are invisible).
++        // Runs BEFORE the push so a take never flags itself; on overflow the full stack is scanned.
+         if (rank != static_cast<uint8_t>(LockRank::Unranked)) {
+             for (uint64_t i = 0; i < held.depth; ++i) {
+                 const uint8_t outer = held.entries[i].rank;
+@@ -235,9 +240,7 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
+         lock_last_take(addr, owner, rank, entry_if);
+     }
+     for (uint64_t idx = 0; idx < report_outer_count; ++idx) {
+-        // Report-only diagnostic: dmesg only, never the shell prompt (no
+-        // user action exists for a rank inversion).  Ranks packed into ctx
+-        // (outer << 8 | inner).
++        // Report-only diagnostic: dmesg only, never the shell prompt (no user action exists for a rank inversion). Ranks packed into ctx (outer << 8 | inner).
+         kernel::log::dmesg_push_sev(
+             kernel::log::ErrorSubsystem::SYNC,
+             kernel::log::kDmesgBase_SYNC + 23, kernel::log::LogSeverity::INFO,
+@@ -246,7 +249,6 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
+                 static_cast<uintptr_t>(rank));
+     }
+ }
+-
+ void spinlock_note_release(const void *addr) noexcept {
+     // Issue #716: same masked window as the push (see HeldLockIrqSave).
+     bool found = false;
+@@ -270,10 +272,8 @@ void spinlock_note_release(const void *addr) noexcept {
              }
--            transport = 3;
-+            transport = 2;
-         } else if (topo.backend == display_topology::Backend::Ramfb) {
-             if (topo.fwcfg_mmio_phys == 0 || topo.fwcfg_mmio_size == 0) {
-                 return n;
-@@ -751,8 +763,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
-             out[n++] = CapSpec{CapKind::MMIO, topo.virtio_mmio_phys,
-                                topo.virtio_mmio_size, 0, 0, 0, 0,
-                                CapTag::VIRTIO_MMIO};
--            out[n++] = CapSpec{CapKind::IRQ, 0, 0, topo.virtio_irq, 0, 0, 0,
--                               CapTag::VIRTIO_IRQ};
-             out[n++] = CapSpec{CapKind::DMA_REGION, 0,
-                                2 * arch::PAGE_SIZE, 0, 0, 0, 0,
-                                CapTag::DMA_REGION};
-@@ -765,7 +775,6 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
-                                CapTag::DMA_REGION};
          }
- #endif
--        (void)transport;
-         return n;
+         if (!found) {
+-            // Unpaired release (e.g. init-time unlock of a never-locked
+-            // lock): silent no-op + one-shot note.  Depth counter untouched
+-            // (see header).  The latch is consumed atomically here; the
+-            // note itself waits for the scope exit (no logging inside).
++            // Unpaired release (e.g. init-time unlock of a never-locked lock): silent no-op + one-shot note.  Depth counter untouched (see header).  The latch is consumed atomically
++            // here; the note itself waits for the scope exit (no logging inside).
+             static uint64_t unpaired_noted = 0;
+             if (__atomic_exchange_n(&unpaired_noted, 1ULL, __ATOMIC_RELAXED) ==
+                 0ULL) {
+@@ -286,7 +286,6 @@ void spinlock_note_release(const void *addr) noexcept {
+     if (warn_unpaired)
+         kernel::Logger::warn("lockorder: unpaired release (init-time unlock?)");
+ }
+-
+ uint64_t spinlock_held_by_current_count() noexcept {
+     uint64_t count = 0;
+     {
+@@ -298,9 +297,10 @@ uint64_t spinlock_held_by_current_count() noexcept {
+                 ++count;
+         }
      }
-     case PdRole::BLOCK:
-diff --git a/src/kernel/task/boot_sdf.hpp b/src/kernel/task/boot_sdf.hpp
-index 98dcc8102..193389e68 100644
---- a/src/kernel/task/boot_sdf.hpp
-+++ b/src/kernel/task/boot_sdf.hpp
-@@ -99,9 +99,9 @@ enum class CapTag : uint8_t {
- ///        KBD (x86_64 only): [KBD_IRQ, KBD_MMIO, KBD_INPUT] (3 caps);
- ///        RTC: [RTC_MMIO, RTC_IRQ?]; FB (S2): [CONSOLE_RING,
- ///        CONSOLE_STATUS, SCANOUT x1..4, transport caps: none on x86_64
--///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 4KiB, VIRTIO_IRQ,
--///        DMA_REGION 2 pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION
--///        2 pages), only when the DMA/IOMMU gate allows device caps];
-+///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 0x200, DMA_REGION 2
-+///        pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION 2 pages),
-+///        discovery-gated off-x86 (#774; polled, no VIRTIO_IRQ)];
- ///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3,
- ///                  VFS_BLOCK_SHARED?] (the trailing FRAME alias is
- ///                  emitted only when CONFIG_BLOCK_SRV=1 and the shared
-diff --git a/userspace/console.c b/userspace/console.c
-index 5048aaed9..30ab31325 100644
---- a/userspace/console.c
-+++ b/userspace/console.c
-@@ -8,8 +8,9 @@
-  *   SCANOUT x1..4  scanout chunks (x86 LFB MMIO; off-x86 FRAME pins over
-  *                  the SDF-minted contiguous PMM backing)
-  *   x86_64 LFB: no transport caps.
-- *   aarch64/riscv64 virtio-gpu: VIRTIO_MMIO (4KiB) + VIRTIO_IRQ +
-- *                  DMA_REGION (2 pages, queue + command staging).
-+ *   aarch64/riscv64 virtio-gpu: VIRTIO_MMIO (0x200 slot region, page
-+ *                  mapped with intra-page offset) + DMA_REGION (2 pages,
-+ *                  polled completion; no IRQ cap).
-  *   aarch64/riscv64 ramfb: FWCFG_MMIO (0x09020000/0x10100000, 4KiB) +
-  *                  DMA_REGION (2 pages, fw_cfg DMA staging).
-  * The kernel only discovered topology and minted frames; this PD owns
-@@ -961,16 +962,22 @@ static int vio_submit(const void *req, uint32_t req_len, uint32_t resp_len,
-     uint8_t *avail = (uint8_t *)(g_dma_va + VIO_DMA_QUEUE_AVAIL_OFF);
-     *(volatile uint16_t *)(avail + 0) = 0; /* flags */
-     uint16_t *ring = (uint16_t *)(avail + 4);
--    ring[g_vq_avail_idx % VIO_QUEUE_SIZE] = 0;
-+    volatile uint16_t *avail_idx = (volatile uint16_t *)(avail + 2);
-+    /* #774: snapshot_restore rewinds the console PD .data while the shared
-+     * DMA frame and QEMU queue keep their indices; read the live ring idx
-+     * instead of a cached global so the queue never moves backwards. */
-+    uint16_t cur_avail = *avail_idx;
-+    ring[cur_avail % VIO_QUEUE_SIZE] = 0;
-     fwcfg_barrier();
--    g_vq_avail_idx++;
--    *(volatile uint16_t *)(avail + 2) = (uint16_t)g_vq_avail_idx;
-+    *avail_idx = (uint16_t)(cur_avail + 1);
-+    g_vq_avail_idx = (uint32_t)(cur_avail + 1);
-     fwcfg_barrier();
--    vwrite32(VIO_MMIO_QUEUE_NOTIFY, 0);
-     volatile uint16_t *used_idx =
-         (volatile uint16_t *)(g_dma_va + VIO_DMA_QUEUE_USED_OFF + 2);
-+    uint16_t wait_last = *used_idx;
-+    vwrite32(VIO_MMIO_QUEUE_NOTIFY, 0);
-     int timeout = 1000000;
--    while (timeout-- > 0 && *used_idx == g_vq_used_last) {
-+    while (timeout-- > 0 && *used_idx == wait_last) {
-         cpu_relax();
++    // r6: owner-table overflow latch is fail-closed (nonzero for every task); reachable in DEBUG only via the direct bump seam (note paths use g_held).
++    count += __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
+     return count;
+ }
+-
+ bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
+                           uint64_t *rank_out) noexcept {
+     bool found = false;
+@@ -324,20 +324,17 @@ bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
+         *rank_out = found ? static_cast<uint64_t>(found_rank) : 0;
+     return found;
+ }
+-
+ void spinlock_annotate_site(const void *addr, const char *site) noexcept {
+     HeldLockIrqSave irq_save{}; // #716: consistent write vs ISR readers
+     CpuHeldLocks &held = own_held();
+     for (uint64_t i = held.depth; i > 0; --i) {
+         if (held.entries[i - 1].addr == addr) {
+             held.entries[i - 1].site = site;
+-            // Early return inside the masked scope is safe: the RAII dtor
+-            // restores the sampled entry IF on the way out.
++            // Early return inside the masked scope is safe: the RAII dtor restores the sampled entry IF on the way out.
+             return;
+         }
      }
-     if (timeout <= 0) {
-@@ -1279,12 +1286,16 @@ static int bind_transport_cap(const struct DriverCapDesc *desc) {
-         if (g_virtio_mapped) {
-             return desc->handle == g_virtio_handle ? 0 : -16;
+ }
+-
+ uint64_t spinlock_dump_held(uint64_t *addr_out, const char **site_out,
+                             uint64_t *owner_out, uint8_t *rank_out,
+                             uint8_t *cpu_out, uint8_t *take_if_out,
+@@ -382,18 +379,10 @@ uint64_t spinlock_dump_held(uint64_t *addr_out, const char **site_out,
+     }
+     return n;
+ }
+-
+-/// @brief Copy the last take and the last release recorded for @p addr
+-///        (all slots scanned; addr-tag disambiguates collisions).
+-///        take_*_out describe the most recent take (take_ord==0 = none
+-///        recorded); rel_*_out the most recent release.  If take_ord >
+-///        rel_ord, a take is outstanding with no later release — the lock
+-///        is held by take_owner and nobody unlocked it since.  Any
+-///        out-pointer may be null.  Returns true when any slot holds this
+-///        address at all.  evictor_out (may be null) receives the hashed
+-///        slot's current occupant, or 0 when the slot is empty or still
+-///        holds this address — distinguishes "evicted by a colliding
+-///        lock" from "never taken".
++// @brief Copy the last take and the last release recorded for @p addr (all slots scanned; addr-tag disambiguates collisions). take_*_out describe the most recent take
++// (take_ord==0 = none recorded); rel_*_out the most recent release.  If take_ord > rel_ord, a take is outstanding with no later release — the lock is held by take_owner and
++// nobody unlocked it since.  Any out-pointer may be null.  Returns true when any slot holds this address at all.  evictor_out (may be null) receives the hashed slot's
++// current occupant, or 0 when the slot is empty or still holds this address — distinguishes "evicted by a colliding lock" from "never taken".
+ bool spinlock_lock_last(const void *addr, uint64_t *take_ord_out,
+                         uint64_t *take_owner_out, uint8_t *take_rank_out,
+                         uint8_t *take_cpu_out, uint8_t *take_if_out,
+@@ -403,10 +392,8 @@ bool spinlock_lock_last(const void *addr, uint64_t *take_ord_out,
+                         uint8_t *rel_if_out, uint64_t *rel_tick_out,
+                         uint64_t *evictor_out) noexcept {
+     const uint64_t want = reinterpret_cast<uint64_t>(addr);
+-    // Scan all slots: the hashed slot may have been claimed by a
+-    // colliding address after this lock's take.  The addr tag
+-    // disambiguates; on a miss, evictor_out reports the hashed slot's
+-    // current occupant (distinguishes "evicted" from "never taken").
++    // Scan all slots: the hashed slot may have been claimed by a colliding address after this lock's take.  The addr tag disambiguates; on a miss, evictor_out reports the
++    // hashed slot's current occupant (distinguishes "evicted" from "never taken").
+     uint64_t evictor = 0;
+     {
+         const LockLastEvent &hashed =
+@@ -459,18 +446,15 @@ bool spinlock_lock_last(const void *addr, uint64_t *take_ord_out,
+     }
+     return false;
+ }
+-
+ bool spinlock_contract_check_clean(const char *where) noexcept {
+     (void)where;
+     return spinlock_held_by_current_count() == 0;
+ }
+-
+ void spinlock_order_reset_for_test() noexcept {
+     arch::IrqGuard irq_guard{};
+-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
++    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
+         g_held[c] = CpuHeldLocks{};
+-        g_held_depth[c] = 0;
+-    }
++    owner_reset();
+     for (uint64_t i = 0; i < kLockLastSlots; ++i)
+         g_lock_last[i] = LockLastEvent{};
+     g_lock_last_ord = 0;
+@@ -481,7 +465,6 @@ void spinlock_order_reset_for_test() noexcept {
          }
-+        if (desc->kind != DRV_CAP_KIND_MMIO || desc->phys == 0 ||
-+            desc->size == 0) {
-+            return -22;
-+        }
-         unsigned long va = 0;
-         int rc = map_mmio((unsigned long)desc->handle, &va);
-         if (rc != 0) {
-             return rc;
-         }
--        g_virtio_va = va;
-+        g_virtio_va = va + ((unsigned long)desc->phys & (CONSOLE_PAGE - 1));
-         g_virtio_phys = (unsigned long)desc->phys;
-         g_virtio_size = (unsigned long)desc->size;
-         g_virtio_handle = (unsigned long)desc->handle;
-@@ -1307,12 +1318,16 @@ static int bind_transport_cap(const struct DriverCapDesc *desc) {
-         if (g_fwcfg_mapped) {
-             return desc->handle == g_fwcfg_handle ? 0 : -16;
-         }
-+        if (desc->kind != DRV_CAP_KIND_MMIO || desc->phys == 0 ||
-+            desc->size == 0) {
-+            return -22;
-+        }
-         unsigned long va = 0;
-         int rc = map_mmio((unsigned long)desc->handle, &va);
-         if (rc != 0) {
-             return rc;
-         }
--        g_fwcfg_va = va;
-+        g_fwcfg_va = va + ((unsigned long)desc->phys & (CONSOLE_PAGE - 1));
-         g_fwcfg_phys = (unsigned long)desc->phys;
-         g_fwcfg_size = (unsigned long)desc->size;
-         g_fwcfg_handle = (unsigned long)desc->handle;
-@@ -1414,6 +1429,12 @@ static int console_mode(uint32_t pitch, uint32_t width, uint32_t height,
-         publish_geometry();
-         publish_map_state();
-         g_dirty = 0;
-+    } else if (g_backend == CONSOLE_BACKEND_VIRTIO_GPU) {
-+        /* #774: snapshot_restore/handle-rebind may rewind host ring state
-+         * while QEMU keeps its queue; re-reset/reprogram before reuse. */
-+        if (virtio_gpu_setup() != 0) {
-+            return -5;
-+        }
-     } else if (width != 0 && height != 0 && g_backend == CONSOLE_BACKEND_LFB) {
-         /* idempotent re-bind truth check */
-         if (pitch != g_pitch || width != g_width || height != g_height ||
+     }
+ }
+-
+ uint64_t spinlock_violation_count(uint8_t outer_rank,
+                                   uint8_t inner_rank) noexcept {
+     if (outer_rank >= 4 || inner_rank >= 4)
+@@ -489,24 +472,41 @@ uint64_t spinlock_violation_count(uint8_t outer_rank,
+     return __atomic_load_n(&g_violations[outer_rank][inner_rank],
+                            __ATOMIC_RELAXED);
+ }
+-
+ uint64_t spinlock_overflow_count() noexcept {
+     uint64_t total = 0;
+-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
++    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
+         total += __atomic_load_n(&g_held[c].overflow, __ATOMIC_RELAXED);
+-    }
+-    return total;
++    return total + __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
+ }
+-
+ uint64_t spinlock_unpaired_release_count() noexcept {
+     uint64_t total = 0;
+-    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
++    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
+         total += __atomic_load_n(&g_held[c].unpaired, __ATOMIC_RELAXED);
+-    }
+-    return total;
++    return total + __atomic_load_n(&g_owner_unpaired, __ATOMIC_RELAXED);
+ }
+ 
++#else // !CONFIG_DEBUG
++uint64_t spinlock_held_by_current_count() noexcept {
++    HeldLockIrqSave irq_save{};
++    const uint64_t key = resolve_owner_id() + 1;
++    uint64_t count = 0;
++    for (uint64_t i = 0; i < kOwnerSlots; ++i) {
++        const OwnerHold &h = g_owner[i];
++        if (__atomic_load_n(&h.key, __ATOMIC_ACQUIRE) == key)
++            count += __atomic_load_n(&h.count, __ATOMIC_RELAXED);
++    }
++    return count + __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
++}
++void spinlock_order_reset_for_test() noexcept {
++    HeldLockIrqSave irq_save{};
++    owner_reset();
++}
++uint64_t spinlock_overflow_count() noexcept {
++    return __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
++}
++uint64_t spinlock_unpaired_release_count() noexcept {
++    return __atomic_load_n(&g_owner_unpaired, __ATOMIC_RELAXED);
++}
+ #endif // CONFIG_DEBUG
+-
+ } // namespace sync
+ } // namespace kernel
+diff --git a/src/kernel/sync/spinlock_order.hpp b/src/kernel/sync/spinlock_order.hpp
+index d66de6ffc..38a8cdfba 100644
+--- a/src/kernel/sync/spinlock_order.hpp
++++ b/src/kernel/sync/spinlock_order.hpp
+@@ -19,7 +19,7 @@
+  */
+ 
+ /// @file spinlock_order.hpp
+-/// @brief Lock-rank table + per-CPU held-lock bookkeeping (M2, #546 §6.2).
++/// @brief Lock-rank table + global owner-keyed held-lock bookkeeping (M2).
+ /// Lightweight on purpose: includable from spinlock.hpp with no scheduler
+ /// or task dependency (owner resolution lives in spinlock_order.cpp).
+ 
+@@ -44,12 +44,11 @@ enum class LockRank : uint8_t {
+ // Lock order remains Sched -> Queue -> Leaf; never take Sched/Queue while
+ // holding Leaf.
+ 
+-/// @brief Always-on per-CPU held-lock depth (both builds).  SpinLock
+-///        take/release paths bump/drop it so the M2 park predicate and
+-///        the INV-C1 check work in release builds where the HeldLock
+-///        stack is compiled out.  Balanced pairs only: an unpaired
+-///        release is a no-op (never drives the counter negative).
+-///        Defined in spinlock_order.cpp (TU-static storage).
++/// @brief Always-on global owner-keyed held-lock table (both builds).
++///        Release SpinLock note paths bump/drop owner counts defined in
++///        spinlock_order.cpp; balanced pairs only (unpaired release no-op).
++///        spinlock_held_depth_own() is the global diagnostic held total.
++///        spinlock_held_by_current_count() is the owner-matched predicate.
+ uint64_t spinlock_held_depth_own() noexcept;
+ void spinlock_held_bump() noexcept;
+ void spinlock_held_drop() noexcept;
+@@ -94,7 +93,10 @@ void spinlock_note_release(const void *addr) noexcept;
+ ///        CPU is legal and must not fire).
+ bool spinlock_contract_check_clean(const char *where) noexcept;
+ 
+-/// @brief Test-isolation reset (clears stacks, counters, violations).
++/// @brief Test-only reset (quiescent boundary: single-CPU isolation or
++///        other CPUs stopped/idle; never concurrent with lock ops).  Both
++///        builds clear global owner table + overflow/unpaired counters;
++///        DEBUG also clears stacks, lock-last, violations.
+ void spinlock_order_reset_for_test() noexcept;
+ 
+ /// @brief Held-lock census for INV-L1 / INV-C1 predicates + diagnostics.
+@@ -170,8 +172,8 @@ inline void spinlock_note_release(const void *addr) noexcept {
+     spinlock_held_drop();
+ }
+ 
+-/// @brief Held-lock census (release definition lives below in this same
+-///        branch: per-CPU take depth; issue #580).
++/// @brief Held-lock census (owner-matched global table, both builds;
++///        nonzero on owner-table overflow — fail-closed; issue #778 r6).
+ uint64_t spinlock_held_by_current_count() noexcept;
+ 
+ inline bool spinlock_contract_check_clean(const char *where) noexcept {
+@@ -179,10 +181,7 @@ inline bool spinlock_contract_check_clean(const char *where) noexcept {
+     return spinlock_held_by_current_count() == 0;
+ }
+ 
+-inline void spinlock_order_reset_for_test() noexcept {}
+-inline uint64_t spinlock_held_by_current_count() noexcept {
+-    return spinlock_held_depth_own();
+-}
++void spinlock_order_reset_for_test() noexcept;
+ inline bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
+                                  uint64_t *rank_out) noexcept {
+     (void)addr;
+@@ -245,8 +244,8 @@ inline uint64_t spinlock_violation_count(uint8_t outer_rank,
+     (void)inner_rank;
+     return 0;
+ }
+-inline uint64_t spinlock_overflow_count() noexcept { return 0; }
+-inline uint64_t spinlock_unpaired_release_count() noexcept { return 0; }
++uint64_t spinlock_overflow_count() noexcept;
++uint64_t spinlock_unpaired_release_count() noexcept;
+ 
+ #endif // CONFIG_DEBUG
+ 
+diff --git a/tools/meson/qemu_test.py b/tools/meson/qemu_test.py
+index 9febe7b68..67f2037dd 100644
+--- a/tools/meson/qemu_test.py
++++ b/tools/meson/qemu_test.py
+@@ -227,7 +227,8 @@ def qemu_argv(arch, build, cls, paths, tag):
+             args += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
+     elif arch == "aarch64":
+         args += ["-kernel", paths["kernel_elf"], "-m", "256M",
+-                 "-serial", "mon:stdio",
++                 "-serial", "file:%s" % serial_log,
++                 "-monitor", "none",
+                  "-netdev", "user,id=net0",
+                  "-device", "virtio-net-device,netdev=net0"]
+         if Path(paths["fat32"]).exists():
+@@ -246,7 +247,8 @@ def qemu_argv(arch, build, cls, paths, tag):
+                  "-semihosting-config", "enable=on,target=native"]
+     else:
+         args += ["-kernel", paths["kernel_bin"], "-m", "256M",
+-                 "-serial", "mon:stdio",
++                 "-serial", "file:%s" % serial_log,
++                 "-monitor", "none",
+                  "-netdev", "user,id=net0",
+                  "-device", "virtio-net-device,netdev=net0"]
+         if Path(paths["fat32"]).exists():
+@@ -266,6 +268,110 @@ def qemu_argv(arch, build, cls, paths, tag):
+     return args
+ 
+ 
++def _scoped_qemu_pattern(qemu_bin, tag):
++    """Tag-anchored QEMU argv matcher (all arches; no nexios-rtos token)."""
++    return re.compile(
++        re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
++        + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
++
++
++def _qemu_cmdline(pid):
++    """Read a process cmdline from /proc, falling back to ps."""
++    try:
++        with open("/proc/%d/cmdline" % pid, "rb") as handle:
++            return handle.read().replace(b"\0", b" ").decode(
++                "utf-8", "ignore")
++    except OSError:
++        pass
++    try:
++        return subprocess.run(["ps", "-p", str(pid), "-o", "args="],
++                              capture_output=True, text=True).stdout.strip()
++    except OSError:
++        return ""
++
++
++def _qemu_argv0(pid):
++    """Executable name/path for @p pid (Linux /proc, ps fallback)."""
++    try:
++        with open("/proc/%d/cmdline" % pid, "rb") as handle:
++            parts = handle.read().split(b"\0")
++        if parts and parts[0]:
++            return parts[0].decode("utf-8", "ignore")
++    except OSError:
++        pass
++    try:
++        return subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
++                              capture_output=True, text=True).stdout.strip()
++    except OSError:
++        return ""
++
++
++def _pid_is_qemu_with_tag(pid, pattern):
++    """True only for a qemu-system* executable whose argv matches @p pattern.
++
++    The argv[0] check excludes expect / wrapper shells whose argv merely
++    embeds the QEMU command line (never signal the parent harness).
++    """
++    argv0 = os.path.basename(_qemu_argv0(pid))
++    if not argv0.startswith("qemu-system"):
++        return False
++    return bool(pattern.search(_qemu_cmdline(pid)))
++
++
++def _scoped_qemu_pids(pattern):
++    """Return QEMU PIDs whose cmdline matches @p pattern (no fixed arch list)."""
++    pids = set()
++    if os.path.isdir("/proc"):
++        try:
++            names = os.listdir("/proc")
++        except OSError:
++            names = []
++        for name in names:
++            if name.isdigit():
++                pid = int(name)
++                if _pid_is_qemu_with_tag(pid, pattern):
++                    pids.add(pid)
++        return pids
++    try:
++        out = subprocess.run(["pgrep", "-f", "qemu-system"],
++                             capture_output=True, text=True).stdout
++    except OSError:
++        return pids
++    for line in out.splitlines():
++        pid = line.strip()
++        if pid.isdigit() and _pid_is_qemu_with_tag(int(pid), pattern):
++            pids.add(int(pid))
++    return pids
++
++
++def _kill_scoped_qemu(qemu_bin, tag):
++    """SIGKILL only tag-matched QEMU PID(s); never expect's session.
++
++    Returns the kill-outcome token: pid=<n>|none|error=<e>.
++    """
++    pattern = _scoped_qemu_pattern(qemu_bin, tag)
++    try:
++        pids = _scoped_qemu_pids(pattern)
++    except OSError as exc:
++        return "error=%s" % exc
++    if not pids:
++        return "none"
++    killed = []
++    for pid in sorted(pids):
++        try:
++            pgid = os.getpgid(pid)
++            # Group fallback only for an isolated QEMU session/pgid leader
++            # (setsid in qemu-file-log.sh); never our own pgid.
++            if pgid == pid and pid > 1 and pgid != os.getpgrp():
++                os.killpg(pgid, signal.SIGKILL)
++            else:
++                os.kill(pid, signal.SIGKILL)
++            killed.append(pid)
++        except OSError as exc:
++            return "error=%s" % exc
++    return "pid=" + ",".join(str(pid) for pid in killed)
++
++
+ class Watchdog(threading.Thread):
+     """Kill a stalled QEMU (mirrors the Make monitor subshell)."""
+ 
+@@ -273,11 +379,9 @@ class Watchdog(threading.Thread):
+         super().__init__(daemon=True)
+         self.serial_log = serial_log
+         self.stall_limit = stall_limit
+-        self.pattern = re.compile(
+-            re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
+-            + re.escape(tag) + r"([^A-Za-z0-9_]|$).*nexios-rtos|"
+-            r"nexios-rtos.*[ -]name[ =]jarvis-"
+-            + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
++        self.qemu_bin = qemu_bin
++        self.tag = tag
++        self.pattern = _scoped_qemu_pattern(qemu_bin, tag)
+         self.stop = stop
+         self.tripped = False
+ 
+@@ -288,30 +392,7 @@ class Watchdog(threading.Thread):
+             return 0
+ 
+     def _pkill_scoped(self):
+-        try:
+-            out = subprocess.run(["pgrep", "-f", "qemu-system"],
+-                                 capture_output=True, text=True).stdout
+-        except OSError:
+-            return
+-        for line in out.splitlines():
+-            pid = line.strip()
+-            if not pid.isdigit():
+-                continue
+-            try:
+-                cmd = open("/proc/%s/cmdline" % pid, "rb").read().replace(
+-                    b"\0", b" ").decode("utf-8", "ignore")
+-            except OSError:
+-                try:
+-                    cmd = subprocess.run(
+-                        ["ps", "-p", pid, "-o", "args="],
+-                        capture_output=True, text=True).stdout
+-                except OSError:
+-                    continue
+-            if self.pattern.search(cmd):
+-                try:
+-                    os.kill(int(pid), signal.SIGKILL)
+-                except OSError:
+-                    pass
++        return _kill_scoped_qemu(self.qemu_bin, self.tag)
+ 
+     def run(self):
+         last = -1
+@@ -325,8 +406,10 @@ class Watchdog(threading.Thread):
+                 stall += 1
+                 if stall >= self.stall_limit and not self.tripped:
+                     self.tripped = True
++                    outcome = self._pkill_scoped()
+                     line = ("[HOST-WATCHDOG] Tests interrupted — no serial "
+-                            "output for %d s\n" % self.stall_limit)
++                            "output for %d s %s\n"
++                            % (self.stall_limit, outcome))
+                     for path in (self.serial_log,
+                                  self.serial_log.replace("serial", "verdict")):
+                         try:
+@@ -335,7 +418,6 @@ class Watchdog(threading.Thread):
+                                 handle.write(line)
+                         except OSError:
+                             pass
+-                    self._pkill_scoped()
+                     return
+             else:
+                 stall = 0
+@@ -558,25 +640,7 @@ def run_attempt(arch, build, cls, builddir, paths, tag, logdir):
+ 
+ def scoped_pkill(qemu_bin, tag):
+     """Kill only this checkout's QEMU (issue #372 trailing-delimiter)."""
+-    pattern = re.compile(
+-        re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
+-        + re.escape(tag) + r"([^A-Za-z0-9_]|$).*nexios-rtos|"
+-        r"nexios-rtos.*[ -]name[ =]jarvis-"
+-        + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
+-    try:
+-        out = subprocess.run(["pgrep", "-af", "qemu-system"],
+-                             capture_output=True, text=True).stdout
+-    except OSError:
+-        return
+-    for line in out.splitlines():
+-        parts = line.split(None, 1)
+-        if not parts or not parts[0].isdigit():
+-            continue
+-        if pattern.search(line):
+-            try:
+-                os.kill(int(parts[0]), signal.SIGKILL)
+-            except OSError:
+-                pass
++    _kill_scoped_qemu(qemu_bin, tag)
+ 
+ 
+ def resolve_classes(arch, build, cls):
+diff --git a/tools/qemu-file-log.sh b/tools/qemu-file-log.sh
+index 97a28f0e0..635aa6374 100755
+--- a/tools/qemu-file-log.sh
++++ b/tools/qemu-file-log.sh
+@@ -22,8 +22,14 @@ shift 2
+ rm -f "$SERIAL" "$COM1"
+ # Launch QEMU detached from this script's stdout (all guest output goes to
+ # the file backends baked into its args); stdin from /dev/null (test runs
+-# never need console input).
+-"$@" < /dev/null &
++# never need console input).  Isolate QEMU in its own session when setsid
++# is available so the host watchdog may safely kill the isolated pgid;
++# expect stays outside that session and still writes the verdict on eof.
++if command -v setsid >/dev/null 2>&1; then
++    setsid "$@" < /dev/null &
++else
++    "$@" < /dev/null &
++fi
+ QP=$!
+ # Give QEMU a moment to truncate/recreate the logs so tail follows the
+ # fresh inode, not a stale one.

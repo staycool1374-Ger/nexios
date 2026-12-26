@@ -22,8 +22,14 @@ shift 2
 rm -f "$SERIAL" "$COM1"
 # Launch QEMU detached from this script's stdout (all guest output goes to
 # the file backends baked into its args); stdin from /dev/null (test runs
-# never need console input).
-"$@" < /dev/null &
+# never need console input).  Isolate QEMU in its own session when setsid
+# is available so the host watchdog may safely kill the isolated pgid;
+# expect stays outside that session and still writes the verdict on eof.
+if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" < /dev/null &
+else
+    "$@" < /dev/null &
+fi
 QP=$!
 # Give QEMU a moment to truncate/recreate the logs so tail follows the
 # fresh inode, not a stale one.

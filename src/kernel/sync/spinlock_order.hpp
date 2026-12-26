@@ -19,7 +19,7 @@
  */
 
 /// @file spinlock_order.hpp
-/// @brief Lock-rank table + per-CPU held-lock bookkeeping (M2, #546 §6.2).
+/// @brief Lock-rank table + global owner-keyed held-lock bookkeeping (M2).
 /// Lightweight on purpose: includable from spinlock.hpp with no scheduler
 /// or task dependency (owner resolution lives in spinlock_order.cpp).
 
@@ -44,12 +44,11 @@ enum class LockRank : uint8_t {
 // Lock order remains Sched -> Queue -> Leaf; never take Sched/Queue while
 // holding Leaf.
 
-/// @brief Always-on per-CPU held-lock depth (both builds).  SpinLock
-///        take/release paths bump/drop it so the M2 park predicate and
-///        the INV-C1 check work in release builds where the HeldLock
-///        stack is compiled out.  Balanced pairs only: an unpaired
-///        release is a no-op (never drives the counter negative).
-///        Defined in spinlock_order.cpp (TU-static storage).
+/// @brief Always-on global owner-keyed held-lock table (both builds).
+///        Release SpinLock note paths bump/drop owner counts defined in
+///        spinlock_order.cpp; balanced pairs only (unpaired release no-op).
+///        spinlock_held_depth_own() is the global diagnostic held total.
+///        spinlock_held_by_current_count() is the owner-matched predicate.
 uint64_t spinlock_held_depth_own() noexcept;
 void spinlock_held_bump() noexcept;
 void spinlock_held_drop() noexcept;
@@ -94,7 +93,10 @@ void spinlock_note_release(const void *addr) noexcept;
 ///        CPU is legal and must not fire).
 bool spinlock_contract_check_clean(const char *where) noexcept;
 
-/// @brief Test-isolation reset (clears stacks, counters, violations).
+/// @brief Test-only reset (quiescent boundary: single-CPU isolation or
+///        other CPUs stopped/idle; never concurrent with lock ops).  Both
+///        builds clear global owner table + overflow/unpaired counters;
+///        DEBUG also clears stacks, lock-last, violations.
 void spinlock_order_reset_for_test() noexcept;
 
 /// @brief Held-lock census for INV-L1 / INV-C1 predicates + diagnostics.
@@ -170,8 +172,8 @@ inline void spinlock_note_release(const void *addr) noexcept {
     spinlock_held_drop();
 }
 
-/// @brief Held-lock census (release definition lives below in this same
-///        branch: per-CPU take depth; issue #580).
+/// @brief Held-lock census (owner-matched global table, both builds;
+///        nonzero on owner-table overflow — fail-closed; issue #778 r6).
 uint64_t spinlock_held_by_current_count() noexcept;
 
 inline bool spinlock_contract_check_clean(const char *where) noexcept {
@@ -179,10 +181,7 @@ inline bool spinlock_contract_check_clean(const char *where) noexcept {
     return spinlock_held_by_current_count() == 0;
 }
 
-inline void spinlock_order_reset_for_test() noexcept {}
-inline uint64_t spinlock_held_by_current_count() noexcept {
-    return spinlock_held_depth_own();
-}
+void spinlock_order_reset_for_test() noexcept;
 inline bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
                                  uint64_t *rank_out) noexcept {
     (void)addr;
@@ -245,8 +244,8 @@ inline uint64_t spinlock_violation_count(uint8_t outer_rank,
     (void)inner_rank;
     return 0;
 }
-inline uint64_t spinlock_overflow_count() noexcept { return 0; }
-inline uint64_t spinlock_unpaired_release_count() noexcept { return 0; }
+uint64_t spinlock_overflow_count() noexcept;
+uint64_t spinlock_unpaired_release_count() noexcept;
 
 #endif // CONFIG_DEBUG
 

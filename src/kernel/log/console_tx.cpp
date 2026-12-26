@@ -266,8 +266,8 @@ bool defer_required() noexcept {
     if (!arch::interrupts_enabled()) return true;
     if (arch::irq_guard_depth_own() != 0) return true;
     if (kernel::isr_nesting_own() != 0) return true;
-    // Cross-build held-lock census (#771): DEBUG owner-matched HeldLock
-    // count (ceiling kMaxHeldLocks=8), release per-CPU depth counter.
+    // Cross-build held-lock census (#771/#778 r6): owner-matched; DEBUG
+    // g_held stack (8-entry ceiling), release global owner table.
     if (sync::spinlock_held_by_current_count() != 0) return true;
     if (kernel::scheduler_lock_depth_own() != 0) return true;
     if (kernel::Scheduler::scheduler_lock_held()) return true;
