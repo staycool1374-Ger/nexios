@@ -88,9 +88,15 @@ JARVIS_TEST(irq_guard_noncopyable, "PRE: none | POST: none") {
 //        names the fixture; slot byte-restored, scope exited.
 // Depends: arch::syscall_trap_enter/exit, in_syscall_trap_level
 //        (INV-NEST-3, issue #644).
+// Why extended: per-CPU syscall-trap slots are live shared state; hold
+//        IRQs off across the byte-restoration assertions too, otherwise
+//        a timer-dispatched task's real syscall trap can overwrite the
+//        slot in the window after the inner guard opens (station KVM
+//        aarch64 test_irq_guard.cpp:127,178).
 JARVIS_TEST(park_trap_scope_identity_cross_task, "PRE: none | POST: none") {
     auto *foreign = TaskControlBlock::create([]() {}, 5, 10);
     JARVIS_ASSERT(foreign != nullptr);
+    arch::IrqGuard whole_test;
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     const uint64_t saved_flag = arch::in_syscall_trap[cpu];
     const uint64_t saved_nesting = arch::syscall_trap_nesting[cpu];
@@ -100,7 +106,6 @@ JARVIS_TEST(park_trap_scope_identity_cross_task, "PRE: none | POST: none") {
     bool level_foreign = true;
     bool flag_clear = false;
     {
-        arch::IrqGuard freeze;
         const uint64_t tag = arch::syscall_trap_enter();
         level_own = (tag != 0) && arch::in_syscall_trap_level();
         arch::syscall_trap_owner[cpu] =
@@ -141,9 +146,13 @@ JARVIS_TEST(park_trap_scope_identity_cross_task, "PRE: none | POST: none") {
 // Expect: stale exit leaves flag/owner/gen untouched; matching
 //        exit zeroes all three; slot byte-restored.
 // Depends: arch::syscall_trap_exit owner match (fail-closed).
+// Why extended: byte-restoration assertions must read the same
+//        IRQ-quiescent slot snapshot as the fixture (station KVM
+//        aarch64 test_irq_guard.cpp:178).
 JARVIS_TEST(park_trap_scope_exit_owner_check, "PRE: none | POST: none") {
     auto *foreign = TaskControlBlock::create([]() {}, 5, 10);
     JARVIS_ASSERT(foreign != nullptr);
+    arch::IrqGuard whole_test;
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     const uint64_t saved_flag = arch::in_syscall_trap[cpu];
     const uint64_t saved_nesting = arch::syscall_trap_nesting[cpu];
@@ -153,7 +162,6 @@ JARVIS_TEST(park_trap_scope_exit_owner_check, "PRE: none | POST: none") {
     bool stale_kept = false;
     bool match_cleared = false;
     {
-        arch::IrqGuard freeze;
         const uint64_t tag = arch::syscall_trap_enter();
         arch::syscall_trap_owner[cpu] = foreign_addr;
         __atomic_store_n(&arch::syscall_trap_owner_gen[cpu],
@@ -194,7 +202,10 @@ JARVIS_TEST(park_trap_scope_exit_owner_check, "PRE: none | POST: none") {
 //        owner_is_current false while dangling and after recycle;
 //        slot byte-restored.
 // Depends: owner_is_current pointer + generation conjuncts.
+// Why extended: same IRQ-quiescent byte-restoration requirement as
+//        the two sibling trap-scope tests (station KVM aarch64).
 JARVIS_TEST(park_trap_scope_reaped_in_trap, "PRE: none | POST: none") {
+    arch::IrqGuard whole_test;
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     const uint64_t saved_flag = arch::in_syscall_trap[cpu];
     const uint64_t saved_nesting = arch::syscall_trap_nesting[cpu];
@@ -204,7 +215,6 @@ JARVIS_TEST(park_trap_scope_reaped_in_trap, "PRE: none | POST: none") {
     bool dangling_denied = true;
     bool recycled_denied = true;
     {
-        arch::IrqGuard freeze;
         const uint64_t tag = arch::syscall_trap_enter();
         const uint64_t live_gen = arch::syscall_trap_owner_gen[cpu];
         __atomic_store_n(&arch::syscall_trap_owner_gen[cpu], live_gen + 1,
