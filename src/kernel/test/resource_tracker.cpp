@@ -28,6 +28,50 @@
 
 namespace kernel::test {
 
+bool counters_differ(const ResourceCounters &baseline,
+                     const ResourceCounters &current) {
+    for (size_t i = 0; i < MemPool::POOL_COUNT; ++i)
+        if (current.mempool_used[i] != baseline.mempool_used[i])
+            return true;
+    if (current.pmm_pages_used != baseline.pmm_pages_used)
+        return true;
+    if (current.tasks != baseline.tasks)
+        return true;
+    if (current.bufpool_entries != baseline.bufpool_entries)
+        return true;
+    if (current.msg_queues != baseline.msg_queues)
+        return true;
+    if (current.notifies != baseline.notifies)
+        return true;
+    if (current.event_groups != baseline.event_groups)
+        return true;
+    if (current.drivers != baseline.drivers)
+        return true;
+    if (current.pipe_buffers != baseline.pipe_buffers)
+        return true;
+    if (current.vnodes != baseline.vnodes)
+        return true;
+    if (current.open_fds != baseline.open_fds)
+        return true;
+    if (current.cap_objects != baseline.cap_objects)
+        return true;
+    if (current.cap_slots != baseline.cap_slots)
+        return true;
+    if (current.death_watches != baseline.death_watches)
+        return true;
+    if (current.pager_registrations != baseline.pager_registrations)
+        return true;
+    if (current.pager_faults != baseline.pager_faults)
+        return true;
+    if (current.pager_mappings != baseline.pager_mappings)
+        return true;
+    if (current.posix_timers != baseline.posix_timers)
+        return true;
+    if (current.posix_timerfds != baseline.posix_timerfds)
+        return true;
+    return false;
+}
+
 #ifdef CONFIG_DEBUG
 
 #if defined(CONFIG_ARCH_X86_64)
@@ -76,54 +120,12 @@ struct ResField {
     size_t ResourceCounters::*field;
 };
 
-static bool any_leak(const ResourceCounters &baseline,
-                     const ResourceCounters &current) {
-    for (size_t i = 0; i < MemPool::POOL_COUNT; ++i)
-        if (current.mempool_used[i] > baseline.mempool_used[i])
-            return true;
-    if (current.pmm_pages_used > baseline.pmm_pages_used)
-        return true;
-    if (current.tasks > baseline.tasks)
-        return true;
-    if (current.bufpool_entries > baseline.bufpool_entries)
-        return true;
-    if (current.msg_queues > baseline.msg_queues)
-        return true;
-    if (current.notifies > baseline.notifies)
-        return true;
-    if (current.event_groups > baseline.event_groups)
-        return true;
-    if (current.drivers > baseline.drivers)
-        return true;
-    if (current.pipe_buffers > baseline.pipe_buffers)
-        return true;
-    if (current.vnodes > baseline.vnodes)
-        return true;
-    if (current.open_fds > baseline.open_fds)
-        return true;
-    if (current.cap_objects > baseline.cap_objects)
-        return true;
-    if (current.cap_slots > baseline.cap_slots)
-        return true;
-    if (current.death_watches > baseline.death_watches)
-        return true;
-    if (current.pager_registrations > baseline.pager_registrations)
-        return true;
-    if (current.pager_faults > baseline.pager_faults)
-        return true;
-    if (current.pager_mappings > baseline.pager_mappings)
-        return true;
-    if (current.posix_timers > baseline.posix_timers)
-        return true;
-    if (current.posix_timerfds > baseline.posix_timerfds)
-        return true;
-    return false;
-}
-
 bool ResourceTracker::check(const ResourceCounters &baseline,
-                            const char *test_name) {
-    if (!any_leak(baseline, counters_))
+                            const char *test_name, bool log_detail) {
+    if (!counters_differ(baseline, counters_))
         return true;
+    if (!log_detail)
+        return false;
 
     // Dump the live task list to locate a leaked (un-freed) task that is
     // keeping the ready queue inconsistent across tests.
@@ -141,7 +143,7 @@ bool ResourceTracker::check(const ResourceCounters &baseline,
     }
 
     auto print_row = [&](const char *label, size_t base, size_t cur) {
-        if (cur <= base)
+        if (base == cur)
             return;
         char buf[64];
         int p = 0;
@@ -184,8 +186,9 @@ bool ResourceTracker::check(const ResourceCounters &baseline,
             cur_s[cur_w++] = ' ';
         }
         cur_s[cur_w] = '\0';
-        Logger::warn("[RESOURCE] test=%s | %s | before=%s | after=%s <---",
-                     test_name, buf, base_s, cur_s);
+        Logger::warn("[RESOURCE] test=%s | %s | before=%s | after=%s %s",
+                     test_name, buf, base_s, cur_s,
+                     (cur > base) ? "<---" : "--->");
     };
 
     Logger::warn("[RESOURCE] %s leaked resources:", test_name);
@@ -241,6 +244,7 @@ bool ResourceTracker::check(const ResourceCounters &baseline,
     print_row("Open FDs", baseline.open_fds, counters_.open_fds);
     print_row("Cap objects", baseline.cap_objects, counters_.cap_objects);
     print_row("Cap slots", baseline.cap_slots, counters_.cap_slots);
+    print_row("DeathWatches", baseline.death_watches, counters_.death_watches);
     print_row("Pager regs", baseline.pager_registrations,
               counters_.pager_registrations);
     print_row("Pager faults", baseline.pager_faults, counters_.pager_faults);

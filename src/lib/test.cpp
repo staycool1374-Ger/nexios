@@ -199,6 +199,11 @@ size_t Registry::test_count() { return test_count_; }
 size_t Registry::test_passed() { return test_count_ - test_failed_; }
 size_t Registry::test_failed() { return test_failed_; }
 
+bool test_verdict_passed(bool registry_clean, bool rsrc_clean,
+                         bool restore_ok) noexcept {
+    return registry_clean && rsrc_clean && restore_ok;
+}
+
 void Registry::set_expected_count(size_t n) { expected_count_ = n; }
 size_t Registry::expected_count() { return expected_count_; }
 
@@ -209,7 +214,6 @@ static void append_leak_detail(const ResourceCounters& before, const ResourceCou
         size_t after_val;
     };
     LeakItem items[] = {
-        {"MemPool0", before.mempool_used[0], after.mempool_used[0]},
         {"PMM", before.pmm_pages_used, after.pmm_pages_used},
         {"Tasks", before.tasks, after.tasks},
         {"BufPool", before.bufpool_entries, after.bufpool_entries},
@@ -220,28 +224,67 @@ static void append_leak_detail(const ResourceCounters& before, const ResourceCou
         {"PipeBufs", before.pipe_buffers, after.pipe_buffers},
         {"VNodes", before.vnodes, after.vnodes},
         {"OpenFDs", before.open_fds, after.open_fds},
+        {"CapObjects", before.cap_objects, after.cap_objects},
+        {"CapSlots", before.cap_slots, after.cap_slots},
+        {"DeathWatches", before.death_watches, after.death_watches},
+        {"PagerRegs", before.pager_registrations, after.pager_registrations},
+        {"PagerFaults", before.pager_faults, after.pager_faults},
+        {"PagerMaps", before.pager_mappings, after.pager_mappings},
+        {"PosixTimers", before.posix_timers, after.posix_timers},
+        {"PosixTimerFDs", before.posix_timerfds, after.posix_timerfds},
     };
     bool first = true;
-    for (auto& item : items) {
-        if (item.after_val != item.before_val) {
-            if (first) {
-                Logger::raw_write(" [LEAK: ");
-                first = false;
-            } else {
-                Logger::raw_write(", ");
-            }
-            Logger::raw_write(item.name);
-            Logger::raw_write(" ");
-            int diff = (int)item.after_val - (int)item.before_val;
-            if (diff >= 0) {
-                Logger::raw_write("+");
-                Logger::print_dec(diff);
-            } else {
-                Logger::raw_write("-");
-                Logger::print_dec(-diff);
-            }
+    auto emit = [&](const char* name, size_t before_val, size_t after_val) {
+        if (after_val == before_val)
+            return;
+        if (first) {
+            Logger::raw_write(" [LEAK: ");
+            first = false;
+        } else {
+            Logger::raw_write(", ");
         }
+        Logger::raw_write(name);
+        Logger::raw_write(" ");
+        int64_t diff = static_cast<int64_t>(after_val) -
+                       static_cast<int64_t>(before_val);
+        if (diff >= 0) {
+            Logger::raw_write("+");
+            Logger::print_dec(static_cast<size_t>(diff));
+        } else {
+            Logger::raw_write("-");
+            Logger::print_dec(static_cast<size_t>(-diff));
+        }
+    };
+    for (size_t i = 0; i < MemPool::POOL_COUNT; ++i) {
+        char label[24];
+        label[0] = 'M';
+        label[1] = 'e';
+        label[2] = 'm';
+        label[3] = 'P';
+        label[4] = 'o';
+        label[5] = 'o';
+        label[6] = 'l';
+        label[7] = '[';
+        int p = 8;
+        size_t v = i;
+        if (v == 0) {
+            label[p++] = '0';
+        } else {
+            char digits[12];
+            int d = 0;
+            while (v > 0) {
+                digits[d++] = '0' + (v % 10);
+                v /= 10;
+            }
+            while (d > 0)
+                label[p++] = digits[--d];
+        }
+        label[p++] = ']';
+        label[p] = '\0';
+        emit(label, before.mempool_used[i], after.mempool_used[i]);
     }
+    for (auto& item : items)
+        emit(item.name, item.before_val, item.after_val);
     if (!first) {
         Logger::raw_write("]");
     }
@@ -352,7 +395,40 @@ static void print_test_header(const TestCase& tc, const char* test_class, size_t
     Logger::raw_write(": ");
 }
 
-static void run_one(const TestCase& tc, const char* test_class, size_t test_num, size_t total_tests) {
+/// @brief #775 post-test restore safe point (flush verdict + snapshot rewind).
+///        Returns the ResourceTracker zero-delta verdict of snapshot_restore(),
+///        or true when no snapshot was taken (flush-only).
+static bool post_test_restore(const TestCase& tc, bool snapshot_ok) {
+    if (!snapshot_ok) {
+        // Non-isolated runs have no snapshot-restore safe point: drain
+        // deferred console bytes and the serial-PD TX ring per test while
+        // the daemons/pd_registry epoch are still live.
+        kernel::log::test_verdict::flush_before_exit();
+        return true;
+    }
+    char test_buf[128];
+    int pos = 0;
+    const char* s = tc.suite;
+    while (*s && pos < 120) test_buf[pos++] = *s++;
+    if (pos > 0 && tc.suite[0]) { test_buf[pos++] = ':'; test_buf[pos++] = ':'; }
+    s = tc.name;
+    while (*s && pos < 126) test_buf[pos++] = *s++;
+    test_buf[pos] = '\0';
+    // #763 P4 handoff (#750): flush before per-test restore so no
+    // driver-PD wake message is captured/duplicated across tests.
+    kernel::log::test_verdict::flush_before_exit();
+    bool ok = kernel::test::snapshot_restore(test_buf);
+    // Defensive re-assert: run_filtered now sets the test context and
+    // test_active BEFORE snapshot_create(), so the suite is already
+    // marked active across the restore.  Kept so a future reorder
+    // cannot silently re-open the pre-suite monitor-wake starvation
+    // (issues #280/#299).
+    Scheduler::set_test_active(true);
+    return ok;
+}
+
+static void run_one(const TestCase& tc, const char* test_class, size_t test_num,
+                    size_t total_tests, bool snapshot_ok = false) {
     ResourceCounters before_rsrc = {};
     kernel::test::ResourceTracker::instance().capture(before_rsrc);
     size_t before_fail = Registry::failed();
@@ -434,13 +510,18 @@ static void run_one(const TestCase& tc, const char* test_class, size_t test_num,
 
     ResourceCounters after_rsrc = {};
     kernel::test::ResourceTracker::instance().capture(after_rsrc);
+    const bool restore_ok = post_test_restore(tc, snapshot_ok);
 
-    bool passed = (Registry::failed() == before_fail);
+    bool passed = test_verdict_passed(
+        Registry::failed() == before_fail,
+        !kernel::test::counters_differ(before_rsrc, after_rsrc), restore_ok);
 
     print_test_header(tc, test_class, test_num, total_tests);
     Logger::raw_write(passed ? "PASS" : "FAIL");
     if (!passed) {
         append_leak_detail(before_rsrc, after_rsrc);
+        if (!restore_ok)
+            Logger::raw_write(" [LEAK: restore]");
     }
     Logger::raw_write("\n");
 
@@ -622,38 +703,10 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
                      kernel::pd_registry::role_pid(
                          kernel::sdf::PdRole::VFS_SRV),
                      kernel::iocd_client::get_iocd_pid());
-        run_one(tc, test_class, run_count, expected);
+        run_one(tc, test_class, run_count, expected, snapshot_ok);
 
         kernel::test::watchdog_disarm();
         kernel::test::watchdog_check_inline();
-
-        // Restore the snapshot after each test so the next test starts
-        // from a clean slate (tasks, memory, daemons, page tables).
-        if (snapshot_ok) {
-            char test_buf[128];
-            int pos = 0;
-            const char* s = tc.suite;
-            while (*s && pos < 120) test_buf[pos++] = *s++;
-            if (pos > 0 && tc.suite[0]) { test_buf[pos++] = ':'; test_buf[pos++] = ':'; }
-            s = tc.name;
-            while (*s && pos < 126) test_buf[pos++] = *s++;
-            test_buf[pos] = '\0';
-            // #763 P4 handoff (#750): flush before per-test restore so no
-            // driver-PD wake message is captured/duplicated across tests.
-            kernel::log::test_verdict::flush_before_exit();
-            kernel::test::snapshot_restore(test_buf);
-            // Defensive re-assert: run_filtered now sets the test context and
-            // test_active BEFORE snapshot_create(), so the suite is already
-            // marked active across the restore.  Kept so a future reorder
-            // cannot silently re-open the pre-suite monitor-wake starvation
-            // (issues #280/#299).
-            Scheduler::set_test_active(true);
-        } else {
-            // Non-isolated runs have no snapshot-restore safe point: drain
-            // deferred console bytes and the serial-PD TX ring per test while
-            // the daemons/pd_registry epoch are still live.
-            kernel::log::test_verdict::flush_before_exit();
-        }
     }
 
     uint64_t end_ns = arch::Timer::ns();
@@ -846,20 +899,7 @@ void run_suite(const char* suite_name) {
         ++run;
         const char* test_class = get_test_class(i);
 
-        run_one(tc, test_class, run, n);
-
-        // Restore kernel state between tests (tasks, MemPool, page tables)
-        if (snapshot_ok) {
-            char test_buf[128];
-            int pos = 0;
-            const char* s = tc.suite;
-            while (*s && pos < 120) test_buf[pos++] = *s++;
-            if (pos > 0 && tc.suite[0]) { test_buf[pos++] = ':'; test_buf[pos++] = ':'; }
-            s = tc.name;
-            while (*s && pos < 126) test_buf[pos++] = *s++;
-            test_buf[pos] = '\0';
-            kernel::test::snapshot_restore(test_buf);
-        }
+        run_one(tc, test_class, run, n, snapshot_ok);
     }
 
     uint64_t end_ns = arch::Timer::ns();

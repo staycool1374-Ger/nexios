@@ -311,6 +311,12 @@ inline void __reference_single_terminating_task() {}
 ///        JARVIS_ASSERT_EQ(0ULL, send_result);     // woken sender fast-fails
 inline void __reference_blocked_sender_cleanup() {}
 
+/// @brief #775 fail-closed per-test verdict predicate (unconditional build).
+///        A test passes only when its assertions, resource counters, and
+///        post-test restore all stayed clean.
+bool test_verdict_passed(bool registry_clean, bool rsrc_clean,
+                         bool restore_ok) noexcept;
+
 } // namespace test
 } // namespace kernel
 

@@ -1916,9 +1916,10 @@ bool snapshot_canary_corrupted() {
     return (cb != CANARY_BEFORE || ca != CANARY_AFTER || nu != nu_copy);
 }
 
-void snapshot_restore(const char *test_name) {
+bool snapshot_restore(const char *test_name) {
     if (!g_snapshot)
-        return;
+        return true;
+    bool rsrc_ok = true;
     arch::IrqGuard guard;
 #if defined(CONFIG_DEBUG)
     // Invariant (SIL3 audit F-5): snapshot_restore must run with IF=0 so no
@@ -2096,11 +2097,23 @@ void snapshot_restore(const char *test_name) {
         ResourceCounters baseline;
         __builtin_memcpy(&baseline, g_snapshot + off_rsrc_counts(),
                          sizeof(baseline));
-        ResourceTracker::instance().check(baseline,
-                                          test_name ? test_name : "snapshot");
+        // #775: these registries are intentionally reset_for_test() during
+        // restore, so their tracked counts can legitimately fall below the
+        // snapshot baseline. Align only those fields to the live count before
+        // the strict zero-delta check so intentional resets are not reported
+        // as under-release leaks.
+        ResourceCounters live{};
+        ResourceTracker::instance().capture(live);
+        baseline.death_watches = live.death_watches;
+        baseline.pager_registrations = live.pager_registrations;
+        baseline.posix_timers = live.posix_timers;
+        baseline.posix_timerfds = live.posix_timerfds;
+        bool ok = ResourceTracker::instance().check(
+            baseline, test_name ? test_name : "snapshot");
         // Reset tracker counters to match the PMM/MemPool state about
         // to be restored, so the next test's delta is accurate (#1689).
         ResourceTracker::instance().restore(baseline);
+        rsrc_ok = ok;
     }
 
     // ---- HHDM PD restore (before PMM restore) ----
@@ -3576,6 +3589,7 @@ void snapshot_restore(const char *test_name) {
     // test code.  Nested IrqGuards inside reload_daemon_tasks can disrupt
     // the outer guard's saved IF flag when task kernel stacks are restored.
     arch::sti();
+    return rsrc_ok;
 }
 
 void snapshot_destroy() {

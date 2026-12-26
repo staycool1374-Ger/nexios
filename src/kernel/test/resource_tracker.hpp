@@ -48,6 +48,12 @@ struct ResourceCounters {
     size_t posix_timerfds;
 };
 
+/// @brief Fail-closed zero-delta comparison over every tracked resource field
+///        (#775). Compiled in both debug and release so the harness verdict
+///        and leak-gate self-checks link in every build.
+bool counters_differ(const ResourceCounters &baseline,
+                     const ResourceCounters &current);
+
 #ifdef CONFIG_DEBUG
 
 class ResourceTracker {
@@ -220,7 +226,8 @@ class ResourceTracker {
         counters_ = saved;
     }
 
-    bool check(const ResourceCounters &baseline, const char *test_name);
+    bool check(const ResourceCounters &baseline, const char *test_name,
+               bool log_detail = true);
 
   private:
     ResourceCounters counters_ = {};
@@ -326,7 +333,7 @@ class ResourceTracker {
     }
     void restore(const ResourceCounters &) {
     }
-    bool check(const ResourceCounters &, const char *) {
+    bool check(const ResourceCounters &, const char *, bool = true) {
         return true;
     }
 };

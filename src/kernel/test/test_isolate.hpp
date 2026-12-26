@@ -31,7 +31,9 @@ struct TaskControlBlock; // fwd for the issue #704 test hooks
 namespace kernel::test {
 
 bool snapshot_create();
-void snapshot_restore(const char *test_name = nullptr);
+/// @brief Restores the snapshot and returns the ResourceTracker zero-delta
+///        verdict (#775): true when no snapshot existed or the check passed.
+bool snapshot_restore(const char *test_name = nullptr);
 void snapshot_destroy();
 
 /// @brief DEBUG watchdog: true when the snapshot buffer's canary region has

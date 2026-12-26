@@ -347,6 +347,84 @@ inline void terminate_and_drain3(TaskControlBlock *a, TaskControlBlock *b,
 ///        hang).  is_valid() checks magic FIRST (task.hpp), so a freed block
 ///        reads magic != TCB_MAGIC and the wait exits.  Also re-arms
 ///        scheduler_need_resched so the timer ISR keeps driving the suite.
+/// @brief #775 RAII task cleanup guard. Constructed immediately after task
+///        creation so assertions between create() and add_task() cannot leak
+///        a TCB or a zombie corpse. Destructor is noexcept, allocation-free,
+///        assertion-free, and holds no lock across wait_cpu_leaves_current().
+class [[nodiscard]] ScopedTaskCleanup {
+  public:
+    explicit ScopedTaskCleanup(TaskControlBlock *task) noexcept : task_(task) {}
+    ~ScopedTaskCleanup() noexcept { release(); }
+
+    ScopedTaskCleanup(const ScopedTaskCleanup &) = delete;
+    ScopedTaskCleanup &operator=(const ScopedTaskCleanup &) = delete;
+
+    void release() noexcept {
+        TaskControlBlock *t = task_;
+        task_ = nullptr;
+        if (!t || !TaskControlBlock::is_valid(t) ||
+            t->state == TaskState::REAPED)
+            return;
+
+        // TERMINATED corpses are often unregistered (release_zombie removes
+        // id_table_/all_tasks_), yet still linked on the zombie list — never
+        // destroy() them (UAF on drain). terminate_err tolerates STALE_REF
+        // for unregistered queued corpses and performs the late-corpse
+        // release for registered unqueued self-exits.
+        if (t->state == TaskState::TERMINATED) {
+            errors::SchedulerError err =
+                Scheduler::terminate_err(*t, t->exit_code);
+            if (err != errors::SCHED_ERR_OK &&
+                err != errors::SCHED_ERR_STALE_REF &&
+                err != errors::SCHED_ERR_ZOMBIE) {
+                Registry::record_failure(__FILE__, __LINE__,
+                                         "ScopedTaskCleanup TERMINATED teardown");
+            }
+            Scheduler::drain_zombie_list();
+            return;
+        }
+
+        if (Scheduler::find_task(t->id) != t) {
+            // Created but never admitted (or already unregistered while
+            // non-TERMINATED): safe to destroy directly.
+            TaskControlBlock::destroy(t);
+            return;
+        }
+
+        errors::SchedulerError err = Scheduler::terminate_err(*t, 0);
+        if (err == errors::SCHED_ERR_REMOTE_CURRENT) {
+            const bool left = wait_cpu_leaves_current(t);
+            err = Scheduler::terminate_err(*t, 0);
+            if (err == errors::SCHED_ERR_REMOTE_CURRENT &&
+                (!left || Scheduler::is_current_on_any_cpu(t))) {
+                uint64_t owner = CONFIG_MAX_CPUS;
+                for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
+                    if (Scheduler::current_on_cpu(c) == t) {
+                        owner = c;
+                        break;
+                    }
+                }
+                Registry::record_failure_fmt(
+                    __FILE__, __LINE__,
+                    "AP still current on task id=%lu (cpu=%lu state=%lu "
+                    "running_on_cpu=%ld) after bounded join",
+                    t->id, owner, static_cast<uint64_t>(t->state),
+                    static_cast<long>(t->running_on_cpu));
+            }
+        }
+        if (err != errors::SCHED_ERR_OK &&
+            err != errors::SCHED_ERR_STALE_REF &&
+            err != errors::SCHED_ERR_ZOMBIE) {
+            Registry::record_failure(__FILE__, __LINE__,
+                                     "ScopedTaskCleanup live teardown");
+        }
+        Scheduler::drain_zombie_list();
+    }
+
+  private:
+    TaskControlBlock *task_;
+};
+
 inline void wait_for_termination_safe(TaskControlBlock *task) {
     if (!task)
         return;
