@@ -71,6 +71,7 @@ void register_wcet_cleanup_tests();
 void register_idle_cleanup_tests();
 void register_idle_monitor_tests();
 void register_testrunner_tests();
+void register_leak_gate_tests();
 void register_expected_panic_tests();
 void register_s582_park_tests();
 void register_s582_park_tripwire_tests();
@@ -315,6 +316,7 @@ static void run_testrunner_group() {
     register_freelist_consistency_tests();
     register_infra_tests();
     register_external_test_classes();
+    register_leak_gate_tests();
     register_expected_panic_tests();
 }
 void register_stack_cookie_tests();

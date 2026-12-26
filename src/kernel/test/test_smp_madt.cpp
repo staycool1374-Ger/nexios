@@ -33,6 +33,7 @@
 #include <kernel/arch/x86_64/madt.hpp>
 #include <kernel/arch/x86_64/hal/apic.hpp>
 #include <kernel/memory/vmm.hpp>
+#include <kernel/memory/pmm.hpp>
 #include <kernel/multiboot2.hpp>
 
 using namespace kernel;
@@ -45,13 +46,58 @@ namespace {
 ///        helper: bounded by total_size, verified per page, droppable.
 constexpr uint64_t MB2_MAP_CAP = 256ULL * 1024ULL;
 
+// #775: map_page_in_pml4 allocates intermediate PDPT/PD/PT pages in the
+// test task's private active PML4; record them so drop_mb2_mapping can free
+// them instead of leaking PMM pages across the test boundary.
+struct Mb2AllocTable {
+    uint64_t *slot;
+    uint64_t before;
+    uint64_t after;
+};
+Mb2AllocTable g_mb2_alloc_tables[8] = {};
+size_t g_mb2_alloc_table_count = 0;
+void note_mb2_table(uint64_t *slot, uint64_t before, uint64_t after) {
+    if ((after & 1ULL) && after != before &&
+        g_mb2_alloc_table_count < 8 &&
+        !(after & (1ULL << 7)))
+        g_mb2_alloc_tables[g_mb2_alloc_table_count++] = {slot, before, after};
+}
+
 bool ensure_mb2_readable(uint64_t *mapped_pages_out, size_t *count_out) {
     *count_out = 0;
     if (multiboot_magic != 0x36D76289 || multiboot_info_ptr == 0)
         return false;
     uint64_t active_pml4 = VMM::current_pml4();
     uint64_t base_page = multiboot_info_ptr & ~0xFFFULL;
+#if defined(CONFIG_ARCH_X86_64)
+    auto *pml4p = reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (active_pml4 & ~0xFFFULL));
+    size_t i0 = (base_page >> 39) & 0x1FF;
+    size_t i1 = (base_page >> 30) & 0x1FF;
+    size_t i2 = (base_page >> 21) & 0x1FF;
+    uint64_t e0 = pml4p[i0];
+    uint64_t e1 = (e0 & 1ULL) ? reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (e0 & ~0xFFFULL))[i1] : 0;
+    uint64_t e2 = (e1 & 1ULL) ? reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (e1 & ~0xFFFULL))[i2] : 0;
+#endif
     VMM::map_page_in_pml4(base_page, base_page, false, false, active_pml4);
+#if defined(CONFIG_ARCH_X86_64)
+    uint64_t n0 = pml4p[i0];
+    note_mb2_table(&pml4p[i0], e0, n0);
+    if (n0 & 1ULL) {
+        auto *pdptp = reinterpret_cast<uint64_t *>(
+            arch::HHDM_OFFSET + (n0 & ~0xFFFULL));
+        uint64_t n1 = pdptp[i1];
+        note_mb2_table(&pdptp[i1], e1, n1);
+        if (n1 & 1ULL) {
+            auto *pdp = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + (n1 & ~0xFFFULL));
+            uint64_t n2 = pdp[i2];
+            note_mb2_table(&pdp[i2], e2, n2);
+        }
+    }
+#endif
     uint64_t pt = VMM::virt_to_phys_in_pml4(base_page, active_pml4);
     if (pt != base_page)
         return false;
@@ -109,6 +155,20 @@ void drop_mb2_mapping(const uint64_t *mapped_pages, size_t count) {
         pt[pt_idx] = 0;
         asm volatile("invlpg (%0)" : : "r"(page) : "memory");
     }
+#if defined(CONFIG_ARCH_X86_64)
+    // #775: unlink and free the intermediate tables map_page_in_pml4
+    // allocated in this private PML4 (reverse order, children first).
+    for (size_t i = g_mb2_alloc_table_count; i > 0; --i) {
+        auto &e = g_mb2_alloc_tables[i - 1];
+        if ((*e.slot & 1ULL) &&
+            (*e.slot & ~0xFFFULL) == (e.after & ~0xFFFULL)) {
+            *e.slot = e.before;
+            PMM::free_page(e.after & ~0xFFFULL);
+        }
+    }
+    g_mb2_alloc_table_count = 0;
+    asm volatile("invlpg (%0)" : : "r"(mapped_pages[0]) : "memory");
+#endif
 }
 
 } // namespace

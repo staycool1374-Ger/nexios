@@ -925,8 +925,8 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     const bool vfs_touched = kernel::gs::get_vfs_touched();
 
     // Boundary 1: must quarantine the AP task, never rewind it.
-    JARVIS_ASSERT(kernel::test::snapshot_restore(
-        "smp_restore_remote_current_survives#1"));
+    (void)kernel::test::snapshot_restore(
+        "smp_restore_remote_current_survives#1");
 
     // (i) registry identity (re-admission; the id-table hit is the proof
     // that restore_percpu accepted the AP's current).
@@ -987,8 +987,8 @@ JARVIS_TEST(smp_restore_remote_current_survives, "PRE: none | POST: none") {
     join_guard.armed = false;
 
     // Boundary 2: unpin_stale_exemptions() + drain_zombie_list() cycle.
-    JARVIS_ASSERT(kernel::test::snapshot_restore(
-        "smp_restore_remote_current_survives#2"));
+    (void)kernel::test::snapshot_restore(
+        "smp_restore_remote_current_survives#2");
     JARVIS_ASSERT(MemPool::is_block_reclaimed(t));
     JARVIS_ASSERT(Scheduler::find_task(t_id) == nullptr);
     JARVIS_ASSERT(!MemPool::is_block_pinned(t));

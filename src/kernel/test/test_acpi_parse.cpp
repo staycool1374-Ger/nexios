@@ -57,6 +57,23 @@ constexpr size_t MB2_SPLIT_MAX = 8;
 Mb2Split mb2_splits[MB2_SPLIT_MAX] = {};
 size_t mb2_split_count = 0;
 
+/// @brief #775: intermediate tables allocated by map_page_in_pml4 in the
+///        test task's private active PML4 (excluding huge splits already
+///        tracked by mb2_splits).
+struct Mb2AllocTable {
+    uint64_t *slot;
+    uint64_t before;
+    uint64_t after;
+};
+Mb2AllocTable mb2_alloc_tables[8] = {};
+size_t mb2_alloc_table_count = 0;
+void note_mb2_table(uint64_t *slot, uint64_t before, uint64_t after) {
+    if ((after & 1ULL) && after != before &&
+        !(before & (1ULL << 7)) && !(after & (1ULL << 7)) &&
+        mb2_alloc_table_count < 8)
+        mb2_alloc_tables[mb2_alloc_table_count++] = {slot, before, after};
+}
+
 /// @brief PD entry for @p va in @p pml4 (low identity map), or nullptr
 ///        when a level above is absent (no split can happen there).
 uint64_t *identity_pd_entry(uint64_t va, uint64_t pml4) {
@@ -99,7 +116,34 @@ bool ensure_mb2_readable(uint64_t *mapped_pages_out, size_t *count_out) {
     uint64_t active_pml4 = VMM::current_pml4();
     uint64_t base_page = multiboot_info_ptr & ~0xFFFULL;
     note_mb2_split(base_page, active_pml4);
+#if defined(CONFIG_ARCH_X86_64)
+    auto *pml4p = reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (active_pml4 & ~0xFFFULL));
+    size_t i0 = (base_page >> 39) & 0x1FF;
+    size_t i1 = (base_page >> 30) & 0x1FF;
+    size_t i2 = (base_page >> 21) & 0x1FF;
+    uint64_t e0 = pml4p[i0];
+    uint64_t e1 = (e0 & 1ULL) ? reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (e0 & ~0xFFFULL))[i1] : 0;
+    uint64_t e2 = (e1 & 1ULL) ? reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (e1 & ~0xFFFULL))[i2] : 0;
+#endif
     VMM::map_page_in_pml4(base_page, base_page, false, false, active_pml4);
+#if defined(CONFIG_ARCH_X86_64)
+    uint64_t n0 = pml4p[i0];
+    note_mb2_table(&pml4p[i0], e0, n0);
+    if (n0 & 1ULL) {
+        auto *pdptp = reinterpret_cast<uint64_t *>(
+            arch::HHDM_OFFSET + (n0 & ~0xFFFULL));
+        uint64_t n1 = pdptp[i1];
+        note_mb2_table(&pdptp[i1], e1, n1);
+        if (n1 & 1ULL) {
+            auto *pdp = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + (n1 & ~0xFFFULL));
+            note_mb2_table(&pdp[i2], e2, pdp[i2]);
+        }
+    }
+#endif
     uint64_t pt = VMM::virt_to_phys_in_pml4(base_page, active_pml4);
     if (pt != base_page)
         return false; // mapping did not take — leave nothing behind
@@ -160,6 +204,18 @@ void drop_mb2_mapping(const uint64_t *mapped_pages, size_t count) {
             *slot = mb2_splits[i].saved;
         }
     }
+#if defined(CONFIG_ARCH_X86_64)
+    // #775: unlink and free intermediate tables allocated for this mapping.
+    for (size_t i = mb2_alloc_table_count; i > 0; --i) {
+        auto &e = mb2_alloc_tables[i - 1];
+        if ((*e.slot & 1ULL) &&
+            (*e.slot & ~0xFFFULL) == (e.after & ~0xFFFULL)) {
+            *e.slot = e.before;
+            PMM::free_page(e.after & ~0xFFFULL);
+        }
+    }
+    mb2_alloc_table_count = 0;
+#endif
     if (mb2_split_count != 0)
         arch::ArchPageTable::tlb_flush_all();
     mb2_split_count = 0;

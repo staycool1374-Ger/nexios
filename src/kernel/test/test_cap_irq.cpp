@@ -351,14 +351,9 @@ JARVIS_TEST(irq_cap_live_bound_exhaustion, "PRE: none | POST: none") {
     const uint16_t hi = arch::irq_cap_vector_max();
     // #780: off-x86 PD-owned BLOCK_IRQ caps are already live at the test
     // baseline (g_live_irqs is TU-local and counts them against the global
-    // CONFIG_CAP_MAX_IRQ bound). Count owned delivery slots to derive how
-    // many NEW IrqCaps can be created before the global bound is reached.
-    size_t baseline_live = 0;
-    for (size_t i = 0; i < static_cast<size_t>(CONFIG_CAP_MAX_IRQ); ++i) {
-        auto *s = IrqDelivery::slot(static_cast<int16_t>(i));
-        if (s != nullptr && s->occupied && s->owner != nullptr)
-            ++baseline_live;
-    }
+    // CONFIG_CAP_MAX_IRQ bound). Off-x86 has no MsixCap/threaded-IRQ slot
+    // claims, so the occupied-slot baseline equals the live IrqCap count.
+    const size_t baseline_live = g_qe_occ_base;
     JARVIS_ASSERT_FMT(baseline_live < CONFIG_CAP_MAX_IRQ,
                       "baseline live IrqCaps %u exhausts bound %u",
                       (unsigned)baseline_live, (unsigned)CONFIG_CAP_MAX_IRQ);

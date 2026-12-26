@@ -23,7 +23,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     // Class name           x86_64  aarch64  riscv64
     {"safe",                151,    0,       0      },  // curated debug/release smoke subset (lag fixed to dump-counts: +8 shared waitpid group)
     {"selftest",            151,    0,       0      },  // same as safe
-    {"testrunner",           16,    0,       0      },  // harness, freelist, infra, expected-panic
+    {"testrunner",           19,    19,      19     },  // harness, freelist, infra, leak-gate, expected-panic
 
     // basic
     {"basic_lib",            26,    0,       0      },  // string, utils, type traits, ErrorOr, version, CRC/FDT/term_fmt
