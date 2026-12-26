@@ -75,6 +75,45 @@ void shm_ring_wake_clear(SharedRingHeader *header) {
 namespace kernel {
 
 namespace {
+/// @brief RAII exit-restore for IPC/VFS wait loops (#776).  Samples the
+///        caller's pre-existing IF at construction and restores it on every
+///        return (dtor: #513 blocked no-guard restores IF=1): a wait
+///        entered under IrqGuard (IF=0) must not leak IF=1
+///        back to its caller, while the in-loop sti/hlt/cli yield remains
+///        the only temporary widening.  Deliberately does NOT touch
+///        irq_guard_depth/irq_guard_owner (park/direct-switch predicates
+///        read them) and does NOT mask at entry.  Local to this TU to keep
+///        the footprint-pinned arch header unchanged.
+class [[nodiscard]] WaitIrqRestore {
+  public:
+    WaitIrqRestore() noexcept
+        : entry_irq_enabled_(arch::interrupts_enabled()),
+          entry_under_guard_(arch::irq_guard_depth_own() != 0),
+          blocked_(false) {}
+    void note_blocked() noexcept { blocked_ = true; }
+    ~WaitIrqRestore() noexcept {
+        // Restore IF=0 only when the mask came from an IrqGuard (or the
+        // caller kept IF=0 without blocking, preserving the old fast-path
+        // contract).  Syscall/trap wait loops with no IrqGuard historically
+        // restore IRQ-on after a block (#513): a wait loop owns the trap
+        // IRQ state and the handler tail expects preemptible IF=1.
+        if (entry_irq_enabled_ || (!entry_under_guard_ && blocked_))
+            arch::sti();
+        else
+            arch::cli();
+    }
+
+    WaitIrqRestore(const WaitIrqRestore &) = delete;
+    WaitIrqRestore &operator=(const WaitIrqRestore &) = delete;
+    WaitIrqRestore(WaitIrqRestore &&) = delete;
+    WaitIrqRestore &operator=(WaitIrqRestore &&) = delete;
+
+  private:
+    bool entry_irq_enabled_;
+    bool entry_under_guard_;
+    bool blocked_;
+};
+
 // M2 follow-up evidence (#545 SILENT, CONFIG_DEBUG only): lost-wakeup
 // window probes.  Stores only; no behaviour change.
 #if defined(CONFIG_DEBUG)
@@ -1009,6 +1048,10 @@ bool IPC::recv_via_cap(cap::Endpoint *ep, Message &msg) noexcept {
 errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
                                      Message &reply,
                                      uint32_t reply_max_size) noexcept {
+    // #776: exit restores the caller's pre-existing IF; an IrqGuard
+    // caller returns masked on every path, while a no-guard trap caller
+    // keeps the #513 blocked-wait IRQ-on norm (see WaitIrqRestore).
+    WaitIrqRestore wait_irq{};
     // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
     // donate BEFORE token mint / tag arm / publish.  NORMAL targets keep
     // the legacy path byte-identical (no SC required, NO_CONTEXT never).
@@ -1137,7 +1180,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
                         Scheduler::dequeue_ready(*cur);
                     }
                     cur->state = TaskState::RUNNING;
-                    arch::sti();
                 }
                 sched_context_clear_client_wait(*cur);
                 return static_cast<errors::IpcError>(latch_err);
@@ -1166,14 +1208,7 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             sched_context_clear_client_wait(*cur);
             if (was_blocked) {
                 cur->remaining_ticks = cur->period_ticks;
-                // Issue #513: the wait loop below ends each sleep with
-                // cli(); a task that blocked at least once would otherwise
-                // return to task context with SIE=0 — every later hlt
-                // (including the trampoline park after entry-return) then
-                // sleeps through all wakeups.  Restore the task-context
-                // norm (IRQ on) on every slow-path exit.  Fast paths
-                // (was_blocked == false) never touched SIE: preserve it.
-                arch::sti();
+                // #776: return IF restore is owned by wait_irq.
             }
             return errors::IPC_ERR_OK;
         }
@@ -1195,7 +1230,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             sched_context_clear_client_wait(*cur);
             if (was_blocked) {
                 cur->remaining_ticks = cur->period_ticks;
-                arch::sti(); // Issue #513: restore IRQ-on (see above).
             }
             return errors::IPC_ERR_NO_REPLY;
         }
@@ -1247,9 +1281,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             }
             sched_context_clear_client_wait(*cur);
             cur->state = TaskState::RUNNING;
-            if (was_blocked) {
-                arch::sti(); // Issue #513: restore IRQ-on (see above).
-            }
             return errors::IPC_ERR_PEER_DIED;
         }
 
@@ -1339,7 +1370,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
             sched_context_clear_client_wait(*cur);
             cur->remaining_ticks = cur->period_ticks;
-            arch::sti();
             cur->state = TaskState::RUNNING;
             return errors::IPC_ERR_OK;
         }
@@ -1356,11 +1386,11 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
             }
             sched_context_clear_client_wait(*cur);
             cur->remaining_ticks = cur->period_ticks;
-            arch::sti();
             cur->state = TaskState::RUNNING;
             return errors::IPC_ERR_NO_REPLY;
         }
         was_blocked = true;
+        wait_irq.note_blocked();
         // M3 (F3/Q3): direct-switch fast path.  The caller is BLOCKED +
         // dequeued with no locks held (INV-C1/INV-4b: the publish guard
         // closed above).  On success the trap applies the arm (no tick
@@ -1407,6 +1437,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                                             const Message &msg,
                                             Message &reply,
                                             uint64_t timeout_ticks) noexcept {
+    // #776: exit restores the caller's pre-existing IF (see
+    // WaitIrqRestore for the #513 blocked no-guard case).
+    WaitIrqRestore wait_irq{};
     // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
     // donate BEFORE token mint / tag arm / publish.
     bool passive_target = false;
@@ -1531,7 +1564,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                         Scheduler::dequeue_ready(*cur);
                     }
                     cur->state = TaskState::RUNNING;
-                    arch::sti();
                 }
                 sched_context_clear_client_wait(*cur);
                 return static_cast<errors::IpcError>(latch_err);
@@ -1551,7 +1583,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             }
             if (was_blocked) {
                 cur->remaining_ticks = cur->period_ticks;
-                arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
             }
             return errors::IPC_ERR_OK;
         }
@@ -1575,9 +1606,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             }
             sched_context_clear_client_wait(*cur);
             cur->state = TaskState::RUNNING;
-            if (was_blocked) {
-                arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
-            }
             return errors::IPC_ERR_TIMEOUT; // bounded expiry: fail-closed
         }
         auto *dest = Scheduler::find_task(dest_id);
@@ -1611,9 +1639,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             }
             sched_context_clear_client_wait(*cur);
             cur->state = TaskState::RUNNING;
-            if (was_blocked) {
-                arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
-            }
             return errors::IPC_ERR_PEER_DIED;
         }
         // M1/F7 (§11.6): publish the wait tag BEFORE the reply_wait flag.
@@ -1671,11 +1696,11 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                 recv_wait_cancel(*cur);
             }
             cur->remaining_ticks = cur->period_ticks;
-            arch::sti();
             cur->state = TaskState::RUNNING;
             return errors::IPC_ERR_OK;
         }
         was_blocked = true;
+        wait_irq.note_blocked();
         // M3 (F3/Q3): direct-switch fast path (same shape as send_sync;
         // the wheel timeout armed above is NOT re-armed here, so a failed
         // direct attempt can never extend the bounded wait).
@@ -1719,6 +1744,9 @@ bool IPC::send_sync_bounded(uint64_t dest_id, const Message &msg,
 errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
                                      uint32_t reply_len, Message &msg,
                                      uint64_t next_cap) noexcept {
+    // #776: exit restores the caller's pre-existing IF unless a trap wait
+    // blocked with no IrqGuard (see WaitIrqRestore).
+    WaitIrqRestore wait_irq{};
     (void)next_cap; // Reserved for the cap-gated variant (always 0 today).
     auto *cur = Scheduler::current_task();
     if (!cur)
@@ -1816,7 +1844,6 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
                     wake_sender(cur->msg_queue, *cur);
                 if (was_blocked) {
                     cur->remaining_ticks = cur->period_ticks;
-                    arch::sti();
                 }
                 cur->blocked_in_recv = false;
                 cur->state = TaskState::RUNNING;
@@ -1863,13 +1890,13 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
                 wake_sender(cur->msg_queue, *cur);
             if (was_blocked) {
                 cur->remaining_ticks = cur->period_ticks;
-                arch::sti();
             }
             cur->blocked_in_recv = false;
             cur->state = TaskState::RUNNING;
             return errors::IPC_ERR_OK;
         }
         was_blocked = true;
+        wait_irq.note_blocked();
         // M3 (F3/Q3): direct-switch fast path (same shape as send_sync;
         // the waiter owns no timeout arm here — the wait is forever, so
         // no re-arm discipline applies).
@@ -1904,7 +1931,6 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
                 if (cur->msg_queue.blocked_senders_head)
                     wake_sender(cur->msg_queue, *cur);
                 cur->remaining_ticks = cur->period_ticks;
-                arch::sti();
                 cur->blocked_in_recv = false;
                 cur->state = TaskState::RUNNING;
                 return errors::IPC_ERR_OK;
@@ -6771,6 +6797,16 @@ int64_t wait_for_cpl(uint32_t slot_idx, uint32_t gen, uint32_t expect_seq,
         if (!identity_now(now)) {
             rc = -static_cast<int64_t>(vfs_srv::kVfsErrnoEIO);
             break;
+        }
+        if (!arch::interrupts_enabled()) {
+            // #776: under an active IrqGuard the PD wait must still yield
+            // a tick so VFSD can publish the completion; Notify::wait's
+            // IF=0 rollback would busy-spin without letting the tick in.
+            // Widening is bounded to this yield (cli immediately after).
+            arch::sti();
+            arch::hlt();
+            arch::cli();
+            continue;
         }
         uint64_t value = notify_of(slot_idx).wait();
         (void)notify_of(slot_idx).remove_waiter(*cur);

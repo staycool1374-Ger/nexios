@@ -403,6 +403,23 @@ AP-allocating test must join before returning or it voids this assumption.
   timeout (table-driven: `tools/test-policy.tsv`, default 120 s, heavy
   aggregates 250 s, riscv64 400 s; outer 600 s / 1200 s riscv64) → TIMEOUT;
   eof → QEMU_EXIT; host stall-watchdog 220s of no serial growth → pkill.
+  Guest serial/verdict output is file-backed into `serial.log` on all arches
+  (x86_64 debugcon/COM1; off-x86 `-serial file:serial.log -monitor none`, no
+  stdio mux); `recover_summary_from_serial` applies to all arches.  On a
+  stall trip the watchdog matches `qemu-system*` tag-anchored argv
+  (`[ -]name[ =]jarvis-<tag>` with trailing delimiter, no `nexios-rtos`
+  requirement), reads `/proc/<pid>/cmdline` (ps fallback), kills only the
+  matched QEMU PID(s), and logs `pid=<n>|none|error=<e>` on the
+  `[HOST-WATCHDOG]` line.  `/proc/<pid>/cmdline` (or ps) is read, but only
+  processes whose argv[0] basename starts with `qemu-system` qualify, so
+  `expect` and the `qemu-file-log.sh` wrapper (whose argv embeds the QEMU
+  command line) are never signalled.  `tools/qemu-file-log.sh` runs QEMU in its own
+  session via `setsid` when available, so the guarded isolated-pgid fallback
+  (`pgid==pid>1 && pgid!=runner pgid`) never targets expect's session;
+  expect survives QEMU death, hits its eof arm and writes `RESULT:
+  QEMU_EXIT` (a `stall_signatures` token), so stall-retry classification is
+  unchanged and a trip ends the attempt in ~220s (+2 s grace), not the outer
+  timeout.
   Zero-test registry with `expected_empty=1` → `RESULT: NONE
   (NO_TESTS_REGISTERED)` decided on sight (no retry; row
   `STATUS: NO_TESTS_REGISTERED`, verdict OK) — accepted only when the log

@@ -3,9 +3,9 @@
 `userspace/console.c` (+ `font8x16.h`, `driver_pd.h` console section; the
 legacy `userspace/fb-pd.c` is retired and pending S5 deletion) is
 the framebuffer **emulation** PD: #48 owns the device cap, #51 owns
-what the pixels mean. Zero IRQ on x86 (bounded 99-tick recv wait + 1-tick
-IRQ poll on off-x86 virtio-gpu; #750 clear wake_flag before console_drain)
-ring is mapped, block-forever before MAP).
+what the pixels mean. Zero IRQ on all arches (bounded 99-tick recv wait +
+ring wake; polled virtio-gpu transport; #750 clear wake_flag before
+console_drain) ring is mapped, block-forever before MAP).
 
 ## Wire (`DriverRpc`, same 48 B budget as the serial PD)
 
@@ -80,16 +80,19 @@ retired after console gates (S2/S5).
 Owner is `userspace/console.c` on `PdRole::FB` (`bin/console.c.elf`).
 FB SDF row tagged caps: `CONSOLE_RING`, `CONSOLE_STATUS`, `SCANOUT`
 chunks 1..4 (slots 2..5). x86_64: scanout LFB MMIO only. aarch64/riscv64:
-virtio-gpu `VIRTIO_MMIO` (4 KiB) + `VIRTIO_IRQ` + `DMA_REGION` (2 pages)
-or ramfb `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) +
-`DMA_REGION`, only behind the DMA/IOMMU gate; no fw_cfg I/O-port caps and
-no x86 fw_cfg/ramfb. SDF mint allocates contiguous PMM scanout backing;
-kernel `console_client` provides ring text/control (`len==0`, byte1
-command, bytes2..7 payload), geometry/status and test capture seam.
-No-SMMU aarch64/riscv64 degrades to serial-only console text. Legacy
-`Framebuffer`/`Terminal` path stays only when `CONFIG_DRIVER_PD_FB=0`;
-pending config flip raises `CONFIG_DRIVER_PD_MAX_CAPS=16` and sets
-`CONFIG_DRIVER_PD_FB=1` after QE migration.
+virtio-gpu `VIRTIO_MMIO` (0x200 region, page-mapped with intra-page
+offset applied by the PD) + `DMA_REGION` (2 pages), or ramfb `FWCFG_MMIO`
+(0x09020000 aarch64 / 0x10100000 riscv64, 4 KiB) + `DMA_REGION`; no
+`VIRTIO_IRQ` cap off-x86 (polled transport; keeps off-x86 IRQ-delivery
+baseline empty), no fw_cfg I/O-port caps, no x86 fw_cfg/ramfb.  The FB row
+is discovery-gated off-x86 (#774 owner-approved policy delta: no-SMMU
+display device DMA accepted; MMIO cap is page-granular covering
+co-located virtio-mmio slots; #168/#577 tracked). SDF mint allocates
+contiguous PMM scanout backing; kernel `console_client` provides ring
+text/control (`len==0`, byte1 command, bytes2..7 payload),
+geometry/status and test capture seam. Undiscovered backends degrade to
+serial-only console text. Legacy `Framebuffer`/`Terminal` path stays only
+when `CONFIG_DRIVER_PD_FB=0`; `CONFIG_DRIVER_PD_FB=1` default since #750.
 
 ## #476 S5-A console closure (landed; defaults OFF)
 

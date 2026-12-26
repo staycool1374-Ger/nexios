@@ -857,12 +857,12 @@
 ///
 /// DMA-owner policy (#476 S3): only x86_64 has a probed IOMMU gate
 /// (VT-d, issues #4/#9).  aarch64 SMMU (#168) and riscv64 IOMMU (#577)
-/// are pending: DMA-owning PDs — block-srv, net-pd, and console
-/// virtio-gpu/ramfb — receive no DMA/IRQ/MMIO device caps on those
-/// arches and run fail-closed/degraded (serial console text / no NIC)
-/// until those issues land.  x86_64 is the DMA gate; the SDF NET row
-/// returns zero caps (explicit degraded allowlist) when no device or DMA
-/// gate is captured.
+/// are pending: net-pd receives no DMA/IRQ/MMIO device caps off-x86 and
+/// runs fail-closed/degraded until those land.  block-srv emits its
+/// captured virtio-blk pair (#773 BLOCK_SRV-only exception); the display
+/// row is discovery-gated (#774 owner-approved FB exception; 0x200 MMIO
+/// page-granular).  x86_64 is the DMA gate; the SDF NET row returns zero
+/// caps (explicit degraded allowlist) when no device or DMA gate exists.
 #ifndef CONFIG_DRIVER_PD_SERIAL
 #define CONFIG_DRIVER_PD_SERIAL 1
 #endif

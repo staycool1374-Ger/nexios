@@ -266,8 +266,8 @@ bool defer_required() noexcept {
     if (!arch::interrupts_enabled()) return true;
     if (arch::irq_guard_depth_own() != 0) return true;
     if (kernel::isr_nesting_own() != 0) return true;
-    // Cross-build held-lock census (#771): DEBUG owner-matched HeldLock
-    // count (ceiling kMaxHeldLocks=8), release per-CPU depth counter.
+    // Cross-build held-lock census (#771/#778 r6): owner-matched; DEBUG
+    // g_held stack (8-entry ceiling), release global owner table.
     if (sync::spinlock_held_by_current_count() != 0) return true;
     if (kernel::scheduler_lock_depth_own() != 0) return true;
     if (kernel::Scheduler::scheduler_lock_held()) return true;
@@ -581,6 +581,10 @@ bool ensure_bound() noexcept {
     if (serial_isr_or_invalid_context()) {
         return false;
     }
+    // #777: BIND_CAP is tick-bounded; fail closed when no tick can expire it.
+    if (!arch::Timer::system_tick_armed()) {
+        return false;
+    }
     if (!driver_client::pd_bind_caps(sdf::PdRole::SERIAL)) {
         return false;
     }
@@ -751,6 +755,11 @@ bool tx_flush_ack(uint64_t timeout_ticks) noexcept {
     }
     if (!pd_registry::role_alive(sdf::PdRole::SERIAL)) {
         return true; // PD dead: no ring owner, raw path already used
+    }
+    // #777: the flush bound is tick-driven (TimerWheel expiry from timer IRQ);
+    // fail closed while the system tick is disarmed (raw UART fallback).
+    if (!arch::Timer::system_tick_armed()) {
+        return false;
     }
     if (serial_isr_or_invalid_context()) {
         return false;
@@ -1174,6 +1183,12 @@ uint32_t color_byte(uint32_t color, unsigned shift) noexcept {
 
 void init() noexcept {
     (void)display_topology::capture();
+#if !defined(CONFIG_ARCH_X86_64)
+    // #774: keep off-x86 FB push disabled until the post-daemon-wait
+    // warm bind/set_fb_enabled(true); lazy bind during early boot logs
+    // would otherwise run GPU setup inside the daemon-wait window.
+    s_fb_enabled = false;
+#endif
 }
 
 bool available() noexcept { return true; }
@@ -1862,7 +1877,8 @@ void flush_before_exit() noexcept {
     // A test may intentionally disable preemption (set_preemptible(false));
     // the tick then skips dispatch, so the serial PD can never run and a
     // blocking flush/ack would deadlock until snapshot_restore restores the
-    // scheduler mode (#766).  Skip the RPC in that state.
+    // scheduler mode (#766).  Skip the RPC in that state.  A disarmed arch
+    // timer (#777) also fails closed inside tx_flush_ack().
     if (!Scheduler::is_preemptible())
         return;
     if (sdf::pd_owns_device(sdf::PdRole::SERIAL)) {

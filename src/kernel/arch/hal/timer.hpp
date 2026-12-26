@@ -121,14 +121,14 @@ class Timer {
     /// @brief Return the calibrated TSC frequency in Hz.
     static uint64_t tsc_freq_hz();
     /// @brief Raw hardware counter, no init dependency (issue #45):
-    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable
-    /// with IF=0 from the earliest entry code.
+    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable with IF=0.
     static uint64_t raw_counter();
     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
-    /// x86 = calibrated TSC frequency (0 until calibrate()); aarch64 reads
-    /// cntfrq_el0 live; riscv returns the mtime constant. Zero means
-    /// "unusable yet" — callers fail closed, never divide by zero.
+    /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
     static uint64_t raw_counter_freq_hz();
+    /// @brief x86_64: always true (disarm clears only deadline_tsc_;
+    ///        APIC/PIT periodic system tick keeps firing).
+    static bool system_tick_armed();
 
   private:
     /// @brief Calibrate the TSC frequency using the PIT as a reference.
@@ -201,14 +201,13 @@ class Timer {
     /// @brief Return the calibrated counter frequency in Hz (x86 TSC alias).
     static uint64_t tsc_freq_hz();
     /// @brief Raw hardware counter, no init dependency (issue #45):
-    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable
-    /// with IF=0 from the earliest entry code.
+    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable with IF=0.
     static uint64_t raw_counter();
     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
-    /// x86 = calibrated TSC frequency (0 until calibrate()); aarch64 reads
-    /// cntfrq_el0 live; riscv returns the mtime constant. Zero means
-    /// "unusable yet" — callers fail closed, never divide by zero.
+    /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
     static uint64_t raw_counter_freq_hz();
+    /// @brief True when CNTP_CTL_EL0.ENABLE is set (aarch64 timer armed).
+    static bool system_tick_armed();
 
   private:
     static constinit uint64_t ticks_;
@@ -268,14 +267,13 @@ class Timer {
     /// @brief Return the calibrated counter frequency in Hz (x86 TSC alias).
     static uint64_t tsc_freq_hz();
     /// @brief Raw hardware counter, no init dependency (issue #45):
-    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable
-    /// with IF=0 from the earliest entry code.
+    /// x86 rdtsc / aarch64 cntpct_el0 / riscv rdtime. IRQ-safe, callable with IF=0.
     static uint64_t raw_counter();
     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
-    /// x86 = calibrated TSC frequency (0 until calibrate()); aarch64 reads
-    /// cntfrq_el0 live; riscv returns the mtime constant. Zero means
-    /// "unusable yet" — callers fail closed, never divide by zero.
+    /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
     static uint64_t raw_counter_freq_hz();
+    /// @brief True until disarmed; stores strictly follow sbi_set_timer.
+    static bool system_tick_armed();
 
   private:
     static constinit uint64_t ticks_;
@@ -288,6 +286,7 @@ class Timer {
     static constinit TickSource active_source_;
     static constinit uint64_t last_ns_;
     static constinit bool calibrated_;
+    static constinit bool tick_disarmed_;
 };
 
 /// @cond

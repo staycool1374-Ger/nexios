@@ -82,6 +82,24 @@ Entry guard: `ENSURE(task.blocked_on_queue == &q)`.
   matches again. Closes the same-sender-stale residual above for Calls.
 - **Reply + wait (REPLY_RECV, N5 = syscall 97, M3 #556, IMPLEMENTED):** the server replies to its kernel-held last-caller triple (never a peer-named destination; missing triple ⇒ REPLY_NO_TOKEN, stale generation or consumed ticket ⇒ REPLY_STALE before any queue mutation) and immediately re-blocks for the next request. The reply rides the same one-shot token rule (atomic consume + stamp + push) and mirrors the plain-send wake gates; the triple is not cleared on success, so a second reply without an intervening request fails STALE. Both legs enter the direct-switch fast path (`Scheduler::try_direct_switch`).
 - **Spin-wait:** the reply wait is a `hlt()` loop (not a bare pause-spin).
+- **Wait entry-IF restore (issue #776, IMPLEMENTED):** an IPC/VFS wait
+  (`send_sync_err`, `send_sync_bounded_err`, `reply_recv_err`) restores
+  the caller's pre-existing interrupt state via the TU-local
+  `WaitIrqRestore` RAII helper (`src/kernel/ipc/ipc.cpp`).  A caller
+  entered with IF=0 inside an active `arch::IrqGuard` therefore returns
+  with IF=0 and never leaks an unmasked window back into its guarded
+  scope, whether the wait took the fast path or blocked.  An IF=1 caller
+  returns with IF=1.  A syscall-trap/fast-path caller with no IrqGuard
+  keeps the #513 contract: a fast (non-blocking) path preserves its IF=0
+  entry, while a blocked wait restores the task-context IRQ-on norm
+  before returning to the handler.  The in-loop `sti(); hlt(); cli();`
+  yield remains the only temporary widening and is bounded to the wait;
+  the helper does not touch guard depth/owner or mask at entry.  The
+  channel completion wait (`wait_for_cpl`) uses the same bounded yield
+  (`sti(); hlt(); cli();`) when entered with IRQ masked so a caller under
+  an `IrqGuard` still lets the VFSD completion tick in.  Callers must
+  still not treat an `IrqGuard` around blocking VFS I/O as exclusion from
+  preemption during the wait.
 - **Userspace reply buffer (issue #317 option b, IMPLEMENTED):** the
   `SYS_SEND_SYNC` syscall threads a real reply-buffer address through the 5th
   argument register — x86_64 `rdi` (frame[5]), aarch64 `x4` (frame[4]),

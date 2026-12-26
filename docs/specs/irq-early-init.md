@@ -89,6 +89,18 @@ source, which is a success).
   (mtimecmp parked at maximum — S-mode cannot clear a pending STIP).
 - AArch64 `oneshot(0)`/`periodic(0)` disarm via CTL disable (was a
   divide-by-zero on `period_ticks == 0`).
+- `arch::Timer::system_tick_armed()` (#777): x86_64 returns true
+  (`oneshot`/`periodic(0)` only clear the software deadline; APIC/PIT
+  periodic tick continues); aarch64 reads `CNTP_CTL_EL0.ENABLE`; riscv64
+  uses a software latch stored after `sbi_set_timer`. Single-hart race
+  direction is only ever "disarmed" (self-heals on the next tick), never
+  "armed while parked"; cross-hart SMP interleaving (an AP `handle_irq`
+  clearing the shared latch while the BSP is parked) is an accepted
+  residual — console flush is BSP-only.
+- Console TX tick-disarmed contract (#777): `serial_client::ensure_bound()`
+  (epoch-miss path) and `tx_flush_ack()` fail closed instead of issuing a
+  tick-bounded `send_sync_bounded` RPC while the system tick is disarmed;
+  raw-UART/ring-push fallbacks are unchanged.
 
 ## 5. Non-goals
 

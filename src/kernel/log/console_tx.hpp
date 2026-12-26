@@ -61,18 +61,14 @@ void emit_char(char c) noexcept;
 ///        A null pointer is treated as an empty string.
 void emit_str(const char *s) noexcept;
 
-/// @brief Drain at most kConsoleTxDrainMaxBytes deferred bytes if this is a
-///        safe point (predicate false, ring non-empty, no emergency latch).
-///        No-op otherwise.  Takes no lock.
-/// @param skip_if_arm_pending When true (release-hook call sites only), skip
-///        the drain while a deferred switch arm is published so a BLOCKED
-///        zombie context cannot synchronously emit wire bytes; the next
-///        post-apply safe point or explicit flush (default false) drains.
+/// @brief Drain <= kConsoleTxDrainMaxBytes deferred bytes if predicate
+///        false, ring non-empty, no emergency latch; else no-op; lock-free.
+/// @param skip_if_arm_pending Release hooks only: skip while a deferred
+///        switch arm is published (explicit flush/default false drains).
 void console_flush_safe_point(bool skip_if_arm_pending = false) noexcept;
 
-/// @brief Bounded task-context pre-exit flush (#476 S1): drains the
-///        deferred ring and flushes/acks the serial-pd TX ring; must run
-///        with interrupts enabled before qemu_debug_exit/arch::cli().
+/// @brief Bounded task-context pre-exit flush (#476 S1): drain deferred
+///        ring and flush/ack serial-pd TX ring before qemu_debug_exit/cli.
 void console_flush_before_exit() noexcept;
 
 /// @brief Panic/halt path (calling CPU only): latch direct output for this

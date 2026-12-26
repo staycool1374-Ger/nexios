@@ -227,7 +227,8 @@ def qemu_argv(arch, build, cls, paths, tag):
             args += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
     elif arch == "aarch64":
         args += ["-kernel", paths["kernel_elf"], "-m", "256M",
-                 "-serial", "mon:stdio",
+                 "-serial", "file:%s" % serial_log,
+                 "-monitor", "none",
                  "-netdev", "user,id=net0",
                  "-device", "virtio-net-device,netdev=net0"]
         if Path(paths["fat32"]).exists():
@@ -246,7 +247,8 @@ def qemu_argv(arch, build, cls, paths, tag):
                  "-semihosting-config", "enable=on,target=native"]
     else:
         args += ["-kernel", paths["kernel_bin"], "-m", "256M",
-                 "-serial", "mon:stdio",
+                 "-serial", "file:%s" % serial_log,
+                 "-monitor", "none",
                  "-netdev", "user,id=net0",
                  "-device", "virtio-net-device,netdev=net0"]
         if Path(paths["fat32"]).exists():
@@ -266,6 +268,110 @@ def qemu_argv(arch, build, cls, paths, tag):
     return args
 
 
+def _scoped_qemu_pattern(qemu_bin, tag):
+    """Tag-anchored QEMU argv matcher (all arches; no nexios-rtos token)."""
+    return re.compile(
+        re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
+        + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
+
+
+def _qemu_cmdline(pid):
+    """Read a process cmdline from /proc, falling back to ps."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            return handle.read().replace(b"\0", b" ").decode(
+                "utf-8", "ignore")
+    except OSError:
+        pass
+    try:
+        return subprocess.run(["ps", "-p", str(pid), "-o", "args="],
+                              capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
+def _qemu_argv0(pid):
+    """Executable name/path for @p pid (Linux /proc, ps fallback)."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            parts = handle.read().split(b"\0")
+        if parts and parts[0]:
+            return parts[0].decode("utf-8", "ignore")
+    except OSError:
+        pass
+    try:
+        return subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
+                              capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return ""
+
+
+def _pid_is_qemu_with_tag(pid, pattern):
+    """True only for a qemu-system* executable whose argv matches @p pattern.
+
+    The argv[0] check excludes expect / wrapper shells whose argv merely
+    embeds the QEMU command line (never signal the parent harness).
+    """
+    argv0 = os.path.basename(_qemu_argv0(pid))
+    if not argv0.startswith("qemu-system"):
+        return False
+    return bool(pattern.search(_qemu_cmdline(pid)))
+
+
+def _scoped_qemu_pids(pattern):
+    """Return QEMU PIDs whose cmdline matches @p pattern (no fixed arch list)."""
+    pids = set()
+    if os.path.isdir("/proc"):
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            names = []
+        for name in names:
+            if name.isdigit():
+                pid = int(name)
+                if _pid_is_qemu_with_tag(pid, pattern):
+                    pids.add(pid)
+        return pids
+    try:
+        out = subprocess.run(["pgrep", "-f", "qemu-system"],
+                             capture_output=True, text=True).stdout
+    except OSError:
+        return pids
+    for line in out.splitlines():
+        pid = line.strip()
+        if pid.isdigit() and _pid_is_qemu_with_tag(int(pid), pattern):
+            pids.add(int(pid))
+    return pids
+
+
+def _kill_scoped_qemu(qemu_bin, tag):
+    """SIGKILL only tag-matched QEMU PID(s); never expect's session.
+
+    Returns the kill-outcome token: pid=<n>|none|error=<e>.
+    """
+    pattern = _scoped_qemu_pattern(qemu_bin, tag)
+    try:
+        pids = _scoped_qemu_pids(pattern)
+    except OSError as exc:
+        return "error=%s" % exc
+    if not pids:
+        return "none"
+    killed = []
+    for pid in sorted(pids):
+        try:
+            pgid = os.getpgid(pid)
+            # Group fallback only for an isolated QEMU session/pgid leader
+            # (setsid in qemu-file-log.sh); never our own pgid.
+            if pgid == pid and pid > 1 and pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except OSError as exc:
+            return "error=%s" % exc
+    return "pid=" + ",".join(str(pid) for pid in killed)
+
+
 class Watchdog(threading.Thread):
     """Kill a stalled QEMU (mirrors the Make monitor subshell)."""
 
@@ -273,11 +379,9 @@ class Watchdog(threading.Thread):
         super().__init__(daemon=True)
         self.serial_log = serial_log
         self.stall_limit = stall_limit
-        self.pattern = re.compile(
-            re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
-            + re.escape(tag) + r"([^A-Za-z0-9_]|$).*nexios-rtos|"
-            r"nexios-rtos.*[ -]name[ =]jarvis-"
-            + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
+        self.qemu_bin = qemu_bin
+        self.tag = tag
+        self.pattern = _scoped_qemu_pattern(qemu_bin, tag)
         self.stop = stop
         self.tripped = False
 
@@ -288,30 +392,7 @@ class Watchdog(threading.Thread):
             return 0
 
     def _pkill_scoped(self):
-        try:
-            out = subprocess.run(["pgrep", "-f", "qemu-system"],
-                                 capture_output=True, text=True).stdout
-        except OSError:
-            return
-        for line in out.splitlines():
-            pid = line.strip()
-            if not pid.isdigit():
-                continue
-            try:
-                cmd = open("/proc/%s/cmdline" % pid, "rb").read().replace(
-                    b"\0", b" ").decode("utf-8", "ignore")
-            except OSError:
-                try:
-                    cmd = subprocess.run(
-                        ["ps", "-p", pid, "-o", "args="],
-                        capture_output=True, text=True).stdout
-                except OSError:
-                    continue
-            if self.pattern.search(cmd):
-                try:
-                    os.kill(int(pid), signal.SIGKILL)
-                except OSError:
-                    pass
+        return _kill_scoped_qemu(self.qemu_bin, self.tag)
 
     def run(self):
         last = -1
@@ -325,8 +406,10 @@ class Watchdog(threading.Thread):
                 stall += 1
                 if stall >= self.stall_limit and not self.tripped:
                     self.tripped = True
+                    outcome = self._pkill_scoped()
                     line = ("[HOST-WATCHDOG] Tests interrupted — no serial "
-                            "output for %d s\n" % self.stall_limit)
+                            "output for %d s %s\n"
+                            % (self.stall_limit, outcome))
                     for path in (self.serial_log,
                                  self.serial_log.replace("serial", "verdict")):
                         try:
@@ -335,7 +418,6 @@ class Watchdog(threading.Thread):
                                 handle.write(line)
                         except OSError:
                             pass
-                    self._pkill_scoped()
                     return
             else:
                 stall = 0
@@ -558,25 +640,7 @@ def run_attempt(arch, build, cls, builddir, paths, tag, logdir):
 
 def scoped_pkill(qemu_bin, tag):
     """Kill only this checkout's QEMU (issue #372 trailing-delimiter)."""
-    pattern = re.compile(
-        re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
-        + re.escape(tag) + r"([^A-Za-z0-9_]|$).*nexios-rtos|"
-        r"nexios-rtos.*[ -]name[ =]jarvis-"
-        + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
-    try:
-        out = subprocess.run(["pgrep", "-af", "qemu-system"],
-                             capture_output=True, text=True).stdout
-    except OSError:
-        return
-    for line in out.splitlines():
-        parts = line.split(None, 1)
-        if not parts or not parts[0].isdigit():
-            continue
-        if pattern.search(line):
-            try:
-                os.kill(int(parts[0]), signal.SIGKILL)
-            except OSError:
-                pass
+    _kill_scoped_qemu(qemu_bin, tag)
 
 
 def resolve_classes(arch, build, cls):

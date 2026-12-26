@@ -99,9 +99,9 @@ enum class CapTag : uint8_t {
 ///        KBD (x86_64 only): [KBD_IRQ, KBD_MMIO, KBD_INPUT] (3 caps);
 ///        RTC: [RTC_MMIO, RTC_IRQ?]; FB (S2): [CONSOLE_RING,
 ///        CONSOLE_STATUS, SCANOUT x1..4, transport caps: none on x86_64
-///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 4KiB, VIRTIO_IRQ,
-///        DMA_REGION 2 pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION
-///        2 pages), only when the DMA/IOMMU gate allows device caps];
+///        LFB; off-x86 virtio-gpu (VIRTIO_MMIO 0x200, DMA_REGION 2
+///        pages) or ramfb (FWCFG_MMIO 4KiB, DMA_REGION 2 pages),
+///        discovery-gated off-x86 (#774; polled, no VIRTIO_IRQ)];
 ///        VFS_SRV: [VFS_CONTROL, VFS_INITRD_CHUNK x1..3,
 ///                  VFS_BLOCK_SHARED?] (the trailing FRAME alias is
 ///                  emitted only when CONFIG_BLOCK_SRV=1 and the shared

@@ -382,7 +382,6 @@ uint64_t Timer::ns_monotonic() {
     }
     return detail::monotonic_commit(&last_ns_, sample);
 }
-
 void Timer::oneshot(uint64_t ticks_from_now) {
     const uint64_t boot_hz = kernel::BootParams::instance().timer_hz;
     if (boot_hz == 0 || ticks_from_now == 0) {
@@ -464,4 +463,5 @@ void Timer::set_ticks_for_test(uint64_t value) {
     __atomic_store_n(&ticks_, value, __ATOMIC_RELEASE);
 }
 
+bool Timer::system_tick_armed() { return true; }
 } // namespace arch
