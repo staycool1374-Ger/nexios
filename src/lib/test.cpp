@@ -648,6 +648,11 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
             // cannot silently re-open the pre-suite monitor-wake starvation
             // (issues #280/#299).
             Scheduler::set_test_active(true);
+        } else {
+            // Non-isolated runs have no snapshot-restore safe point: drain
+            // deferred console bytes and the serial-PD TX ring per test while
+            // the daemons/pd_registry epoch are still live.
+            kernel::log::test_verdict::flush_before_exit();
         }
     }
 
@@ -657,8 +662,6 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
         kernel::test::snapshot_destroy();
         kernel::test::reload_daemon_tasks();
         kernel::daemon::restart_stale_daemons();
-    } else {
-        kernel::test::test_cleanup_all();
     }
 
     if (run_count == 0) {
@@ -672,12 +675,24 @@ void run_filtered(uint8_t required_flags, bool use_isolation) {
 
     print_report(start_ns, end_ns);
 
-    Scheduler::set_test_active(false);
+    if (snapshot_ok) {
+        Scheduler::set_test_active(false);
+    }
 
     // #476 S1: flush the verdict/console sink (x86 sync debugcon; off-x86
     // serial-pd ring + bounded flush/ack) before QEMU exits.
     kernel::log::test_verdict::write("\n\r", 2);
     kernel::log::test_verdict::flush_before_exit();
+
+    // Non-isolated runs tear down test/daemon state only after the verdict
+    // sink has been fully drained: the off-x86 verdict path rides the
+    // serial-PD ring, and killing the daemons before the summary flushes
+    // wedges the report.  Keep test-active set through teardown, preserving
+    // the pre-existing cleanup gate state; deactivate only afterwards.
+    if (!snapshot_ok) {
+        kernel::test::test_cleanup_all();
+        Scheduler::set_test_active(false);
+    }
 }
 
 void run_debug() {
