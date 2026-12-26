@@ -1,13 +1,30 @@
-diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
---- a/src/kernel/task/scheduler_switch.cpp
-+++ b/src/kernel/task/scheduler_switch.cpp
-@@ -1225,8 +1225,8 @@
- #endif
- 
- bool Scheduler::direct_switch_isr_context_denied(bool entry_if) noexcept {
--    // Single source of truth for IsrContext (#583): shared with
-+    // Single source of truth for IsrContext (#583): shared with
-     // sync::deny_reason() and resched_park_gate_base(). Do not fork a
-     // local conjunct here (#645 INV-DS-10/INV-DS-12).
-     return arch::isr_context_park_denied(entry_if);
- }
+diff --git a/src/kernel/ipc/ipc.cpp b/src/kernel/ipc/ipc.cpp
+--- a/src/kernel/ipc/ipc.cpp
++++ b/src/kernel/ipc/ipc.cpp
+@@ -79,5 +79,6 @@
+ ///        caller's pre-existing IF at construction and restores it on every
+-///        return: a wait entered under IrqGuard (IF=0) must not leak IF=1
++///        return (dtor: #513 blocked no-guard restores IF=1): a wait
++///        entered under IrqGuard (IF=0) must not leak IF=1
+ ///        back to its caller, while the in-loop sti/hlt/cli yield remains
+ ///        the only temporary widening.  Deliberately does NOT touch
+ ///        irq_guard_depth/irq_guard_owner (park/direct-switch predicates
+@@ -1050,6 +1050,7 @@
+-    // #776: every return restores the caller's pre-existing IF (IrqGuard /
+-    // trap entry must not observe IF=1 after a wait).
++    // #776: exit restores the caller's pre-existing IF; an IrqGuard
++    // caller returns masked on every path, while a no-guard trap caller
++    // keeps the #513 blocked-wait IRQ-on norm (see WaitIrqRestore).
+     WaitIrqRestore wait_irq{};
+     // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
+     // donate BEFORE token mint / tag arm / publish.  NORMAL targets keep
+     // the legacy path byte-identical (no SC required, NO_CONTEXT never).
+@@ -1438,6 +1438,7 @@
+-    // #776: every return restores the caller's pre-existing IF.
++    // #776: exit restores the caller's pre-existing IF (see
++    // WaitIrqRestore for the #513 blocked no-guard case).
+     WaitIrqRestore wait_irq{};
+     // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
+     // donate BEFORE token mint / tag arm / publish.
+     bool passive_target = false;
+     auto *call_cur = Scheduler::current_task();
