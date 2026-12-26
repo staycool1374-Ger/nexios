@@ -175,12 +175,8 @@ void Timer::set_ticks_for_test(uint64_t value) {
     ticks_ = value;
 }
 
-/// @brief Arm the timer for a one-shot interrupt after a number of ticks.
+/// @brief Arm one-shot timer (0 disarms CTL=0; saturating CVAL deadline).
 /// @param[in] ticks_from_now Number of scheduler ticks from now.
-/// Converts coarse ticks (BootParams::timer_hz, fallback CONFIG_TICK_HZ)
-/// to counter ticks and arms an absolute CVAL deadline. Saturating math:
-/// oversized requests clamp to the maximum deadline, never wrap.
-/// 0 disarms (CTL=0); remaining() then reads 0.
 void Timer::oneshot(uint64_t ticks_from_now) {
     if (ticks_from_now == 0) {
         // Disarm: clear the countdown and disable the physical timer so
@@ -215,10 +211,8 @@ void Timer::oneshot(uint64_t ticks_from_now) {
     isb();
 }
 
-/// @brief Arm the timer for periodic interrupts.
-/// @param[in] period_ticks Period in scheduler ticks (not Hz). Converts to
-/// counter ticks at BootParams::timer_hz and latches the interval so the
-/// ISR re-arms the same period. 0 disarms (CTL=0).
+/// @brief Arm periodic timer (0 disarms CTL=0); latches interval.
+/// @param[in] period_ticks Period in scheduler ticks (not Hz).
 void Timer::periodic(uint64_t period_ticks) {
     if (period_ticks == 0) {
         // Disarm: clear the countdown and disable the physical timer so
@@ -255,9 +249,7 @@ void Timer::periodic(uint64_t period_ticks) {
     isb();
 }
 
-/// @brief Counter ticks remaining until the armed deadline (0 when the
-/// timer is disabled or expired). Shared by remaining()/remaining_ns().
-/// @return Remaining counter ticks (clamped, never wraps).
+/// @brief Counter ticks remaining until armed deadline (0 disabled).
 static uint64_t counter_remaining() {
     uint64_t ctl{};
     asm volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
@@ -289,6 +281,12 @@ uint64_t Timer::remaining() {
     // Ceil without add-overflow: q + (r != 0), valid for saturated ~0ULL
     // deadlines where (rem + per_coarse - 1) would wrap (S3 hardening).
     return rem / per_coarse + (rem % per_coarse != 0 ? 1 : 0);
+}
+
+bool Timer::system_tick_armed() {
+    uint64_t ctl{};
+    asm volatile("mrs %0, cntp_ctl_el0" : "=r"(ctl));
+    return (ctl & 1ULL) != 0;
 }
 
 } // namespace arch

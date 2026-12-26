@@ -58,6 +58,8 @@ bool tx_live() noexcept;
 bool rx_live() noexcept;
 
 /// @brief Bounded event wait + PD acknowledgement before qemu_debug_exit.
+/// Bound is tick-driven kRpcGuardTicks; returns false fail-closed when the
+/// system tick is disarmed (#777).
 bool tx_flush_ack(uint64_t timeout_ticks) noexcept;
 
 /// @brief Lifetime dropped-byte counter (backpressure evidence).

@@ -34,6 +34,7 @@ constinit uint64_t Timer::timer_interval_ = 0;
 constinit TickSource Timer::active_source_ = TickSource::MTIME;
 constinit uint64_t Timer::last_ns_ = 0;
 constinit bool Timer::calibrated_ = false;
+constinit bool Timer::tick_disarmed_ = true;
 
 /// @brief QEMU virt mtime input frequency (issue #198: was a bare 10000000
 ///        literal in two places). Real hardware fills this from the
@@ -79,15 +80,14 @@ void Timer::set_frequency(uint32_t frequency_hz) {
     timer_freq_hz_ = RISCV_MTIME_FREQ_HZ;
     const uint64_t interval = timer_freq_hz_ / frequency_hz;
     timer_interval_ = (interval == 0) ? 1 : interval;
-    // Absolute deadline (now + interval): the old code passed the bare
-    // interval as the deadline, firing immediately whenever boot mtime
-    // exceeded it (issue #349).
+    // Absolute deadline (now + interval), #349.
     uint64_t now{};
     asm volatile("csrr %0, time" : "=r"(now));
     const uint64_t deadline = (now > ~0ULL - timer_interval_)
                                   ? ~0ULL
                                   : now + timer_interval_;
     sbi_set_timer(deadline);
+    __atomic_store_n(&tick_disarmed_, false, __ATOMIC_RELEASE);
     // Enable STIP in sie
     uint64_t sie{};
     asm volatile("csrr %0, sie" : "=r"(sie));
@@ -113,14 +113,10 @@ uint64_t Timer::ns() {
     return sec * 1000000000ULL + (rem * 1000000000ULL) / timer_freq_hz_;
 }
 
-/// @brief Handle a timer interrupt: increment tick count and re-arm via SBI.
-/// @param ip Instruction pointer from interrupt frame (unused on riscv64 —
-///        no sampler hook; kept for the shared Timer interface).
+/// @brief Handle timer interrupt: increment ticks and re-arm via SBI.
 void Timer::handle_irq([[maybe_unused]] uint64_t ip) {
     ticks_ = ticks_ + 1;
-    // Re-arm relative (now + latched interval): self-correcting under handler
-    // delay, unlike the old absolute ticks_ * interval product which drifted
-    // and could arm a deadline already in the past.
+    // Re-arm relative (now + latched interval), self-correcting.
     uint64_t interval = timer_interval_;
     if (interval == 0) {
         interval = 1;
@@ -130,6 +126,7 @@ void Timer::handle_irq([[maybe_unused]] uint64_t ip) {
     const uint64_t deadline =
         (now > ~0ULL - interval) ? ~0ULL : now + interval;
     sbi_set_timer(deadline);
+    __atomic_store_n(&tick_disarmed_, false, __ATOMIC_RELEASE);
 }
 
 /// @brief Override the tick counter for testing.
@@ -183,10 +180,7 @@ uint64_t Timer::remaining_ns() {
     return 0;
 }
 
-/// @brief Arm a one-shot timer via SBI.
-/// @param ticks_from_now Coarse scheduler ticks from now (0 = disarm:
-///        mtimecmp is parked at the maximum — S-mode cannot clear a pending
-///        STIP, only push its deadline out).
+/// @brief Arm a one-shot timer via SBI (0 disarms: mtimecmp parked at max).
 void Timer::oneshot(uint64_t ticks_from_now) {
     uint64_t now{};
     asm volatile("csrr %0, time" : "=r"(now));
@@ -210,11 +204,10 @@ void Timer::oneshot(uint64_t ticks_from_now) {
         deadline = (now > ~0ULL - interval) ? ~0ULL : now + interval;
     }
     sbi_set_timer(deadline);
+    __atomic_store_n(&tick_disarmed_, ticks_from_now == 0, __ATOMIC_RELEASE);
 }
 
-/// @brief Arm a periodic timer via SBI.
-/// @param period_ticks Period in coarse scheduler ticks (0 = disarm).
-/// Latches the converted interval so handle_irq() persists the period.
+/// @brief Arm a periodic timer via SBI (0 disarms); latches interval.
 void Timer::periodic(uint64_t period_ticks) {
     uint64_t now{};
     asm volatile("csrr %0, time" : "=r"(now));
@@ -239,13 +232,16 @@ void Timer::periodic(uint64_t period_ticks) {
         deadline = (now > ~0ULL - interval) ? ~0ULL : now + interval;
     }
     sbi_set_timer(deadline);
+    __atomic_store_n(&tick_disarmed_, period_ticks == 0, __ATOMIC_RELEASE);
 }
 
-/// @brief Return time remaining on the current timer.
-/// @return Always 0 (mtimecmp is not readable from S-mode).
-/// @note This is a known limitation of S-mode on RISC-V.
+/// @brief Return time remaining (always 0: mtimecmp unreadable in S-mode).
 uint64_t Timer::remaining() {
     return 0;
+}
+
+bool Timer::system_tick_armed() {
+    return !__atomic_load_n(&tick_disarmed_, __ATOMIC_ACQUIRE);
 }
 
 } // namespace arch

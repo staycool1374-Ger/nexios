@@ -1,12 +1,55 @@
-diff --git a/userspace/block-srv.c b/userspace/block-srv.c
---- a/userspace/block-srv.c
-+++ b/userspace/block-srv.c
-@@ -700,6 +700,8 @@
-             break;
-     }
-     uint32_t s = vmmio_read32(mmio_va, VIRTIO_STATUS_OFF);
-+    if (s != 0)
-+        return 4; /* reset did not complete: fail closed */
-     vmmio_write32(mmio_va, VIRTIO_STATUS_OFF, s | VIRTIO_ST_ACK);
-     s = vmmio_read32(mmio_va, VIRTIO_STATUS_OFF);
-     vmmio_write32(mmio_va, VIRTIO_STATUS_OFF, s | VIRTIO_ST_DRIVER);
+diff --git a/docs/specs/irq-early-init.md b/docs/specs/irq-early-init.md
+--- a/docs/specs/irq-early-init.md
++++ b/docs/specs/irq-early-init.md
+@@ -89,11 +89,14 @@
+   (mtimecmp parked at maximum — S-mode cannot clear a pending STIP).
+ - AArch64 `oneshot(0)`/`periodic(0)` disarm via CTL disable (was a
+   divide-by-zero on `period_ticks == 0`).
+ - `arch::Timer::system_tick_armed()` (#777): x86_64 returns true
+   (`oneshot`/`periodic(0)` only clear the software deadline; APIC/PIT
+   periodic tick continues); aarch64 reads `CNTP_CTL_EL0.ENABLE`; riscv64
+-  uses a software latch stored after `sbi_set_timer` (race direction only
+-  ever "disarmed", never "armed while parked").
++  uses a software latch stored after `sbi_set_timer`. Single-hart race
++  direction is only ever "disarmed" (self-heals on the next tick), never
++  "armed while parked"; cross-hart SMP interleaving (an AP `handle_irq`
++  clearing the shared latch while the BSP is parked) is an accepted
++  residual — console flush is BSP-only.
+ - Console TX tick-disarmed contract (#777): `serial_client::ensure_bound()`
+   (epoch-miss path) and `tx_flush_ack()` fail closed instead of issuing a
+   tick-bounded `send_sync_bounded` RPC while the system tick is disarmed;
+diff --git a/src/kernel/arch/hal/timer.hpp b/src/kernel/arch/hal/timer.hpp
+--- a/src/kernel/arch/hal/timer.hpp
++++ b/src/kernel/arch/hal/timer.hpp
+@@ -126,7 +126,8 @@ class Timer {
+     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
+     /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
+     static uint64_t raw_counter_freq_hz();
+-    /// @brief True when the system tick IRQ can still fire (timer armed).
++    /// @brief x86_64: always true (disarm clears only deadline_tsc_;
++    ///        APIC/PIT periodic system tick keeps firing).
+     static bool system_tick_armed();
+ 
+   private:
+@@ -205,9 +206,9 @@ class Timer {
+     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
+     /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
+     static uint64_t raw_counter_freq_hz();
+-    /// @brief True when the system tick IRQ can still fire (timer armed).
++    /// @brief True when CNTP_CTL_EL0.ENABLE is set (aarch64 timer armed).
+     static bool system_tick_armed();
+ 
+   private:
+     static constinit uint64_t ticks_;
+     static constinit uint64_t counter_freq_hz_;
+@@ -271,9 +272,9 @@ class Timer {
+     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
+     /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
+     static uint64_t raw_counter_freq_hz();
+-    /// @brief True when the system tick IRQ can still fire (timer armed).
++    /// @brief True until disarmed; stores strictly follow sbi_set_timer.
+     static bool system_tick_armed();
+ 
+   private:
+     static constinit uint64_t ticks_;
+     static constinit uint64_t timer_freq_hz_;

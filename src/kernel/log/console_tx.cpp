@@ -581,6 +581,10 @@ bool ensure_bound() noexcept {
     if (serial_isr_or_invalid_context()) {
         return false;
     }
+    // #777: BIND_CAP is tick-bounded; fail closed when no tick can expire it.
+    if (!arch::Timer::system_tick_armed()) {
+        return false;
+    }
     if (!driver_client::pd_bind_caps(sdf::PdRole::SERIAL)) {
         return false;
     }
@@ -751,6 +755,11 @@ bool tx_flush_ack(uint64_t timeout_ticks) noexcept {
     }
     if (!pd_registry::role_alive(sdf::PdRole::SERIAL)) {
         return true; // PD dead: no ring owner, raw path already used
+    }
+    // #777: the flush bound is tick-driven (TimerWheel expiry from timer IRQ);
+    // fail closed while the system tick is disarmed (raw UART fallback).
+    if (!arch::Timer::system_tick_armed()) {
+        return false;
     }
     if (serial_isr_or_invalid_context()) {
         return false;
@@ -1862,7 +1871,8 @@ void flush_before_exit() noexcept {
     // A test may intentionally disable preemption (set_preemptible(false));
     // the tick then skips dispatch, so the serial PD can never run and a
     // blocking flush/ack would deadlock until snapshot_restore restores the
-    // scheduler mode (#766).  Skip the RPC in that state.
+    // scheduler mode (#766).  Skip the RPC in that state.  A disarmed arch
+    // timer (#777) also fails closed inside tx_flush_ack().
     if (!Scheduler::is_preemptible())
         return;
     if (sdf::pd_owns_device(sdf::PdRole::SERIAL)) {
