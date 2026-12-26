@@ -1,270 +1,315 @@
-diff --git a/docs/specs/ipc.md b/docs/specs/ipc.md
-index 10bf965b0..4d986cb3f 100644
---- a/docs/specs/ipc.md
-+++ b/docs/specs/ipc.md
-@@ -82,6 +82,24 @@ Entry guard: `ENSURE(task.blocked_on_queue == &q)`.
-   matches again. Closes the same-sender-stale residual above for Calls.
- - **Reply + wait (REPLY_RECV, N5 = syscall 97, M3 #556, IMPLEMENTED):** the server replies to its kernel-held last-caller triple (never a peer-named destination; missing triple ⇒ REPLY_NO_TOKEN, stale generation or consumed ticket ⇒ REPLY_STALE before any queue mutation) and immediately re-blocks for the next request. The reply rides the same one-shot token rule (atomic consume + stamp + push) and mirrors the plain-send wake gates; the triple is not cleared on success, so a second reply without an intervening request fails STALE. Both legs enter the direct-switch fast path (`Scheduler::try_direct_switch`).
- - **Spin-wait:** the reply wait is a `hlt()` loop (not a bare pause-spin).
-+- **Wait entry-IF restore (issue #776, IMPLEMENTED):** an IPC/VFS wait
-+  (`send_sync_err`, `send_sync_bounded_err`, `reply_recv_err`) restores
-+  the caller's pre-existing interrupt state via the TU-local
-+  `WaitIrqRestore` RAII helper (`src/kernel/ipc/ipc.cpp`).  A caller
-+  entered with IF=0 inside an active `arch::IrqGuard` therefore returns
-+  with IF=0 and never leaks an unmasked window back into its guarded
-+  scope, whether the wait took the fast path or blocked.  An IF=1 caller
-+  returns with IF=1.  A syscall-trap/fast-path caller with no IrqGuard
-+  keeps the #513 contract: a fast (non-blocking) path preserves its IF=0
-+  entry, while a blocked wait restores the task-context IRQ-on norm
-+  before returning to the handler.  The in-loop `sti(); hlt(); cli();`
-+  yield remains the only temporary widening and is bounded to the wait;
-+  the helper does not touch guard depth/owner or mask at entry.  The
-+  channel completion wait (`wait_for_cpl`) uses the same bounded yield
-+  (`sti(); hlt(); cli();`) when entered with IRQ masked so a caller under
-+  an `IrqGuard` still lets the VFSD completion tick in.  Callers must
-+  still not treat an `IrqGuard` around blocking VFS I/O as exclusion from
-+  preemption during the wait.
- - **Userspace reply buffer (issue #317 option b, IMPLEMENTED):** the
-   `SYS_SEND_SYNC` syscall threads a real reply-buffer address through the 5th
-   argument register — x86_64 `rdi` (frame[5]), aarch64 `x4` (frame[4]),
-diff --git a/src/kernel/ipc/ipc.cpp b/src/kernel/ipc/ipc.cpp
-index 34b9c1cf0..ac6da7a42 100644
---- a/src/kernel/ipc/ipc.cpp
-+++ b/src/kernel/ipc/ipc.cpp
-@@ -75,6 +75,45 @@ void shm_ring_wake_clear(SharedRingHeader *header) {
- namespace kernel {
+diff --git a/docs/specs/block-srv.md b/docs/specs/block-srv.md
+index 8cc475024..5d6b33953 100644
+--- a/docs/specs/block-srv.md
++++ b/docs/specs/block-srv.md
+@@ -112,7 +112,10 @@ Approved `audits/plan-476.md` (r8): `BLOCK_SRV`/`userspace/block-srv.c` is the
+ sole block owner; `CONFIG_DRIVER_PD_BLOCK`/`block-pd.c`/`BLOCK`/`drv-block` are
+ retired (config errors direct to `CONFIG_BLOCK_SRV`). Block row caps use tags
+ `TAG_BLOCK_SHARED`/`TAG_BLOCK_MMIO`/`TAG_BLOCK_IRQ`; VFSD consumes block-srv
+-channels; DMA/IOMMU is fail-closed/degraded on aarch64 (#168) and riscv64 (#577).
++channels; on aarch64 (#168) / riscv64 (#577) block-srv is the documented
++BLOCK_SRV-only exception (#773): captured virtio-blk MMIO+IRQ caps are
++emitted with no SMMU/IOMMU (trusted QEMU virt device; #168/#577 remain
++tracked), while NET/FB DMA gates stay fail-closed/degraded.
+ S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged). #476 S3 landed the config
+ retirement: `CONFIG_DRIVER_PD_BLOCK=1` build-errors directing to
+ `CONFIG_BLOCK_SRV`, and `drv-block` is no longer registered/spawned (legacy
+@@ -127,8 +130,9 @@ wrapper; namespace `block_srv` retained with `block_client` alias). The
+ TAG_BLOCK_MMIO xN, TAG_BLOCK_IRQ xN]`: the 4-page shared sector/queue
+ window first, x86_64 ATA PIO port caps + IRQ14/15 caps (or captured AHCI
+ MMIO+MSIX when `CONFIG_BLOCK_SRV_AHCI_MSI=1`), and aarch64/riscv64
+-virtio-blk MMIO+IRQ only behind the probed IOMMU gate (#168/#577
+-pending ⇒ degraded zero-cap row). `userspace/block-srv.c` remains the
++virtio-blk MMIO+IRQ emitted as a validated pair when captured topology is
++complete (FRAME-only degraded row if absent; #773 documented BLOCK_SRV-only
++no-SMMU exception, #168/#577 pending). `userspace/block-srv.c` remains the
+ sole block owner; `block-pd.c` is filtered out of packaging/initrd
+ staging and `drv-block`/`CONFIG_DRIVER_PD_BLOCK` stay retired (source
+ files deleted in S5). Defaults remain `CONFIG_BLOCK_SRV=0` pending the
+diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
+index 0e9eff75f..21fedf832 100644
+--- a/docs/specs/configuration.md
++++ b/docs/specs/configuration.md
+@@ -312,9 +312,12 @@ the post-flip `net_pd_caps`/`net_degraded_no_device`/
+ `CONFIG_DRIVER_PD_BLOCK` is retired (enabling it build-errors and directs to
+ `CONFIG_BLOCK_SRV`). DMA-owner policy: only x86_64 has a probed IOMMU gate
+ (VT-d, #4/#9); aarch64 SMMU (#168) and riscv64 IOMMU (#577) are pending, so
+-DMA-owning PDs — block-srv, net-pd, console virtio-gpu/ramfb — get no
+-DMA/IRQ/MMIO device caps on those arches and run degraded/fail-closed (the NET
+-row composes zero caps via the explicit allowlist) until those land.
++DMA-owning PDs net-pd and console virtio-gpu/ramfb get no DMA/IRQ/MMIO
++device caps on those arches and run degraded/fail-closed (the NET row
++composes zero caps via the explicit allowlist) until those land.  block-srv
++is the single documented BLOCK_SRV-only exception (#773): captured virtio-blk
++MMIO+IRQ caps are emitted off-x86 under the trusted-QEMU-device assumption;
++#168/#577 remain tracked.
  
- namespace {
-+/// @brief RAII exit-restore for IPC/VFS wait loops (#776).  Samples the
-+///        caller's pre-existing IF at construction and restores it on every
-+///        return (dtor: #513 blocked no-guard restores IF=1): a wait
-+///        entered under IrqGuard (IF=0) must not leak IF=1
-+///        back to its caller, while the in-loop sti/hlt/cli yield remains
-+///        the only temporary widening.  Deliberately does NOT touch
-+///        irq_guard_depth/irq_guard_owner (park/direct-switch predicates
-+///        read them) and does NOT mask at entry.  Local to this TU to keep
-+///        the footprint-pinned arch header unchanged.
-+class [[nodiscard]] WaitIrqRestore {
-+  public:
-+    WaitIrqRestore() noexcept
-+        : entry_irq_enabled_(arch::interrupts_enabled()),
-+          entry_under_guard_(arch::irq_guard_depth_own() != 0),
-+          blocked_(false) {}
-+    void note_blocked() noexcept { blocked_ = true; }
-+    ~WaitIrqRestore() noexcept {
-+        // Restore IF=0 only when the mask came from an IrqGuard (or the
-+        // caller kept IF=0 without blocking, preserving the old fast-path
-+        // contract).  Syscall/trap wait loops with no IrqGuard historically
-+        // restore IRQ-on after a block (#513): a wait loop owns the trap
-+        // IRQ state and the handler tail expects preemptible IF=1.
-+        if (entry_irq_enabled_ || (!entry_under_guard_ && blocked_))
-+            arch::sti();
-+        else
-+            arch::cli();
-+    }
-+
-+    WaitIrqRestore(const WaitIrqRestore &) = delete;
-+    WaitIrqRestore &operator=(const WaitIrqRestore &) = delete;
-+    WaitIrqRestore(WaitIrqRestore &&) = delete;
-+    WaitIrqRestore &operator=(WaitIrqRestore &&) = delete;
-+
-+  private:
-+    bool entry_irq_enabled_;
-+    bool entry_under_guard_;
-+    bool blocked_;
-+};
-+
- // M2 follow-up evidence (#545 SILENT, CONFIG_DEBUG only): lost-wakeup
- // window probes.  Stores only; no behaviour change.
- #if defined(CONFIG_DEBUG)
-@@ -1009,6 +1048,10 @@ bool IPC::recv_via_cap(cap::Endpoint *ep, Message &msg) noexcept {
- errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-                                      Message &reply,
-                                      uint32_t reply_max_size) noexcept {
-+    // #776: exit restores the caller's pre-existing IF; an IrqGuard
-+    // caller returns masked on every path, while a no-guard trap caller
-+    // keeps the #513 blocked-wait IRQ-on norm (see WaitIrqRestore).
-+    WaitIrqRestore wait_irq{};
-     // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
-     // donate BEFORE token mint / tag arm / publish.  NORMAL targets keep
-     // the legacy path byte-identical (no SC required, NO_CONTEXT never).
-@@ -1137,7 +1180,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-                         Scheduler::dequeue_ready(*cur);
-                     }
-                     cur->state = TaskState::RUNNING;
--                    arch::sti();
-                 }
-                 sched_context_clear_client_wait(*cur);
-                 return static_cast<errors::IpcError>(latch_err);
-@@ -1166,14 +1208,7 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-             sched_context_clear_client_wait(*cur);
-             if (was_blocked) {
-                 cur->remaining_ticks = cur->period_ticks;
--                // Issue #513: the wait loop below ends each sleep with
--                // cli(); a task that blocked at least once would otherwise
--                // return to task context with SIE=0 — every later hlt
--                // (including the trampoline park after entry-return) then
--                // sleeps through all wakeups.  Restore the task-context
--                // norm (IRQ on) on every slow-path exit.  Fast paths
--                // (was_blocked == false) never touched SIE: preserve it.
--                arch::sti();
-+                // #776: return IF restore is owned by wait_irq.
-             }
-             return errors::IPC_ERR_OK;
-         }
-@@ -1195,7 +1230,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-             sched_context_clear_client_wait(*cur);
-             if (was_blocked) {
-                 cur->remaining_ticks = cur->period_ticks;
--                arch::sti(); // Issue #513: restore IRQ-on (see above).
-             }
-             return errors::IPC_ERR_NO_REPLY;
-         }
-@@ -1247,9 +1281,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-             }
-             sched_context_clear_client_wait(*cur);
-             cur->state = TaskState::RUNNING;
--            if (was_blocked) {
--                arch::sti(); // Issue #513: restore IRQ-on (see above).
--            }
-             return errors::IPC_ERR_PEER_DIED;
-         }
+ ### 1.14 #476 full-microkernel closure plan (S0 changes no defaults)
  
-@@ -1339,7 +1370,6 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-             __atomic_store_n(&cur->reply_ticket, 0, __ATOMIC_RELEASE);
-             sched_context_clear_client_wait(*cur);
-             cur->remaining_ticks = cur->period_ticks;
--            arch::sti();
-             cur->state = TaskState::RUNNING;
-             return errors::IPC_ERR_OK;
+diff --git a/docs/specs/driver-pds.md b/docs/specs/driver-pds.md
+index 3b25c7978..3bacc8bf2 100644
+--- a/docs/specs/driver-pds.md
++++ b/docs/specs/driver-pds.md
+@@ -254,7 +254,9 @@ keeps policy/registration plus synthetic compatibility; kernel iocd protocol/PID
+ moves to `ipc/iocd_client.hpp` + `pd_registry`; `DriverRegistry` is
+ accessed via `ipc/driver_client.hpp` facade and retires in S5.
+ DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
+-RISC-V IOMMU (#577). S0 changes no runtime knob/default.
++RISC-V IOMMU (#577), except block-srv which emits its captured virtio-blk
++MMIO+IRQ pair under the documented BLOCK_SRV-only trusted-QEMU exception
++(#773). S0 changes no runtime knob/default.
+ Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;
+ mirrored tags (`DRV_CAP_TAG_*`, values 0..26): NONE, SERIAL_UART/SERIAL_TX/
+ SERIAL_RX, KBD_IRQ/KBD_MMIO/KBD_INPUT, RTC_MMIO/RTC_IRQ, CONSOLE_RING/
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index c77d49a27..0b5542851 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -1441,9 +1441,12 @@ S0 contract details (normative; implemented per slice):
+   `FWCFG_MMIO` (0x09020000 aarch64 / 0x10100000 riscv64, size 0x1000) +
+   `DMA_REGION`; no fw_cfg I/O-port caps and no x86 fw_cfg/ramfb.
+ - **DMA / no-SMMU:** x86_64 VT-d is the only probed DMA gate; aarch64 SMMU
+-  (#168) and riscv64 IOMMU (#577) pending ⇒ DMA-owning PDs (block-srv,
+-  net-pd, console virtio-gpu/ramfb) receive no DMA/IRQ/MMIO device caps and
+-  run degraded/fail-closed (serial console text/no device) until those land.
++  (#168) and riscv64 IOMMU (#577) pending ⇒ net-pd and console
++  virtio-gpu/ramfb receive no DMA/IRQ/MMIO device caps and run
++  degraded/fail-closed (serial console text/no device) until those land.
++  block-srv is the single documented BLOCK_SRV-only exception (#773):
++  captured virtio-blk MMIO+IRQ caps emit off-x86 (trusted QEMU virt device;
++  #168/#577 tracked).
+ - **#517/VFSD ABI:** `VFS_SRV` TaskDef entry remains `"vfsd"`; kernel
+   `cap/fd_table` owns per-task fd→channel cap/ref/flags/offset, local
+   lseek/fstat/fcntl/dup/fork and special kinds `PIPE_CHANNEL`,
+@@ -1470,8 +1473,9 @@ rows; the row/code builds with NET=1 on all three arches.
+ `CONFIG_DRIVER_PD_BLOCK` is retired and now directs to `CONFIG_BLOCK_SRV`;
+ `drv-block` is not registered/spawned. DMA-owner policy is enforced by the
+ row: x86_64 is the VT-d gate and carries the DMA caps; aarch64 (SMMU #168) and
+-riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps and run degraded
+-fail-closed. Legacy `driver/virtio_*` net programming is compiled out under
++riscv64 (IOMMU #577) emit no DMA/IRQ/MMIO device caps for net-pd/console and
++run degraded fail-closed; block-srv emits its captured virtio-blk pair as the
++documented BLOCK_SRV-only exception (#773). Legacy `driver/virtio_*` net programming is compiled out under
+ the flip (old files remain for S5 deletion).
+ 
+ 
+diff --git a/src/kernel/proc/proc_svc.cpp b/src/kernel/proc/proc_svc.cpp
+index 28059dd87..69c0afbaa 100644
+--- a/src/kernel/proc/proc_svc.cpp
++++ b/src/kernel/proc/proc_svc.cpp
+@@ -872,7 +872,6 @@ void render_meminfo(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+ void render_pci(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+     out[0] = '\0';
+     out_len = 0;
+-#if defined(CONFIG_ARCH_X86_64)
+     arch::pci_print_tree(out, static_cast<size_t>(cap));
+     size_t len = 0;
+     while (len + 1 < cap && out[len] != '\0') {
+@@ -880,9 +879,6 @@ void render_pci(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+     }
+     out[len] = '\0';
+     out_len = len;
+-#else
+-    (void)cap;
+-#endif
+ }
+ 
+ void render_health(char *out, uint64_t cap, uint64_t &out_len) noexcept {
+diff --git a/src/kernel/task/boot_sdf.cpp b/src/kernel/task/boot_sdf.cpp
+index a12693f61..9a505ceb7 100644
+--- a/src/kernel/task/boot_sdf.cpp
++++ b/src/kernel/task/boot_sdf.cpp
+@@ -25,6 +25,7 @@
+ #include <kernel/arch/hal/device_regions.hpp>
+ #include <kernel/arch/hal/display_topology.hpp>
+ #include <kernel/arch/hal/irq_vectors.hpp>
++#include <kernel/arch/pci.hpp>
+ #include <kernel/iommu/iommu.hpp>
+ #include <kernel/memory/address.hpp>
+ #include <kernel/memory/pmm.hpp>
+@@ -97,6 +98,13 @@ bool capture_net_topology() {
+     g_net_irq_vector = 0;
+     g_net_pci_bdf = 0;
+     g_net_msix = false;
++#if !defined(CONFIG_ARCH_X86_64) && !CONFIG_BLOCK_SRV
++    // #773 RC2: x86 scans PCI in its virtio finder; off-x86 needs the
++    // device table populated for /proc/pci.  capture_block_topology()
++    // performs the scan in the default (BLOCK_SRV=1) config; this covers
++    // block-off/net-on builds without a duplicate scan.
++    (void)arch::pci_scan_all();
++#endif
+     static const uint16_t net_ids[] = {
+         arch::VIRTIO_DEVICE_NET,        // 0x1041 modern-only
+         0x1043,                         // alternate modern id
+@@ -240,7 +248,6 @@ bool ensure_scanout_backing() noexcept {
+ #include <kernel/cap/msix.hpp>
+ #include <kernel/cap/iommu.hpp>
+ #include <kernel/cap/frame.hpp>
+-#include <kernel/arch/pci.hpp>
+ #include <kernel/arch/virtio.hpp>
+ #include <kernel/iommu/iommu.hpp>
+ #include <kernel/log/dmesg.hpp>
+@@ -505,6 +512,11 @@ void rollback(TaskControlBlock &task, const int *slots, uint64_t count) {
+ }
+ } // namespace
+ bool capture_block_topology() {
++#if !defined(CONFIG_ARCH_X86_64)
++    // #773 RC2: off-x86 boot previously only called pci_ecam_discover();
++    // populate the device table so /proc/pci renders non-empty.
++    (void)arch::pci_scan_all();
++#endif
+     g_block_mmio_count = 0;
+     g_block_dma = false;
+     g_block_irq_vector = 0;
+@@ -858,10 +870,11 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+         // Block-storage server row (issue #47 step-b2; #476 S4 tags):
+         // order [BLOCK_SHARED, BLOCK_MMIO, BLOCK_IRQ].  x86_64 ATA PIO
+         // command/control port caps + IRQ caps; AHCI MSI variant when
+-        // captured; aarch64/riscv64 virtio-blk only behind the probed
+-        // IOMMU gate (#168/#577 pending -> degraded zero).  The shared
+-        // 4-page sector/queue window is the first cap.  Degraded rows
+-        // compose zero caps (explicit allowlist, logged by caller).
++        // captured; aarch64/riscv64 virtio-blk emits the captured MMIO +
++        // IRQ pair when topology is complete (documented BLOCK_SRV-only
++        // no-SMMU exception, #773; NET/FB gates stay fail-closed until
++        // #168/#577).  The shared 4-page sector/queue window is the first
++        // cap.  Degraded rows compose zero device caps (logged by caller).
+         uint64_t n = 0;
+ #if CONFIG_BLOCK_SRV
+         // #476 S5-A: backing is allocated once at boot/compose; sdf_row is
+@@ -907,26 +920,24 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
+                                CapTag::BLOCK_IRQ};
          }
-@@ -1356,11 +1386,11 @@ errors::IpcError IPC::send_sync_err(uint64_t dest_id, const Message &msg,
-             }
-             sched_context_clear_client_wait(*cur);
-             cur->remaining_ticks = cur->period_ticks;
--            arch::sti();
-             cur->state = TaskState::RUNNING;
-             return errors::IPC_ERR_NO_REPLY;
+ #else
+-        // aarch64/riscv64: no probed IOMMU -> degraded device caps, but the
+-        // FRAME BLOCK_SHARED cap remains (VFSD binds; FAT32 live bit 0).
+-        if (!kernel::iommu::IoMmuManager::probe() ||
+-            g_block_mmio_count == 0 || g_block_irq_vector == 0) {
++        // aarch64/riscv64: no SMMU/IOMMU (#168/#577) -> documented
++        // BLOCK_SRV-only exception (#773): emit MMIO + IRQ as a validated
++        // pair once captured topology is complete; otherwise FRAME only.
++        const uint32_t irq_vec = static_cast<uint32_t>(g_block_irq_vector);
++        if (g_block_mmio_count == 0 || g_block_mmio[0].addr == 0 ||
++            g_block_mmio[0].size == 0 || g_block_irq_vector == 0 ||
++            g_block_irq_vector > 0xFFFFu || g_block_irq_phys == 0 ||
++            g_block_irq_phys != g_block_mmio[0].addr ||
++            !arch::irq_cap_vector_valid(static_cast<uint16_t>(irq_vec)) ||
++            n + 2 > kMaxCapsPerRole) {
+             return n;
          }
-         was_blocked = true;
-+        wait_irq.note_blocked();
-         // M3 (F3/Q3): direct-switch fast path.  The caller is BLOCKED +
-         // dequeued with no locks held (INV-C1/INV-4b: the publish guard
-         // closed above).  On success the trap applies the arm (no tick
-@@ -1407,6 +1437,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-                                             const Message &msg,
-                                             Message &reply,
-                                             uint64_t timeout_ticks) noexcept {
-+    // #776: exit restores the caller's pre-existing IF (see
-+    // WaitIrqRestore for the #513 blocked no-guard case).
-+    WaitIrqRestore wait_irq{};
-     // INV-SC-2: PASSIVE target Call order — RUNNING, service, resolve,
-     // donate BEFORE token mint / tag arm / publish.
-     bool passive_target = false;
-@@ -1531,7 +1564,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-                         Scheduler::dequeue_ready(*cur);
-                     }
-                     cur->state = TaskState::RUNNING;
--                    arch::sti();
-                 }
-                 sched_context_clear_client_wait(*cur);
-                 return static_cast<errors::IpcError>(latch_err);
-@@ -1551,7 +1583,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-             }
-             if (was_blocked) {
-                 cur->remaining_ticks = cur->period_ticks;
--                arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
-             }
-             return errors::IPC_ERR_OK;
-         }
-@@ -1575,9 +1606,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-             }
-             sched_context_clear_client_wait(*cur);
-             cur->state = TaskState::RUNNING;
--            if (was_blocked) {
--                arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
+-        if (n < kMaxCapsPerRole) {
++        {
+             CapSpec mmio = g_block_mmio[0];
+             mmio.tag = CapTag::BLOCK_MMIO;
+             out[n++] = mmio;
+-        }
+-        if (n < kMaxCapsPerRole) {
+-            const uint32_t irq_vec =
+-                static_cast<uint32_t>(g_block_irq_vector);
+-            if (arch::irq_cap_vector_valid(static_cast<uint16_t>(irq_vec))) {
+-                out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0,
+-                                   irq_vec, 0, 0, 0, CapTag::BLOCK_IRQ};
+-            } else {
+-                return n;
 -            }
-             return errors::IPC_ERR_TIMEOUT; // bounded expiry: fail-closed
++            out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0, irq_vec,
++                               0, 0, 0, CapTag::BLOCK_IRQ};
          }
-         auto *dest = Scheduler::find_task(dest_id);
-@@ -1611,9 +1639,6 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-             }
-             sched_context_clear_client_wait(*cur);
-             cur->state = TaskState::RUNNING;
--            if (was_blocked) {
--                arch::sti(); // Issue #513: restore IRQ-on (see send_sync).
--            }
-             return errors::IPC_ERR_PEER_DIED;
-         }
-         // M1/F7 (§11.6): publish the wait tag BEFORE the reply_wait flag.
-@@ -1671,11 +1696,11 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-                 recv_wait_cancel(*cur);
-             }
-             cur->remaining_ticks = cur->period_ticks;
--            arch::sti();
-             cur->state = TaskState::RUNNING;
-             return errors::IPC_ERR_OK;
-         }
-         was_blocked = true;
-+        wait_irq.note_blocked();
-         // M3 (F3/Q3): direct-switch fast path (same shape as send_sync;
-         // the wheel timeout armed above is NOT re-armed here, so a failed
-         // direct attempt can never extend the bounded wait).
-@@ -1719,6 +1744,9 @@ bool IPC::send_sync_bounded(uint64_t dest_id, const Message &msg,
- errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
-                                      uint32_t reply_len, Message &msg,
-                                      uint64_t next_cap) noexcept {
-+    // #776: exit restores the caller's pre-existing IF unless a trap wait
-+    // blocked with no IrqGuard (see WaitIrqRestore).
-+    WaitIrqRestore wait_irq{};
-     (void)next_cap; // Reserved for the cap-gated variant (always 0 today).
-     auto *cur = Scheduler::current_task();
-     if (!cur)
-@@ -1816,7 +1844,6 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
-                     wake_sender(cur->msg_queue, *cur);
-                 if (was_blocked) {
-                     cur->remaining_ticks = cur->period_ticks;
--                    arch::sti();
-                 }
-                 cur->blocked_in_recv = false;
-                 cur->state = TaskState::RUNNING;
-@@ -1863,13 +1890,13 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
-                 wake_sender(cur->msg_queue, *cur);
-             if (was_blocked) {
-                 cur->remaining_ticks = cur->period_ticks;
--                arch::sti();
-             }
-             cur->blocked_in_recv = false;
-             cur->state = TaskState::RUNNING;
-             return errors::IPC_ERR_OK;
-         }
-         was_blocked = true;
-+        wait_irq.note_blocked();
-         // M3 (F3/Q3): direct-switch fast path (same shape as send_sync;
-         // the waiter owns no timeout arm here — the wait is forever, so
-         // no re-arm discipline applies).
-@@ -1904,7 +1931,6 @@ errors::IpcError IPC::reply_recv_err(Message &reply, uint32_t reply_type,
-                 if (cur->msg_queue.blocked_senders_head)
-                     wake_sender(cur->msg_queue, *cur);
-                 cur->remaining_ticks = cur->period_ticks;
--                arch::sti();
-                 cur->blocked_in_recv = false;
-                 cur->state = TaskState::RUNNING;
-                 return errors::IPC_ERR_OK;
-@@ -6772,6 +6798,16 @@ int64_t wait_for_cpl(uint32_t slot_idx, uint32_t gen, uint32_t expect_seq,
-             rc = -static_cast<int64_t>(vfs_srv::kVfsErrnoEIO);
+ #endif
+         return n;
+diff --git a/userspace/block-srv.c b/userspace/block-srv.c
+index b33ffdd21..e9ebcb8de 100644
+--- a/userspace/block-srv.c
++++ b/userspace/block-srv.c
+@@ -11,9 +11,11 @@
+  * Order: CAP_GET rounds first (PD maps each cap, echoes), BIND last
+  * (PD probes with every cap present, answers backend + geometry).
+  * Shared 4-page window layout mirrors kBlock*Offset (data 0x1000,
+- * header 0x1200, status 0x1300, IRQ stats 0x1400; page 0 is the virtio
+- * queue area).  #476 S5-A: the window cap is a FRAME cap (4) pinned to
+- * the boot-lifetime backing; legacy DMA_REGION (6) stays accepted.
++ * VFS block header 0x1200, status 0x1300, IRQ stats 0x1400; page 0 is
++ * the virtio queue area and page 1 free tail 0x1500/0x1580 holds the
++ * virtio request/status scratch so 0x1200..0x14FF stays byte-stable).
++ * #476 S5-A: the window cap is a FRAME cap (4) pinned to the
++ * boot-lifetime backing; legacy DMA_REGION (6) stays accepted.
+  * Replies go to req.owner_id (send_sync_bounded waits on the
+  * requester's own queue; PID 1 is a dead letter).
+  */
+@@ -78,8 +80,12 @@ static void blk_assert_shape(void) {
+ /* Shared window layout (mirror kernel kBlock*Offset). */
+ #define BLK_REGION_PAGES 4
+ #define BLK_DATA_OFF 0x1000UL
+-#define BLK_HDR_OFF 0x1200UL
+-#define BLK_STATUS_OFF 0x1300UL
++/* Virtio request header/status scratch in the free tail of page 1
++ * (after the 0x1200..0x14FF VFS block-header/status/IRQ-stats region),
++ * keeping that region byte-stable across transfers
++ * (vfsd_live_block_window_boundary). */
++#define BLK_VQ_HDR_OFF 0x1500UL
++#define BLK_VQ_STATUS_OFF 0x1580UL
+ #define BLK_QDESC_OFF 0x0000UL
+ #define BLK_QAVAIL_OFF 0x0400UL
+ #define BLK_QUSED_OFF 0x0800UL
+@@ -694,6 +700,8 @@ static int virtio_probe(unsigned long mmio_va, uint64_t *sectors_out) {
              break;
-         }
-+        if (!arch::interrupts_enabled()) {
-+            // #776: under an active IrqGuard the PD wait must still yield
-+            // a tick so VFSD can publish the completion; Notify::wait's
-+            // IF=0 rollback would busy-spin without letting the tick in.
-+            // Widening is bounded to this yield (cli immediately after).
-+            arch::sti();
-+            arch::hlt();
-+            arch::cli();
-+            continue;
-+        }
-         uint64_t value = notify_of(slot_idx).wait();
-         (void)notify_of(slot_idx).remove_waiter(*cur);
-         (void)value;
+     }
+     uint32_t s = vmmio_read32(mmio_va, VIRTIO_STATUS_OFF);
++    if (s != 0)
++        return 4; /* reset did not complete: fail closed */
+     vmmio_write32(mmio_va, VIRTIO_STATUS_OFF, s | VIRTIO_ST_ACK);
+     s = vmmio_read32(mmio_va, VIRTIO_STATUS_OFF);
+     vmmio_write32(mmio_va, VIRTIO_STATUS_OFF, s | VIRTIO_ST_DRIVER);
+@@ -759,6 +767,13 @@ static void virtio_ack_stale_isr(unsigned long mmio_va) {
+ 
+ static int virtio_setup_queue(unsigned long mmio_va, unsigned long phys,
+                               unsigned qsize) {
++    /* #773: snapshot_restore rewinds the block-srv PD .data while QEMU
++     * keeps the virtio queue enabled with its prior last_avail_idx.
++     * Reset and re-negotiate before zeroing/reprogramming the rings so
++     * QEMU restarts its queue indices in lockstep (#773 off-x86 live). */
++    uint64_t ignored_sectors = 0;
++    if (virtio_probe(mmio_va, &ignored_sectors) != 0)
++        return -1;
+     vmmio_write32(mmio_va, VIRTIO_QSEL_OFF, 0);
+     if (!g_virtio_legacy) {
+         uint32_t max = vmmio_read32(mmio_va, VIRTIO_QNUMMAX_OFF);
+@@ -842,9 +857,10 @@ static int virtio_setup_queue(unsigned long mmio_va, unsigned long phys,
+ static unsigned g_virtio_wait_last = 0;
+ 
+ static int virtio_completion_ok(void) {
+-    struct virtq_used *used = (struct virtq_used *)g_q_used_va;
++    volatile struct virtq_used *used =
++        (volatile struct virtq_used *)g_q_used_va;
+     volatile unsigned char *status =
+-        (volatile unsigned char *)(g_frame_va + BLK_STATUS_OFF);
++        (volatile unsigned char *)(g_frame_va + BLK_VQ_STATUS_OFF);
+     if (g_q_used_va == 0 || g_frame_va == 0 || g_virtio_qsize == 0)
+         return -1;
+     if (used->idx == (uint16_t)g_virtio_wait_last)
+@@ -881,17 +897,19 @@ static int virtio_transfer(int is_write, uint64_t lba) {
+     vmmio_write32(mmio, VIRTIO_ISR_ACK_OFF,
+                   VIRTIO_ISR_USED_BIT | VIRTIO_ISR_CONFIG_BIT);
+     struct virtq_desc *desc = (struct virtq_desc *)g_q_desc_va;
+-    struct virtq_avail *avail = (struct virtq_avail *)g_q_avail_va;
+-    struct virtq_used *used = (struct virtq_used *)g_q_used_va;
++    volatile struct virtq_avail *avail =
++        (volatile struct virtq_avail *)g_q_avail_va;
++    volatile struct virtq_used *used =
++        (volatile struct virtq_used *)g_q_used_va;
+     struct virtio_blk_req *hdr =
+-        (struct virtio_blk_req *)(fva + BLK_HDR_OFF);
++        (struct virtio_blk_req *)(fva + BLK_VQ_HDR_OFF);
+     unsigned char *data = (unsigned char *)(fva + BLK_DATA_OFF);
+     volatile unsigned char *status =
+-        (volatile unsigned char *)(fva + BLK_STATUS_OFF);
++        (volatile unsigned char *)(fva + BLK_VQ_STATUS_OFF);
+     (void)data;
+-    unsigned long hdr_phys = phys + BLK_HDR_OFF;
++    unsigned long hdr_phys = phys + BLK_VQ_HDR_OFF;
+     unsigned long data_phys = phys + BLK_DATA_OFF;
+-    unsigned long status_phys = phys + BLK_STATUS_OFF;
++    unsigned long status_phys = phys + BLK_VQ_STATUS_OFF;
+     hdr->type = is_write ? (uint32_t)VIRTIO_BLK_T_OUT
+                          : (uint32_t)VIRTIO_BLK_T_IN;
+     hdr->reserved = 0;

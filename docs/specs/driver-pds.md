@@ -254,7 +254,9 @@ keeps policy/registration plus synthetic compatibility; kernel iocd protocol/PID
 moves to `ipc/iocd_client.hpp` + `pd_registry`; `DriverRegistry` is
 accessed via `ipc/driver_client.hpp` facade and retires in S5.
 DMA-owning PDs on aarch64/riscv stay fail-closed/degraded until SMMU (#168) /
-RISC-V IOMMU (#577). S0 changes no runtime knob/default.
+RISC-V IOMMU (#577), except block-srv which emits its captured virtio-blk
+MMIO+IRQ pair under the documented BLOCK_SRV-only trusted-QEMU exception
+(#773). S0 changes no runtime knob/default.
 Per-role cap order/tag contract is in `src/kernel/task/boot_sdf.hpp`;
 mirrored tags (`DRV_CAP_TAG_*`, values 0..26): NONE, SERIAL_UART/SERIAL_TX/
 SERIAL_RX, KBD_IRQ/KBD_MMIO/KBD_INPUT, RTC_MMIO/RTC_IRQ, CONSOLE_RING/

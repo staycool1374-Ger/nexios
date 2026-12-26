@@ -11,9 +11,11 @@
  * Order: CAP_GET rounds first (PD maps each cap, echoes), BIND last
  * (PD probes with every cap present, answers backend + geometry).
  * Shared 4-page window layout mirrors kBlock*Offset (data 0x1000,
- * header 0x1200, status 0x1300, IRQ stats 0x1400; page 0 is the virtio
- * queue area).  #476 S5-A: the window cap is a FRAME cap (4) pinned to
- * the boot-lifetime backing; legacy DMA_REGION (6) stays accepted.
+ * VFS block header 0x1200, status 0x1300, IRQ stats 0x1400; page 0 is
+ * the virtio queue area and page 1 free tail 0x1500/0x1580 holds the
+ * virtio request/status scratch so 0x1200..0x14FF stays byte-stable).
+ * #476 S5-A: the window cap is a FRAME cap (4) pinned to the
+ * boot-lifetime backing; legacy DMA_REGION (6) stays accepted.
  * Replies go to req.owner_id (send_sync_bounded waits on the
  * requester's own queue; PID 1 is a dead letter).
  */
@@ -78,8 +80,12 @@ static void blk_assert_shape(void) {
 /* Shared window layout (mirror kernel kBlock*Offset). */
 #define BLK_REGION_PAGES 4
 #define BLK_DATA_OFF 0x1000UL
-#define BLK_HDR_OFF 0x1200UL
-#define BLK_STATUS_OFF 0x1300UL
+/* Virtio request header/status scratch in the free tail of page 1
+ * (after the 0x1200..0x14FF VFS block-header/status/IRQ-stats region),
+ * keeping that region byte-stable across transfers
+ * (vfsd_live_block_window_boundary). */
+#define BLK_VQ_HDR_OFF 0x1500UL
+#define BLK_VQ_STATUS_OFF 0x1580UL
 #define BLK_QDESC_OFF 0x0000UL
 #define BLK_QAVAIL_OFF 0x0400UL
 #define BLK_QUSED_OFF 0x0800UL
@@ -694,6 +700,8 @@ static int virtio_probe(unsigned long mmio_va, uint64_t *sectors_out) {
             break;
     }
     uint32_t s = vmmio_read32(mmio_va, VIRTIO_STATUS_OFF);
+    if (s != 0)
+        return 4; /* reset did not complete: fail closed */
     vmmio_write32(mmio_va, VIRTIO_STATUS_OFF, s | VIRTIO_ST_ACK);
     s = vmmio_read32(mmio_va, VIRTIO_STATUS_OFF);
     vmmio_write32(mmio_va, VIRTIO_STATUS_OFF, s | VIRTIO_ST_DRIVER);
@@ -759,6 +767,13 @@ static void virtio_ack_stale_isr(unsigned long mmio_va) {
 
 static int virtio_setup_queue(unsigned long mmio_va, unsigned long phys,
                               unsigned qsize) {
+    /* #773: snapshot_restore rewinds the block-srv PD .data while QEMU
+     * keeps the virtio queue enabled with its prior last_avail_idx.
+     * Reset and re-negotiate before zeroing/reprogramming the rings so
+     * QEMU restarts its queue indices in lockstep (#773 off-x86 live). */
+    uint64_t ignored_sectors = 0;
+    if (virtio_probe(mmio_va, &ignored_sectors) != 0)
+        return -1;
     vmmio_write32(mmio_va, VIRTIO_QSEL_OFF, 0);
     if (!g_virtio_legacy) {
         uint32_t max = vmmio_read32(mmio_va, VIRTIO_QNUMMAX_OFF);
@@ -842,9 +857,10 @@ static int virtio_setup_queue(unsigned long mmio_va, unsigned long phys,
 static unsigned g_virtio_wait_last = 0;
 
 static int virtio_completion_ok(void) {
-    struct virtq_used *used = (struct virtq_used *)g_q_used_va;
+    volatile struct virtq_used *used =
+        (volatile struct virtq_used *)g_q_used_va;
     volatile unsigned char *status =
-        (volatile unsigned char *)(g_frame_va + BLK_STATUS_OFF);
+        (volatile unsigned char *)(g_frame_va + BLK_VQ_STATUS_OFF);
     if (g_q_used_va == 0 || g_frame_va == 0 || g_virtio_qsize == 0)
         return -1;
     if (used->idx == (uint16_t)g_virtio_wait_last)
@@ -881,17 +897,19 @@ static int virtio_transfer(int is_write, uint64_t lba) {
     vmmio_write32(mmio, VIRTIO_ISR_ACK_OFF,
                   VIRTIO_ISR_USED_BIT | VIRTIO_ISR_CONFIG_BIT);
     struct virtq_desc *desc = (struct virtq_desc *)g_q_desc_va;
-    struct virtq_avail *avail = (struct virtq_avail *)g_q_avail_va;
-    struct virtq_used *used = (struct virtq_used *)g_q_used_va;
+    volatile struct virtq_avail *avail =
+        (volatile struct virtq_avail *)g_q_avail_va;
+    volatile struct virtq_used *used =
+        (volatile struct virtq_used *)g_q_used_va;
     struct virtio_blk_req *hdr =
-        (struct virtio_blk_req *)(fva + BLK_HDR_OFF);
+        (struct virtio_blk_req *)(fva + BLK_VQ_HDR_OFF);
     unsigned char *data = (unsigned char *)(fva + BLK_DATA_OFF);
     volatile unsigned char *status =
-        (volatile unsigned char *)(fva + BLK_STATUS_OFF);
+        (volatile unsigned char *)(fva + BLK_VQ_STATUS_OFF);
     (void)data;
-    unsigned long hdr_phys = phys + BLK_HDR_OFF;
+    unsigned long hdr_phys = phys + BLK_VQ_HDR_OFF;
     unsigned long data_phys = phys + BLK_DATA_OFF;
-    unsigned long status_phys = phys + BLK_STATUS_OFF;
+    unsigned long status_phys = phys + BLK_VQ_STATUS_OFF;
     hdr->type = is_write ? (uint32_t)VIRTIO_BLK_T_OUT
                          : (uint32_t)VIRTIO_BLK_T_IN;
     hdr->reserved = 0;

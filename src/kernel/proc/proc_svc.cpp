@@ -872,7 +872,6 @@ void render_meminfo(char *out, uint64_t cap, uint64_t &out_len) noexcept {
 void render_pci(char *out, uint64_t cap, uint64_t &out_len) noexcept {
     out[0] = '\0';
     out_len = 0;
-#if defined(CONFIG_ARCH_X86_64)
     arch::pci_print_tree(out, static_cast<size_t>(cap));
     size_t len = 0;
     while (len + 1 < cap && out[len] != '\0') {
@@ -880,9 +879,6 @@ void render_pci(char *out, uint64_t cap, uint64_t &out_len) noexcept {
     }
     out[len] = '\0';
     out_len = len;
-#else
-    (void)cap;
-#endif
 }
 
 void render_health(char *out, uint64_t cap, uint64_t &out_len) noexcept {

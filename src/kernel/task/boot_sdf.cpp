@@ -25,6 +25,7 @@
 #include <kernel/arch/hal/device_regions.hpp>
 #include <kernel/arch/hal/display_topology.hpp>
 #include <kernel/arch/hal/irq_vectors.hpp>
+#include <kernel/arch/pci.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/memory/address.hpp>
 #include <kernel/memory/pmm.hpp>
@@ -97,6 +98,13 @@ bool capture_net_topology() {
     g_net_irq_vector = 0;
     g_net_pci_bdf = 0;
     g_net_msix = false;
+#if !defined(CONFIG_ARCH_X86_64) && !CONFIG_BLOCK_SRV
+    // #773 RC2: x86 scans PCI in its virtio finder; off-x86 needs the
+    // device table populated for /proc/pci.  capture_block_topology()
+    // performs the scan in the default (BLOCK_SRV=1) config; this covers
+    // block-off/net-on builds without a duplicate scan.
+    (void)arch::pci_scan_all();
+#endif
     static const uint16_t net_ids[] = {
         arch::VIRTIO_DEVICE_NET,        // 0x1041 modern-only
         0x1043,                         // alternate modern id
@@ -240,7 +248,6 @@ bool ensure_scanout_backing() noexcept {
 #include <kernel/cap/msix.hpp>
 #include <kernel/cap/iommu.hpp>
 #include <kernel/cap/frame.hpp>
-#include <kernel/arch/pci.hpp>
 #include <kernel/arch/virtio.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/log/dmesg.hpp>
@@ -505,6 +512,11 @@ void rollback(TaskControlBlock &task, const int *slots, uint64_t count) {
 }
 } // namespace
 bool capture_block_topology() {
+#if !defined(CONFIG_ARCH_X86_64)
+    // #773 RC2: off-x86 boot previously only called pci_ecam_discover();
+    // populate the device table so /proc/pci renders non-empty.
+    (void)arch::pci_scan_all();
+#endif
     g_block_mmio_count = 0;
     g_block_dma = false;
     g_block_irq_vector = 0;
@@ -858,10 +870,11 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // Block-storage server row (issue #47 step-b2; #476 S4 tags):
         // order [BLOCK_SHARED, BLOCK_MMIO, BLOCK_IRQ].  x86_64 ATA PIO
         // command/control port caps + IRQ caps; AHCI MSI variant when
-        // captured; aarch64/riscv64 virtio-blk only behind the probed
-        // IOMMU gate (#168/#577 pending -> degraded zero).  The shared
-        // 4-page sector/queue window is the first cap.  Degraded rows
-        // compose zero caps (explicit allowlist, logged by caller).
+        // captured; aarch64/riscv64 virtio-blk emits the captured MMIO +
+        // IRQ pair when topology is complete (documented BLOCK_SRV-only
+        // no-SMMU exception, #773; NET/FB gates stay fail-closed until
+        // #168/#577).  The shared 4-page sector/queue window is the first
+        // cap.  Degraded rows compose zero device caps (logged by caller).
         uint64_t n = 0;
 #if CONFIG_BLOCK_SRV
         // #476 S5-A: backing is allocated once at boot/compose; sdf_row is
@@ -907,26 +920,24 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
                                CapTag::BLOCK_IRQ};
         }
 #else
-        // aarch64/riscv64: no probed IOMMU -> degraded device caps, but the
-        // FRAME BLOCK_SHARED cap remains (VFSD binds; FAT32 live bit 0).
-        if (!kernel::iommu::IoMmuManager::probe() ||
-            g_block_mmio_count == 0 || g_block_irq_vector == 0) {
+        // aarch64/riscv64: no SMMU/IOMMU (#168/#577) -> documented
+        // BLOCK_SRV-only exception (#773): emit MMIO + IRQ as a validated
+        // pair once captured topology is complete; otherwise FRAME only.
+        const uint32_t irq_vec = static_cast<uint32_t>(g_block_irq_vector);
+        if (g_block_mmio_count == 0 || g_block_mmio[0].addr == 0 ||
+            g_block_mmio[0].size == 0 || g_block_irq_vector == 0 ||
+            g_block_irq_vector > 0xFFFFu || g_block_irq_phys == 0 ||
+            g_block_irq_phys != g_block_mmio[0].addr ||
+            !arch::irq_cap_vector_valid(static_cast<uint16_t>(irq_vec)) ||
+            n + 2 > kMaxCapsPerRole) {
             return n;
         }
-        if (n < kMaxCapsPerRole) {
+        {
             CapSpec mmio = g_block_mmio[0];
             mmio.tag = CapTag::BLOCK_MMIO;
             out[n++] = mmio;
-        }
-        if (n < kMaxCapsPerRole) {
-            const uint32_t irq_vec =
-                static_cast<uint32_t>(g_block_irq_vector);
-            if (arch::irq_cap_vector_valid(static_cast<uint16_t>(irq_vec))) {
-                out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0,
-                                   irq_vec, 0, 0, 0, CapTag::BLOCK_IRQ};
-            } else {
-                return n;
-            }
+            out[n++] = CapSpec{CapKind::IRQ, g_block_irq_phys, 0, irq_vec,
+                               0, 0, 0, CapTag::BLOCK_IRQ};
         }
 #endif
         return n;

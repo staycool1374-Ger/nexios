@@ -112,7 +112,10 @@ Approved `audits/plan-476.md` (r8): `BLOCK_SRV`/`userspace/block-srv.c` is the
 sole block owner; `CONFIG_DRIVER_PD_BLOCK`/`block-pd.c`/`BLOCK`/`drv-block` are
 retired (config errors direct to `CONFIG_BLOCK_SRV`). Block row caps use tags
 `TAG_BLOCK_SHARED`/`TAG_BLOCK_MMIO`/`TAG_BLOCK_IRQ`; VFSD consumes block-srv
-channels; DMA/IOMMU is fail-closed/degraded on aarch64 (#168) and riscv64 (#577).
+channels; on aarch64 (#168) / riscv64 (#577) block-srv is the documented
+BLOCK_SRV-only exception (#773): captured virtio-blk MMIO+IRQ caps are
+emitted with no SMMU/IOMMU (trusted QEMU virt device; #168/#577 remain
+tracked), while NET/FB DMA gates stay fail-closed/degraded.
 S0 changes no knob (`CONFIG_BLOCK_SRV=0` unchanged). #476 S3 landed the config
 retirement: `CONFIG_DRIVER_PD_BLOCK=1` build-errors directing to
 `CONFIG_BLOCK_SRV`, and `drv-block` is no longer registered/spawned (legacy
@@ -127,8 +130,9 @@ wrapper; namespace `block_srv` retained with `block_client` alias). The
 TAG_BLOCK_MMIO xN, TAG_BLOCK_IRQ xN]`: the 4-page shared sector/queue
 window first, x86_64 ATA PIO port caps + IRQ14/15 caps (or captured AHCI
 MMIO+MSIX when `CONFIG_BLOCK_SRV_AHCI_MSI=1`), and aarch64/riscv64
-virtio-blk MMIO+IRQ only behind the probed IOMMU gate (#168/#577
-pending ⇒ degraded zero-cap row). `userspace/block-srv.c` remains the
+virtio-blk MMIO+IRQ emitted as a validated pair when captured topology is
+complete (FRAME-only degraded row if absent; #773 documented BLOCK_SRV-only
+no-SMMU exception, #168/#577 pending). `userspace/block-srv.c` remains the
 sole block owner; `block-pd.c` is filtered out of packaging/initrd
 staging and `drv-block`/`CONFIG_DRIVER_PD_BLOCK` stay retired (source
 files deleted in S5). Defaults remain `CONFIG_BLOCK_SRV=0` pending the
