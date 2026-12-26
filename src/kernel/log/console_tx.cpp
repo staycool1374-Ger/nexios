@@ -266,7 +266,9 @@ bool defer_required() noexcept {
     if (!arch::interrupts_enabled()) return true;
     if (arch::irq_guard_depth_own() != 0) return true;
     if (kernel::isr_nesting_own() != 0) return true;
-    if (sync::spinlock_held_depth_own() != 0) return true;
+    // Cross-build held-lock census (#771): DEBUG owner-matched HeldLock
+    // count (ceiling kMaxHeldLocks=8), release per-CPU depth counter.
+    if (sync::spinlock_held_by_current_count() != 0) return true;
     if (kernel::scheduler_lock_depth_own() != 0) return true;
     if (kernel::Scheduler::scheduler_lock_held()) return true;
     return false;
@@ -311,11 +313,19 @@ void emit_str(const char *s) noexcept {
     }
 }
 
-void console_flush_safe_point() noexcept {
+void console_flush_safe_point(bool skip_if_arm_pending) noexcept {
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) return;
     if (defer_required() || !drain_context_safe()) return;
     if (pending_bytes() == 0) return;
+    // Release-hook callers must not drain while a deferred switch arm is
+    // pending: the context may be a BLOCKED zombie and a slow wire sink
+    // would stretch switch/wake latency (#771).  Explicit flushes and the
+    // dmesg task pass false and always drain even with a stale arm.
+    if (skip_if_arm_pending &&
+        __atomic_load_n(&kernel::Scheduler::SwSlots::save_rsp_to(),
+                        __ATOMIC_ACQUIRE) != 0)
+        return;
     drain_bounded();
 }
 

@@ -32,7 +32,7 @@
 // Issue #718: safe-point drain for deferred console bytes (console_tx.hpp).
 // Forward-declared to avoid an include cycle (console_tx includes scheduler).
 namespace kernel::log {
-void console_flush_safe_point() noexcept;
+void console_flush_safe_point(bool skip_if_arm_pending) noexcept;
 }
 
 namespace kernel {
@@ -110,7 +110,7 @@ class SchedulerLockGuard {
             // flush re-checks its own predicate (rejects ISR/IF=0/other
             // lock contexts) and takes no lock, so no new rank.
             if (scheduler_lock_depth[arch::cpu_index()] == 0)
-                kernel::log::console_flush_safe_point();
+                kernel::log::console_flush_safe_point(true);
         }
         // Issue #722 Slice C: hooks deferred from unlock_defer_hooks() run
         // here, exactly once, after the caller's IRQ guard has been
@@ -121,7 +121,7 @@ class SchedulerLockGuard {
             hooks_deferred_ = false;
             if (scheduler_lock_depth[arch::cpu_index()] == 0) {
                 scheduler_park_service_latch();
-                kernel::log::console_flush_safe_point();
+                kernel::log::console_flush_safe_point(true);
             }
         }
     }
@@ -154,7 +154,7 @@ class SchedulerLockGuard {
                 scheduler_park_service_latch();
             // Issue #718: same safe-point drain as the destructor.
             if (scheduler_lock_depth[arch::cpu_index()] == 0)
-                kernel::log::console_flush_safe_point();
+                kernel::log::console_flush_safe_point(true);
         }
     }
     SchedulerLockGuard(const SchedulerLockGuard &) = delete;

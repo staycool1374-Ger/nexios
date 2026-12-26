@@ -64,7 +64,11 @@ void emit_str(const char *s) noexcept;
 /// @brief Drain at most kConsoleTxDrainMaxBytes deferred bytes if this is a
 ///        safe point (predicate false, ring non-empty, no emergency latch).
 ///        No-op otherwise.  Takes no lock.
-void console_flush_safe_point() noexcept;
+/// @param skip_if_arm_pending When true (release-hook call sites only), skip
+///        the drain while a deferred switch arm is published so a BLOCKED
+///        zombie context cannot synchronously emit wire bytes; the next
+///        post-apply safe point or explicit flush (default false) drains.
+void console_flush_safe_point(bool skip_if_arm_pending = false) noexcept;
 
 /// @brief Bounded task-context pre-exit flush (#476 S1): drains the
 ///        deferred ring and flushes/acks the serial-pd TX ring; must run

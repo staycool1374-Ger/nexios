@@ -1070,7 +1070,7 @@ extern "C" void scheduler_record_skip([[maybe_unused]] uint64_t captured_gen,
     kernel::Logger::raw_write(" irq_depth=");
     kernel::Logger::print_dec(arch::irq_guard_depth_own());
     kernel::Logger::raw_write(" spl_depth=");
-    kernel::Logger::print_dec(sync::spinlock_held_depth_own());
+    kernel::Logger::print_dec(sync::spinlock_held_by_current_count());
     kernel::Logger::raw_write(" is_locked=");
     kernel::Logger::print_dec(kernel::Scheduler::scheduler_lock_held() ? 1u
                                                                        : 0u);
@@ -1945,7 +1945,7 @@ LockParkAction lockpark_service_hook() noexcept {
          arch::in_syscall_trap_level()) &&
         arch::interrupts_enabled() &&
         (arch::irq_guard_depth_own() == 0) &&
-        (sync::spinlock_held_depth_own() == 0) &&
+        (sync::spinlock_held_by_current_count() == 0) &&
         (CONFIG_TICK_HZ != 0) && (cur != nullptr) &&
         (cur->magic == kernel::TaskControlBlock::TCB_MAGIC) &&
         !kernel::Scheduler::is_idle_task(cur) && (cur == latched) &&
