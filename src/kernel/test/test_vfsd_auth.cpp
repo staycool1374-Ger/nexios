@@ -50,14 +50,6 @@ using namespace kernel;
 // the #387 fork fix (re-verify per run; restore the gate with evidence
 // if riscv64-specific failures reappear).
 
-namespace {
-void release_task(TaskControlBlock *t) {
-    if (t == nullptr)
-        return;
-    kernel::test::terminate_if_live(t);
-}
-} // namespace
-
 // Runmode: kernel
 // Testidea: Verifies that the REAL vfsd daemon task self-authorizes VFS
 // syscalls (is_vfsd_task() true), while a fresh test task is not the daemon.
@@ -72,9 +64,9 @@ JARVIS_TEST(vfsd_self_authorization, "PRE: vfsd, iocd | POST: none") {
 
     auto *t = TaskControlBlock::create([]() {}, 11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     JARVIS_ASSERT(t->id != daemon_pid);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -109,13 +101,13 @@ JARVIS_TEST(vfsd_self_authorization_fd_op, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd) >= 0);
     JARVIS_ASSERT_EQ(0ULL, g_read);
     JARVIS_ASSERT_EQ(0ULL, g_close);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -138,11 +130,11 @@ JARVIS_TEST(vfsd_absent_authorize_fails, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -164,13 +156,13 @@ JARVIS_TEST(vfsd_absent_syscall_fails, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     // Null path: resolution fails → -1.  (The old assert `== -1 || >= 0`
     // accepted every value — a tautology.)
     JARVIS_ASSERT(static_cast<int64_t>(g_ret) == -1);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -192,11 +184,11 @@ JARVIS_TEST(vfsd_authorize_null_path, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(1ULL, g_ran);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -246,6 +238,7 @@ JARVIS_TEST(vfsd_dup_success_aliases, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
@@ -255,7 +248,6 @@ JARVIS_TEST(vfsd_dup_success_aliases, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_read);
     JARVIS_ASSERT_EQ(0ULL, g_close1);
     JARVIS_ASSERT_EQ(0ULL, g_close2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -281,12 +273,12 @@ JARVIS_TEST(vfsd_dup_invalid_fd, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret1);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -319,13 +311,13 @@ JARVIS_TEST(vfsd_dup2_self, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd) >= 0);
     JARVIS_ASSERT_EQ(g_fd, g_dup2);
     JARVIS_ASSERT_EQ(0ULL, g_close);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -359,12 +351,12 @@ JARVIS_TEST(vfsd_dup2_rejected, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret1);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -397,6 +389,7 @@ JARVIS_TEST(vfsd_pipe_roundtrip, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
@@ -404,7 +397,6 @@ JARVIS_TEST(vfsd_pipe_roundtrip, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT(g_fds[0] != g_fds[1]);
     JARVIS_ASSERT_EQ(0ULL, g_close1);
     JARVIS_ASSERT_EQ(0ULL, g_close2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -443,12 +435,12 @@ JARVIS_TEST(vfsd_dup2_free_slot, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd) >= 0);
     JARVIS_ASSERT_EQ(7ULL, g_dup2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -488,13 +480,13 @@ JARVIS_TEST(vfsd_dup2_occupied_target, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd1) >= 0);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd2) >= 0);
     JARVIS_ASSERT_EQ(g_fd2, g_dup2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -533,6 +525,7 @@ JARVIS_TEST(vfsd_mkdir_unlink_roundtrip, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
@@ -540,7 +533,6 @@ JARVIS_TEST(vfsd_mkdir_unlink_roundtrip, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT_EQ(1ULL, g_seen);
     JARVIS_ASSERT_EQ(0ULL, g_unlink);
     JARVIS_ASSERT_EQ(1ULL, g_gone);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -573,13 +565,13 @@ JARVIS_TEST(vfsd_mkdir_rejected, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret1);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret2);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret3);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -622,13 +614,13 @@ JARVIS_TEST(vfsd_rmdir_nonempty, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(g_rmdir_full != 0);
     JARVIS_ASSERT_EQ(0ULL, g_unlink);
     JARVIS_ASSERT_EQ(0ULL, g_rmdir_empty);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -666,13 +658,13 @@ JARVIS_TEST(vfsd_lseek_nulldev, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(42ULL, g_set);
     JARVIS_ASSERT_EQ(50ULL, g_cur);
     JARVIS_ASSERT_EQ(7ULL, g_end);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -709,12 +701,12 @@ JARVIS_TEST(vfsd_lseek_rejected, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret1);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -748,12 +740,12 @@ JARVIS_TEST(vfsd_ioctl_nulldev, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(-4LL, static_cast<int64_t>(g_ret1));
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret2);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -804,13 +796,13 @@ JARVIS_TEST(vfsd_readdir_tmp, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(0ULL, g_mk);
     JARVIS_ASSERT_EQ(1ULL, g_openok);
     JARVIS_ASSERT_EQ(0ULL, g_ret);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -846,13 +838,13 @@ JARVIS_TEST(vfsd_fstat_delivers, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(0ULL, g_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(vfs::S_IFCHR),
                      static_cast<uint64_t>(g_st.st_mode));
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -880,13 +872,13 @@ JARVIS_TEST(vfsd_stat_delivers, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(0ULL, g_ret);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(vfs::S_IFCHR),
                      static_cast<uint64_t>(g_st.st_mode));
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -941,6 +933,7 @@ JARVIS_TEST(vfsd_readdir_delivers, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
@@ -949,7 +942,6 @@ JARVIS_TEST(vfsd_readdir_delivers, "PRE: vfsd, iocd | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, g_ret);
     JARVIS_ASSERT_EQ(1ULL, g_pos);
     JARVIS_ASSERT(g_dent.d_name[0] != static_cast<char>(0xAA));
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -980,11 +972,11 @@ JARVIS_TEST(vfsd_lseek_bogus_whence, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_ret);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -1015,12 +1007,12 @@ JARVIS_TEST(vfsd_initrd_open_succeeds, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd) >= 0);
     JARVIS_ASSERT_EQ(0ULL, g_close);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
@@ -1144,12 +1136,12 @@ JARVIS_TEST(vfsd_fat32_open_succeeds, "PRE: vfsd, iocd | POST: none") {
         },
         11, 10);
     JARVIS_ASSERT(t != nullptr);
+    test::ScopedTaskCleanup guard(t);
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
     JARVIS_ASSERT(static_cast<int64_t>(g_fd) >= 0);
     JARVIS_ASSERT_EQ(0ULL, g_close);
-    release_task(t);
     Scheduler::drain_zombie_list();
     JARVIS_TEST_PASS();
 }
