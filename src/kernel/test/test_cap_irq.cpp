@@ -319,9 +319,9 @@ JARVIS_TEST(irq_cap_single_owner_vector, "PRE: none | POST: none") {
 //           table and the next create fails closed; releasing restores.
 //           x86 window (33-47) holds 15 vectors. Off-x86 the window is
 //           wide (issue #354), so TABLE-full (not window-full) is pinned:
-//           claim CONFIG_CAP_MAX_IRQ distinct probed vectors, prove the
-//           next fails on a full table (it succeeds again after one
-//           release), then drain to zero.
+//           claim (CONFIG_CAP_MAX_IRQ - baseline_live) distinct probed
+//           vectors, prove the next fails on a full table (it succeeds
+//           again after one release), then drain to baseline.
 // Input: try-claim probe across the arch window; fill; overfill; partial
 //        release + retry; full release.
 // Expect: exactly MAX succeed; overfill fails; retry-after-release
@@ -349,38 +349,52 @@ JARVIS_TEST(irq_cap_live_bound_exhaustion, "PRE: none | POST: none") {
 #else
     const uint16_t lo = arch::irq_cap_vector_min();
     const uint16_t hi = arch::irq_cap_vector_max();
-    // Pass 1: identify MAX+1 distinct claimable vectors by try-claim +
+    // #780: off-x86 PD-owned BLOCK_IRQ caps are already live at the test
+    // baseline (g_live_irqs is TU-local and counts them against the global
+    // CONFIG_CAP_MAX_IRQ bound). Count owned delivery slots to derive how
+    // many NEW IrqCaps can be created before the global bound is reached.
+    size_t baseline_live = 0;
+    for (size_t i = 0; i < static_cast<size_t>(CONFIG_CAP_MAX_IRQ); ++i) {
+        auto *s = IrqDelivery::slot(static_cast<int16_t>(i));
+        if (s != nullptr && s->occupied && s->owner != nullptr)
+            ++baseline_live;
+    }
+    JARVIS_ASSERT_FMT(baseline_live < CONFIG_CAP_MAX_IRQ,
+                      "baseline live IrqCaps %u exhausts bound %u",
+                      (unsigned)baseline_live, (unsigned)CONFIG_CAP_MAX_IRQ);
+    const size_t max_new = CONFIG_CAP_MAX_IRQ - baseline_live;
+    // Pass 1: identify max_new+1 distinct claimable vectors by try-claim +
     // immediate release (zero residue — a failed create allocates
     // nothing, a success is released at once). Probing and filling in
     // one pass cannot work: once the table is full every further
     // create fails, hiding whether the vector itself is claimable.
     uint8_t cand[CONFIG_CAP_MAX_IRQ + 1];
     size_t m = 0;
-    for (uint16_t v = lo; v <= hi && m <= CONFIG_CAP_MAX_IRQ; ++v) {
+    for (uint16_t v = lo; v <= hi && m <= max_new; ++v) {
         auto *p = cap::IrqCap::create(static_cast<uint8_t>(v));
         if (p != nullptr) {
             cand[m++] = static_cast<uint8_t>(v);
             p->release();
         }
     }
-    JARVIS_ASSERT_FMT(m == CONFIG_CAP_MAX_IRQ + 1,
+    JARVIS_ASSERT_FMT(m == max_new + 1,
                       "window yielded %u claimable, need %u", (unsigned)m,
-                      (unsigned)(CONFIG_CAP_MAX_IRQ + 1));
+                      (unsigned)(max_new + 1));
     // Pass 2: fill the table; the spare fails closed on a full table.
     cap::IrqCap *caps[CONFIG_CAP_MAX_IRQ];
-    for (size_t i = 0; i < CONFIG_CAP_MAX_IRQ; ++i) {
+    for (size_t i = 0; i < max_new; ++i) {
         caps[i] = cap::IrqCap::create(cand[i]);
         JARVIS_ASSERT(caps[i] != nullptr);
     }
-    JARVIS_ASSERT_EQ(static_cast<size_t>(CONFIG_CAP_MAX_IRQ),
+    JARVIS_ASSERT_EQ(g_qe_occ_base + max_new,
                      IrqDelivery::occupied_count());
-    JARVIS_ASSERT(cap::IrqCap::create(cand[CONFIG_CAP_MAX_IRQ]) == nullptr);
+    JARVIS_ASSERT(cap::IrqCap::create(cand[max_new]) == nullptr);
     // Not vector-blocked: freeing one slot admits the spare.
     caps[0]->release();
-    auto *retry = cap::IrqCap::create(cand[CONFIG_CAP_MAX_IRQ]);
+    auto *retry = cap::IrqCap::create(cand[max_new]);
     JARVIS_ASSERT(retry != nullptr);
     retry->release();
-    for (size_t i = 1; i < CONFIG_CAP_MAX_IRQ; ++i)
+    for (size_t i = 1; i < max_new; ++i)
         caps[i]->release();
 #endif
     JARVIS_ASSERT_EQ(g_qe_occ_base, IrqDelivery::occupied_count());
