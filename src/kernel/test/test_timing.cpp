@@ -577,6 +577,7 @@ JARVIS_TEST(deadline_list_pop_expired, "PRE: none | POST: none") {
         JARVIS_ASSERT(expired != nullptr);
         JARVIS_ASSERT(dl.pop_earliest_if_expired() == expired);
         JARVIS_ASSERT(dl.empty());
+        dl_free(expired); // #775: popped task is removed from the list, not freed
         auto *future = dl_make(dl, now + 1000);
         JARVIS_ASSERT(future != nullptr);
         JARVIS_ASSERT(dl.pop_earliest_if_expired() == nullptr);

@@ -263,10 +263,13 @@ JARVIS_TEST(mk_death_visible_bounded, "PRE: none | POST: none") {
     JARVIS_ASSERT(self != nullptr);
     auto *spinner1 = TaskControlBlock::create(test::forever_entry, 5, 10);
     JARVIS_ASSERT(spinner1 != nullptr);
+    test::ScopedTaskCleanup guard1(spinner1);
     auto *spinner2 = TaskControlBlock::create(test::forever_entry, 5, 10);
     JARVIS_ASSERT(spinner2 != nullptr);
+    test::ScopedTaskCleanup guard2(spinner2);
     auto *child = TaskControlBlock::create(test::forever_entry, 0, 10);
     JARVIS_ASSERT(child != nullptr);
+    test::ScopedTaskCleanup guard3(child);
     JARVIS_ASSERT(Scheduler::set_sched_policy(*child, SchedPolicy::FIXED));
     {
         arch::IrqGuard guard;
@@ -309,8 +312,6 @@ JARVIS_TEST(mk_death_visible_bounded, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0, ipc::DeathNotify::recv(*self, rec));
     JARVIS_ASSERT(!ipc::DeathNotify::is_watching(*self, child->id));
     test::wait_for_termination_safe(child);
-    test::terminate_and_drain2(spinner1, spinner2);
-    Scheduler::drain_zombie_list();
     JARVIS_ASSERT_EQ(live0, ipc::DeathNotify::live_count());
     JARVIS_TEST_PASS();
 }
@@ -854,7 +855,8 @@ JARVIS_TEST(daemon_cell_no_double_clear, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0, ipc::DeathNotify::recv(*self, rec));
     JARVIS_ASSERT_EQ(0ULL, mk_death::scratch_pid_of("qe_mk3"));
     JARVIS_ASSERT_EQ(restarts0, mk_death::scratch_restarts_of("qe_mk3"));
-    Scheduler::terminate(*daemon_task, 0);
+    // #775: daemon_task was already fault-killed above; a second terminate
+    // is a stale-ref refusal and leaves the corpse undisposed.
     Scheduler::drain_zombie_list();
     mk_death::g_cell_pid = 0;
     JARVIS_TEST_PASS();

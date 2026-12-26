@@ -49,6 +49,9 @@ TaskControlBlock *run_health_task(void (*entry)()) {
     Scheduler::add_task(*t);
     Scheduler::reschedule();
     kernel::test::wait_for_termination_safe(t);
+    // #775: the finished task is a zombie; drain it so every health_* test
+    // has a zero ResourceTracker delta at its own boundary.
+    Scheduler::drain_zombie_list();
     return t;
 }
 

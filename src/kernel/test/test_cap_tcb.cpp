@@ -77,6 +77,7 @@ int install_tcb_cap(cap::CNode *cs, uint64_t target_id, uint32_t gen) {
         cap->release();
         return -1;
     }
+    cap->release(); // #775: the CNode slot holds the reference
     return s;
 }
 

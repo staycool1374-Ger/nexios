@@ -108,6 +108,9 @@ TEST_CLASS(SchedulerStarvation) {
         high->cleanup();
         delete high;
     }
+    // #775: tasks that already reached TERMINATED are zombie-listed; drain
+    // them so no TCB/MemPool[8] block leaks into the next test.
+    Scheduler::drain_zombie_list();
 };
 
 // Runmode: kernel

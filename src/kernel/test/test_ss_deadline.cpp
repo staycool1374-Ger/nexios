@@ -215,8 +215,13 @@ TEST_CLASS(SsObjectListSnapshotCycle) {
               static_cast<kernel::KernelObject *>(t->get_sporadic_server()));
 
     // Snapshot-restore path: unlink WITHOUT releasing (the pool rewind owns the
-    // block).  The cache and list head must both clear.
+    // block).  The cache and list head must both clear.  #775: this test has no
+    // pool rewind, so explicitly release the detached object to avoid leaking
+    // one MemPool[5] block.
+    auto *detached_ss = t->get_sporadic_server();
     t->detach_all_objects();
+    CT_ASSERT(detached_ss != nullptr);
+    detached_ss->release();
     CT_ASSERT(t->get_sporadic_server() == nullptr);
     CT_ASSERT(t->task_obj_head_ == nullptr);
     CT_ASSERT(t->task_obj_tail_ == nullptr);

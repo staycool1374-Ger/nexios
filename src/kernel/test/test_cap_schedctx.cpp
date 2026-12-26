@@ -87,7 +87,7 @@ JARVIS_TEST(cap_schedctx_null_cap_bind_unbind_fail_closed,
             "PRE: none | POST: none") {
     auto *target = TaskControlBlock::create([]() {}, 5, 10);
     JARVIS_ASSERT(target != nullptr);
-    auto guard = ScopeGuard([&]() { kernel::test::terminate_and_drain(*target); });
+    kernel::test::ScopedTaskCleanup guard(target);
     JARVIS_ASSERT(!sched_context_task_has_sc(target));
     JARVIS_ASSERT(!sched_context_forbids_blocking_wait(target));
     JARVIS_ASSERT_EQ(target->priority,
@@ -115,8 +115,8 @@ JARVIS_TEST(cap_schedctx_birth_metadata_roundtrip,
     auto *child = TaskControlBlock::create([]() {}, 5, 10);
     JARVIS_ASSERT(parent != nullptr);
     JARVIS_ASSERT(child != nullptr);
-    auto guard = ScopeGuard(
-        [&]() { kernel::test::terminate_and_drain2(parent, child); });
+    kernel::test::ScopedTaskCleanup guard_parent(parent);
+    kernel::test::ScopedTaskCleanup guard_child(child);
     sched_context_birth_note(*parent, TaskBirthKind::KERNEL, 0x1234ULL,
                              0x5678ULL, 0, 0, false);
     task::TaskBirthInfo info{};
