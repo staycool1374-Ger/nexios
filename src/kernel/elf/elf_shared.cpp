@@ -1080,8 +1080,8 @@ bool resolve_dependencies(const ELF64Header *hdr, const uint8_t *file_data,
     ctx->image_sizes[ctx->image_count] = file_size;
     ctx->image_bases[ctx->image_count] = load_base;
     ctx->image_views[ctx->image_count] = exec_view;
-    ctx->image_phys[ctx->image_count] = 0; // Caller-owned (exec buffer).
-    ctx->image_npages[ctx->image_count] = 0;
+    // image_phys/npages stay caller-owned (run_load pre-sets exec_buf
+    // at [0] for free_resolve_images); leave both slots untouched here.
     ++ctx->image_count;
     ElfError err = resolve_image(hdr, file_data, file_size, ctx, depth,
                                  load_base);

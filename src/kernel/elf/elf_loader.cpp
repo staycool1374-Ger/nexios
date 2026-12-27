@@ -15,10 +15,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
-
 /// @file elf_loader.cpp
 /// @brief Background, preemptible, cancellable ELF loader implementation.
-
 #include <kernel/elf/elf_loader.hpp>
 #include <kernel/elf/boot_image.hpp>
 #include <kernel/task/sched_context.hpp>
@@ -48,10 +46,8 @@
 #include <logger.hpp>
 #include <string.hpp>
 #include <assert.hpp>
-
 namespace kernel {
 namespace elf {
-
 /// @brief Copy a bounded string (release-safe: no libc strncpy dependency).
 static inline void copy_bounded(char *dst, const char *src, size_t max) {
     size_t i = 0;
@@ -446,7 +442,8 @@ void ElfLoader::drop_task_ref_locked() {
     if (!retention_.valid || retention_.task_refs == 0)
         return;
     --retention_.task_refs;
-    if (retention_.task_refs == 0 && !retention_.retained) {
+    if (retention_.task_refs == 0 &&
+        (!retention_.retained || !retention_rerun_eligible_locked())) {
         for (size_t i = 0; i < retention_.golden_pages; ++i) {
             if (retention_.golden[i].phys)
                 PMM::free_page(retention_.golden[i].phys);
@@ -454,7 +451,10 @@ void ElfLoader::drop_task_ref_locked() {
         retention_ = Retention{};
     }
 }
-
+bool ElfLoader::retention_rerun_eligible_locked() noexcept {
+    return retention_.valid && retention_.outcome == RunOutcome::CLEAN &&
+           retention_.outcome_code == 0 && retention_.outcome_task != 0;
+}
 // try_rerun bumped task_refs at the gate; a concurrent adopt swaps the
 // whole Retention (new epoch). Dropping against the new set corrupts its
 // count (1->0 while the new mapper is live -> a later abandon frees live

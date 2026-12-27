@@ -17,7 +17,6 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
-
 /// @file elf_loader.hpp
 /// @brief Background, preemptible, cancellable ELF loader (spec:
 ///        docs/specs/elf-loader.md).
@@ -299,6 +298,7 @@ class ElfLoader {
     static void fill_staging_locked(TaskControlBlock *tcb);
     static void adopt_staging_locked();
     static void drop_task_ref_locked();
+    static bool retention_rerun_eligible_locked() noexcept; // CLEAN/0 gate
     // Drop the try_rerun builder ref ONLY if retention still refers to
     // the epoch the builder snapshotted: a concurrent adopt swaps the
     // whole Retention (new epoch, new owner), and an unconditional drop
