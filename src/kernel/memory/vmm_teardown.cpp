@@ -248,14 +248,12 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                                              (src_pml4 & PAGE_TABLE_ADDR_MASK));
     auto *dst = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                              (dst_pml4 & PAGE_TABLE_ADDR_MASK));
-
     for (int pml4_idx = 0; pml4_idx < static_cast<int>(arch::PML4_USER_COUNT);
          ++pml4_idx) {
         if (!(src[pml4_idx] & PAGE_PRESENT)) {
             dst[pml4_idx] = 0;
             continue;
         }
-
         uint64_t src_pdpt_phys = src[pml4_idx] & PAGE_TABLE_ADDR_MASK;
         uint64_t dst_pdpt_phys = PMM::alloc_user_page();
         if (!dst_pdpt_phys)
@@ -265,13 +263,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
         __builtin_memset(dst_pdpt, 0, 4096);
         // Arch table link (issue #363 P2: aarch64 descriptor vs x86 RWU).
         dst[pml4_idx] = vmm_arch_table_link(dst_pdpt_phys);
-
         auto *src_pdpt =
             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_pdpt_phys);
         for (int pdpt_idx = 0; pdpt_idx < 512; ++pdpt_idx) {
             if (!(src_pdpt[pdpt_idx] & PAGE_PRESENT))
                 continue;
-
             // 1 GiB huge/block entry in the USER range — fail closed only
             // when user-owned (issue #325-E: copying a writable user page
             // by value would alias it parent/child).  Kernel-owned blocks
@@ -290,7 +286,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                 dst_pdpt[pdpt_idx] = src_pdpt[pdpt_idx];
                 continue;
             }
-
             uint64_t src_pd_phys = src_pdpt[pdpt_idx] & PAGE_TABLE_ADDR_MASK;
             uint64_t dst_pd_phys = PMM::alloc_user_page();
             if (!dst_pd_phys)
@@ -300,13 +295,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
             __builtin_memset(dst_pd, 0, 4096);
             // Arch table link (issue #363 P2).
             dst_pdpt[pdpt_idx] = vmm_arch_table_link(dst_pd_phys);
-
             auto *src_pd =
                 reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_pd_phys);
             for (int pd_idx = 0; pd_idx < 512; ++pd_idx) {
                 if (!(src_pd[pd_idx] & PAGE_PRESENT))
                     continue;
-
                 // 2 MiB huge/block entry in the USER range — fail closed
                 // only when user-owned (issue #325-E, same aliasing
                 // rationale as above); kernel-owned inherits by value
@@ -324,7 +317,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                     dst_pd[pd_idx] = src_pd[pd_idx];
                     continue;
                 }
-
                 uint64_t src_pt_phys = src_pd[pd_idx] & PAGE_TABLE_ADDR_MASK;
                 uint64_t dst_pt_phys = PMM::alloc_user_page();
                 if (!dst_pt_phys)
@@ -334,17 +326,14 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                 __builtin_memset(dst_pt, 0, 4096);
                 // Arch table link (issue #363 P2).
                 dst_pd[pd_idx] = vmm_arch_table_link(dst_pt_phys);
-
                 auto *src_pt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                                             src_pt_phys);
                 for (int pt_idx = 0; pt_idx < 512; ++pt_idx) {
                     if (!(src_pt[pt_idx] & PAGE_PRESENT))
                         continue;
-
                     uint64_t src_data =
                         vmm_arch_block_base(src_pt[pt_idx], false);
                     uint64_t flags = vmm_arch_leaf_flags(src_pt[pt_idx]);
-
                     // Issue #8 (S2): never deep-copy a non-RAM frame into the
                     // child.  A user MMIO-window PTE points at device phys
                     // (>= total RAM): memcpy'ing HHDM+device_phys reads device
@@ -355,7 +344,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                         dst_pt[pt_idx] = 0;
                         continue;
                     }
-
                     uint64_t dst_data = PMM::alloc_user_page();
                     if (!dst_data)
                         return false;
@@ -379,13 +367,42 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                                              (src_pml4 & PAGE_TABLE_ADDR_MASK));
     auto *dst = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                              (dst_pml4 & PAGE_TABLE_ADDR_MASK));
-
     for (int l0_idx = 0; l0_idx < 256; ++l0_idx) {
-        if (!(src[l0_idx] & PAGE_PRESENT)) {
-            dst[l0_idx] = 0;
-            continue;
+        uint64_t old = dst[l0_idx];
+        dst[l0_idx] = 0;
+        // Issue #786: free private clone_kernel_pml4 dst subtree.
+        if ((old & PAGE_PRESENT) &&
+            (old & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)) == 0) {
+            uint64_t l1p = VMM::sv39_pte_phys(old);
+            if (PMM::is_user_page(l1p)) {
+                auto *l1 =
+                    reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + l1p);
+                for (int i = 0; i < 512; ++i) {
+                    uint64_t e = l1[i];
+                    if ((e & PAGE_PRESENT) == 0 ||
+                        (e & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)))
+                        continue;
+                    uint64_t l2p = VMM::sv39_pte_phys(e);
+                    if (!PMM::is_user_page(l2p))
+                        continue;
+                    auto *l2 =
+                        reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + l2p);
+                    for (int j = 0; j < 512; ++j) {
+                        uint64_t le = l2[j];
+                        if ((le & PAGE_PRESENT) && VMM::sv39_is_leaf(le)) {
+                            uint64_t leaf = VMM::sv39_pte_phys(le);
+                            if (PMM::is_user_page(leaf))
+                                PMM::free_page(leaf);
+                        }
+                    }
+                    PMM::free_page(l2p);
+                    l1[i] = 0;
+                }
+                PMM::free_page(l1p);
+            }
         }
-
+        if (!(src[l0_idx] & PAGE_PRESENT))
+            continue;
         if ((src[l0_idx] & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
             // 1 GiB block in the USER range — fail closed only when
             // user-owned (issue #325-E aliasing).  Kernel-owned blocks
@@ -400,7 +417,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
             dst[l0_idx] = src[l0_idx];
             continue;
         }
-
         uint64_t src_l1_phys = VMM::sv39_pte_phys(src[l0_idx]);
         uint64_t dst_l1_phys = PMM::alloc_user_page();
         if (!dst_l1_phys)
@@ -409,13 +425,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + dst_l1_phys);
         __builtin_memset(dst_l1, 0, 4096);
         dst[l0_idx] = vmm_arch_table_link(dst_l1_phys);
-
         auto *src_l1 =
             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_l1_phys);
         for (int l1_idx = 0; l1_idx < 512; ++l1_idx) {
             if (!(src_l1[l1_idx] & PAGE_PRESENT))
                 continue;
-
             if ((src_l1[l1_idx] & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
                 // 2 MiB block in the USER range — fail closed only when
                 // user-owned (issue #325-E, same aliasing rationale as
@@ -429,7 +443,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                 dst_l1[l1_idx] = src_l1[l1_idx];
                 continue;
             }
-
             uint64_t src_l2_phys = VMM::sv39_pte_phys(src_l1[l1_idx]);
             uint64_t dst_l2_phys = PMM::alloc_user_page();
             if (!dst_l2_phys)
@@ -438,13 +451,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
                 reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + dst_l2_phys);
             __builtin_memset(dst_l2, 0, 4096);
             dst_l1[l1_idx] = vmm_arch_table_link(dst_l2_phys);
-
             auto *src_l2 =
                 reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_l2_phys);
             for (int l2_idx = 0; l2_idx < 512; ++l2_idx) {
                 if (!(src_l2[l2_idx] & PAGE_PRESENT))
                     continue;
-
                 // RISC-V leaf entries have V=1, R|W|X=1.
                 // Contract (issue #401 Q2, intended): 4 KiB leaves are
                 // never inherited — a non-RAM frame (device MMIO) stays
@@ -478,7 +489,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
     return true;
 #endif
 }
-
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 /// @brief Translate a virtual address using a specific PML4.
 /// @param virt_addr Virtual address.
@@ -493,25 +503,21 @@ uint64_t VMM::virt_to_phys_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
 #if defined(CONFIG_ARCH_RISCV64)
     auto *l0 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                             (pml4_phys & PAGE_TABLE_ADDR_MASK));
-
     if (!(l0[idx[0]] & PAGE_PRESENT))
         return 0;
     // Arch child-table decode (issue #363 P2: Sv39 PTE codec vs mask).
     auto *l1 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                             vmm_arch_table_child(l0[idx[0]]));
-
     if (!(l1[idx[1]] & PAGE_PRESENT))
         return 0;
     auto *l2 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                             vmm_arch_table_child(l1[idx[1]]));
-
     // Check for 2MB block mapping (leaf at L1 level).  Arch block test +
     // base decode (issue #363 P2).
     if ((l1[idx[1]] & PAGE_PRESENT) && vmm_arch_split_needed(l1[idx[1]])) {
         return vmm_arch_block_base(l1[idx[1]], true) +
                (virt_addr & kHuge2MOffsetMask);
     }
-
     if (!(l2[idx[2]] & PAGE_PRESENT))
         return 0;
     // Issue #206: Sv39 has no level below L2 — a V=1,RWX=0 entry here is
@@ -525,7 +531,6 @@ uint64_t VMM::virt_to_phys_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto *pml4 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                               (pml4_phys & PAGE_TABLE_ADDR_MASK));
-
     if (!(pml4[idx[0]] & PAGE_PRESENT))
         return 0;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -533,31 +538,26 @@ uint64_t VMM::virt_to_phys_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
     auto *pdpt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                               vmm_arch_table_child(
                                                   pml4[idx[0]]));
-
     if (!(pdpt[idx[1]] & PAGE_PRESENT))
         return 0;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto *pd = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                             vmm_arch_table_child(
                                                 pdpt[idx[1]]));
-
     // Arch block-leaf test + base decode (issue #363 P2).
     if (vmm_arch_split_needed(pd[idx[2]])) {
         return vmm_arch_block_base(pd[idx[2]], true) +
                (virt_addr & kHuge2MOffsetMask);
     }
-
     if (!(pd[idx[2]] & PAGE_PRESENT))
         return 0;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto *pt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
                                             vmm_arch_table_child(pd[idx[2]]));
-
     if (!(pt[idx[3]] & PAGE_PRESENT))
         return 0;
     return vmm_arch_block_base(pt[idx[3]], false) +
            (virt_addr & kPageOffsetMask);
 #endif
 }
-
 } // namespace kernel

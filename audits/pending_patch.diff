@@ -1,892 +1,872 @@
-diff --git a/docs/specs/irq-preemption-contract.md b/docs/specs/irq-preemption-contract.md
-index b7343bd46..6cc0fc4fb 100644
---- a/docs/specs/irq-preemption-contract.md
-+++ b/docs/specs/irq-preemption-contract.md
-@@ -27,7 +27,7 @@ Outer → inner: `Sched(1)` → `Queue(2)` → `Leaf(3)`. Unranked locks are inv
- | `g_iopb_lock` | Leaf | `arch/x86_64/hal/iopb.cpp:53` (order already documented there) |
- | `wake_mailbox_lock_[]`, `zombie_lock_`, pager/registry locks | Unranked | Deliberately unchecked in M2; re-audited by M8 x86 IRQ hardening |
+diff --git a/src/kernel/cap/cap.cpp b/src/kernel/cap/cap.cpp
+index 5e7f1c86f..292bf940b 100644
+--- a/src/kernel/cap/cap.cpp
++++ b/src/kernel/cap/cap.cpp
+@@ -1274,7 +1274,12 @@ int fd_pipe_create(FdTable &table, int fds[2]) {
+ }
  
--Enforcement: `sync::spinlock_order` records per-CPU acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on depth counter (`spinlock_held_by_current_count`). DEBUG stack access is local-CPU interrupt-atomic: a short save/cli/restore scope on the runtime paths (#716), and the test-only reset keeps its `arch::IrqGuard` - so a same-CPU ISR can never tear a record or fabricate a holder. Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
-+Enforcement: `sync::spinlock_order` records global owner-table acquire/release (owner-id matched, report-only, once per (outer,inner) pair). DEBUG-only stack; always-on owner-table census (`spinlock_held_by_current_count`). DEBUG stack access is local-CPU interrupt-atomic: a short save/cli/restore scope on the runtime paths (#716), and the test-only reset keeps its `arch::IrqGuard` - so a same-CPU ISR can never tear a record or fabricate a holder. Takes of `scheduler_lock_` itself are tracked by the separate per-CPU depth counter (`scheduler_lock_depth_own`), not the order stack, so Sched→* nesting is unchecked in M2 — the enforced invariant is the stronger one (no spinlock of any kind across `reschedule()` / BLOCKED), which INV-C1 asserts.
+ void fd_share(const FileDescription &src, FileDescription &dst) {
++    const bool dst_was_used = dst.used;
+     dst = src;
++    if (!dst_was_used) {
++        dst.used = true;
++        kernel::test::ResourceTracker::instance().track_fd_add();
++    }
+     if (dst.kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL)) {
+         pipe_add_end_ref(dst.object_id);
+     }
+@@ -1367,6 +1372,7 @@ void fd_fork_copy(const FdTable &parent, FdTable &child) {
+         if (!parent.fds[i].used) {
+             continue;
+         }
++        // fd_share accounts the new child slot (unused->used transition).
+         fd_share(parent.fds[i], child.fds[i]);
+         child.fds[i].used = true;
+     }
+@@ -1492,8 +1498,8 @@ int fd_local_dup2(FdTable &table, int old_fd, int new_fd) {
+     if (table.fds[new_fd].used) {
+         return -9;
+     }
+-    table.fds[new_fd].used = true;
+     fd_share(*src, table.fds[new_fd]);
++    table.fds[new_fd].used = true;
+     return new_fd;
+ }
  
- ## 3. INV-C1: no spinlock across a blocking point
- 
-diff --git a/docs/specs/test-harness.md b/docs/specs/test-harness.md
-index c44cf9670..3ac4c9e16 100644
---- a/docs/specs/test-harness.md
-+++ b/docs/specs/test-harness.md
-@@ -403,6 +403,23 @@ AP-allocating test must join before returning or it voids this assumption.
-   timeout (table-driven: `tools/test-policy.tsv`, default 120 s, heavy
-   aggregates 250 s, riscv64 400 s; outer 600 s / 1200 s riscv64) → TIMEOUT;
-   eof → QEMU_EXIT; host stall-watchdog 220s of no serial growth → pkill.
-+  Guest serial/verdict output is file-backed into `serial.log` on all arches
-+  (x86_64 debugcon/COM1; off-x86 `-serial file:serial.log -monitor none`, no
-+  stdio mux); `recover_summary_from_serial` applies to all arches.  On a
-+  stall trip the watchdog matches `qemu-system*` tag-anchored argv
-+  (`[ -]name[ =]jarvis-<tag>` with trailing delimiter, no `nexios-rtos`
-+  requirement), reads `/proc/<pid>/cmdline` (ps fallback), kills only the
-+  matched QEMU PID(s), and logs `pid=<n>|none|error=<e>` on the
-+  `[HOST-WATCHDOG]` line.  `/proc/<pid>/cmdline` (or ps) is read, but only
-+  processes whose argv[0] basename starts with `qemu-system` qualify, so
-+  `expect` and the `qemu-file-log.sh` wrapper (whose argv embeds the QEMU
-+  command line) are never signalled.  `tools/qemu-file-log.sh` runs QEMU in its own
-+  session via `setsid` when available, so the guarded isolated-pgid fallback
-+  (`pgid==pid>1 && pgid!=runner pgid`) never targets expect's session;
-+  expect survives QEMU death, hits its eof arm and writes `RESULT:
-+  QEMU_EXIT` (a `stall_signatures` token), so stall-retry classification is
-+  unchanged and a trip ends the attempt in ~220s (+2 s grace), not the outer
-+  timeout.
-   Zero-test registry with `expected_empty=1` → `RESULT: NONE
-   (NO_TESTS_REGISTERED)` decided on sight (no retry; row
-   `STATUS: NO_TESTS_REGISTERED`, verdict OK) — accepted only when the log
-diff --git a/src/kernel/log/console_tx.cpp b/src/kernel/log/console_tx.cpp
-index 7192808ce..0323effc6 100644
---- a/src/kernel/log/console_tx.cpp
-+++ b/src/kernel/log/console_tx.cpp
-@@ -266,8 +266,8 @@ bool defer_required() noexcept {
-     if (!arch::interrupts_enabled()) return true;
-     if (arch::irq_guard_depth_own() != 0) return true;
-     if (kernel::isr_nesting_own() != 0) return true;
--    // Cross-build held-lock census (#771): DEBUG owner-matched HeldLock
--    // count (ceiling kMaxHeldLocks=8), release per-CPU depth counter.
-+    // Cross-build held-lock census (#771/#778 r6): owner-matched; DEBUG
-+    // g_held stack (8-entry ceiling), release global owner table.
-     if (sync::spinlock_held_by_current_count() != 0) return true;
-     if (kernel::scheduler_lock_depth_own() != 0) return true;
-     if (kernel::Scheduler::scheduler_lock_held()) return true;
-diff --git a/src/kernel/log/console_tx.hpp b/src/kernel/log/console_tx.hpp
-index 31e950268..a496d304d 100644
---- a/src/kernel/log/console_tx.hpp
-+++ b/src/kernel/log/console_tx.hpp
-@@ -61,18 +61,14 @@ void emit_char(char c) noexcept;
- ///        A null pointer is treated as an empty string.
- void emit_str(const char *s) noexcept;
- 
--/// @brief Drain at most kConsoleTxDrainMaxBytes deferred bytes if this is a
--///        safe point (predicate false, ring non-empty, no emergency latch).
--///        No-op otherwise.  Takes no lock.
--/// @param skip_if_arm_pending When true (release-hook call sites only), skip
--///        the drain while a deferred switch arm is published so a BLOCKED
--///        zombie context cannot synchronously emit wire bytes; the next
--///        post-apply safe point or explicit flush (default false) drains.
-+/// @brief Drain <= kConsoleTxDrainMaxBytes deferred bytes if predicate
-+///        false, ring non-empty, no emergency latch; else no-op; lock-free.
-+/// @param skip_if_arm_pending Release hooks only: skip while a deferred
-+///        switch arm is published (explicit flush/default false drains).
- void console_flush_safe_point(bool skip_if_arm_pending = false) noexcept;
- 
--/// @brief Bounded task-context pre-exit flush (#476 S1): drains the
--///        deferred ring and flushes/acks the serial-pd TX ring; must run
--///        with interrupts enabled before qemu_debug_exit/arch::cli().
-+/// @brief Bounded task-context pre-exit flush (#476 S1): drain deferred
-+///        ring and flush/ack serial-pd TX ring before qemu_debug_exit/cli.
- void console_flush_before_exit() noexcept;
- 
- /// @brief Panic/halt path (calling CPU only): latch direct output for this
-diff --git a/src/kernel/sync/spinlock_order.cpp b/src/kernel/sync/spinlock_order.cpp
-index fcaabdce2..5fbaef427 100644
---- a/src/kernel/sync/spinlock_order.cpp
-+++ b/src/kernel/sync/spinlock_order.cpp
-@@ -1,7 +1,5 @@
- /// @file spinlock_order.cpp
--/// @brief Lock-rank table + per-CPU held-lock bookkeeping (M2, #546).
--/// The only TU that may resolve lock owners (needs Scheduler/task types).
+diff --git a/src/kernel/cap/fd_table.hpp b/src/kernel/cap/fd_table.hpp
+index d57eb80b1..7bfd5f4d1 100644
+--- a/src/kernel/cap/fd_table.hpp
++++ b/src/kernel/cap/fd_table.hpp
+@@ -155,7 +155,7 @@ int64_t fd_special_read(const FileDescription &desc, uint8_t *buf,
+                         uint64_t count);
+ int64_t fd_special_write(const FileDescription &desc, const uint8_t *buf,
+                          uint64_t count);
+-/// @brief Share one descriptor (dup/fork/thread clone) with refcount bump.
++/// @brief Share one descriptor (dup/fork/clone) + fd-slot accounting.
+ void fd_share(const FileDescription &src, FileDescription &dst);
+ /// @brief Release one fd (PD-backed route close or special/pipe close).
+ void fd_release(FdTable &table, int fd, bool allow_ipc);
+diff --git a/src/kernel/elf/elf_loader.cpp b/src/kernel/elf/elf_loader.cpp
+index fe6d0b359..fb532dfec 100644
+--- a/src/kernel/elf/elf_loader.cpp
++++ b/src/kernel/elf/elf_loader.cpp
+@@ -15,10 +15,8 @@
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+  */
 -
-+/// @brief Lock-rank table + global owner-keyed held-lock bookkeeping (#546/#778 r6).
- #include <kernel/sync/spinlock_order.hpp>
- #include <kernel/arch/cpu_context.hpp>
- #include <kernel/arch/io.hpp>
-@@ -11,44 +9,98 @@
- #include <kernel/task/task.hpp>
- #include <kernel/log/dmesg.hpp>      // report-only inversion goes to dmesg
- #include <lib/logger.hpp>
+ /// @file elf_loader.cpp
+ /// @brief Background, preemptible, cancellable ELF loader implementation.
+-
+ #include <kernel/elf/elf_loader.hpp>
+ #include <kernel/elf/boot_image.hpp>
+ #include <kernel/task/sched_context.hpp>
+@@ -48,10 +46,8 @@
+ #include <logger.hpp>
+ #include <string.hpp>
+ #include <assert.hpp>
 -
  namespace kernel {
- namespace sync {
+ namespace elf {
+-
+ /// @brief Copy a bounded string (release-safe: no libc strncpy dependency).
+ static inline void copy_bounded(char *dst, const char *src, size_t max) {
+     size_t i = 0;
+@@ -446,7 +442,8 @@ void ElfLoader::drop_task_ref_locked() {
+     if (!retention_.valid || retention_.task_refs == 0)
+         return;
+     --retention_.task_refs;
+-    if (retention_.task_refs == 0 && !retention_.retained) {
++    if (retention_.task_refs == 0 &&
++        (!retention_.retained || !retention_rerun_eligible_locked())) {
+         for (size_t i = 0; i < retention_.golden_pages; ++i) {
+             if (retention_.golden[i].phys)
+                 PMM::free_page(retention_.golden[i].phys);
+@@ -454,7 +451,10 @@ void ElfLoader::drop_task_ref_locked() {
+         retention_ = Retention{};
+     }
+ }
+-
++bool ElfLoader::retention_rerun_eligible_locked() noexcept {
++    return retention_.valid && retention_.outcome == RunOutcome::CLEAN &&
++           retention_.outcome_code == 0 && retention_.outcome_task != 0;
++}
+ // try_rerun bumped task_refs at the gate; a concurrent adopt swaps the
+ // whole Retention (new epoch). Dropping against the new set corrupts its
+ // count (1->0 while the new mapper is live -> a later abandon frees live
+diff --git a/src/kernel/elf/elf_loader.hpp b/src/kernel/elf/elf_loader.hpp
+index 19383a1c4..78cbd9cfb 100644
+--- a/src/kernel/elf/elf_loader.hpp
++++ b/src/kernel/elf/elf_loader.hpp
+@@ -17,7 +17,6 @@
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+  */
+-
+ /// @file elf_loader.hpp
+ /// @brief Background, preemptible, cancellable ELF loader (spec:
+ ///        docs/specs/elf-loader.md).
+@@ -299,6 +298,7 @@ class ElfLoader {
+     static void fill_staging_locked(TaskControlBlock *tcb);
+     static void adopt_staging_locked();
+     static void drop_task_ref_locked();
++    static bool retention_rerun_eligible_locked() noexcept; // CLEAN/0 gate
+     // Drop the try_rerun builder ref ONLY if retention still refers to
+     // the epoch the builder snapshotted: a concurrent adopt swaps the
+     // whole Retention (new epoch, new owner), and an unconditional drop
+diff --git a/src/kernel/elf/elf_shared.cpp b/src/kernel/elf/elf_shared.cpp
+index bcb56278e..31da2d4be 100644
+--- a/src/kernel/elf/elf_shared.cpp
++++ b/src/kernel/elf/elf_shared.cpp
+@@ -1080,8 +1080,8 @@ bool resolve_dependencies(const ELF64Header *hdr, const uint8_t *file_data,
+     ctx->image_sizes[ctx->image_count] = file_size;
+     ctx->image_bases[ctx->image_count] = load_base;
+     ctx->image_views[ctx->image_count] = exec_view;
+-    ctx->image_phys[ctx->image_count] = 0; // Caller-owned (exec buffer).
+-    ctx->image_npages[ctx->image_count] = 0;
++    // image_phys/npages stay caller-owned (run_load pre-sets exec_buf
++    // at [0] for free_resolve_images); leave both slots untouched here.
+     ++ctx->image_count;
+     ElfError err = resolve_image(hdr, file_data, file_size, ctx, depth,
+                                  load_base);
+diff --git a/src/kernel/log/console_tx.cpp b/src/kernel/log/console_tx.cpp
+index 0323effc6..7d089ccdf 100644
+--- a/src/kernel/log/console_tx.cpp
++++ b/src/kernel/log/console_tx.cpp
+@@ -72,15 +72,17 @@ uint64_t s_wire = 0;
+ ///        ring when live; raw UART emergency/boot/PD-dead.  Never re-enters
+ ///        Logger or takes a lock.
+ void wire_putc(char c) noexcept {
+-#if defined(CONFIG_ARCH_X86_64)
+ #if CONFIG_DEADLINE_MONITOR_TASK
+     if (Scheduler::is_test_active()) {
++#if defined(CONFIG_ARCH_X86_64)
+         arch::QemuDebugcon::putc(c);
++#else
++        arch::Serial::putchar(c);
++#endif
+         __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
+         serial_client::note_wire_bytes(1);
+         return;
+     }
+-#endif
+ #endif
+     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+     if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
+@@ -106,15 +108,17 @@ void wire_puts(const char *s) noexcept {
+     while (s[len] != '\0') {
+         ++len;
+     }
+-#if defined(CONFIG_ARCH_X86_64)
+ #if CONFIG_DEADLINE_MONITOR_TASK
+     if (Scheduler::is_test_active()) {
++#if defined(CONFIG_ARCH_X86_64)
+         arch::QemuDebugcon::write(s);
++#else
++        arch::Serial::puts(s);
++#endif
+         __atomic_fetch_add(&s_wire, len, __ATOMIC_RELAXED);
+         serial_client::note_wire_bytes(len);
+         return;
+     }
+-#endif
+ #endif
+     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+     if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
+diff --git a/src/kernel/memory/vmm_teardown.cpp b/src/kernel/memory/vmm_teardown.cpp
+index 9ca38a1f9..65ab07b7e 100644
+--- a/src/kernel/memory/vmm_teardown.cpp
++++ b/src/kernel/memory/vmm_teardown.cpp
+@@ -248,14 +248,12 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                                              (src_pml4 & PAGE_TABLE_ADDR_MASK));
+     auto *dst = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                              (dst_pml4 & PAGE_TABLE_ADDR_MASK));
+-
+     for (int pml4_idx = 0; pml4_idx < static_cast<int>(arch::PML4_USER_COUNT);
+          ++pml4_idx) {
+         if (!(src[pml4_idx] & PAGE_PRESENT)) {
+             dst[pml4_idx] = 0;
+             continue;
+         }
+-
+         uint64_t src_pdpt_phys = src[pml4_idx] & PAGE_TABLE_ADDR_MASK;
+         uint64_t dst_pdpt_phys = PMM::alloc_user_page();
+         if (!dst_pdpt_phys)
+@@ -265,13 +263,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+         __builtin_memset(dst_pdpt, 0, 4096);
+         // Arch table link (issue #363 P2: aarch64 descriptor vs x86 RWU).
+         dst[pml4_idx] = vmm_arch_table_link(dst_pdpt_phys);
+-
+         auto *src_pdpt =
+             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_pdpt_phys);
+         for (int pdpt_idx = 0; pdpt_idx < 512; ++pdpt_idx) {
+             if (!(src_pdpt[pdpt_idx] & PAGE_PRESENT))
+                 continue;
+-
+             // 1 GiB huge/block entry in the USER range — fail closed only
+             // when user-owned (issue #325-E: copying a writable user page
+             // by value would alias it parent/child).  Kernel-owned blocks
+@@ -290,7 +286,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                 dst_pdpt[pdpt_idx] = src_pdpt[pdpt_idx];
+                 continue;
+             }
+-
+             uint64_t src_pd_phys = src_pdpt[pdpt_idx] & PAGE_TABLE_ADDR_MASK;
+             uint64_t dst_pd_phys = PMM::alloc_user_page();
+             if (!dst_pd_phys)
+@@ -300,13 +295,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+             __builtin_memset(dst_pd, 0, 4096);
+             // Arch table link (issue #363 P2).
+             dst_pdpt[pdpt_idx] = vmm_arch_table_link(dst_pd_phys);
+-
+             auto *src_pd =
+                 reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_pd_phys);
+             for (int pd_idx = 0; pd_idx < 512; ++pd_idx) {
+                 if (!(src_pd[pd_idx] & PAGE_PRESENT))
+                     continue;
+-
+                 // 2 MiB huge/block entry in the USER range — fail closed
+                 // only when user-owned (issue #325-E, same aliasing
+                 // rationale as above); kernel-owned inherits by value
+@@ -324,7 +317,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                     dst_pd[pd_idx] = src_pd[pd_idx];
+                     continue;
+                 }
+-
+                 uint64_t src_pt_phys = src_pd[pd_idx] & PAGE_TABLE_ADDR_MASK;
+                 uint64_t dst_pt_phys = PMM::alloc_user_page();
+                 if (!dst_pt_phys)
+@@ -334,17 +326,14 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                 __builtin_memset(dst_pt, 0, 4096);
+                 // Arch table link (issue #363 P2).
+                 dst_pd[pd_idx] = vmm_arch_table_link(dst_pt_phys);
+-
+                 auto *src_pt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                                             src_pt_phys);
+                 for (int pt_idx = 0; pt_idx < 512; ++pt_idx) {
+                     if (!(src_pt[pt_idx] & PAGE_PRESENT))
+                         continue;
+-
+                     uint64_t src_data =
+                         vmm_arch_block_base(src_pt[pt_idx], false);
+                     uint64_t flags = vmm_arch_leaf_flags(src_pt[pt_idx]);
+-
+                     // Issue #8 (S2): never deep-copy a non-RAM frame into the
+                     // child.  A user MMIO-window PTE points at device phys
+                     // (>= total RAM): memcpy'ing HHDM+device_phys reads device
+@@ -355,7 +344,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                         dst_pt[pt_idx] = 0;
+                         continue;
+                     }
+-
+                     uint64_t dst_data = PMM::alloc_user_page();
+                     if (!dst_data)
+                         return false;
+@@ -379,13 +367,42 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                                              (src_pml4 & PAGE_TABLE_ADDR_MASK));
+     auto *dst = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                              (dst_pml4 & PAGE_TABLE_ADDR_MASK));
+-
+     for (int l0_idx = 0; l0_idx < 256; ++l0_idx) {
+-        if (!(src[l0_idx] & PAGE_PRESENT)) {
+-            dst[l0_idx] = 0;
+-            continue;
++        uint64_t old = dst[l0_idx];
++        dst[l0_idx] = 0;
++        // Issue #786: free private clone_kernel_pml4 dst subtree.
++        if ((old & PAGE_PRESENT) &&
++            (old & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)) == 0) {
++            uint64_t l1p = VMM::sv39_pte_phys(old);
++            if (PMM::is_user_page(l1p)) {
++                auto *l1 =
++                    reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + l1p);
++                for (int i = 0; i < 512; ++i) {
++                    uint64_t e = l1[i];
++                    if ((e & PAGE_PRESENT) == 0 ||
++                        (e & (PAGE_READ | PAGE_WRITE | PAGE_EXEC)))
++                        continue;
++                    uint64_t l2p = VMM::sv39_pte_phys(e);
++                    if (!PMM::is_user_page(l2p))
++                        continue;
++                    auto *l2 =
++                        reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + l2p);
++                    for (int j = 0; j < 512; ++j) {
++                        uint64_t le = l2[j];
++                        if ((le & PAGE_PRESENT) && VMM::sv39_is_leaf(le)) {
++                            uint64_t leaf = VMM::sv39_pte_phys(le);
++                            if (PMM::is_user_page(leaf))
++                                PMM::free_page(leaf);
++                        }
++                    }
++                    PMM::free_page(l2p);
++                    l1[i] = 0;
++                }
++                PMM::free_page(l1p);
++            }
+         }
+-
++        if (!(src[l0_idx] & PAGE_PRESENT))
++            continue;
+         if ((src[l0_idx] & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
+             // 1 GiB block in the USER range — fail closed only when
+             // user-owned (issue #325-E aliasing).  Kernel-owned blocks
+@@ -400,7 +417,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+             dst[l0_idx] = src[l0_idx];
+             continue;
+         }
+-
+         uint64_t src_l1_phys = VMM::sv39_pte_phys(src[l0_idx]);
+         uint64_t dst_l1_phys = PMM::alloc_user_page();
+         if (!dst_l1_phys)
+@@ -409,13 +425,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + dst_l1_phys);
+         __builtin_memset(dst_l1, 0, 4096);
+         dst[l0_idx] = vmm_arch_table_link(dst_l1_phys);
+-
+         auto *src_l1 =
+             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_l1_phys);
+         for (int l1_idx = 0; l1_idx < 512; ++l1_idx) {
+             if (!(src_l1[l1_idx] & PAGE_PRESENT))
+                 continue;
+-
+             if ((src_l1[l1_idx] & (PAGE_READ | PAGE_WRITE | PAGE_EXEC))) {
+                 // 2 MiB block in the USER range — fail closed only when
+                 // user-owned (issue #325-E, same aliasing rationale as
+@@ -429,7 +443,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                 dst_l1[l1_idx] = src_l1[l1_idx];
+                 continue;
+             }
+-
+             uint64_t src_l2_phys = VMM::sv39_pte_phys(src_l1[l1_idx]);
+             uint64_t dst_l2_phys = PMM::alloc_user_page();
+             if (!dst_l2_phys)
+@@ -438,13 +451,11 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+                 reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + dst_l2_phys);
+             __builtin_memset(dst_l2, 0, 4096);
+             dst_l1[l1_idx] = vmm_arch_table_link(dst_l2_phys);
+-
+             auto *src_l2 =
+                 reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + src_l2_phys);
+             for (int l2_idx = 0; l2_idx < 512; ++l2_idx) {
+                 if (!(src_l2[l2_idx] & PAGE_PRESENT))
+                     continue;
+-
+                 // RISC-V leaf entries have V=1, R|W|X=1.
+                 // Contract (issue #401 Q2, intended): 4 KiB leaves are
+                 // never inherited — a non-RAM frame (device MMIO) stays
+@@ -478,7 +489,6 @@ bool VMM::deep_copy_user_pages(uint64_t src_pml4, uint64_t dst_pml4) {
+     return true;
+ #endif
+ }
+-
+ // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+ /// @brief Translate a virtual address using a specific PML4.
+ /// @param virt_addr Virtual address.
+@@ -493,25 +503,21 @@ uint64_t VMM::virt_to_phys_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
+ #if defined(CONFIG_ARCH_RISCV64)
+     auto *l0 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                             (pml4_phys & PAGE_TABLE_ADDR_MASK));
+-
+     if (!(l0[idx[0]] & PAGE_PRESENT))
+         return 0;
+     // Arch child-table decode (issue #363 P2: Sv39 PTE codec vs mask).
+     auto *l1 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                             vmm_arch_table_child(l0[idx[0]]));
+-
+     if (!(l1[idx[1]] & PAGE_PRESENT))
+         return 0;
+     auto *l2 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                             vmm_arch_table_child(l1[idx[1]]));
+-
+     // Check for 2MB block mapping (leaf at L1 level).  Arch block test +
+     // base decode (issue #363 P2).
+     if ((l1[idx[1]] & PAGE_PRESENT) && vmm_arch_split_needed(l1[idx[1]])) {
+         return vmm_arch_block_base(l1[idx[1]], true) +
+                (virt_addr & kHuge2MOffsetMask);
+     }
+-
+     if (!(l2[idx[2]] & PAGE_PRESENT))
+         return 0;
+     // Issue #206: Sv39 has no level below L2 — a V=1,RWX=0 entry here is
+@@ -525,7 +531,6 @@ uint64_t VMM::virt_to_phys_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
+     // NOLINTNEXTLINE(performance-no-int-to-ptr)
+     auto *pml4 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                               (pml4_phys & PAGE_TABLE_ADDR_MASK));
+-
+     if (!(pml4[idx[0]] & PAGE_PRESENT))
+         return 0;
+     // NOLINTNEXTLINE(performance-no-int-to-ptr)
+@@ -533,31 +538,26 @@ uint64_t VMM::virt_to_phys_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
+     auto *pdpt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                               vmm_arch_table_child(
+                                                   pml4[idx[0]]));
+-
+     if (!(pdpt[idx[1]] & PAGE_PRESENT))
+         return 0;
+     // NOLINTNEXTLINE(performance-no-int-to-ptr)
+     auto *pd = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                             vmm_arch_table_child(
+                                                 pdpt[idx[1]]));
+-
+     // Arch block-leaf test + base decode (issue #363 P2).
+     if (vmm_arch_split_needed(pd[idx[2]])) {
+         return vmm_arch_block_base(pd[idx[2]], true) +
+                (virt_addr & kHuge2MOffsetMask);
+     }
+-
+     if (!(pd[idx[2]] & PAGE_PRESENT))
+         return 0;
+     // NOLINTNEXTLINE(performance-no-int-to-ptr)
+     auto *pt = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                             vmm_arch_table_child(pd[idx[2]]));
+-
+     if (!(pt[idx[3]] & PAGE_PRESENT))
+         return 0;
+     return vmm_arch_block_base(pt[idx[3]], false) +
+            (virt_addr & kPageOffsetMask);
+ #endif
+ }
+-
+ } // namespace kernel
+diff --git a/src/kernel/syscall/syscall_handlers_fs.cpp b/src/kernel/syscall/syscall_handlers_fs.cpp
+index b8f72b90c..720ff6d5c 100644
+--- a/src/kernel/syscall/syscall_handlers_fs.cpp
++++ b/src/kernel/syscall/syscall_handlers_fs.cpp
+@@ -587,6 +587,8 @@ uint64_t Syscall::sys_dup2(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
+     if (new_fd < 0 || static_cast<size_t>(new_fd) >= cap::kMaxFds)
+         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+     t->fd_table.free(new_fd);
++    // fd_share adds the ResourceTracker fd accounting on the unused->used
++    // transition; trailing used=true is a no-op.
+     cap::fd_share(*old_desc, t->fd_table.fds[new_fd]);
+     t->fd_table.fds[new_fd].used = true;
+     vfs_channel_client::note_dup();
+diff --git a/src/kernel/task/taskdefs.cpp b/src/kernel/task/taskdefs.cpp
+index 6268a6920..aca1334ed 100644
+--- a/src/kernel/task/taskdefs.cpp
++++ b/src/kernel/task/taskdefs.cpp
+@@ -15,10 +15,8 @@
+  * You should have received a copy of the GNU General Public License
+  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+  */
+-
+ /// @file taskdefs.cpp
+ /// @brief Task definition table and reboot-from-table implementation.
+-
+ #include <kernel/task/taskdefs.hpp>
+ #include <kernel/log/dmesg.hpp>
+ #include <kernel/task/scheduler.hpp>
+@@ -66,7 +64,6 @@
+ #endif
+ #include <kernel/nexios_config.h>
+ #include <logger.hpp>
+-
+ extern "C" void debug_write(const char *s);
+ extern "C" void debug_write_hex(uint64_t value);
+ 
+@@ -89,6 +86,33 @@ uint64_t g_debugd_pid_cell = 0;
+ // is guarded by its own knob (a single-role ON build must not warn on
+ // the other roles' TU-local helpers under -Werror=unused-function).
  namespace {
- 
--// Always-on per-CPU take depth (both builds).  See header.
--uint64_t g_held_depth[CONFIG_MAX_CPUS] = {};
-+// Always-on global owner-keyed table (#778 r6): key = owner id + 1, 0 free.
-+struct OwnerHold {
-+    uint64_t key = 0;
-+    uint64_t count = 0;
-+};
-+inline constexpr uint64_t kOwnerSlots = CONFIG_MAX_TASKS + 2;
-+OwnerHold g_owner[kOwnerSlots] = {};
-+uint64_t g_owner_overflow = 0;
-+uint64_t g_owner_unpaired = 0;
-+
-+inline OwnerHold *owner_slot(uint64_t key, bool claim) noexcept {
-+    for (uint64_t pass = 0; pass < 2; ++pass) {
-+        for (uint64_t i = 0; i < kOwnerSlots; ++i) {
-+            OwnerHold &h = g_owner[i];
-+            if (__atomic_load_n(&h.key, __ATOMIC_ACQUIRE) == key)
-+                return &h;
-+        }
-+        if (!claim)
-+            return nullptr;
-+        for (uint64_t i = 0; i < kOwnerSlots; ++i) {
-+            OwnerHold &h = g_owner[i];
-+            if (__atomic_load_n(&h.key, __ATOMIC_ACQUIRE) != 0)
-+                continue;
-+            uint64_t expected = 0;
-+            if (__atomic_compare_exchange_n(&h.key, &expected, key, false,
-+                                            __ATOMIC_ACQ_REL,
-+                                            __ATOMIC_ACQUIRE))
-+                return &h;
-+            if (expected == key)
-+                return &h;
-+        }
-+    }
-+    return nullptr;
++#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
++    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
++    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
++bool pd_role_maps_frames(sdf::PdRole role) {
++    return role == sdf::PdRole::SERIAL || role == sdf::PdRole::KBD ||
++           role == sdf::PdRole::FB || role == sdf::PdRole::NET ||
++           role == sdf::PdRole::BLOCK_SRV || role == sdf::PdRole::VFS_SRV;
 +}
-+
-+inline void owner_reset() noexcept {
-+    for (uint64_t i = 0; i < kOwnerSlots; ++i)
-+        g_owner[i] = OwnerHold{};
-+    __atomic_store_n(&g_owner_overflow, 0ULL, __ATOMIC_RELAXED);
-+    __atomic_store_n(&g_owner_unpaired, 0ULL, __ATOMIC_RELAXED);
++bool pd_role_maps_mmio(sdf::PdRole role) {
++    return pd_role_maps_frames(role) || role == sdf::PdRole::RTC;
 +}
-+// @brief Issue #716: raw local-CPU IRQ mask (entry IF sampled, maskable IRQs cli'd, only sampled IF restored; never IrqGuard: its ctor writes irq_guard state and would
-+// perturb the park predicate). Maskable IRQs only: NMI/MCE ceiling unchanged (no ranked lock).
-+
-+class [[nodiscard]] HeldLockIrqSave {
-+  public:
-+    HeldLockIrqSave() noexcept : irq_was_(arch::interrupts_enabled()) {
-+        arch::cli();
++void pd_preallocate_shm_window(TaskControlBlock *t, sdf::PdRole role) {
++    if (t == nullptr || kernel::Scheduler::is_test_active() ||
++        t->get_page_table() == 0)
++        return;
++    if (pd_role_maps_frames(role)) {
++        (void)kernel::VMM::preallocate_user_window(
++            t->get_page_table(), CONFIG_USER_SHM_VA_BASE,
++            CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
 +    }
-+    ~HeldLockIrqSave() noexcept {
-+        if (irq_was_)
-+            arch::sti();
++    if (pd_role_maps_mmio(role)) {
++        (void)kernel::VMM::preallocate_user_window(
++            t->get_page_table(), CONFIG_USER_MMIO_VA_BASE,
++            CONFIG_CAP_MAX_MMIO_MAPS, CONFIG_USER_MMIO_REGION_SIZE);
 +    }
-+    HeldLockIrqSave(const HeldLockIrqSave &) = delete;
-+    HeldLockIrqSave &operator=(const HeldLockIrqSave &) = delete;
-+    HeldLockIrqSave(HeldLockIrqSave &&) = delete;
-+    HeldLockIrqSave &operator=(HeldLockIrqSave &&) = delete;
-+    // @brief The caller's IF sampled before cli() (diagnostic field source: take_if/rel_if must describe the take, not the masked window).
-+    bool entry_irq_enabled() const noexcept { return irq_was_; }
-+  private:
-+    bool irq_was_ = false;
-+};
-+
-+inline uint64_t resolve_owner_id() noexcept {
-+    // Owner is always the current task (0 when none, e.g. early boot); independent of isr_nesting/IF so take/check stay owner-identical. Note: live BSP idle also has id 0;
-+    // single-owner post-boot (INV-R5-3).
-+    auto *cur = Scheduler::current_task();
-+    return cur != nullptr ? cur->id : 0;
 +}
- 
- #if defined(CONFIG_DEBUG)
--// Per-CPU held-lock stack.  Only the own CPU slot is touched, and every
--// access to it (push, pop, read, annotate, dump) runs inside
--// HeldLockIrqSave - a local IRQ mask - so a same-CPU ISR can never
--// interleave with the field stores (#716; before that, a timer ISR taking
--// a ranked lock mid-push tore an entry and fabricated an INV-C1 holder).
-+// Per-CPU held-lock stack.  Only the own CPU slot is touched, and every access to it (push, pop, read, annotate, dump) runs inside HeldLockIrqSave - a local IRQ mask - so a
-+// same-CPU ISR can never interleave with the field stores (#716; before that, a timer ISR taking a ranked lock mid-push tore an entry and fabricated an INV-C1 holder).
- struct CpuHeldLocks {
-     HeldLock entries[kMaxHeldLocks] = {};
-     uint64_t depth = 0;
-     uint64_t overflow = 0;
-     uint64_t unpaired = 0;
- };
--
- CpuHeldLocks g_held[CONFIG_MAX_CPUS] = {};
--// Report-once per (outer,inner) rank pair + event counters (diagnostic;
--// monotonic, atomics for ISR/task shared increments).
-+// Report-once per (outer,inner) rank pair + event counters (diagnostic; monotonic, atomics for ISR/task shared increments).
- uint64_t g_violations[4][4] = {};
- bool g_violation_reported[4][4] = {};
--
--// Wedge hunt (#545): last-take / last-release record per lock.  Answers
--// "who took this lock last, and did a release run after" without trusting
--// the order stack (unreliable for one contended queue lock) and without
--// depending on global event recency.  32 hash slots, each holding the LAST
--// take and the LAST release for its address; collisions reset the slot
--// (addr-tagged, so a foreign record is never mistaken for this lock's).
--// Lock-free: writers only touch their hashed slot.  DEBUG-only, static
--// storage, no alloc.  Same-CPU writers are now serialized by the caller's
--// HeldLockIrqSave scope (#716); a cross-CPU hash collision can still tear a
--// slot - pre-existing, addr-tagged, diagnostic-only (spinlock_lock_last
--// scans all slots and never mis-attributes a foreign record).
-+// Wedge hunt (#545): last-take / last-release record per lock.  Answers "who took this lock last, and did a release run after" without trusting the order stack (unreliable
-+// for one contended queue lock) and without depending on global event recency.  32 hash slots, each holding the LAST take and the LAST release for its address; collisions
-+// reset the slot (addr-tagged, so a foreign record is never mistaken for this lock's). Lock-free: writers only touch their hashed slot.  DEBUG-only, static storage, no
-+// alloc. Same-CPU writers are now serialized by the caller's HeldLockIrqSave scope (#716); a cross-CPU hash collision can still tear a slot - pre-existing, addr-tagged,
-+// diagnostic-only (spinlock_lock_last scans all slots and never mis-attributes a foreign record).
- struct LockLastEvent {
-     uint64_t addr = 0;
-     uint64_t take_ord = 0;
-@@ -64,19 +116,14 @@ struct LockLastEvent {
-     uint8_t rel_cpu = 0;
-     uint8_t rel_if = 0;
- };
--
- inline constexpr uint64_t kLockLastSlots = 512;
--
- LockLastEvent g_lock_last[kLockLastSlots] = {};
- uint64_t g_lock_last_ord = 0;
--
- inline LockLastEvent &lock_last_slot(const void *addr) noexcept {
--    // Spread by bits 8..16: TCB-pool stride aligns the low bits, so a
--    // >>4 hash collides systematically for per-task queue locks.
-+    // Spread by bits 8..16: TCB-pool stride aligns the low bits, so a >>4 hash collides systematically for per-task queue locks.
-     return g_lock_last[(reinterpret_cast<uint64_t>(addr) >> 8) %
-                        kLockLastSlots];
++#endif
+ #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+     CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||                               \
+@@ -103,10 +127,14 @@ void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
+     }
+     kernel::pd_registry::set_role_pid(role, pid);
+     kernel::pd_registry::bump_epoch();
++#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
++    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
++    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
++    pd_preallocate_shm_window(t, role);
++#endif
  }
--
- inline void lock_last_take(const void *addr, uint64_t owner,
-                            uint8_t rank, uint8_t take_if) noexcept {
-     LockLastEvent &slot = lock_last_slot(addr);
-@@ -92,11 +139,9 @@ inline void lock_last_take(const void *addr, uint64_t owner,
-     slot.take_tick = arch::Timer::ticks();
-     slot.take_cpu =
-         static_cast<uint8_t>(arch::cpu_index() % CONFIG_MAX_CPUS);
--    // Issue #716: the caller samples IF before masking IRQs and passes it in
--    // (reading it here would always see the masked window's IF=0).
-+    // Issue #716: the caller samples IF before masking IRQs and passes it in (reading it here would always see the masked window's IF=0).
-     slot.take_if = take_if;
- }
--
- inline void lock_last_release(const void *addr, uint64_t owner,
-                               uint8_t rank, uint8_t rel_if) noexcept {
-     LockLastEvent &slot = lock_last_slot(addr);
-@@ -114,84 +159,46 @@ inline void lock_last_release(const void *addr, uint64_t owner,
-         static_cast<uint8_t>(arch::cpu_index() % CONFIG_MAX_CPUS);
-     slot.rel_if = rel_if;
- }
--
- inline CpuHeldLocks &own_held() noexcept {
-     return g_held[arch::cpu_index() % CONFIG_MAX_CPUS];
- }
- 
--/// @brief Issue #716: local-CPU interrupt mask for the DEBUG held-lock
--///        bookkeeping.  The stack is per-CPU and the push/pop/read paths run
--///        in task context after a lock word was taken - often with IF=1 - so
--///        a same-CPU ISR that takes/releases any ranked lock could interleave
--///        with the field stores (torn entry, lost take, phantom holder).
--///        Samples the entry IF, masks maskable IRQs, and restores the exact
--///        sampled state on exit (never an unconditional sti: ISR and
--///        bare-cli contexts keep IF=0).
--///        Deliberately NOT arch::IrqGuard: its ctor writes the per-CPU
--///        depth/owner and the 32-entry evidence ring BEFORE cli() (itself
--///        non-atomic at IF=1), it would flood that ring from every lock
--///        take/release, and it perturbs the lock-park predicate
--///        (irq_guard_depth_own()/owner).  This scope touches none of it.
--///        Maskable IRQs only: an NMI/MCE can still interleave (documented
--///        ceiling; those handlers take no ranked lock).
--class [[nodiscard]] HeldLockIrqSave {
--  public:
--    HeldLockIrqSave() noexcept : irq_was_(arch::interrupts_enabled()) {
--        arch::cli();
--    }
--    ~HeldLockIrqSave() noexcept {
--        if (irq_was_)
--            arch::sti();
--    }
--    HeldLockIrqSave(const HeldLockIrqSave &) = delete;
--    HeldLockIrqSave &operator=(const HeldLockIrqSave &) = delete;
--    HeldLockIrqSave(HeldLockIrqSave &&) = delete;
--    HeldLockIrqSave &operator=(HeldLockIrqSave &&) = delete;
--
--    /// @brief The caller's IF sampled before cli() (diagnostic field source:
--    ///        take_if/rel_if must describe the take, not the masked window).
--    bool entry_irq_enabled() const noexcept { return irq_was_; }
--
--  private:
--    bool irq_was_ = false;
--};
--
--inline uint64_t resolve_owner_id() noexcept {
--    // Owner is always the current task (0 when there is none, e.g. early
--    // boot).  Deliberately independent of isr_nesting/IF: the id is
--    // recorded at take time and matched at check time, and IF always flips
--    // in between (that is what a guard does), so any IF- or
--    // nesting-dependent rule mismatches itself across the pair.
--    auto *cur = Scheduler::current_task();
--    // Live task ids start at 1 (PID 1 = init); 0 means "no task context"
--    // only when cur is null (early boot) — a taken lock then attributes
--    // to 0, which the contract check treats as owned, never clean.
--    return cur != nullptr ? cur->id : 0;
--}
- #endif // CONFIG_DEBUG
--
+ #endif
  } // namespace
 -
- uint64_t spinlock_held_depth_own() noexcept {
--    return g_held_depth[arch::cpu_index() % CONFIG_MAX_CPUS];
-+    uint64_t total = 0;
-+    for (uint64_t i = 0; i < kOwnerSlots; ++i)
-+        total += __atomic_load_n(&g_owner[i].count, __ATOMIC_RELAXED);
-+    return total;
- }
- 
- void spinlock_held_bump() noexcept {
--    ++g_held_depth[arch::cpu_index() % CONFIG_MAX_CPUS];
-+    HeldLockIrqSave irq_save{};
-+    const uint64_t key = resolve_owner_id() + 1;
-+    OwnerHold *h = owner_slot(key, true);
-+    if (h == nullptr) {
-+        __atomic_fetch_add(&g_owner_overflow, 1ULL, __ATOMIC_RELAXED);
-+        return;
-+    }
-+    __atomic_fetch_add(&h->count, 1ULL, __ATOMIC_RELAXED);
- }
- 
- void spinlock_held_drop() noexcept {
--    uint64_t &slot = g_held_depth[arch::cpu_index() % CONFIG_MAX_CPUS];
--    if (slot != 0)
--        --slot; // Unpaired release is a no-op (never negative).
-+    HeldLockIrqSave irq_save{};
-+    const uint64_t key = resolve_owner_id() + 1;
-+    OwnerHold *h = owner_slot(key, false);
-+    if (h == nullptr) {
-+        __atomic_fetch_add(&g_owner_unpaired, 1ULL, __ATOMIC_RELAXED);
-+        return;
-+    }
-+    if (__atomic_sub_fetch(&h->count, 1ULL, __ATOMIC_ACQ_REL) == 0)
-+        __atomic_store_n(&h->key, 0ULL, __ATOMIC_RELEASE);
- }
- 
- #if defined(CONFIG_DEBUG)
--
- void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
--    // Issue #716: mask same-CPU IRQs for the whole push (see
--    // HeldLockIrqSave).  Rank-inversion diagnostics are collected here and
--    // emitted after the scope (dmesg must not run inside it).
-+    // Issue #716: mask same-CPU IRQs for the whole push (see HeldLockIrqSave).  Rank-inversion diagnostics are collected here and emitted after the scope (dmesg must not run
-+    // inside it).
-     uint8_t report_outer_ranks[4] = {};
-     uint64_t report_outer_count = 0;
-     {
-@@ -199,10 +206,8 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
-         CpuHeldLocks &held = own_held();
-         const uint64_t owner = resolve_owner_id();
-         const uint8_t entry_if = irq_save.entry_irq_enabled() ? 1U : 0U;
--        // Report-only order check over the locks already held (outer → inner
--        // must be strictly increasing rank numbers: Sched(1) → Queue(2) →
--        // Leaf(3); Unranked locks are invisible).  Runs BEFORE the push so a
--        // take never flags itself; on overflow the full stack is scanned.
-+        // Report-only order check over the locks already held (outer → inner must be strictly increasing rank numbers: Sched(1) → Queue(2) → Leaf(3); Unranked locks are invisible).
-+        // Runs BEFORE the push so a take never flags itself; on overflow the full stack is scanned.
-         if (rank != static_cast<uint8_t>(LockRank::Unranked)) {
-             for (uint64_t i = 0; i < held.depth; ++i) {
-                 const uint8_t outer = held.entries[i].rank;
-@@ -235,9 +240,7 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
-         lock_last_take(addr, owner, rank, entry_if);
+ #if CONFIG_DRIVER_PD_SERIAL
+ void pd_restart_serial(uint64_t pid) {
+     pd_rebind_role(kernel::sdf::PdRole::SERIAL, pid);
+@@ -176,6 +204,11 @@ void pd_restart_shm_mgr(uint64_t pid) {
+     if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::SHM_MGR)) {
+         return;
      }
-     for (uint64_t idx = 0; idx < report_outer_count; ++idx) {
--        // Report-only diagnostic: dmesg only, never the shell prompt (no
--        // user action exists for a rank inversion).  Ranks packed into ctx
--        // (outer << 8 | inner).
-+        // Report-only diagnostic: dmesg only, never the shell prompt (no user action exists for a rank inversion). Ranks packed into ctx (outer << 8 | inner).
-         kernel::log::dmesg_push_sev(
-             kernel::log::ErrorSubsystem::SYNC,
-             kernel::log::kDmesgBase_SYNC + 23, kernel::log::LogSeverity::INFO,
-@@ -246,7 +249,6 @@ void spinlock_note_acquire(const void *addr, uint8_t rank) noexcept {
-                 static_cast<uintptr_t>(rank));
-     }
++#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
++    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
++    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
++    pd_preallocate_shm_window(t, kernel::sdf::PdRole::SHM_MGR);
++#endif
+     kernel::shm::shm_mgr::on_restart(pid);
  }
+ #endif
+@@ -229,18 +262,9 @@ void pd_restart_vfs_srv(uint64_t pid) {
+         return;
+     }
+     kernel::vfs_client::on_restart(pid);
+-    // Issue #517 QE follow-up: pre-create the PD's FrameUserMap leaf page
+-    // tables for the fixed SHM VA window at bring-up (before the first test
+-    // snapshot).  The shared staging window and per-open channel frames map
+-    // into these regions on first use; with the spine already allocated at
+-    // baseline, per-test maps never grow the PD page tables inside a
+-    // ResourceTracker window (same rationale as the #51 console bind).
+-    if (!kernel::Scheduler::is_test_active() &&
+-        t->get_page_table() != 0) {
+-        (void)kernel::VMM::preallocate_user_window(
+-            t->get_page_table(), CONFIG_USER_SHM_VA_BASE,
+-            CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
+-    }
++    // Pre-create the PD's FrameUserMap leaf tables for the fixed SHM VA
++    // window before the first test snapshot (same rationale as #51).
++    pd_preallocate_shm_window(t, kernel::sdf::PdRole::VFS_SRV);
+ }
+ #endif // CONFIG_VFS_SRV
+ // S4 VFS_SRV PID cell hooks (pd_registry-backed; available in OFF builds
+@@ -260,6 +284,7 @@ void pd_restart_block_srv(uint64_t pid) {
+     if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::BLOCK_SRV)) {
+         return;
+     }
++    pd_preallocate_shm_window(t, kernel::sdf::PdRole::BLOCK_SRV);
+     kernel::block_srv::block_srv_on_restart(pid);
+ #if CONFIG_VFS_SRV
+     // Re-convey the VFSD row caps/header with the new block peer identity
+@@ -368,9 +393,7 @@ void pd_set_proc_mgr(uint64_t pid) {
+     kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid);
+ }
+ #endif
 -
- void spinlock_note_release(const void *addr) noexcept {
-     // Issue #716: same masked window as the push (see HeldLockIrqSave).
-     bool found = false;
-@@ -270,10 +272,8 @@ void spinlock_note_release(const void *addr) noexcept {
+ // ── Task definition table ────────────────────────────────────────────────
+-
+ constexpr TaskDef g_task_defs[] = {
+     // init/reaper: PID 1 coordinator + zombie reaper.  Background priority
+     // 0; raised to 10 (harness) only while the test runner is active,
+@@ -611,7 +634,6 @@ constexpr TaskDef g_task_defs[] = {
+     {"dmesg", TaskType::KERNEL, false, dmesg_task_main, nullptr, 1, 500, 0, 0,
+      0, 0, nullptr, nullptr, nullptr, 1, 0, false},
+ };
+-
+ // ── Compile-time validation ──────────────────────────────────────────────
+ 
+ constexpr bool name_empty(const char *s) {
+@@ -852,14 +874,12 @@ void reboot_from_table() {
+     // Reset the task-ID counter so init gets PID 1 (daemons
+     // send MSG_DAEMON_READY to PID 1 at boot).
+     Scheduler::reset_next_task_id(1);
+-
+     // 3. Pre-scan: verify all enabled ELF files exist in initrd
+     for (auto &def : g_task_defs) {
+         if (!def.enabled)
+             continue;
+         if (def.type == TaskType::KERNEL)
+             continue;
+-
+         auto f = initrd::find(def.elf_path);
+         if (!f.data && def.elf_path[0] == '.') {
+             f = initrd::find(def.elf_path + 2); // skip "./"
+@@ -881,7 +901,6 @@ void reboot_from_table() {
+             panic("reboot_from_table: missing ELF file");
+         }
+     }
+-
+     // Declarative composition gate (issue #191, M5): refuse the whole
+     // description when declared demand exceeds any §7.3 system bound
+     // (INV-MK-2) before a single task spawns. Fail closed per row below:
+@@ -901,14 +920,11 @@ void reboot_from_table() {
+             // Continue boot: per-row compose refuses individually below.
+         }
+     }
+-
+     // 4. Spawn all enabled tasks from the table
+     for (auto &def : g_task_defs) {
+         if (!def.enabled)
+             continue;
+-
+         TaskControlBlock *task = nullptr;
+-
+         switch (def.type) {
+         case TaskType::KERNEL:
+             task = TaskControlBlock::create(def.kernel_entry, def.priority,
+@@ -922,7 +938,6 @@ void reboot_from_table() {
+                         .object_budget);
              }
+             break;
+-
+         case TaskType::USER_ELF:
+         case TaskType::SPORADIC_SERVER: {
+             auto f = initrd::find(def.elf_path);
+@@ -941,7 +956,6 @@ void reboot_from_table() {
+             }
+             if (!f.data)
+                 break;
+-
+             auto *hdr =
+                 reinterpret_cast<const kernel::elf::ELF64Header *>(f.data);
+             if (!kernel::elf::validate_header(hdr)) {
+@@ -973,7 +987,6 @@ void reboot_from_table() {
+             break;
          }
-         if (!found) {
--            // Unpaired release (e.g. init-time unlock of a never-locked
--            // lock): silent no-op + one-shot note.  Depth counter untouched
--            // (see header).  The latch is consumed atomically here; the
--            // note itself waits for the scope exit (no logging inside).
-+            // Unpaired release (e.g. init-time unlock of a never-locked lock): silent no-op + one-shot note.  Depth counter untouched (see header).  The latch is consumed atomically
-+            // here; the note itself waits for the scope exit (no logging inside).
-             static uint64_t unpaired_noted = 0;
-             if (__atomic_exchange_n(&unpaired_noted, 1ULL, __ATOMIC_RELAXED) ==
-                 0ULL) {
-@@ -286,7 +286,6 @@ void spinlock_note_release(const void *addr) noexcept {
-     if (warn_unpaired)
-         kernel::Logger::warn("lockorder: unpaired release (init-time unlock?)");
- }
--
- uint64_t spinlock_held_by_current_count() noexcept {
-     uint64_t count = 0;
-     {
-@@ -298,9 +297,10 @@ uint64_t spinlock_held_by_current_count() noexcept {
-                 ++count;
          }
-     }
-+    // r6: owner-table overflow latch is fail-closed (nonzero for every task); reachable in DEBUG only via the direct bump seam (note paths use g_held).
-+    count += __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
-     return count;
- }
 -
- bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
-                           uint64_t *rank_out) noexcept {
-     bool found = false;
-@@ -324,20 +324,17 @@ bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
-         *rank_out = found ? static_cast<uint64_t>(found_rank) : 0;
-     return found;
- }
--
- void spinlock_annotate_site(const void *addr, const char *site) noexcept {
-     HeldLockIrqSave irq_save{}; // #716: consistent write vs ISR readers
-     CpuHeldLocks &held = own_held();
-     for (uint64_t i = held.depth; i > 0; --i) {
-         if (held.entries[i - 1].addr == addr) {
-             held.entries[i - 1].site = site;
--            // Early return inside the masked scope is safe: the RAII dtor
--            // restores the sampled entry IF on the way out.
-+            // Early return inside the masked scope is safe: the RAII dtor restores the sampled entry IF on the way out.
-             return;
+         if (!task) {
+             Logger::warn("reboot: failed to create task '%s', skipping",
+                          def.name);
+@@ -984,7 +997,6 @@ void reboot_from_table() {
+                                         def.name, 0);
+             continue;
          }
-     }
- }
 -
- uint64_t spinlock_dump_held(uint64_t *addr_out, const char **site_out,
-                             uint64_t *owner_out, uint8_t *rank_out,
-                             uint8_t *cpu_out, uint8_t *take_if_out,
-@@ -382,18 +379,10 @@ uint64_t spinlock_dump_held(uint64_t *addr_out, const char **site_out,
-     }
-     return n;
- }
+         {
+             size_t i = 0;
+             while (def.name[i] && i < CONFIG_TASK_NAME_LEN - 1) {
+@@ -994,7 +1006,6 @@ void reboot_from_table() {
+             task->name[i] = '\0';
+         }
+         task->wcet_ticks = def.wcet_ticks;
 -
--/// @brief Copy the last take and the last release recorded for @p addr
--///        (all slots scanned; addr-tag disambiguates collisions).
--///        take_*_out describe the most recent take (take_ord==0 = none
--///        recorded); rel_*_out the most recent release.  If take_ord >
--///        rel_ord, a take is outstanding with no later release — the lock
--///        is held by take_owner and nobody unlocked it since.  Any
--///        out-pointer may be null.  Returns true when any slot holds this
--///        address at all.  evictor_out (may be null) receives the hashed
--///        slot's current occupant, or 0 when the slot is empty or still
--///        holds this address — distinguishes "evicted by a colliding
--///        lock" from "never taken".
-+// @brief Copy the last take and the last release recorded for @p addr (all slots scanned; addr-tag disambiguates collisions). take_*_out describe the most recent take
-+// (take_ord==0 = none recorded); rel_*_out the most recent release.  If take_ord > rel_ord, a take is outstanding with no later release — the lock is held by take_owner and
-+// nobody unlocked it since.  Any out-pointer may be null.  Returns true when any slot holds this address at all.  evictor_out (may be null) receives the hashed slot's
-+// current occupant, or 0 when the slot is empty or still holds this address — distinguishes "evicted by a colliding lock" from "never taken".
- bool spinlock_lock_last(const void *addr, uint64_t *take_ord_out,
-                         uint64_t *take_owner_out, uint8_t *take_rank_out,
-                         uint8_t *take_cpu_out, uint8_t *take_if_out,
-@@ -403,10 +392,8 @@ bool spinlock_lock_last(const void *addr, uint64_t *take_ord_out,
-                         uint8_t *rel_if_out, uint64_t *rel_tick_out,
-                         uint64_t *evictor_out) noexcept {
-     const uint64_t want = reinterpret_cast<uint64_t>(addr);
--    // Scan all slots: the hashed slot may have been claimed by a
--    // colliding address after this lock's take.  The addr tag
--    // disambiguates; on a miss, evictor_out reports the hashed slot's
--    // current occupant (distinguishes "evicted" from "never taken").
-+    // Scan all slots: the hashed slot may have been claimed by a colliding address after this lock's take.  The addr tag disambiguates; on a miss, evictor_out reports the
-+    // hashed slot's current occupant (distinguishes "evicted" from "never taken").
-     uint64_t evictor = 0;
-     {
-         const LockLastEvent &hashed =
-@@ -459,18 +446,15 @@ bool spinlock_lock_last(const void *addr, uint64_t *take_ord_out,
-     }
-     return false;
- }
+         // Issue #636: enforced admission — fail-closed row skip (continue)
+         // with destroy, mirroring the creation-failure skip above, strictly
+         // before is_shell/set_pid_fn/register_daemon*/sdf_compose. Boot
+@@ -1013,11 +1024,9 @@ void reboot_from_table() {
+             TaskControlBlock::destroy(task);
+             continue;
+         }
 -
- bool spinlock_contract_check_clean(const char *where) noexcept {
-     (void)where;
-     return spinlock_held_by_current_count() == 0;
- }
+         if (def.is_shell) {
+             Scheduler::set_shell_task(task);
+         }
 -
- void spinlock_order_reset_for_test() noexcept {
-     arch::IrqGuard irq_guard{};
--    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
-         g_held[c] = CpuHeldLocks{};
--        g_held_depth[c] = 0;
--    }
-+    owner_reset();
-     for (uint64_t i = 0; i < kLockLastSlots; ++i)
-         g_lock_last[i] = LockLastEvent{};
-     g_lock_last_ord = 0;
-@@ -481,7 +465,6 @@ void spinlock_order_reset_for_test() noexcept {
+         if (def.type == TaskType::SPORADIC_SERVER) {
+             def.set_pid_fn(task->id);
+             if (def.on_restart_fn != nullptr) {
+@@ -1056,25 +1065,17 @@ void reboot_from_table() {
+                     TaskControlBlock::destroy(task);
+                     task = nullptr;
+                 }
+-#if CONFIG_VFS_SRV
+-                else if (role == sdf::PdRole::VFS_SRV &&
+-                         !Scheduler::is_test_active() &&
+-                         task->get_page_table() != 0) {
+-                    // Issue #517 QE follow-up: pre-create the PD's
+-                    // FrameUserMap leaf tables for the fixed SHM VA window
+-                    // at boot, before the first test snapshot (the restart
+-                    // hook below does the same after a PD respawn).
+-                    (void)kernel::VMM::preallocate_user_window(
+-                        task->get_page_table(), CONFIG_USER_SHM_VA_BASE,
+-                        CONFIG_CAP_MAX_FRAME_MAPS,
+-                        CONFIG_USER_SHM_REGION_SIZE);
++#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
++    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
++    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
++                else {
++                    pd_preallocate_shm_window(task, role);
+                 }
+ #endif
+             }
+ #endif // any PD knob (sdf_compose lives in boot_sdf.cpp)
          }
      }
+-
+     // Re-set the harness-task pointer to the new init (PID 1) created by the
+     // table loop above.  reboot_from_table() kills the original init task and
+     // spawns a fresh TCB at a different address; the old harness_task_ptr_
+@@ -1094,7 +1095,6 @@ void reboot_from_table() {
+             Scheduler::set_edf_exempt(*init_task, true);
+         }
+     }
+-
+ #if defined(CONFIG_DEBUG)
+     debug_write("[REBOOT] after add_tasks task_count()=0x");
+     debug_write_hex(Scheduler::task_count());
+diff --git a/src/services/program.cpp b/src/services/program.cpp
+index 86eefc7d8..382bd9f91 100644
+--- a/src/services/program.cpp
++++ b/src/services/program.cpp
+@@ -20,7 +20,7 @@
+ 
+ namespace service {
+ 
+-const ProgramRegistry::Program* ProgramRegistry::programs_[MAX_PROGRAMS] = {};
++ProgramRegistry::Program ProgramRegistry::programs_[MAX_PROGRAMS] = {};
+ size_t ProgramRegistry::count_ = 0;
+ 
+ void ProgramRegistry::init() {
+@@ -29,25 +29,17 @@ void ProgramRegistry::init() {
+ 
+ void ProgramRegistry::register_program(const char* name, const char* desc, void (*entry)()) {
+     if (count_ >= MAX_PROGRAMS) return;
+-#ifndef __clang__
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wanalyzer-possible-null-dereference"
+-#endif
+-    auto* prog = new Program{name, desc, entry};
+-#ifndef __clang__
+-#pragma GCC diagnostic pop
+-#endif
+-    if (!prog) return;
+-    programs_[count_++] = prog;
++    programs_[count_] = Program{name, desc, entry};
++    ++count_;
+ }
+ 
+ const ProgramRegistry::Program* ProgramRegistry::find(const char* name) {
+     for (size_t i = 0; i < count_; ++i) {
+-        if (programs_[i]->name) {
+-            const char* a = programs_[i]->name;
++        if (programs_[i].name) {
++            const char* a = programs_[i].name;
+             const char* b = name;
+             while (*a && *b && *a == *b) { ++a; ++b; }
+-            if (*a == '\0' && *b == '\0') return programs_[i];
++            if (*a == '\0' && *b == '\0') return &programs_[i];
+         }
+     }
+     return nullptr;
+diff --git a/src/services/program.hpp b/src/services/program.hpp
+index 43dd91a40..f545f07cd 100644
+--- a/src/services/program.hpp
++++ b/src/services/program.hpp
+@@ -53,14 +53,12 @@ public:
+     /// @param index Index into the registry.
+     /// @return Pointer to the Program, or nullptr.
+     static const Program* get(size_t index) {
+-        return index < count_ ? programs_[index] : nullptr;
++        return index < count_ ? &programs_[index] : nullptr;
+     }
+ 
+ private:
+     static constexpr size_t MAX_PROGRAMS = CONFIG_MAX_PROGRAMS;
+-    // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+-    static const Program* programs_[MAX_PROGRAMS];
+-    // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
++    static Program programs_[MAX_PROGRAMS];
+     static size_t count_;
+ };
+ 
+diff --git a/src/services/shell.cpp b/src/services/shell.cpp
+index d385b65ef..a18caa30f 100644
+--- a/src/services/shell.cpp
++++ b/src/services/shell.cpp
+@@ -355,7 +355,7 @@ size_t Shell::dir_stack_count_ = 0;
+ 
+ int Shell::shell_options_ = 0;
+ int Shell::positional_argc_ = 0;
+-char* Shell::positional_argv_[32] = {};
++char Shell::positional_args_[Shell::MAX_POSITIONAL][Shell::BUF_SIZE] = {};
+ 
+ int Shell::umask_ = 0022;
+ 
+@@ -3924,26 +3924,23 @@ void Shell::cmd_set(int argc, const char** argv) {
+         }
+     } else {
+         // Set positional parameters
+-        positional_argc_ = argc - 1;
+-        for (int i = 0; i < positional_argc_ && i < 32; ++i) {
++        int n = argc - 1;
++        if (n > static_cast<int>(MAX_POSITIONAL))
++            n = static_cast<int>(MAX_POSITIONAL);
++        positional_argc_ = n;
++        for (int i = 0; i < n; ++i) {
+             size_t slen = 0;
+             while (argv[i + 1][slen]) ++slen;
+-            auto* old = positional_argv_[i];
+-#ifndef __clang__
+-#pragma GCC diagnostic push
+-#pragma GCC diagnostic ignored "-Wanalyzer-possible-null-dereference"
+-#endif
+-            positional_argv_[i] = new char[slen + 1];
+-            if (!positional_argv_[i]) return;
+-            for (size_t j = 0; j <= slen; ++j) positional_argv_[i][j] = argv[i + 1][j];
+-#ifndef __clang__
+-#pragma GCC diagnostic pop
+-#endif
+-            delete[] old;
++            if (slen >= BUF_SIZE)
++                slen = BUF_SIZE - 1;
++            for (size_t j = 0; j < slen; ++j)
++                positional_args_[i][j] = argv[i + 1][j];
++            positional_args_[i][slen] = '\0';
+         }
++        for (int i = n; i < static_cast<int>(MAX_POSITIONAL); ++i)
++            positional_args_[i][0] = '\0';
+     }
  }
 -
- uint64_t spinlock_violation_count(uint8_t outer_rank,
-                                   uint8_t inner_rank) noexcept {
-     if (outer_rank >= 4 || inner_rank >= 4)
-@@ -489,24 +472,41 @@ uint64_t spinlock_violation_count(uint8_t outer_rank,
-     return __atomic_load_n(&g_violations[outer_rank][inner_rank],
-                            __ATOMIC_RELAXED);
+ void Shell::cmd_read(int argc, const char** argv) {
+     char line[BUF_SIZE];
+     size_t pos = 0;
+@@ -4161,7 +4158,6 @@ void Shell::cmd_test(int argc, const char** argv) {
+ 
+     last_exit_code_ = (result != negate) ? 0 : 1;
  }
 -
- uint64_t spinlock_overflow_count() noexcept {
-     uint64_t total = 0;
--    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
-         total += __atomic_load_n(&g_held[c].overflow, __ATOMIC_RELAXED);
--    }
--    return total;
-+    return total + __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
+ void Shell::cmd_shift(int argc, const char** argv) {
+     int n = 1;
+     if (argc > 1) {
+@@ -4171,11 +4167,15 @@ void Shell::cmd_shift(int argc, const char** argv) {
+     if (n <= 0) n = 1;
+     if (n > positional_argc_) n = positional_argc_;
+     for (int i = 0; i < positional_argc_ - n; ++i) {
+-        positional_argv_[i] = positional_argv_[i + n];
++        size_t slen = 0;
++        while (positional_args_[i + n][slen]) ++slen;
++        for (size_t j = 0; j <= slen; ++j)
++            positional_args_[i][j] = positional_args_[i + n][j];
+     }
++    for (int i = positional_argc_ - n; i < positional_argc_; ++i)
++        positional_args_[i][0] = '\0';
+     positional_argc_ -= n;
  }
 -
- uint64_t spinlock_unpaired_release_count() noexcept {
-     uint64_t total = 0;
--    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c) {
-+    for (uint64_t c = 0; c < CONFIG_MAX_CPUS; ++c)
-         total += __atomic_load_n(&g_held[c].unpaired, __ATOMIC_RELAXED);
--    }
--    return total;
-+    return total + __atomic_load_n(&g_owner_unpaired, __ATOMIC_RELAXED);
- }
- 
-+#else // !CONFIG_DEBUG
-+uint64_t spinlock_held_by_current_count() noexcept {
-+    HeldLockIrqSave irq_save{};
-+    const uint64_t key = resolve_owner_id() + 1;
-+    uint64_t count = 0;
-+    for (uint64_t i = 0; i < kOwnerSlots; ++i) {
-+        const OwnerHold &h = g_owner[i];
-+        if (__atomic_load_n(&h.key, __ATOMIC_ACQUIRE) == key)
-+            count += __atomic_load_n(&h.count, __ATOMIC_RELAXED);
-+    }
-+    return count + __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
-+}
-+void spinlock_order_reset_for_test() noexcept {
-+    HeldLockIrqSave irq_save{};
-+    owner_reset();
-+}
-+uint64_t spinlock_overflow_count() noexcept {
-+    return __atomic_load_n(&g_owner_overflow, __ATOMIC_RELAXED);
-+}
-+uint64_t spinlock_unpaired_release_count() noexcept {
-+    return __atomic_load_n(&g_owner_unpaired, __ATOMIC_RELAXED);
-+}
- #endif // CONFIG_DEBUG
+ void Shell::cmd_trap(int argc, const char** argv) {
+     if (argc < 2) {
+         // List traps
+diff --git a/src/services/shell.hpp b/src/services/shell.hpp
+index e6f0f6354..ca65dc0b2 100644
+--- a/src/services/shell.hpp
++++ b/src/services/shell.hpp
+@@ -90,7 +90,6 @@ private:
+         char handler[256];
+         bool used = false;
+     };
 -
- } // namespace sync
- } // namespace kernel
-diff --git a/src/kernel/sync/spinlock_order.hpp b/src/kernel/sync/spinlock_order.hpp
-index d66de6ffc..38a8cdfba 100644
---- a/src/kernel/sync/spinlock_order.hpp
-+++ b/src/kernel/sync/spinlock_order.hpp
-@@ -19,7 +19,7 @@
-  */
- 
- /// @file spinlock_order.hpp
--/// @brief Lock-rank table + per-CPU held-lock bookkeeping (M2, #546 §6.2).
-+/// @brief Lock-rank table + global owner-keyed held-lock bookkeeping (M2).
- /// Lightweight on purpose: includable from spinlock.hpp with no scheduler
- /// or task dependency (owner resolution lives in spinlock_order.cpp).
- 
-@@ -44,12 +44,11 @@ enum class LockRank : uint8_t {
- // Lock order remains Sched -> Queue -> Leaf; never take Sched/Queue while
- // holding Leaf.
- 
--/// @brief Always-on per-CPU held-lock depth (both builds).  SpinLock
--///        take/release paths bump/drop it so the M2 park predicate and
--///        the INV-C1 check work in release builds where the HeldLock
--///        stack is compiled out.  Balanced pairs only: an unpaired
--///        release is a no-op (never drives the counter negative).
--///        Defined in spinlock_order.cpp (TU-static storage).
-+/// @brief Always-on global owner-keyed held-lock table (both builds).
-+///        Release SpinLock note paths bump/drop owner counts defined in
-+///        spinlock_order.cpp; balanced pairs only (unpaired release no-op).
-+///        spinlock_held_depth_own() is the global diagnostic held total.
-+///        spinlock_held_by_current_count() is the owner-matched predicate.
- uint64_t spinlock_held_depth_own() noexcept;
- void spinlock_held_bump() noexcept;
- void spinlock_held_drop() noexcept;
-@@ -94,7 +93,10 @@ void spinlock_note_release(const void *addr) noexcept;
- ///        CPU is legal and must not fire).
- bool spinlock_contract_check_clean(const char *where) noexcept;
- 
--/// @brief Test-isolation reset (clears stacks, counters, violations).
-+/// @brief Test-only reset (quiescent boundary: single-CPU isolation or
-+///        other CPUs stopped/idle; never concurrent with lock ops).  Both
-+///        builds clear global owner table + overflow/unpaired counters;
-+///        DEBUG also clears stacks, lock-last, violations.
- void spinlock_order_reset_for_test() noexcept;
- 
- /// @brief Held-lock census for INV-L1 / INV-C1 predicates + diagnostics.
-@@ -170,8 +172,8 @@ inline void spinlock_note_release(const void *addr) noexcept {
-     spinlock_held_drop();
- }
- 
--/// @brief Held-lock census (release definition lives below in this same
--///        branch: per-CPU take depth; issue #580).
-+/// @brief Held-lock census (owner-matched global table, both builds;
-+///        nonzero on owner-table overflow — fail-closed; issue #778 r6).
- uint64_t spinlock_held_by_current_count() noexcept;
- 
- inline bool spinlock_contract_check_clean(const char *where) noexcept {
-@@ -179,10 +181,7 @@ inline bool spinlock_contract_check_clean(const char *where) noexcept {
-     return spinlock_held_by_current_count() == 0;
- }
- 
--inline void spinlock_order_reset_for_test() noexcept {}
--inline uint64_t spinlock_held_by_current_count() noexcept {
--    return spinlock_held_depth_own();
--}
-+void spinlock_order_reset_for_test() noexcept;
- inline bool spinlock_find_holder(const void *addr, uint64_t *owner_out,
-                                  uint64_t *rank_out) noexcept {
-     (void)addr;
-@@ -245,8 +244,8 @@ inline uint64_t spinlock_violation_count(uint8_t outer_rank,
-     (void)inner_rank;
-     return 0;
- }
--inline uint64_t spinlock_overflow_count() noexcept { return 0; }
--inline uint64_t spinlock_unpaired_release_count() noexcept { return 0; }
-+uint64_t spinlock_overflow_count() noexcept;
-+uint64_t spinlock_unpaired_release_count() noexcept;
- 
- #endif // CONFIG_DEBUG
- 
-diff --git a/tools/meson/qemu_test.py b/tools/meson/qemu_test.py
-index 9febe7b68..67f2037dd 100644
---- a/tools/meson/qemu_test.py
-+++ b/tools/meson/qemu_test.py
-@@ -227,7 +227,8 @@ def qemu_argv(arch, build, cls, paths, tag):
-             args += ["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]
-     elif arch == "aarch64":
-         args += ["-kernel", paths["kernel_elf"], "-m", "256M",
--                 "-serial", "mon:stdio",
-+                 "-serial", "file:%s" % serial_log,
-+                 "-monitor", "none",
-                  "-netdev", "user,id=net0",
-                  "-device", "virtio-net-device,netdev=net0"]
-         if Path(paths["fat32"]).exists():
-@@ -246,7 +247,8 @@ def qemu_argv(arch, build, cls, paths, tag):
-                  "-semihosting-config", "enable=on,target=native"]
-     else:
-         args += ["-kernel", paths["kernel_bin"], "-m", "256M",
--                 "-serial", "mon:stdio",
-+                 "-serial", "file:%s" % serial_log,
-+                 "-monitor", "none",
-                  "-netdev", "user,id=net0",
-                  "-device", "virtio-net-device,netdev=net0"]
-         if Path(paths["fat32"]).exists():
-@@ -266,6 +268,110 @@ def qemu_argv(arch, build, cls, paths, tag):
-     return args
- 
- 
-+def _scoped_qemu_pattern(qemu_bin, tag):
-+    """Tag-anchored QEMU argv matcher (all arches; no nexios-rtos token)."""
-+    return re.compile(
-+        re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
-+        + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
-+
-+
-+def _qemu_cmdline(pid):
-+    """Read a process cmdline from /proc, falling back to ps."""
-+    try:
-+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
-+            return handle.read().replace(b"\0", b" ").decode(
-+                "utf-8", "ignore")
-+    except OSError:
-+        pass
-+    try:
-+        return subprocess.run(["ps", "-p", str(pid), "-o", "args="],
-+                              capture_output=True, text=True).stdout.strip()
-+    except OSError:
-+        return ""
-+
-+
-+def _qemu_argv0(pid):
-+    """Executable name/path for @p pid (Linux /proc, ps fallback)."""
-+    try:
-+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
-+            parts = handle.read().split(b"\0")
-+        if parts and parts[0]:
-+            return parts[0].decode("utf-8", "ignore")
-+    except OSError:
-+        pass
-+    try:
-+        return subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
-+                              capture_output=True, text=True).stdout.strip()
-+    except OSError:
-+        return ""
-+
-+
-+def _pid_is_qemu_with_tag(pid, pattern):
-+    """True only for a qemu-system* executable whose argv matches @p pattern.
-+
-+    The argv[0] check excludes expect / wrapper shells whose argv merely
-+    embeds the QEMU command line (never signal the parent harness).
-+    """
-+    argv0 = os.path.basename(_qemu_argv0(pid))
-+    if not argv0.startswith("qemu-system"):
-+        return False
-+    return bool(pattern.search(_qemu_cmdline(pid)))
-+
-+
-+def _scoped_qemu_pids(pattern):
-+    """Return QEMU PIDs whose cmdline matches @p pattern (no fixed arch list)."""
-+    pids = set()
-+    if os.path.isdir("/proc"):
-+        try:
-+            names = os.listdir("/proc")
-+        except OSError:
-+            names = []
-+        for name in names:
-+            if name.isdigit():
-+                pid = int(name)
-+                if _pid_is_qemu_with_tag(pid, pattern):
-+                    pids.add(pid)
-+        return pids
-+    try:
-+        out = subprocess.run(["pgrep", "-f", "qemu-system"],
-+                             capture_output=True, text=True).stdout
-+    except OSError:
-+        return pids
-+    for line in out.splitlines():
-+        pid = line.strip()
-+        if pid.isdigit() and _pid_is_qemu_with_tag(int(pid), pattern):
-+            pids.add(int(pid))
-+    return pids
-+
-+
-+def _kill_scoped_qemu(qemu_bin, tag):
-+    """SIGKILL only tag-matched QEMU PID(s); never expect's session.
-+
-+    Returns the kill-outcome token: pid=<n>|none|error=<e>.
-+    """
-+    pattern = _scoped_qemu_pattern(qemu_bin, tag)
-+    try:
-+        pids = _scoped_qemu_pids(pattern)
-+    except OSError as exc:
-+        return "error=%s" % exc
-+    if not pids:
-+        return "none"
-+    killed = []
-+    for pid in sorted(pids):
-+        try:
-+            pgid = os.getpgid(pid)
-+            # Group fallback only for an isolated QEMU session/pgid leader
-+            # (setsid in qemu-file-log.sh); never our own pgid.
-+            if pgid == pid and pid > 1 and pgid != os.getpgrp():
-+                os.killpg(pgid, signal.SIGKILL)
-+            else:
-+                os.kill(pid, signal.SIGKILL)
-+            killed.append(pid)
-+        except OSError as exc:
-+            return "error=%s" % exc
-+    return "pid=" + ",".join(str(pid) for pid in killed)
-+
-+
- class Watchdog(threading.Thread):
-     """Kill a stalled QEMU (mirrors the Make monitor subshell)."""
- 
-@@ -273,11 +379,9 @@ class Watchdog(threading.Thread):
-         super().__init__(daemon=True)
-         self.serial_log = serial_log
-         self.stall_limit = stall_limit
--        self.pattern = re.compile(
--            re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
--            + re.escape(tag) + r"([^A-Za-z0-9_]|$).*nexios-rtos|"
--            r"nexios-rtos.*[ -]name[ =]jarvis-"
--            + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
-+        self.qemu_bin = qemu_bin
-+        self.tag = tag
-+        self.pattern = _scoped_qemu_pattern(qemu_bin, tag)
-         self.stop = stop
-         self.tripped = False
- 
-@@ -288,30 +392,7 @@ class Watchdog(threading.Thread):
-             return 0
- 
-     def _pkill_scoped(self):
--        try:
--            out = subprocess.run(["pgrep", "-f", "qemu-system"],
--                                 capture_output=True, text=True).stdout
--        except OSError:
--            return
--        for line in out.splitlines():
--            pid = line.strip()
--            if not pid.isdigit():
--                continue
--            try:
--                cmd = open("/proc/%s/cmdline" % pid, "rb").read().replace(
--                    b"\0", b" ").decode("utf-8", "ignore")
--            except OSError:
--                try:
--                    cmd = subprocess.run(
--                        ["ps", "-p", pid, "-o", "args="],
--                        capture_output=True, text=True).stdout
--                except OSError:
--                    continue
--            if self.pattern.search(cmd):
--                try:
--                    os.kill(int(pid), signal.SIGKILL)
--                except OSError:
--                    pass
-+        return _kill_scoped_qemu(self.qemu_bin, self.tag)
- 
-     def run(self):
-         last = -1
-@@ -325,8 +406,10 @@ class Watchdog(threading.Thread):
-                 stall += 1
-                 if stall >= self.stall_limit and not self.tripped:
-                     self.tripped = True
-+                    outcome = self._pkill_scoped()
-                     line = ("[HOST-WATCHDOG] Tests interrupted — no serial "
--                            "output for %d s\n" % self.stall_limit)
-+                            "output for %d s %s\n"
-+                            % (self.stall_limit, outcome))
-                     for path in (self.serial_log,
-                                  self.serial_log.replace("serial", "verdict")):
-                         try:
-@@ -335,7 +418,6 @@ class Watchdog(threading.Thread):
-                                 handle.write(line)
-                         except OSError:
-                             pass
--                    self._pkill_scoped()
-                     return
-             else:
-                 stall = 0
-@@ -558,25 +640,7 @@ def run_attempt(arch, build, cls, builddir, paths, tag, logdir):
- 
- def scoped_pkill(qemu_bin, tag):
-     """Kill only this checkout's QEMU (issue #372 trailing-delimiter)."""
--    pattern = re.compile(
--        re.escape(qemu_bin) + r".*[ -]name[ =]jarvis-"
--        + re.escape(tag) + r"([^A-Za-z0-9_]|$).*nexios-rtos|"
--        r"nexios-rtos.*[ -]name[ =]jarvis-"
--        + re.escape(tag) + r"([^A-Za-z0-9_]|$)")
--    try:
--        out = subprocess.run(["pgrep", "-af", "qemu-system"],
--                             capture_output=True, text=True).stdout
--    except OSError:
--        return
--    for line in out.splitlines():
--        parts = line.split(None, 1)
--        if not parts or not parts[0].isdigit():
--            continue
--        if pattern.search(line):
--            try:
--                os.kill(int(parts[0]), signal.SIGKILL)
--            except OSError:
--                pass
-+    _kill_scoped_qemu(qemu_bin, tag)
- 
- 
- def resolve_classes(arch, build, cls):
-diff --git a/tools/qemu-file-log.sh b/tools/qemu-file-log.sh
-index 97a28f0e0..635aa6374 100755
---- a/tools/qemu-file-log.sh
-+++ b/tools/qemu-file-log.sh
-@@ -22,8 +22,14 @@ shift 2
- rm -f "$SERIAL" "$COM1"
- # Launch QEMU detached from this script's stdout (all guest output goes to
- # the file backends baked into its args); stdin from /dev/null (test runs
--# never need console input).
--"$@" < /dev/null &
-+# never need console input).  Isolate QEMU in its own session when setsid
-+# is available so the host watchdog may safely kill the isolated pgid;
-+# expect stays outside that session and still writes the verdict on eof.
-+if command -v setsid >/dev/null 2>&1; then
-+    setsid "$@" < /dev/null &
-+else
-+    "$@" < /dev/null &
-+fi
- QP=$!
- # Give QEMU a moment to truncate/recreate the logs so tail follows the
- # fresh inode, not a stale one.
+     static AliasEntry aliases_[MAX_ALIASES];
+     static size_t alias_count_;
+     static HistoryEntry history_[MAX_HISTORY];
+@@ -98,9 +97,10 @@ private:
+     static size_t history_head_;
+     static char dir_stack_[MAX_DIR_STACK][BUF_SIZE];
+     static size_t dir_stack_count_;
++    static constexpr size_t MAX_POSITIONAL = 32;
+     static int shell_options_;
+     static int positional_argc_;
+-    static char* positional_argv_[32];
++    static char positional_args_[MAX_POSITIONAL][BUF_SIZE];
+     static int umask_;
+     static TrapEntry traps_[32];
+     // NOLINTEND(bugprone-dynamic-static-initializers)
