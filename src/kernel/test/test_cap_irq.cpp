@@ -34,6 +34,7 @@
 #include <kernel/cap/frame.hpp>
 #include <kernel/irq_delivery.hpp>
 #include <kernel/memory/kernel_object.hpp>
+#include <kernel/memory/pmm.hpp>
 #include <kernel/syscall/syscall.hpp>
 #include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/task/task.hpp>
@@ -590,7 +591,13 @@ JARVIS_TEST(irq_register_validation_matrix, "PRE: none | POST: none") {
         JARVIS_ASSERT_EQ(0ULL, r3);
         JARVIS_ASSERT_EQ(bad, r4);
         // Wrong-type: use a FrameCap slot for a genuinely wrong type.
-        auto *fr = cap::FrameCap::create(0x1000000ULL, 1, false);
+        // Back the FrameCap with a real PMM page so create/release balance
+        // (release() -> dispose() frees the frame). A fabricated boot
+        // physical page would be freed without a matching in-test PMM add
+        // (PMM -1 leak).
+        uint64_t fphys = PMM::alloc_page();
+        JARVIS_ASSERT(fphys != 0);
+        auto *fr = cap::FrameCap::create(fphys, 1, false);
         if (fr) {
             int sf = cs->install(fr, cap::CapType::Frame, cap::CapRights::WRITE);
             if (sf >= 0) {
@@ -600,7 +607,9 @@ JARVIS_TEST(irq_register_validation_matrix, "PRE: none | POST: none") {
                 JARVIS_ASSERT_EQ(bad, attempt(hf));
                 cs->remove(static_cast<uint32_t>(sf));
             }
-            fr->release();
+            fr->release();  // dispose() frees fphys -> net-zero PMM
+        } else {
+            PMM::free_page(fphys);
         }
 
         // The successful register armed the vector for this task; the

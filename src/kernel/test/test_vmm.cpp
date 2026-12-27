@@ -674,15 +674,16 @@ JARVIS_TEST(vmm_unmap_err_not_mapped, "PRE: none | POST: none") {
     JARVIS_ASSERT(VMM::unmap_page_in_pml4_err(kVa, pml4) ==
                   errors::VMM_ERR_NOT_MAPPED);
     // Map one leaf, unmap OK, unmap again NOT_MAPPED. USER-owned data
-    // page: reclaimed by free_user_pages below (never freed manually —
-    // the kernel-owned alloc_page + user=true combo would trip the
-    // map-time ENSURE and leak through the user-owned teardown).
+    // page: explicitly freed below because the manual unmap clears the leaf
+    // before the pml4 teardown (free_user_pages walks present leaves only);
+    // otherwise the page leaks (+1 PMM).
     uint64_t phys = PMM::alloc_user_page();
     JARVIS_ASSERT(phys != 0);
     JARVIS_ASSERT(VMM::map_page_in_pml4_err(kVa, phys, true, pml4, false) ==
                   errors::VMM_ERR_OK);
     JARVIS_ASSERT(VMM::unmap_page_in_pml4_err(kVa, pml4) ==
                   errors::VMM_ERR_OK);
+    PMM::free_page(phys);
     JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kVa, pml4) == 0);
     JARVIS_ASSERT(VMM::unmap_page_in_pml4_err(kVa, pml4) ==
                   errors::VMM_ERR_NOT_MAPPED);
