@@ -286,6 +286,13 @@ JARVIS_TEST(tls_clone_inherits, "PRE: none | POST: none") {
         if (c != nullptr) {
             g_child_base = c->tls_base_;
             kernel::test::terminate_and_drain(*c);
+            // The child self-exits via sys_exit which does NOT add it to
+            // the zombie list, so terminate_and_drain() cannot reap it.
+            // delete c frees TCB/kernel stack/user stack/IPC objects; page
+            // table pages are shared with the parent (clone shares tables)
+            // so nothing is leaked here.
+            if (TaskControlBlock::is_valid(c))
+                delete c;
         }
     });
     JARVIS_ASSERT(t != nullptr);
