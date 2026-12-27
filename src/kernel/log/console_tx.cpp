@@ -72,15 +72,17 @@ uint64_t s_wire = 0;
 ///        ring when live; raw UART emergency/boot/PD-dead.  Never re-enters
 ///        Logger or takes a lock.
 void wire_putc(char c) noexcept {
-#if defined(CONFIG_ARCH_X86_64)
 #if CONFIG_DEADLINE_MONITOR_TASK
     if (Scheduler::is_test_active()) {
+#if defined(CONFIG_ARCH_X86_64)
         arch::QemuDebugcon::putc(c);
+#else
+        arch::Serial::putchar(c);
+#endif
         __atomic_fetch_add(&s_wire, 1ULL, __ATOMIC_RELAXED);
         serial_client::note_wire_bytes(1);
         return;
     }
-#endif
 #endif
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
@@ -106,15 +108,17 @@ void wire_puts(const char *s) noexcept {
     while (s[len] != '\0') {
         ++len;
     }
-#if defined(CONFIG_ARCH_X86_64)
 #if CONFIG_DEADLINE_MONITOR_TASK
     if (Scheduler::is_test_active()) {
+#if defined(CONFIG_ARCH_X86_64)
         arch::QemuDebugcon::write(s);
+#else
+        arch::Serial::puts(s);
+#endif
         __atomic_fetch_add(&s_wire, len, __ATOMIC_RELAXED);
         serial_client::note_wire_bytes(len);
         return;
     }
-#endif
 #endif
     const uint64_t cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     if (__atomic_load_n(&s_direct_emergency[cpu], __ATOMIC_ACQUIRE)) {
