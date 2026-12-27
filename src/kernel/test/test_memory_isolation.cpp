@@ -113,6 +113,13 @@ JARVIS_TEST(cross_task_page_fault_isolated, "PRE: none | POST: none") {
     // a_phys is USER-owned and mapped into A: A's cleanup (via the zombie
     // drain) reclaims it through free_user_pages — do NOT free it again.
     kernel::test::terminate_and_drain2(a, b);
+    // Task A self-exited via sys_exit which does NOT add it to the zombie
+    // list, so terminate_and_drain2() cannot reap it. Reap it explicitly:
+    // delete a frees TCB/kernel stack/user stack/IPC objects. Page table
+    // pages allocated by the ELF loader / map_page_in_pml4 are not freed by
+    // cleanup() for non-thread-group tasks — production bug #789.
+    if (TaskControlBlock::is_valid(a))
+        delete a;
     JARVIS_TEST_PASS();
 }
 
@@ -149,6 +156,12 @@ JARVIS_TEST(hhdm_kernel_reads_user_page, "PRE: none | POST: none") {
 
     // a_phys is reclaimed by A's cleanup (user-owned leaf in A's PML4).
     kernel::test::terminate_and_drain(*a);
+    // Task A self-exited via sys_exit which does NOT add it to the zombie
+    // list, so terminate_and_drain() cannot reap it. Reap it explicitly:
+    // delete a frees TCB/kernel stack/user stack/IPC objects. Page table
+    // pages are not freed by cleanup() — production bug #789.
+    if (TaskControlBlock::is_valid(a))
+        delete a;
     JARVIS_TEST_PASS();
 }
 
