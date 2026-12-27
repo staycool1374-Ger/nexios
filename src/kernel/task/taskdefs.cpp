@@ -284,6 +284,7 @@ void pd_restart_block_srv(uint64_t pid) {
     if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::BLOCK_SRV)) {
         return;
     }
+    pd_preallocate_shm_window(t, kernel::sdf::PdRole::BLOCK_SRV);
     kernel::block_srv::block_srv_on_restart(pid);
 #if CONFIG_VFS_SRV
     // Re-convey the VFSD row caps/header with the new block peer identity
