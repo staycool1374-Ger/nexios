@@ -155,7 +155,7 @@ int64_t fd_special_read(const FileDescription &desc, uint8_t *buf,
                         uint64_t count);
 int64_t fd_special_write(const FileDescription &desc, const uint8_t *buf,
                          uint64_t count);
-/// @brief Share one descriptor (dup/fork/thread clone) with refcount bump.
+/// @brief Share one descriptor (dup/fork/clone) + fd-slot accounting.
 void fd_share(const FileDescription &src, FileDescription &dst);
 /// @brief Release one fd (PD-backed route close or special/pipe close).
 void fd_release(FdTable &table, int fd, bool allow_ipc);

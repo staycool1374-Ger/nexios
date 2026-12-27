@@ -587,6 +587,8 @@ uint64_t Syscall::sys_dup2(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
     if (new_fd < 0 || static_cast<size_t>(new_fd) >= cap::kMaxFds)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     t->fd_table.free(new_fd);
+    // fd_share adds the ResourceTracker fd accounting on the unused->used
+    // transition; trailing used=true is a no-op.
     cap::fd_share(*old_desc, t->fd_table.fds[new_fd]);
     t->fd_table.fds[new_fd].used = true;
     vfs_channel_client::note_dup();

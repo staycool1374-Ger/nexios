@@ -1274,7 +1274,12 @@ int fd_pipe_create(FdTable &table, int fds[2]) {
 }
 
 void fd_share(const FileDescription &src, FileDescription &dst) {
+    const bool dst_was_used = dst.used;
     dst = src;
+    if (!dst_was_used) {
+        dst.used = true;
+        kernel::test::ResourceTracker::instance().track_fd_add();
+    }
     if (dst.kind == static_cast<uint8_t>(FdKind::PIPE_CHANNEL)) {
         pipe_add_end_ref(dst.object_id);
     }
@@ -1367,6 +1372,7 @@ void fd_fork_copy(const FdTable &parent, FdTable &child) {
         if (!parent.fds[i].used) {
             continue;
         }
+        // fd_share accounts the new child slot (unused->used transition).
         fd_share(parent.fds[i], child.fds[i]);
         child.fds[i].used = true;
     }
@@ -1492,8 +1498,8 @@ int fd_local_dup2(FdTable &table, int old_fd, int new_fd) {
     if (table.fds[new_fd].used) {
         return -9;
     }
-    table.fds[new_fd].used = true;
     fd_share(*src, table.fds[new_fd]);
+    table.fds[new_fd].used = true;
     return new_fd;
 }
 
