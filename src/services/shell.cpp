@@ -355,7 +355,7 @@ size_t Shell::dir_stack_count_ = 0;
 
 int Shell::shell_options_ = 0;
 int Shell::positional_argc_ = 0;
-char* Shell::positional_argv_[32] = {};
+char Shell::positional_args_[Shell::MAX_POSITIONAL][Shell::BUF_SIZE] = {};
 
 int Shell::umask_ = 0022;
 
@@ -3924,26 +3924,23 @@ void Shell::cmd_set(int argc, const char** argv) {
         }
     } else {
         // Set positional parameters
-        positional_argc_ = argc - 1;
-        for (int i = 0; i < positional_argc_ && i < 32; ++i) {
+        int n = argc - 1;
+        if (n > static_cast<int>(MAX_POSITIONAL))
+            n = static_cast<int>(MAX_POSITIONAL);
+        positional_argc_ = n;
+        for (int i = 0; i < n; ++i) {
             size_t slen = 0;
             while (argv[i + 1][slen]) ++slen;
-            auto* old = positional_argv_[i];
-#ifndef __clang__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wanalyzer-possible-null-dereference"
-#endif
-            positional_argv_[i] = new char[slen + 1];
-            if (!positional_argv_[i]) return;
-            for (size_t j = 0; j <= slen; ++j) positional_argv_[i][j] = argv[i + 1][j];
-#ifndef __clang__
-#pragma GCC diagnostic pop
-#endif
-            delete[] old;
+            if (slen >= BUF_SIZE)
+                slen = BUF_SIZE - 1;
+            for (size_t j = 0; j < slen; ++j)
+                positional_args_[i][j] = argv[i + 1][j];
+            positional_args_[i][slen] = '\0';
         }
+        for (int i = n; i < static_cast<int>(MAX_POSITIONAL); ++i)
+            positional_args_[i][0] = '\0';
     }
 }
-
 void Shell::cmd_read(int argc, const char** argv) {
     char line[BUF_SIZE];
     size_t pos = 0;
@@ -4161,7 +4158,6 @@ void Shell::cmd_test(int argc, const char** argv) {
 
     last_exit_code_ = (result != negate) ? 0 : 1;
 }
-
 void Shell::cmd_shift(int argc, const char** argv) {
     int n = 1;
     if (argc > 1) {
@@ -4171,11 +4167,15 @@ void Shell::cmd_shift(int argc, const char** argv) {
     if (n <= 0) n = 1;
     if (n > positional_argc_) n = positional_argc_;
     for (int i = 0; i < positional_argc_ - n; ++i) {
-        positional_argv_[i] = positional_argv_[i + n];
+        size_t slen = 0;
+        while (positional_args_[i + n][slen]) ++slen;
+        for (size_t j = 0; j <= slen; ++j)
+            positional_args_[i][j] = positional_args_[i + n][j];
     }
+    for (int i = positional_argc_ - n; i < positional_argc_; ++i)
+        positional_args_[i][0] = '\0';
     positional_argc_ -= n;
 }
-
 void Shell::cmd_trap(int argc, const char** argv) {
     if (argc < 2) {
         // List traps

@@ -53,14 +53,12 @@ public:
     /// @param index Index into the registry.
     /// @return Pointer to the Program, or nullptr.
     static const Program* get(size_t index) {
-        return index < count_ ? programs_[index] : nullptr;
+        return index < count_ ? &programs_[index] : nullptr;
     }
 
 private:
     static constexpr size_t MAX_PROGRAMS = CONFIG_MAX_PROGRAMS;
-    // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
-    static const Program* programs_[MAX_PROGRAMS];
-    // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+    static Program programs_[MAX_PROGRAMS];
     static size_t count_;
 };
 

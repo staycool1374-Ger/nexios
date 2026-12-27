@@ -15,10 +15,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
-
 /// @file taskdefs.cpp
 /// @brief Task definition table and reboot-from-table implementation.
-
 #include <kernel/task/taskdefs.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -66,7 +64,6 @@
 #endif
 #include <kernel/nexios_config.h>
 #include <logger.hpp>
-
 extern "C" void debug_write(const char *s);
 extern "C" void debug_write_hex(uint64_t value);
 
@@ -91,6 +88,33 @@ uint64_t g_debugd_pid_cell = 0;
 namespace {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
+bool pd_role_maps_frames(sdf::PdRole role) {
+    return role == sdf::PdRole::SERIAL || role == sdf::PdRole::KBD ||
+           role == sdf::PdRole::FB || role == sdf::PdRole::NET ||
+           role == sdf::PdRole::BLOCK_SRV || role == sdf::PdRole::VFS_SRV;
+}
+bool pd_role_maps_mmio(sdf::PdRole role) {
+    return pd_role_maps_frames(role) || role == sdf::PdRole::RTC;
+}
+void pd_preallocate_shm_window(TaskControlBlock *t, sdf::PdRole role) {
+    if (t == nullptr || kernel::Scheduler::is_test_active() ||
+        t->get_page_table() == 0)
+        return;
+    if (pd_role_maps_frames(role)) {
+        (void)kernel::VMM::preallocate_user_window(
+            t->get_page_table(), CONFIG_USER_SHM_VA_BASE,
+            CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
+    }
+    if (pd_role_maps_mmio(role)) {
+        (void)kernel::VMM::preallocate_user_window(
+            t->get_page_table(), CONFIG_USER_MMIO_VA_BASE,
+            CONFIG_CAP_MAX_MMIO_MAPS, CONFIG_USER_MMIO_REGION_SIZE);
+    }
+}
+#endif
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
     CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||                               \
     CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV
 void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
@@ -103,10 +127,14 @@ void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
     }
     kernel::pd_registry::set_role_pid(role, pid);
     kernel::pd_registry::bump_epoch();
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
+    pd_preallocate_shm_window(t, role);
+#endif
 }
 #endif
 } // namespace
-
 #if CONFIG_DRIVER_PD_SERIAL
 void pd_restart_serial(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::SERIAL, pid);
@@ -176,6 +204,11 @@ void pd_restart_shm_mgr(uint64_t pid) {
     if (!kernel::sdf::sdf_rebind(*t, kernel::sdf::PdRole::SHM_MGR)) {
         return;
     }
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
+    pd_preallocate_shm_window(t, kernel::sdf::PdRole::SHM_MGR);
+#endif
     kernel::shm::shm_mgr::on_restart(pid);
 }
 #endif
@@ -229,18 +262,9 @@ void pd_restart_vfs_srv(uint64_t pid) {
         return;
     }
     kernel::vfs_client::on_restart(pid);
-    // Issue #517 QE follow-up: pre-create the PD's FrameUserMap leaf page
-    // tables for the fixed SHM VA window at bring-up (before the first test
-    // snapshot).  The shared staging window and per-open channel frames map
-    // into these regions on first use; with the spine already allocated at
-    // baseline, per-test maps never grow the PD page tables inside a
-    // ResourceTracker window (same rationale as the #51 console bind).
-    if (!kernel::Scheduler::is_test_active() &&
-        t->get_page_table() != 0) {
-        (void)kernel::VMM::preallocate_user_window(
-            t->get_page_table(), CONFIG_USER_SHM_VA_BASE,
-            CONFIG_CAP_MAX_FRAME_MAPS, CONFIG_USER_SHM_REGION_SIZE);
-    }
+    // Pre-create the PD's FrameUserMap leaf tables for the fixed SHM VA
+    // window before the first test snapshot (same rationale as #51).
+    pd_preallocate_shm_window(t, kernel::sdf::PdRole::VFS_SRV);
 }
 #endif // CONFIG_VFS_SRV
 // S4 VFS_SRV PID cell hooks (pd_registry-backed; available in OFF builds
@@ -368,9 +392,7 @@ void pd_set_proc_mgr(uint64_t pid) {
     kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid);
 }
 #endif
-
 // ── Task definition table ────────────────────────────────────────────────
-
 constexpr TaskDef g_task_defs[] = {
     // init/reaper: PID 1 coordinator + zombie reaper.  Background priority
     // 0; raised to 10 (harness) only while the test runner is active,
@@ -611,7 +633,6 @@ constexpr TaskDef g_task_defs[] = {
     {"dmesg", TaskType::KERNEL, false, dmesg_task_main, nullptr, 1, 500, 0, 0,
      0, 0, nullptr, nullptr, nullptr, 1, 0, false},
 };
-
 // ── Compile-time validation ──────────────────────────────────────────────
 
 constexpr bool name_empty(const char *s) {
@@ -852,14 +873,12 @@ void reboot_from_table() {
     // Reset the task-ID counter so init gets PID 1 (daemons
     // send MSG_DAEMON_READY to PID 1 at boot).
     Scheduler::reset_next_task_id(1);
-
     // 3. Pre-scan: verify all enabled ELF files exist in initrd
     for (auto &def : g_task_defs) {
         if (!def.enabled)
             continue;
         if (def.type == TaskType::KERNEL)
             continue;
-
         auto f = initrd::find(def.elf_path);
         if (!f.data && def.elf_path[0] == '.') {
             f = initrd::find(def.elf_path + 2); // skip "./"
@@ -881,7 +900,6 @@ void reboot_from_table() {
             panic("reboot_from_table: missing ELF file");
         }
     }
-
     // Declarative composition gate (issue #191, M5): refuse the whole
     // description when declared demand exceeds any §7.3 system bound
     // (INV-MK-2) before a single task spawns. Fail closed per row below:
@@ -901,14 +919,11 @@ void reboot_from_table() {
             // Continue boot: per-row compose refuses individually below.
         }
     }
-
     // 4. Spawn all enabled tasks from the table
     for (auto &def : g_task_defs) {
         if (!def.enabled)
             continue;
-
         TaskControlBlock *task = nullptr;
-
         switch (def.type) {
         case TaskType::KERNEL:
             task = TaskControlBlock::create(def.kernel_entry, def.priority,
@@ -922,7 +937,6 @@ void reboot_from_table() {
                         .object_budget);
             }
             break;
-
         case TaskType::USER_ELF:
         case TaskType::SPORADIC_SERVER: {
             auto f = initrd::find(def.elf_path);
@@ -941,7 +955,6 @@ void reboot_from_table() {
             }
             if (!f.data)
                 break;
-
             auto *hdr =
                 reinterpret_cast<const kernel::elf::ELF64Header *>(f.data);
             if (!kernel::elf::validate_header(hdr)) {
@@ -973,7 +986,6 @@ void reboot_from_table() {
             break;
         }
         }
-
         if (!task) {
             Logger::warn("reboot: failed to create task '%s', skipping",
                          def.name);
@@ -984,7 +996,6 @@ void reboot_from_table() {
                                         def.name, 0);
             continue;
         }
-
         {
             size_t i = 0;
             while (def.name[i] && i < CONFIG_TASK_NAME_LEN - 1) {
@@ -994,7 +1005,6 @@ void reboot_from_table() {
             task->name[i] = '\0';
         }
         task->wcet_ticks = def.wcet_ticks;
-
         // Issue #636: enforced admission — fail-closed row skip (continue)
         // with destroy, mirroring the creation-failure skip above, strictly
         // before is_shell/set_pid_fn/register_daemon*/sdf_compose. Boot
@@ -1013,11 +1023,9 @@ void reboot_from_table() {
             TaskControlBlock::destroy(task);
             continue;
         }
-
         if (def.is_shell) {
             Scheduler::set_shell_task(task);
         }
-
         if (def.type == TaskType::SPORADIC_SERVER) {
             def.set_pid_fn(task->id);
             if (def.on_restart_fn != nullptr) {
@@ -1056,25 +1064,17 @@ void reboot_from_table() {
                     TaskControlBlock::destroy(task);
                     task = nullptr;
                 }
-#if CONFIG_VFS_SRV
-                else if (role == sdf::PdRole::VFS_SRV &&
-                         !Scheduler::is_test_active() &&
-                         task->get_page_table() != 0) {
-                    // Issue #517 QE follow-up: pre-create the PD's
-                    // FrameUserMap leaf tables for the fixed SHM VA window
-                    // at boot, before the first test snapshot (the restart
-                    // hook below does the same after a PD respawn).
-                    (void)kernel::VMM::preallocate_user_window(
-                        task->get_page_table(), CONFIG_USER_SHM_VA_BASE,
-                        CONFIG_CAP_MAX_FRAME_MAPS,
-                        CONFIG_USER_SHM_REGION_SIZE);
+#if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
+    CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
+    CONFIG_DRIVER_PD_NET || CONFIG_BLOCK_SRV || CONFIG_VFS_SRV
+                else {
+                    pd_preallocate_shm_window(task, role);
                 }
 #endif
             }
 #endif // any PD knob (sdf_compose lives in boot_sdf.cpp)
         }
     }
-
     // Re-set the harness-task pointer to the new init (PID 1) created by the
     // table loop above.  reboot_from_table() kills the original init task and
     // spawns a fresh TCB at a different address; the old harness_task_ptr_
@@ -1094,7 +1094,6 @@ void reboot_from_table() {
             Scheduler::set_edf_exempt(*init_task, true);
         }
     }
-
 #if defined(CONFIG_DEBUG)
     debug_write("[REBOOT] after add_tasks task_count()=0x");
     debug_write_hex(Scheduler::task_count());

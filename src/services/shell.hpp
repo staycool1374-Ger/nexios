@@ -90,7 +90,6 @@ private:
         char handler[256];
         bool used = false;
     };
-
     static AliasEntry aliases_[MAX_ALIASES];
     static size_t alias_count_;
     static HistoryEntry history_[MAX_HISTORY];
@@ -98,9 +97,10 @@ private:
     static size_t history_head_;
     static char dir_stack_[MAX_DIR_STACK][BUF_SIZE];
     static size_t dir_stack_count_;
+    static constexpr size_t MAX_POSITIONAL = 32;
     static int shell_options_;
     static int positional_argc_;
-    static char* positional_argv_[32];
+    static char positional_args_[MAX_POSITIONAL][BUF_SIZE];
     static int umask_;
     static TrapEntry traps_[32];
     // NOLINTEND(bugprone-dynamic-static-initializers)
