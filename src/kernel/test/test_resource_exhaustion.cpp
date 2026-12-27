@@ -29,6 +29,7 @@
 #include <kernel/memory/pmm.hpp>
 #include <kernel/ipc/vfs_types.hpp>
 #include <kernel/cap/fd_table.hpp>
+#include <kernel/test/resource_tracker.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -51,6 +52,7 @@ TEST_CLASS(FdTableExhaustion) {
             task->fd_table.fds[i].kind = 0;
             task->fd_table.fds[i].flags = 0;
             task->fd_table.fds[i].offset = 0;
+            kernel::test::ResourceTracker::instance().track_fd_add();
             ++fds_allocated;
         }
     }

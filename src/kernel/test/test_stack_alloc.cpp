@@ -423,6 +423,7 @@ JARVIS_TEST(stack_alloc_user_stack_phys_freed_on_cleanup,
     t->cleanup();
     JARVIS_ASSERT(t->get_page_table() == 0);
     JARVIS_ASSERT(t->user_stack_ == 0);
+    delete t;
     JARVIS_TEST_PASS();
 }
 

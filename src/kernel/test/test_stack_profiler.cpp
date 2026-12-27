@@ -85,6 +85,7 @@ JARVIS_TEST(stack_profiler_resets_on_cleanup, "PRE: none | POST: none") {
     t->cleanup();
     JARVIS_ASSERT(t->kernel_stack == nullptr);
     JARVIS_ASSERT(t->kernel_stack_top == 0);
+    delete t;
     JARVIS_TEST_PASS();
 }
 

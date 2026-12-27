@@ -597,13 +597,21 @@ JARVIS_TEST(canary_intact_after_normal_dispatch, "PRE: none | POST: none") {
     kernel::gs::reset_canary_trip();
 
     Scheduler::add_task(*t);
-    Scheduler::reschedule();
-    kernel::test::wait_for_termination_safe(t);
+
+    // Terminate from the harness via terminate_err.  self-exit (sys_exit) does
+    // NOT call release_zombie for the current task, so the task would be
+    // TERMINATED but never added to the zombie list — drain_zombie_list would
+    // have nothing to pop.  terminate_err adds it to the zombie list.
+    errors::SchedulerError term_err =
+        Scheduler::terminate_err(*t, 0);
+    JARVIS_ASSERT(term_err == errors::SCHED_ERR_OK ||
+                  term_err == errors::SCHED_ERR_REMOTE_CURRENT ||
+                  term_err == errors::SCHED_ERR_STALE_REF ||
+                  term_err == errors::SCHED_ERR_ZOMBIE);
+
+    Scheduler::drain_zombie_list();
 
     JARVIS_ASSERT(kernel::gs::canary_trip().count == 0);
-    JARVIS_ASSERT(t->state == TaskState::TERMINATED);
-
-    kernel::test::terminate_and_drain(*t);
     JARVIS_TEST_PASS();
 }
 

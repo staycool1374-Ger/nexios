@@ -92,12 +92,10 @@ TaskControlBlock *debug_spawn_child() {
     if (t == nullptr)
         return nullptr;
     if (!Scheduler::set_sched_policy(*t, SchedPolicy::FIXED)) {
+        // terminate_err queues the task for the zombie drain; drain_zombie_list
+        // runs cleanup() + MemPool::free(). No explicit cleanup/delete — that
+        // would be use-after-free / double-teardown.
         (void)Scheduler::terminate_err(*t, 0);
-        Scheduler::drain_zombie_list();
-        if (TaskControlBlock::is_valid(t)) {
-            t->cleanup();
-            delete t;
-        }
         Scheduler::drain_zombie_list();
         return nullptr;
     }
@@ -111,21 +109,16 @@ TaskControlBlock *debug_spawn_child() {
 }
 
 void debug_reap_child(TaskControlBlock *t) {
-    auto *me = Scheduler::current_task();
     if (t == nullptr)
         return;
-    // Unconditional terminate (elf-smoke pattern): a fault-dead child is
-    // already TERMINATED, but only terminate_err queues it for the drain.
-    if (TaskControlBlock::is_valid(t) && t != me)
-        (void)Scheduler::terminate_err(*t, t->exit_code);
-    Scheduler::drain_zombie_list();
-    if (me != nullptr)
-        me->remove_child(t);
-    if (TaskControlBlock::is_valid(t)) {
-        t->cleanup();
-        delete t;
-    }
-    Scheduler::drain_zombie_list();
+    // Task self-exited via sys_exit: state is TERMINATED but sys_exit does
+    // NOT call release_zombie, so the task is not on the zombie list.
+    // destroy() (delete t) calls cleanup() which frees kernel stack, user
+    // stack, msg_queue, notify, event_group, and MemPool::free(tcb). Page
+    // table pages allocated via alloc_page_table() (kernel-owned) are not
+    // freed by cleanup() for non-thread-group tasks -- production bug
+    // to fix in cleanup().
+    delete t;
 }
 
 /// @brief POSIX timespec for test-side nanosleep (mirrors
@@ -190,12 +183,10 @@ TaskControlBlock *debug_spawn_spinner(uint64_t &stub_phys_out,
     VMM::map_page_in_pml4(kSpinStubVa, phys, true, true, t->get_page_table());
     if (VMM::virt_to_phys_in_pml4(kSpinStubVa, t->get_page_table()) != phys) {
         PMM::free_page(phys);
+        // terminate_err queues the task for the zombie drain; drain_zombie_list
+        // runs cleanup() + MemPool::free(). No explicit cleanup/delete — that
+        // would be use-after-free / double-teardown.
         (void)Scheduler::terminate_err(*t, 0);
-        Scheduler::drain_zombie_list();
-        if (TaskControlBlock::is_valid(t)) {
-            t->cleanup();
-            delete t;
-        }
         Scheduler::drain_zombie_list();
         return nullptr;
     }
@@ -856,12 +847,10 @@ TaskControlBlock *debug_spawn_faulter(uint64_t &stub_phys_out) {
     VMM::map_page_in_pml4(kSpinStubVa, phys, true, true, t->get_page_table());
     if (VMM::virt_to_phys_in_pml4(kSpinStubVa, t->get_page_table()) != phys) {
         PMM::free_page(phys);
+        // terminate_err queues the task for the zombie drain; drain_zombie_list
+        // runs cleanup() + MemPool::free(). No explicit cleanup/delete — that
+        // would be use-after-free / double-teardown.
         (void)Scheduler::terminate_err(*t, 0);
-        Scheduler::drain_zombie_list();
-        if (TaskControlBlock::is_valid(t)) {
-            t->cleanup();
-            delete t;
-        }
         Scheduler::drain_zombie_list();
         return nullptr;
     }

@@ -151,7 +151,11 @@ JARVIS_TEST(fpu_save_area_alignment, "PRE: none | POST: none") {
     JARVIS_ASSERT(reinterpret_cast<uintptr_t>(&t->fpu_state) % 64 == 0);
     JARVIS_ASSERT_EQ(0U, static_cast<unsigned>(t->fpu_state_gen));
 
-    kernel::test::terminate_and_drain2(t, t);
+    // Created via create() without add_task(), so teardown goes through
+    // destroy() (cleanup() frees TCB/kernel-stack/resources + MemPool::free)
+    // rather than terminate_and_drain2 (designed for add_task()-registered
+    // tasks — otherwise TCB + stack + per-task resources leak PMM+5).
+    TaskControlBlock::destroy(t);
     JARVIS_TEST_PASS();
 }
 
