@@ -2,7 +2,11 @@
 """Non-test run_target implementations (issue #170 Phase 6).
 
 Usage:
-    python3 tools/meson/run_checks.py <name>
+    python3 tools/meson/run_checks.py <name> [arch] [--stamp <path>]
+
+`--stamp` is picolibc-only; relative paths resolve against the process cwd
+(Meson custom_target cwd is the builddir root), and the stamp file is
+written only after tools/build-picolibc.sh succeeds.
 
 Each entry mirrors the corresponding Make target with absolute paths
 (run_targets execute with cwd=builddir, so no relative paths allowed).
@@ -19,7 +23,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
 
 def run(cmd, **kwargs):
     """Run a command from the repo root, echoing it first."""
-    print("  %-7s %s" % ("RUN", " ".join(str(c) for c in cmd)))
+    print("  %-7s %s" % ("RUN", " ".join(str(c) for c in cmd)), flush=True)
     kwargs.setdefault("cwd", str(REPO))
     subprocess.run(cmd, check=True, **kwargs)
 
@@ -53,7 +57,7 @@ def audit(_arch):
     return 0
 
 
-def picolibc(_arch):
+def picolibc(_arch, stamp_path=None):
     """Mirror the `picolibc` target (sysroot build, pinned version)."""
     version = "1.8.12"
     lines = (REPO / "meson.options").read_text().splitlines()
@@ -67,8 +71,47 @@ def picolibc(_arch):
                 if token and token[0].isdigit() and "." in token:
                     version = token.rstrip(",")
     env = dict(os.environ, PICOLIBC_VERSION=version)
-    run(["sh", str(REPO / "tools" / "build-picolibc.sh")], env=env,
-        cwd=str(REPO))
+    stamp = None
+    if stamp_path is not None:
+        stamp = Path(stamp_path)
+        if not stamp.is_absolute():
+            stamp = Path.cwd() / stamp
+        if stamp.is_dir():
+            print("error: --stamp path is a directory: %s" % stamp,
+                  file=sys.stderr)
+            return 1
+        tmp = Path(str(stamp) + ".tmp")
+        try:
+            stamp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
+        except OSError as exc:
+            print("error: cannot clear stamp %s: %s" % (stamp, exc),
+                  file=sys.stderr)
+            return 1
+    try:
+        run(["sh", str(REPO / "tools" / "build-picolibc.sh")], env=env,
+            cwd=str(REPO))
+    except (subprocess.CalledProcessError, OSError) as exc:
+        suffix = " (sysroot-stamp NOT written)" if stamp_path is not None else ""
+        print("error: picolibc build failed: %s%s" % (exc, suffix),
+              file=sys.stderr)
+        return 1
+    if stamp_path is not None:
+        tmp = Path(str(stamp) + ".tmp")
+        try:
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text("picolibc %s sysroot built\n" % version,
+                           encoding="utf-8")
+            os.replace(str(tmp), str(stamp))
+        except OSError as exc:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            print("error: cannot write stamp %s: %s "
+                  "(sysroot-stamp NOT written)" % (stamp, exc),
+                  file=sys.stderr)
+            return 1
     return 0
 
 
@@ -113,11 +156,46 @@ ACTIONS = {
 
 def main():
     """Dispatch one named check."""
-    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ACTIONS:
-        print("usage: run_checks.py {%s} [arch]" % "|".join(sorted(ACTIONS)))
+    usage = "usage: run_checks.py {%s} [arch] [--stamp <path>]" % (
+        "|".join(sorted(ACTIONS)))
+    args = sys.argv[1:]
+    if not args or args[0] not in ACTIONS:
+        print(usage)
         return 2
-    arch = sys.argv[2] if len(sys.argv) == 3 else "x86_64"
-    return ACTIONS[sys.argv[1]](arch)
+    name = args[0]
+    arch = None
+    stamp = None
+    rest = args[1:]
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--stamp":
+            if stamp is not None or i + 1 >= len(rest):
+                print(usage)
+                return 2
+            val = rest[i + 1]
+            if not val or val.startswith("-"):
+                print(usage)
+                return 2
+            stamp = val
+            i += 2
+            continue
+        if tok.startswith("-"):
+            print(usage)
+            return 2
+        if arch is not None:
+            print(usage)
+            return 2
+        arch = tok
+        i += 1
+    if stamp is not None and name != "picolibc":
+        print(usage)
+        return 2
+    if arch is None:
+        arch = "x86_64"
+    if name == "picolibc" and stamp is not None:
+        return picolibc(arch, stamp)
+    return ACTIONS[name](arch)
 
 
 if __name__ == "__main__":

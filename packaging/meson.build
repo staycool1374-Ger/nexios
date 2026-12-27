@@ -153,9 +153,13 @@ endforeach
 
 # --- Picolibc sysroot + glue + verify program (x86_64 only, like Make) ---
 if arch == 'x86_64'
+  # The stamp is created by run_checks.py only after build-picolibc.sh
+  # succeeds (fail-closed), so ninja skips the picolibc rebuild once it
+  # exists; delete packaging/sysroot-stamp to force a rebuild.
   sysroot_stamp = custom_target('picolibc-sysroot',
     output : 'sysroot-stamp',
-    command : [py3, files('../tools/meson/run_checks.py'), 'picolibc'],
+    command : [py3, files('../tools/meson/run_checks.py'), 'picolibc',
+               '--stamp', '@OUTPUT@'],
     build_by_default : false,
   )
   sysroot_inc = meson.project_source_root() / 'build' / 'picolibc' / 'sysroot' / 'include'
