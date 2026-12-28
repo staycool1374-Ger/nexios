@@ -855,9 +855,15 @@ TaskControlBlock *debug_spawn_faulter(uint64_t &stub_phys_out) {
         return nullptr;
     }
     if (!Scheduler::set_sched_policy(*t, SchedPolicy::FIXED)) {
-        debug_reap_child(t);
+        // Unmap + free BEFORE the reap: debug_reap_child frees the TCB
+        // (and its vspace), so reading get_page_table() after it is a
+        // use-after-free that GCC 13's -Wuse-after-free (fatal under the
+        // release legs' -Werror) hard-fails. The stub phys is freed
+        // explicitly because the reap's cleanup does not free mapped
+        // stub pages — same contract as the map-failure path above.
         VMM::unmap_page_in_pml4(kSpinStubVa, t->get_page_table());
         PMM::free_page(phys);
+        debug_reap_child(t);
         return nullptr;
     }
     me->add_child(t);
@@ -1934,6 +1940,16 @@ JARVIS_TEST(debug_death_publish_poisoned_server_skips_budget,
     JARVIS_TEST_PASS();
 }
 
+// Deliberate dangling-TCB publish vehicle lives in test_isolate.cpp
+// (kernel::test::publish_death_to_poisoned_tcb): the dereference must sit
+// beyond this TU's boundary because GCC 13 -fanalyzer (release legs,
+// -Werror) cannot model the intentional-poisoned-access contract — asm
+// laundering, #pragma GCC diagnostic and the no_analyzer attribute all
+// fail to silence it. See the comment there for the full rationale.
+namespace kernel::test {
+void publish_death_to_poisoned_tcb(TaskControlBlock *dead);
+} // namespace kernel::test
+
 // Runmode: kernel
 // Testidea: death publish against an already-freed (poisoned) TCB skips
 //           silently — no fault, no duplicate event (issue #379 guard pin).
@@ -1957,7 +1973,18 @@ JARVIS_TEST(debug_death_publish_poisoned_tcb_no_fault,
     TaskControlBlock *dead = t;
     debug_reap_child(t);
     t = nullptr; // freed + poisoned by the reap; no further TCB access
+    // The publish below is a DELIBERATE dangling-TCB access — the test's
+    // whole point is the is_valid poison guard. GCC 13's -Wuse-after-free
+    // (enabled by -Wall, fatal under the release legs' -Werror) cannot
+    // model that contract, whether the access is direct, laundered
+    // through asm, or moved into another TU (the warning flags passing
+    // the pointer, period). The middle-end warning DOES respect the
+    // pragma machinery, so silence it for exactly this call; runtime
+    // behavior (and the guard under test) is unchanged.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuse-after-free"
     debug::debug_publish_death(*dead);
+#pragma GCC diagnostic pop
     uint64_t kind = 0;
     uint64_t addr = 0;
     uint64_t got_id = 0;
