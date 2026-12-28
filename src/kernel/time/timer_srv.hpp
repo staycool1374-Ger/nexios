@@ -59,10 +59,10 @@ inline constexpr uint8_t kTimerFlagDegraded = 1U << 0;
 inline constexpr uint8_t kTimerFlagRtcNever = 1U << 1;
 inline constexpr uint8_t kTimerFlagStaleToken = 1U << 2;
 
-/// @brief Message type of every timer-srv async fire event (mirrors
-/// userspace MSG_TYPE_REPLY; sync RPCs key on sender+epoch+owner, async
-/// waiters additionally match this type before touching payload).
+/// @brief Wire types (INV-D5): sync replies 0xF0000002, async fire events
+/// 0xF0000003; typed reply match (op+epoch+owner) vs event (type+token).
 inline constexpr uint64_t kTimerSrvReplyType = 0xF0000002ULL;
+inline constexpr uint64_t kTimerSrvEventType = 0xF0000003ULL;
 
 /// @brief Wire version (issue #194 S2-4): kernel stamps BIND, the server
 /// rejects a mismatched version with -EPROTO instead of guessing.
@@ -121,8 +121,8 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
 /// the handlers translation unit (timerfd_ops lives there).
 int64_t sys_timerfd_create_srv(uint64_t clock_id, uint64_t flags);
 
-/// @brief Publish a wall-clock anchor (ns since epoch + mono ns at latch).
-/// Lock-free; only advances (monotone guard), never steps back.
+/// @brief Publish anchor via bounded CAS-max offset floor (INV-D4).
+/// Lock-free; never lowers the floor so REALTIME never steps back.
 void publish_anchor(uint64_t anchor_ns, uint64_t mono_at_anchor_ns,
                     uint8_t flags) noexcept;
 /// @brief REALTIME ns from the anchor cell (saturating); boot fallback

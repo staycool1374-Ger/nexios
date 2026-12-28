@@ -34,6 +34,9 @@
 
 #define MSG_DAEMON_READY 0xF0000001
 #define MSG_TYPE_REPLY 0xF0000002
+/* INV-D5 (#194): async fire events use their own type so a queued event
+ * can never be consumed as a sync RPC reply (typed reply matching). */
+#define MSG_TYPE_EVENT 0xF0000003
 
 #define TIMER_SRV_MAX_TIMERS 50
 #define TIMER_SRV_MAX_TIMERFDS 32
@@ -127,6 +130,9 @@ static uint64_t g_last_ns;
 static uint64_t g_ns_per_tick;
 static uint64_t g_anchor_ns;
 static uint64_t g_anchor_mono_ns;
+/* INV-D4 (#194): monotone offset floor (wall_ns - mono_ns). A lagging
+ * RTC sample holds this latch; a forward sample raises it. */
+static uint64_t g_anchor_off_ns;
 static uint8_t g_flags;
 static uint64_t g_rewind_events;
 static uint64_t g_purge_drops;
@@ -248,7 +254,7 @@ static void tmr_send_fire(uint32_t owner_id, uint32_t owner_gen, uint8_t op,
     rep.timer_id = timer_id;
     rep.value_ns = value_ns;
     rep.status = (int16_t)status;
-    int rc = ipc_send(owner_id, MSG_TYPE_REPLY, &rep, sizeof(rep), 0);
+    int rc = ipc_send(owner_id, MSG_TYPE_EVENT, &rep, sizeof(rep), 0);
     if (rc != 0) {
         /* Dead owner discovered on the send path: sweep next pass. */
         tmr_purge_later(owner_id, owner_gen);
@@ -256,24 +262,27 @@ static void tmr_send_fire(uint32_t owner_id, uint32_t owner_gen, uint8_t op,
     (void)rc;
 }
 
-/* Earliest armed deadline in the server ns domain (0 = none). */
+/* Earliest armed deadline in the server ns domain (0 = none).
+ * INV-D2 (#194): deadline_ns == 0 is the UNARMED sentinel (set by
+ * TIMER_CREATE / TIMERFD_CREATE / SETTIME(0)); an unarmed slot must never
+ * pollute the minimum (best==0 would encode block-forever). */
 static uint64_t tmr_next_deadline(void) {
     uint64_t best = 0;
     int i;
     for (i = 0; i < TIMER_SRV_MAX_TIMERS; ++i) {
-        if (!g_timers[i].used)
+        if (!g_timers[i].used || g_timers[i].deadline_ns == 0)
             continue;
         if (best == 0 || g_timers[i].deadline_ns < best)
             best = g_timers[i].deadline_ns;
     }
     for (i = 0; i < TIMER_SRV_MAX_TIMERFDS; ++i) {
-        if (!g_timerfds[i].used)
+        if (!g_timerfds[i].used || g_timerfds[i].deadline_ns == 0)
             continue;
         if (best == 0 || g_timerfds[i].deadline_ns < best)
             best = g_timerfds[i].deadline_ns;
     }
     for (i = 0; i < TIMER_SRV_MAX_SLEEPS; ++i) {
-        if (!g_sleeps[i].used)
+        if (!g_sleeps[i].used || g_sleeps[i].deadline_ns == 0)
             continue;
         if (best == 0 || g_sleeps[i].deadline_ns < best)
             best = g_sleeps[i].deadline_ns;
@@ -294,7 +303,8 @@ static void tmr_fire_due(uint64_t now) {
     for (i = 0; i < TIMER_SRV_MAX_TIMERS; ++i) {
         struct TimerSlot *slot = &g_timers[i];
         uint64_t token;
-        if (!slot->used || slot->deadline_ns > now)
+        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
+        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
             continue;
         token = tmr_timer_id((unsigned long)i, slot->slot_gen);
         if (slot->interval_ns == 0) {
@@ -313,7 +323,8 @@ static void tmr_fire_due(uint64_t now) {
         struct TimerSlot *slot = &g_timerfds[i];
         uint64_t token;
         uint64_t count;
-        if (!slot->used || slot->deadline_ns > now)
+        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
+        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
             continue;
         token = tmr_timer_id((unsigned long)i, slot->slot_gen);
         if (slot->expiries < 0xFFFFFFFFFFFFFFFFULL)
@@ -337,7 +348,8 @@ static void tmr_fire_due(uint64_t now) {
     }
     for (i = 0; i < TIMER_SRV_MAX_SLEEPS; ++i) {
         struct SleepSlot *slot = &g_sleeps[i];
-        if (!slot->used || slot->deadline_ns > now)
+        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
+        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
             continue;
         slot->used = 0;
         slot->slot_gen = tmr_bump_gen(slot->slot_gen);
@@ -712,19 +724,33 @@ int main(void) {
                     rep.interval_ns = g_anchor_mono_ns;
                     rep.flags = g_flags;
                 } else {
-                    /* rtc-pd feed: latch wall + mono, clear DEGRADED
-                     * (unless the PD reports RTC_NEVER: the device is
-                     * absent, so the anchor stays tick-derived). */
+                    /* rtc-pd feed: latch the MONOTONE offset floor
+                     * (wall_ns - mono_ns), clear DEGRADED (unless the PD
+                     * reports RTC_NEVER: the device is absent, so the
+                     * anchor stays tick-derived). INV-D4: a lagging sample
+                     * holds the floor (counted rewind), a forward sample
+                     * raises it; the pair is clamped so every poll reply
+                     * composes a nondecreasing wall time. */
+                    uint64_t mono_ref =
+                        (req.flags & TMR_FLAG_RTC_NEVER)
+                            ? tmr_now_ns()
+                            : ((req.interval_ns != 0) ? req.interval_ns
+                                                      : tmr_now_ns());
+                    uint64_t off = 0;
+                    if (!(req.flags & TMR_FLAG_RTC_NEVER)) {
+                        if (req.value_ns >= mono_ref)
+                            off = req.value_ns - mono_ref;
+                        if (off < g_anchor_off_ns)
+                            ++g_rewind_events;
+                        else
+                            g_anchor_off_ns = off;
+                    }
+                    g_anchor_mono_ns = mono_ref;
+                    g_anchor_ns = tmr_sat_add(mono_ref, g_anchor_off_ns);
                     if (req.flags & TMR_FLAG_RTC_NEVER) {
-                        g_anchor_ns = tmr_now_ns();
-                        g_anchor_mono_ns = g_anchor_ns;
                         g_flags |=
                             (TMR_FLAG_DEGRADED | TMR_FLAG_RTC_NEVER);
                     } else {
-                        g_anchor_ns = req.value_ns;
-                        g_anchor_mono_ns = (req.interval_ns != 0)
-                                               ? req.interval_ns
-                                               : tmr_now_ns();
                         g_flags &= (uint8_t)~(TMR_FLAG_DEGRADED |
                                               TMR_FLAG_RTC_NEVER);
                     }

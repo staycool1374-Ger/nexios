@@ -355,7 +355,8 @@ bool MessageQueue::pop_from_sender_clamped(Message &out, uint32_t max_size,
 ///        Token-less or wrong-token messages from the same sender are
 ///        never touched — they stay queued for their real consumer.
 size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
-                                          uint32_t token) const {
+                                          uint32_t token,
+                                          uint64_t reply_type) const {
     size_t best_prio = IPC_PRIORITY_LEVELS + 1;
     size_t best_idx = IPC_MAX_QUEUE_MSG;
     for (size_t i = 0; i < count; ++i) {
@@ -363,6 +364,9 @@ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
         if (msgs[idx].sender_id != sender_id)
             continue;
         if (reply_tok[idx] != token)
+            continue;
+        // INV-D5: typed replies (reply_type 0 = wildcard, legacy).
+        if (reply_type != 0 && msgs[idx].type != reply_type)
             continue;
         if (msgs[idx].priority < best_prio) {
             best_prio = msgs[idx].priority;
@@ -375,9 +379,9 @@ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
 }
 
 bool MessageQueue::pop_reply_from(Message &out, uint64_t sender_id,
-                                  uint32_t token) {
+                                  uint32_t token, uint64_t reply_type) {
     sync::ParkLockGuard guard(lock_, "mq:pop_reply_from");
-    size_t best_idx = find_best_reply_from(sender_id, token);
+    size_t best_idx = find_best_reply_from(sender_id, token, reply_type);
     if (best_idx >= IPC_MAX_QUEUE_MSG)
         return false;
 
@@ -387,10 +391,10 @@ bool MessageQueue::pop_reply_from(Message &out, uint64_t sender_id,
 }
 
 bool MessageQueue::pop_reply_from_clamped(Message &out, uint32_t max_size,
-                                          uint64_t sender_id,
-                                          uint32_t token) {
+                                          uint64_t sender_id, uint32_t token,
+                                          uint64_t reply_type) {
     sync::ParkLockGuard guard(lock_, "mq:pop_reply_from_clamped");
-    size_t best_idx = find_best_reply_from(sender_id, token);
+    size_t best_idx = find_best_reply_from(sender_id, token, reply_type);
     if (best_idx >= IPC_MAX_QUEUE_MSG)
         return false;
     if (msgs[best_idx].data_size > max_size)
@@ -401,9 +405,11 @@ bool MessageQueue::pop_reply_from_clamped(Message &out, uint32_t max_size,
     return true;
 }
 
-bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token) {
+bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token,
+                                  uint64_t reply_type) {
     sync::ParkLockGuard guard(lock_, "mq:has_reply_from");
-    return find_best_reply_from(sender_id, token) < IPC_MAX_QUEUE_MSG;
+    return find_best_reply_from(sender_id, token, reply_type) <
+           IPC_MAX_QUEUE_MSG;
 }
 
 /// @brief Stamp sweep body (M3): every queued message from @p sender_id
@@ -411,13 +417,17 @@ bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token) {
 ///        its ticket still matches pop_reply_from (legacy-equivalent:
 ///        the old pop_from_sender consumed the same messages as replies).
 ///        Non-blocking try: Contended leaves everything untouched.
-bool MessageQueue::stamp_from_try(uint64_t sender_id, uint32_t token) {
+bool MessageQueue::stamp_from_try(uint64_t sender_id, uint32_t token,
+                                  uint64_t reply_type) {
     if (!lock_.try_lock())
         return false;
     sync::spinlock_annotate_site(&lock_, "mq:stamp_from_try");
     for (size_t i = 0; i < count; ++i) {
         const size_t idx = (head + i) % IPC_MAX_QUEUE_MSG;
-        if (msgs[idx].sender_id == sender_id)
+        // INV-D5: a typed wait never stamps another message type (an async
+        // event from the same sender cannot become an RPC reply).
+        if (msgs[idx].sender_id == sender_id &&
+            (reply_type == 0 || msgs[idx].type == reply_type))
             reply_tok[idx] = token;
     }
     lock_.unlock();
@@ -507,12 +517,13 @@ MessageQueue::QueueProbe MessageQueue::probe_pop_from_sender_clamped(
 ///        additionally restricted to @p token.  Single try_lock; every path
 ///        unlocks exactly once.
 MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from(
-    Message &out, uint64_t sender_id, uint32_t token) {
+    Message &out, uint64_t sender_id, uint32_t token, uint64_t reply_type) {
     if (!lock_.try_lock())
         return QueueProbe::Contended;
     sync::spinlock_annotate_site(&lock_, "mq:probe_pop_reply_from");
     QueueProbe result = QueueProbe::Empty;
-    const size_t best_idx = find_best_reply_from(sender_id, token);
+    const size_t best_idx =
+        find_best_reply_from(sender_id, token, reply_type);
     if (best_idx < IPC_MAX_QUEUE_MSG) {
         out = msgs[best_idx];
         remove_at(best_idx);
@@ -523,12 +534,14 @@ MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from(
 }
 
 MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from_clamped(
-    Message &out, uint32_t max_size, uint64_t sender_id, uint32_t token) {
+    Message &out, uint32_t max_size, uint64_t sender_id, uint32_t token,
+    uint64_t reply_type) {
     if (!lock_.try_lock())
         return QueueProbe::Contended;
     sync::spinlock_annotate_site(&lock_, "mq:probe_pop_reply_from_clamped");
     QueueProbe result = QueueProbe::Empty;
-    const size_t best_idx = find_best_reply_from(sender_id, token);
+    const size_t best_idx =
+        find_best_reply_from(sender_id, token, reply_type);
     if (best_idx < IPC_MAX_QUEUE_MSG) {
         if (msgs[best_idx].data_size > max_size) {
             result = QueueProbe::PresentOversized;
@@ -1436,7 +1449,8 @@ bool IPC::send_sync(uint64_t dest_id, const Message &msg, Message &reply,
 errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                                             const Message &msg,
                                             Message &reply,
-                                            uint64_t timeout_ticks) noexcept {
+                                            uint64_t timeout_ticks,
+                                            uint64_t reply_type) noexcept {
     // #776: exit restores the caller's pre-existing IF (see
     // WaitIrqRestore for the #513 blocked no-guard case).
     WaitIrqRestore wait_irq{};
@@ -1570,8 +1584,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             }
         }
         // M3 sweep (same send-to-publish race as send_sync).
-        (void)cur->msg_queue.stamp_from_try(dest_id, token);
-        bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token);
+        (void)cur->msg_queue.stamp_from_try(dest_id, token, reply_type);
+        bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token,
+                                                 reply_type);
         if (got) {
             __atomic_store_n(&cur->reply_wait, false, __ATOMIC_RELEASE);
             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
@@ -1617,7 +1632,7 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
              dest->generation !=
                  __atomic_load_n(&cur->reply_wait_dest_gen, __ATOMIC_ACQUIRE));
         if (dest_gone) {
-            if (cur->msg_queue.has_reply_from(dest_id, token)) {
+            if (cur->msg_queue.has_reply_from(dest_id, token, reply_type)) {
                 continue; // unclamped match present: consume next iteration
             }
             if (armed_here) {
@@ -1662,11 +1677,12 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
             __atomic_store_n(&cur->reply_ticket,
                              token | kReplyTicketLive,
                              __ATOMIC_RELEASE);
-            (void)cur->msg_queue.stamp_from_try(dest_id, token);
+            (void)cur->msg_queue.stamp_from_try(dest_id, token, reply_type);
             using QP = MessageQueue::QueueProbe;
             // M3: token-scoped probe (only the one-shot reply counts).
             const QP probe =
-                cur->msg_queue.probe_pop_reply_from(reply, dest_id, token);
+                cur->msg_queue.probe_pop_reply_from(reply, dest_id, token,
+                                                    reply_type);
             if (probe == QP::Consumed)
                 IPC::ipc_probe_hit_mark();
             else if (probe == QP::Contended)
@@ -1726,10 +1742,10 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
 
 /// @brief Bounded send_sync for server proxies (issues #241, #48).
 bool IPC::send_sync_bounded(uint64_t dest_id, const Message &msg,
-                            Message &reply,
-                            uint64_t timeout_ticks) noexcept {
-    return send_sync_bounded_err(dest_id, msg, reply, timeout_ticks) ==
-           errors::IPC_ERR_OK;
+                            Message &reply, uint64_t timeout_ticks,
+                            uint64_t reply_type) noexcept {
+    return send_sync_bounded_err(dest_id, msg, reply, timeout_ticks,
+                                 reply_type) == errors::IPC_ERR_OK;
 }
 
 /// @brief Reply to the recorded caller and wait for the next request

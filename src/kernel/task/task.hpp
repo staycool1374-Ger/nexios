@@ -142,7 +142,7 @@ struct MessageQueue {
     ///        when contended (the next tick recheck retries — the park
     ///        hlt wakes every tick, so a skip self-heals).
     /// @return true when the sweep ran, false when contended.
-    bool stamp_from_try(uint64_t sender_id, uint32_t token);
+    bool stamp_from_try(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
 
     /// @brief Try-once queue probe outcome (F1 #545, INV-4b).  A probe is a
     ///        single try_lock: it never pauses, parks, spins, allocates
@@ -173,21 +173,21 @@ struct MessageQueue {
     /// @brief probe_pop_from_sender restricted to @p token (M3 one-shot
     ///        reply).  Non-blocking; see QueueProbe contract above.
     QueueProbe probe_pop_reply_from(Message &out, uint64_t sender_id,
-                                    uint32_t token);
+                                    uint32_t token, uint64_t reply_type = 0);
     /// @brief probe_pop_from_sender_clamped restricted to @p token.
     QueueProbe probe_pop_reply_from_clamped(Message &out, uint32_t max_size,
                                             uint64_t sender_id,
-                                            uint32_t token);
+                                            uint32_t token, uint64_t reply_type = 0);
     /// @brief Pop the best message from @p sender_id carrying @p token
     ///        (M3 one-shot reply).  Non-matching senders and token-less or
     ///        wrong-token messages are never touched.
-    bool pop_reply_from(Message &out, uint64_t sender_id, uint32_t token);
+    bool pop_reply_from(Message &out, uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
     /// @brief pop_reply_from with the issue #11 clamp.
     bool pop_reply_from_clamped(Message &out, uint32_t max_size,
-                                uint64_t sender_id, uint32_t token);
+                                uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
     /// @brief Non-destructive probe: is a message from @p sender_id with
     ///        @p token queued?
-    bool has_reply_from(uint64_t sender_id, uint32_t token);
+    bool has_reply_from(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
 
     bool is_empty() const {
         return __atomic_load_n(&count, __ATOMIC_RELAXED) == 0;
@@ -213,7 +213,7 @@ struct MessageQueue {
     /// @brief find_best_from_sender additionally restricted to @p token
     ///        (M3 one-shot reply).  Same order; token-less/wrong-token
     ///        messages never match.  Caller MUST hold lock_.
-    size_t find_best_reply_from(uint64_t sender_id, uint32_t token) const;
+    size_t find_best_reply_from(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0) const;
     /// @brief Remove the message at @p best_idx (compaction + prio_bitmap
     ///        rebuild).  Caller MUST hold lock_.
     void remove_at(size_t best_idx);

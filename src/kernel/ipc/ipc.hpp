@@ -141,10 +141,10 @@ class IPC {
     ///        send_sync); expiry returns false (`-EAGAIN` at the caller),
     ///        never a silent success and never a held block. No IRQ window
     ///        widened vs send_sync. Generic IPC mechanism (no per-server
-    ///        policy); first used by timer-srv, shared by driver PDs.
+    ///        policy); reply_type != 0 filters msg.type (INV-D5); first used by timer-srv, shared by driver PDs.
     [[nodiscard]] static bool send_sync_bounded(uint64_t dest_id,
                                   const Message &msg, Message &reply,
-                                  uint64_t timeout_ticks) noexcept;
+                                  uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
 
     /// @brief Typed-error core of send_sync (M1/F7, issues #559/#560).
     ///        Identical rendezvous semantics; returns IPC_ERR_OK on reply
@@ -161,7 +161,7 @@ class IPC {
     ///        IPC_ERR_NO_REPLY when the arm cannot be established.
     [[nodiscard]] static errors::IpcError
     send_sync_bounded_err(uint64_t dest_id, const Message &msg,
-                          Message &reply, uint64_t timeout_ticks) noexcept;
+                          Message &reply, uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
 
     /// @brief Wake every reply waiter of a dying task (M1/F7, INV-MK-11).
     ///        READY-marks each live task with reply_wait set whose dest tag

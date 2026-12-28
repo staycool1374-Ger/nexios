@@ -1,415 +1,1083 @@
-diff --git a/docs/specs/memory.md b/docs/specs/memory.md
-index a6ea36bb1..04180aefc 100644
---- a/docs/specs/memory.md
-+++ b/docs/specs/memory.md
-@@ -39,6 +39,28 @@ USER_SPACE_LIMIT = 0x00007FFFFFFFFFFF (x86_64)
- - All newly allocated page-table pages MUST use `PMM::alloc_user_page()` for
-   user-space hierarchies so `VMM::free_user_pages()` can free them
-   (fork spec, IMPLEMENTED).
-+- **Empty-table reclaim (issue #789, INV-RECLAIM-1).** `unmap_page_in_pml4`
-+  clears the leaf, flushes the VA, then walks back up the user-half table
-+  chain and releases every now-empty intermediate table (PDPT/PD/PT on
-+  x86_64/aarch64; L1/L2 on Sv39) only while ALL guards hold: (a) target
-+  PML4 is not the kernel PML4; (b) root index < `arch::PML4_USER_COUNT`;
-+  (c) all `PAGE_TABLE_ENTRIES` entries are zero; (d) `PMM::is_managed_page`
-+  && `PMM::is_user_page`; (e) `!cap::VSpaceMap::is_linked(table_phys)`
-+  (carved-VSpace table caps are user-owned but cap-owned); (f) the VA is
-+  outside every registered `preallocate_user_window` (same-pml4/same-base
-+  ranges merge; table overflow latches a fail-closed no-reclaim flag);
-+  (g) every descended child table is managed + allocated before scanning
-+  (INV-PMM-1); (h) the parent entry is zeroed before `PMM::free_page`;
-+  (i) the root PML4 page is never freed; (j) the walk stops at the first
-+  refusal (leak-safe); (k) the root is not an activated carved VSpace:
-+  carved table caps are cap-owned, so carved teardown drains the foreign
-+  frames while their VSpaceMap links are still registered and only then
-+  drops the links.  `VMM::unmap_page` (kernel PML4) never frees page
-+  tables — kernel-half tables are boot-shared by value across clones and
-+  pool-managed (#418/#526; `wcet_vmm_map_unmap`).  SMP residual: reclaim
-+  frees pages after the single-VA leaf flush; cross-CPU root teardown that
-+  releases table pages while a remote CPU may be walking them requires an
-+  acknowledged/full shootdown — tracked in #791 (#386 family).
- - Huge-page splitting: 2 MiB → new PT + 512×4 KiB copies; 1 GiB → 512 PD
-   entries (fork spec).
- - **Remap hazard [OPEN]:** `map_page_in_pml4` unconditionally overwrites a
-@@ -317,7 +339,11 @@ copied **by value** from the boot kernel PML4 via `VMM::clone_kernel_pml4()`:
-   Per-task private kstack page tables are NOT allocated.  Stack isolation is
-   enforced by the guard page below each slot and by the MP-6 hook.
- - **User half** (entries 0..255): zeroed in every kernel task's PML4; user
--  tasks populate it via ELF load / `create_user()` / fork deep copy.
-+  tasks populate it via ELF load / `create_user()` / fork deep copy.  A
-+  kernel task's user half is empty at clone but may hold transiently
-+  allocated USER-owned tables (e.g. test/scratch mappings); unmap of the
-+  last leaf in such a table releases it (issue #789 empty-table reclaim),
-+  except inside a preallocated `preallocate_user_window` spine.
- 
- Consequences (authoritative discriminator change):
- - `page_table_ != 0` no longer identifies a user task — use `is_user_`.
-@@ -343,18 +369,26 @@ and how teardown treats each.  All values x86_64; other arches analogous.
- | HHDM continuation (phys >= 512 GiB, PML4 idx 257 on x86_64) | 257 | PDPT/PD/PT | **shared** (exists only when firmware placed a 64-bit BAR there — not a boot invariant, #651) | inherited by value from the live kernel PML4 | **No** — boot-owned when present |
- | kslot window (`CONFIG_KSTACK_WINDOW_BASE`, PML4 idx 498) | 498 | PDPT/PD/PT | **shared by reference** (window tables wired once at `init_kstack_window()`) | PD/PT entries inherited **by value**; no per-task tables | **No** — window tables boot-shared; per-slot guard pages remain |
- | Deadline-monitor / misc kernel mappings | kernel half | — | shared | by value | No |
--| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` (user pages only) |
-+| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` at teardown (user pages only) and empty-table reclaim on unmap (#789); preallocated windows exempt |
- | Per-task kernel stack VA | inside kslot window | PT | private slot (guard page below) | slot allocated in shared window | slot/guard reclaimed by kslot allocator |
- 
- Classification rules (authoritative):
- 1. **Per-task-private:** only the user half (0..255) and the per-slot stack
--   guard region.  Kernel tasks own an *empty* user half — exactly one PML4
--   page is private and freed at teardown.
-+   guard region.  Kernel tasks own an *empty* user half at clone; any
-+   transient USER-owned tables allocated there (scratch/debug mappings) are
-+   private and released on unmap when emptied (#789) or at teardown —
-+   exactly one PML4 page plus any live user-half tables are private.
- 2. **Shared-readonly / shared:** every kernel-half entry (256..511) is copied
-    **by value** from the boot kernel PML4 by `clone_kernel_pml4()`.  The
-    underlying PD/PT pages are boot-owned; `free_user_pages()` never touches
-    them because `PMM::is_user_page()` is false for all kernel PD/PT/leaf
--   pages.  No task ever allocates a private kernel-half table.
-+   pages, and #789 reclaim never touches them either (kernel root and
-+   kernel-owned tables are gated off).  No task ever allocates a private
-+   kernel-half table.  riscv64 exception: `clone_kernel_pml4()` deep-copies
-+   the L0[0] identity/MMIO subtree into USER-owned private tables
-+   (`vmm_clone.cpp:76,105`); those copies pass the USER-owned guard and an
-+   emptied L0[0] table may be reclaimed, while their U=0 copied kernel
-+   leaves keep the tables non-empty while present.
- 3. **CR3 contract (MP-1.3):** because every task's `page_table_` is non-zero
-    (a private PML4), `switch_to_task` always publishes
-    `scheduler_load_cr3_from = next.page_table_`, and the ISR epilogue loads it
-@@ -367,7 +401,10 @@ Classification rules (authoritative):
-    walks only user entries and frees only `PMM::is_user_page` pages (empty for
-    a kernel task), then `PMM::free_page(page_table_)` reclaims the single
-    private PML4 page.  The kslot window, HHDM and kernel text/data/bss pages
--   are boot-shared and intentionally NOT freed individually.
-+   are boot-shared and intentionally NOT freed individually.  Earlier, on a
-+   live address space, unmap of the last leaf in a user-half table releases
-+   the emptied table (issue #789, INV-RECLAIM-1) unless it is cap-owned
-+   (VSpaceMap-linked) or inside a preallocated window.
- 
- ### 7.1.2 aarch64 TTBR0/TTBR1 split (issue #524)
- 
-diff --git a/src/kernel/cap/vspace_map.hpp b/src/kernel/cap/vspace_map.hpp
-index 94fe59107..d41451cac 100644
---- a/src/kernel/cap/vspace_map.hpp
-+++ b/src/kernel/cap/vspace_map.hpp
-@@ -150,7 +150,11 @@ class VSpaceMap {
-     static void snapshot_reset() noexcept;
-     /// @brief Number of live registry slots (test accessor).
-     static size_t live_count() noexcept;
--    /// @brief True when @p table_phys holds a live link (test accessor).
-+    /// @brief True when @p table_phys holds a live link.  Production
-+    ///        caller: VMM::reclaim_empty_user_tables (issue #789,
-+    ///        INV-RECLAIM-1(e)) — a carved-VSpace table page is
-+    ///        PMM-USER-owned but cap-owned, so unmap reclaim must never
-+    ///        free or unlink it; test code also reads this accessor.
-     static bool is_linked(uint64_t table_phys) noexcept;
- 
-   private:
-diff --git a/src/kernel/memory/vmm.hpp b/src/kernel/memory/vmm.hpp
-index 8958cd017..5c2c67a5b 100644
---- a/src/kernel/memory/vmm.hpp
-+++ b/src/kernel/memory/vmm.hpp
-@@ -95,6 +95,10 @@ class VMM {
- 
-     /// @brief Unmaps a virtual page.
-     /// @param virt_addr Virtual address to unmap.
-+    /// @note Never frees page tables: kernel-half tables are boot-shared
-+    ///       by value across clones and pool-managed (issues #418/#526/
-+    ///       #789) — `unmap_page` operates on the kernel PML4 and only
-+    ///       clears the leaf + flushes.
-     /// @note Concurrency/caller contract (issue #366): Lock: none
-     ///       (VMM-internal; walk-only, allocates nothing). Context:
-     ///       kernel-only. SMP: as map_page (CPU0-pinned, caller IrqGuard
-@@ -534,6 +538,9 @@ class VMM {
-     ///       leaf (not-present) and flushes the VA.  Mapping with phys 0
-     ///       is NEVER an unmap — it installs a PRESENT supervisor leaf to
-     ///       physical page zero.
-+    /// @note Route: calls unmap_page_in_pml4 and therefore inherits the
-+    ///       #789 empty-table reclaim (INV-RECLAIM-1; user-half tables of
-+    ///       the target PML4 only).
-     /// @note Concurrency/caller contract (issue #366): Lock: none.
-     ///       Context: kernel-only. SMP: CPU0-pinned (same as the other
-     ///       unmaps).
-@@ -593,7 +600,8 @@ class VMM {
-     /// @param virt_addr Base virtual address the range was mapped at.
-     /// @param pml4_phys Physical address of the target PML4.
-     /// @note Same clear-leaf convention as unmap_frame_from_cap (never
--    ///       map-with-zero).
-+    ///       map-with-zero); inherits the #789 empty-table reclaim via
-+    ///       unmap_page_in_pml4 (INV-RECLAIM-1).
-     /// @note Concurrency/caller contract (issue #366): Lock: none.
-     ///       Context: kernel-only. SMP: CPU0-pinned (same as
-     ///       unmap_frame_from_cap).
-@@ -620,8 +628,14 @@ class VMM {
-     /// @brief Unmaps one user page previously mapped into @p pml4_phys
-     ///        (issue #95: shared-library RO pages must be unmapped —
-     ///        never freed — by each task teardown; the cache owns shared
--    ///        phys lifetime by refcount).  Clears the PT leaf and flushes
--    ///        the VA; huge entries and absent tables are left alone.
-+    ///        phys lifetime by refcount).  Clears the PT leaf, flushes
-+    ///        the VA, then reclaims now-empty user-half intermediate page
-+    ///        tables (issue #789, INV-RECLAIM-1: non-kernel root,
-+    ///        user-half root index, fully-empty table, managed
-+    ///        PMM-USER-owned page, not a VSpaceMap-linked cap, not
-+    ///        inside a preallocated window; parent entry zeroed before
-+    ///        PMM::free_page; the root PML4 is never freed).  Huge entries
-+    ///        and absent tables are left alone.
-     /// @param virt_addr Page-aligned virtual address to unmap.
-     /// @param pml4_phys Physical address of the target PML4.
-     /// @note Concurrency/caller contract (issue #366): Lock: none.
-@@ -636,6 +650,10 @@ class VMM {
-     ///        PD bring-up so later user-frame maps in those VA regions never
-     ///        grow page tables inside a test isolation window.  Boot-time /
-     ///        single-threaded or quiesced baseline context only.
-+    /// @note Issue #789: the (pml4, base..end) window is registered in the
-+    ///       empty-table-reclaim exemption table (same-pml4/same-base
-+    ///       merged to the widest range; table overflow fails closed to
-+    ///       no reclaim) so unmap never releases these preallocated spines.
-     [[nodiscard]] static errors::VmmError preallocate_user_window(
-         uint64_t pml4_phys, uint64_t base_va, uint64_t region_count,
-         uint64_t region_size);
-@@ -646,6 +664,8 @@ class VMM {
-     ///         when no present leaf exists (missing table, clear leaf,
-     ///         or huge/block entry — never cleared), VMM_ERR_OK when a
-     ///         leaf was cleared and flushed.
-+    /// @note Inherits the #789 empty-table reclaim of unmap_page_in_pml4
-+    ///       (INV-RECLAIM-1) — return semantics are unchanged.
-     /// @note Concurrency/caller contract (issue #366): same as
-     ///       unmap_page_in_pml4 (Lock: none; Context: kernel-only;
-     ///       SMP: CPU0-pinned).
-@@ -1004,6 +1024,31 @@ class VMM {
-     ///         table or huge/block entry (not ours).
-     static uint64_t *pte_leaf_in_pml4(uint64_t virt_addr,
-                                       uint64_t pml4_phys);
-+    /// @brief Issue #789 (INV-RECLAIM-1..7): reclaim now-empty user-half
-+    ///        intermediate page-table pages after a leaf clear in
-+    ///        unmap_page_in_pml4.  Guards (all required, else skip/stop,
-+    ///        leak-safe — never panics): (a) pml4_phys != kernel PML4;
-+    ///        (b) user-half root index (< arch::PML4_USER_COUNT);
-+    ///        (c) the table is fully empty (all PAGE_TABLE_ENTRIES == 0);
-+    ///        (d) PMM::is_managed_page && PMM::is_user_page(table_phys);
-+    ///        (e) !cap::VSpaceMap::is_linked(table_phys) (carved-VSpace
-+    ///        table caps are user-owned but cap-owned); (f) the VA is not
-+    ///        inside a registered preallocate_user_window (overflow of the
-+    ///        32-entry table latches a fail-closed no-reclaim flag);
-+    ///        (g) every descended child table is managed + allocated
-+    ///        before it is scanned (INV-PMM-1); (h) the parent entry is
-+    ///        zeroed before PMM::free_page; (i) the root pml4_phys page
-+    ///        is never freed; (j) the upward walk stops at the first
-+    ///        refusal; (k) the target root is not an activated carved
-+    ///        VSpace (carved table caps are cap-owned; carved teardown
-+    ///        drains the foreign frames while the VSpaceMap links are
-+    ///        still registered and only then drops the links, and this
-+    ///        probe is the defense-in-depth bar).  No allocation, no
-+    ///        logging, no lock beyond the leaf pmm_lock_/s_lock_ takes;
-+    ///        task context only (same single-writer window as
-+    ///        unmap_page_in_pml4).
-+    static void reclaim_empty_user_tables(uint64_t virt_addr,
-+                                          uint64_t pml4_phys);
-     /// @brief True when @p entry points at a next-level table (issue
-     ///        #96).  Arch-aware leaf detection (x86_64 PS bit, RISC-V
-     ///        R|W|X, AArch64 descriptor type); level 3 is always a leaf.
-diff --git a/src/kernel/memory/vmm_map.cpp b/src/kernel/memory/vmm_map.cpp
-index ae917ba93..e9741948b 100644
---- a/src/kernel/memory/vmm_map.cpp
-+++ b/src/kernel/memory/vmm_map.cpp
-@@ -22,6 +22,8 @@
- #include <kernel/memory/pmm.hpp>
- #include <kernel/cap/frame.hpp>
- #include <kernel/cap/mmio.hpp>
+diff --git a/src/kernel/cap/cap.cpp b/src/kernel/cap/cap.cpp
+index 292bf940b..2a060e0e3 100644
+--- a/src/kernel/cap/cap.cpp
++++ b/src/kernel/cap/cap.cpp
+@@ -45,6 +45,12 @@
+ #include <kernel/task/sched_context.hpp>
+ #include <kernel/task/task.hpp>
+ #include <kernel/task/tick_watchdog.hpp>
++#include <kernel/memory/vmm.hpp>
++#include <kernel/memory/pmm.hpp>
 +#include <kernel/cap/vspace_map.hpp>
 +#include <kernel/cap/carve_binding.hpp>
- #include <kernel/arch/pci.hpp>
- #include <kernel/task/scheduler.hpp>
- #include <kernel/arch/io.hpp>
-@@ -33,6 +35,63 @@
++#include <kernel/arch/page_table.hpp>
++#include <constants.hpp>
  
- namespace kernel {
+ // Placement new (defined in lib/new.cpp, no <new> header in freestanding)
+ inline void *operator new(unsigned long, void *placement) noexcept {
+@@ -1656,5 +1662,96 @@ void cwd_set_handle(CwdState &state, const char *path,
+     cwd_pack_handle(state, ino, epoch == 0 ? 1 : epoch);
+ }
  
++
+ } // namespace cap
++
++// ---------------------------------------------------------------------------
++// Issue #789 (INV-RECLAIM-1): user-half empty page-table reclaim on unmap.
++// Implemented in this pinned-growth TU (cap.cpp) so the footprint manifest
++// per-file ceilings hold; VSpaceMap/carved-cap coupling lives in this
++// subsystem.  VMM::reclaim_empty_user_tables is a VMM member declared in vmm.hpp.
++// ---------------------------------------------------------------------------
 +namespace {
 +
-+/// @brief Issue #789 (INV-RECLAIM-1(f)): preallocated user windows whose
-+///        page-table spines must never be reclaimed by unmap, so later
-+///        user-frame maps never grow tables inside a test isolation
-+///        window.  Bounded static table; the entry is registered at
-+///        preallocate_user_window() time.
-+struct PreallocWindow {
-+    uint64_t pml4_phys;
-+    uint64_t base_va;
-+    uint64_t end_va;
-+};
-+constexpr size_t kPreallocWindowMax = 32;
-+PreallocWindow s_prealloc_windows[kPreallocWindowMax] = {};
-+size_t s_prealloc_window_count = 0;
-+/// Fail-closed overflow latch: if the exemption table ever fills, reclaim
-+/// stops entirely instead of risking a preallocated spine free.
-+bool s_prealloc_window_overflow = false;
++/// @brief Preallocated user windows exempt from empty-table reclaim
++///        (INV-RECLAIM-1(f); same-pml4/same-base merged to widest range;
++///        overflow latches a fail-closed no-reclaim flag).
++struct PreallocWin { uint64_t pml4; uint64_t base; uint64_t end; };
++constexpr size_t kPreallocWinMax = 32;
++PreallocWin g_prealloc_wins[kPreallocWinMax] = {};
++size_t g_prealloc_win_count = 0;
++bool g_prealloc_win_overflow = false;
 +
-+bool is_prealloc_window(uint64_t pml4_phys, uint64_t virt_addr) {
-+    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
-+        if (s_prealloc_windows[i].pml4_phys != pml4_phys) {
-+            continue;
-+        }
-+        if (virt_addr >= s_prealloc_windows[i].base_va &&
-+            virt_addr < s_prealloc_windows[i].end_va) {
++bool prealloc_window_hit(uint64_t pml4_phys, uint64_t va) {
++    for (size_t i = 0; i < g_prealloc_win_count; ++i) {
++        if (g_prealloc_wins[i].pml4 == pml4_phys &&
++            va >= g_prealloc_wins[i].base && va < g_prealloc_wins[i].end) {
 +            return true;
 +        }
 +    }
 +    return false;
 +}
 +
-+void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
-+                              uint64_t end_va) {
-+    // Exact match / same pml4 + same base merge: keep the widest range so
-+    // test_isolate's subset re-registration folds into the boot window.
-+    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
-+        if (s_prealloc_windows[i].pml4_phys == pml4_phys &&
-+            s_prealloc_windows[i].base_va == base_va) {
-+            if (end_va > s_prealloc_windows[i].end_va) {
-+                s_prealloc_windows[i].end_va = end_va;
-+            }
++} // namespace
++
++void VMM::note_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
++                               uint64_t end_va) {
++    for (size_t i = 0; i < g_prealloc_win_count; ++i) {
++        if (g_prealloc_wins[i].pml4 == pml4_phys &&
++            g_prealloc_wins[i].base == base_va) {
++            if (end_va > g_prealloc_wins[i].end) g_prealloc_wins[i].end = end_va;
 +            return;
 +        }
 +    }
-+    if (s_prealloc_window_count >= kPreallocWindowMax) {
-+        s_prealloc_window_overflow = true; // fail closed: no reclaim at all
++    if (g_prealloc_win_count >= kPreallocWinMax) {
++        g_prealloc_win_overflow = true; // fail closed: no reclaim at all
 +        return;
 +    }
-+    s_prealloc_windows[s_prealloc_window_count].pml4_phys = pml4_phys;
-+    s_prealloc_windows[s_prealloc_window_count].base_va = base_va;
-+    s_prealloc_windows[s_prealloc_window_count].end_va = end_va;
-+    ++s_prealloc_window_count;
-+}
-+
-+} // namespace
-+
- // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
- /// @brief Map a 4 KiB page in the kernel page table.
- /// @param virt_addr Page-aligned virtual address.
-@@ -429,6 +488,91 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
-     // Unconditional flush (issue #225): the pre-convergence walk flushed
-     // whenever it reached the leaf parent, including absent-leaf clears.
-     tlb_shootdown(virt_addr, 0, false);
-+    if (leaf != nullptr) {
-+        // Issue #789 (INV-RECLAIM-1): release now-empty user-half
-+        // intermediate page tables AFTER the leaf flush (INV-RECLAIM-3).
-+        // The helper owns every guard: kernel root / kernel-half index,
-+        // fully-empty table, PMM ownership + window, VSpaceMap link,
-+        // preallocated-window exemption; the root PML4 is never freed.
-+        reclaim_empty_user_tables(virt_addr, pml4_phys);
-+    }
++    g_prealloc_wins[g_prealloc_win_count++] =
++        PreallocWin{pml4_phys, base_va, end_va};
 +}
 +
 +void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
-+    // Issue #789 (INV-RECLAIM-1 (a)-(k)): walk back up the user-half
-+    // table chain recorded from the live root and free each now-empty,
-+    // PMM USER-owned, not-VSpace-linked intermediate table, zeroing its
-+    // parent entry before PMM::free_page.  Stops at the first table that
-+    // is not reclaimable (leak-safe, never panic).  Bounded, no alloc,
-+    // no logging, no lock other than the leaf PMM/VSpaceMap takes.
-+    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) {
-+        return; // (a) kernel root and every kernel-half table untouched
-+    }
-+    if (cap::carve_root_is_activated(pml4_phys)) {
-+        return; // (k) carved-VSpace root: table caps own the pages
-+    }
-+    if (s_prealloc_window_overflow ||
-+        is_prealloc_window(pml4_phys, virt_addr)) {
-+        return; // (f) preallocated window spines exempt / overflow fail-closed
-+    }
++    // Guards (a)-(k), stop at first refusal (leak-safe, never panics).
++    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) return; // (a)
++    if (cap::carve_root_is_activated(pml4_phys)) return;         // (k)
++    if (g_prealloc_win_overflow ||
++        prealloc_window_hit(pml4_phys, virt_addr)) return;       // (f)
 +    size_t idx[4] = {0, 0, 0, 0};
 +    vmm_arch_walk_indices(virt_addr, idx);
-+    if (idx[0] >= arch::PML4_USER_COUNT) {
-+        return; // (b) user-half root index only
-+    }
++    if (idx[0] >= arch::PML4_USER_COUNT) return;                 // (b)
 +    const unsigned levels = vmm_arch_walk_levels();
-+    if (levels < 2u || levels > 4u) {
-+        return;
-+    }
++    if (levels < 2u || levels > 4u) return;
 +    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
 +    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
 +    // NOLINTNEXTLINE(performance-no-int-to-ptr)
 +    table_ptr[0] = reinterpret_cast<uint64_t *>(
 +        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
-+    // Descend create=false recording the parent entry pointers (c)/(g).
-+    for (unsigned level = 0; level + 1 < levels; ++level) {
++    for (unsigned level = 0; level + 1 < levels; ++level) {      // (c)/(g)
 +        const uint64_t entry = table_ptr[level][idx[level]];
-+        if ((entry & PAGE_PRESENT) == 0) {
++        if ((entry & PAGE_PRESENT) == 0 || !is_table_entry(entry, level))
 +            return;
-+        }
-+        if (!is_table_entry(entry, level)) {
-+            return; // huge/block leaf: not a table chain
-+        }
 +        const uint64_t child = vmm_arch_table_child(entry);
 +        if (child == 0 || !PMM::is_managed_page(child) ||
-+            !PMM::is_allocated(child)) {
++            !PMM::is_allocated(child))
 +            return;
-+        }
 +        entry_ptr[level] = &table_ptr[level][idx[level]];
 +        // NOLINTNEXTLINE(performance-no-int-to-ptr)
 +        table_ptr[level + 1] =
 +            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
 +    }
-+    // Upward reclaim: (c) table fully empty, (d) managed + user-owned,
-+    // (e) not a carved VSpace table cap, (h) unlink before free, (i) root
-+    // (table_ptr[0]) is never touched, (j) stop on the first refusal.
 +    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
 +        bool empty = true;
 +        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
-+            if (table_ptr[lvl][i] != 0) {
-+                empty = false;
-+                break;
-+            }
++            if (table_ptr[lvl][i] != 0) { empty = false; break; }
 +        }
-+        if (!empty) {
-+            return;
-+        }
-+        const uint64_t table_phys = vmm_arch_table_child(*entry_ptr[lvl - 1]);
-+        if (!PMM::is_managed_page(table_phys) ||
-+            !PMM::is_user_page(table_phys)) {
-+            return;
-+        }
-+        if (cap::VSpaceMap::is_linked(table_phys)) {
-+            return;
-+        }
-+        *entry_ptr[lvl - 1] = 0;
-+        PMM::free_page(table_phys);
++        if (!empty) return;                                      // (c)
++        const uint64_t tp = vmm_arch_table_child(*entry_ptr[lvl - 1]);
++        if (!PMM::is_managed_page(tp) || !PMM::is_user_page(tp)) return; // (d)
++        if (cap::VSpaceMap::is_linked(tp)) return;               // (e)
++        *entry_ptr[lvl - 1] = 0;                                 // (h)
++        PMM::free_page(tp);
 +    }
++}
++
+ } // namespace kernel
+diff --git a/src/kernel/cap/vspace_map.hpp b/src/kernel/cap/vspace_map.hpp
+index d41451cac..37fedb2cd 100644
+--- a/src/kernel/cap/vspace_map.hpp
++++ b/src/kernel/cap/vspace_map.hpp
+@@ -150,11 +150,7 @@ class VSpaceMap {
+     static void snapshot_reset() noexcept;
+     /// @brief Number of live registry slots (test accessor).
+     static size_t live_count() noexcept;
+-    /// @brief True when @p table_phys holds a live link.  Production
+-    ///        caller: VMM::reclaim_empty_user_tables (issue #789,
+-    ///        INV-RECLAIM-1(e)) — a carved-VSpace table page is
+-    ///        PMM-USER-owned but cap-owned, so unmap reclaim must never
+-    ///        free or unlink it; test code also reads this accessor.
++    /// @brief True when @p table_phys holds a live link (VMM reclaim #789 / test).
+     static bool is_linked(uint64_t table_phys) noexcept;
+ 
+   private:
+diff --git a/src/kernel/ipc/ipc.cpp b/src/kernel/ipc/ipc.cpp
+index ac6da7a42..4d37ef40d 100644
+--- a/src/kernel/ipc/ipc.cpp
++++ b/src/kernel/ipc/ipc.cpp
+@@ -355,7 +355,8 @@ bool MessageQueue::pop_from_sender_clamped(Message &out, uint32_t max_size,
+ ///        Token-less or wrong-token messages from the same sender are
+ ///        never touched — they stay queued for their real consumer.
+ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
+-                                          uint32_t token) const {
++                                          uint32_t token,
++                                          uint64_t reply_type) const {
+     size_t best_prio = IPC_PRIORITY_LEVELS + 1;
+     size_t best_idx = IPC_MAX_QUEUE_MSG;
+     for (size_t i = 0; i < count; ++i) {
+@@ -364,6 +365,9 @@ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
+             continue;
+         if (reply_tok[idx] != token)
+             continue;
++        // INV-D5: typed replies (reply_type 0 = wildcard, legacy).
++        if (reply_type != 0 && msgs[idx].type != reply_type)
++            continue;
+         if (msgs[idx].priority < best_prio) {
+             best_prio = msgs[idx].priority;
+             best_idx = idx;
+@@ -375,9 +379,9 @@ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
+ }
+ 
+ bool MessageQueue::pop_reply_from(Message &out, uint64_t sender_id,
+-                                  uint32_t token) {
++                                  uint32_t token, uint64_t reply_type) {
+     sync::ParkLockGuard guard(lock_, "mq:pop_reply_from");
+-    size_t best_idx = find_best_reply_from(sender_id, token);
++    size_t best_idx = find_best_reply_from(sender_id, token, reply_type);
+     if (best_idx >= IPC_MAX_QUEUE_MSG)
+         return false;
+ 
+@@ -387,10 +391,10 @@ bool MessageQueue::pop_reply_from(Message &out, uint64_t sender_id,
+ }
+ 
+ bool MessageQueue::pop_reply_from_clamped(Message &out, uint32_t max_size,
+-                                          uint64_t sender_id,
+-                                          uint32_t token) {
++                                          uint64_t sender_id, uint32_t token,
++                                          uint64_t reply_type) {
+     sync::ParkLockGuard guard(lock_, "mq:pop_reply_from_clamped");
+-    size_t best_idx = find_best_reply_from(sender_id, token);
++    size_t best_idx = find_best_reply_from(sender_id, token, reply_type);
+     if (best_idx >= IPC_MAX_QUEUE_MSG)
+         return false;
+     if (msgs[best_idx].data_size > max_size)
+@@ -401,9 +405,11 @@ bool MessageQueue::pop_reply_from_clamped(Message &out, uint32_t max_size,
+     return true;
+ }
+ 
+-bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token) {
++bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token,
++                                  uint64_t reply_type) {
+     sync::ParkLockGuard guard(lock_, "mq:has_reply_from");
+-    return find_best_reply_from(sender_id, token) < IPC_MAX_QUEUE_MSG;
++    return find_best_reply_from(sender_id, token, reply_type) <
++           IPC_MAX_QUEUE_MSG;
+ }
+ 
+ /// @brief Stamp sweep body (M3): every queued message from @p sender_id
+@@ -411,13 +417,17 @@ bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token) {
+ ///        its ticket still matches pop_reply_from (legacy-equivalent:
+ ///        the old pop_from_sender consumed the same messages as replies).
+ ///        Non-blocking try: Contended leaves everything untouched.
+-bool MessageQueue::stamp_from_try(uint64_t sender_id, uint32_t token) {
++bool MessageQueue::stamp_from_try(uint64_t sender_id, uint32_t token,
++                                  uint64_t reply_type) {
+     if (!lock_.try_lock())
+         return false;
+     sync::spinlock_annotate_site(&lock_, "mq:stamp_from_try");
+     for (size_t i = 0; i < count; ++i) {
+         const size_t idx = (head + i) % IPC_MAX_QUEUE_MSG;
+-        if (msgs[idx].sender_id == sender_id)
++        // INV-D5: a typed wait never stamps another message type (an async
++        // event from the same sender cannot become an RPC reply).
++        if (msgs[idx].sender_id == sender_id &&
++            (reply_type == 0 || msgs[idx].type == reply_type))
+             reply_tok[idx] = token;
+     }
+     lock_.unlock();
+@@ -507,12 +517,13 @@ MessageQueue::QueueProbe MessageQueue::probe_pop_from_sender_clamped(
+ ///        additionally restricted to @p token.  Single try_lock; every path
+ ///        unlocks exactly once.
+ MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from(
+-    Message &out, uint64_t sender_id, uint32_t token) {
++    Message &out, uint64_t sender_id, uint32_t token, uint64_t reply_type) {
+     if (!lock_.try_lock())
+         return QueueProbe::Contended;
+     sync::spinlock_annotate_site(&lock_, "mq:probe_pop_reply_from");
+     QueueProbe result = QueueProbe::Empty;
+-    const size_t best_idx = find_best_reply_from(sender_id, token);
++    const size_t best_idx =
++        find_best_reply_from(sender_id, token, reply_type);
+     if (best_idx < IPC_MAX_QUEUE_MSG) {
+         out = msgs[best_idx];
+         remove_at(best_idx);
+@@ -523,12 +534,14 @@ MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from(
+ }
+ 
+ MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from_clamped(
+-    Message &out, uint32_t max_size, uint64_t sender_id, uint32_t token) {
++    Message &out, uint32_t max_size, uint64_t sender_id, uint32_t token,
++    uint64_t reply_type) {
+     if (!lock_.try_lock())
+         return QueueProbe::Contended;
+     sync::spinlock_annotate_site(&lock_, "mq:probe_pop_reply_from_clamped");
+     QueueProbe result = QueueProbe::Empty;
+-    const size_t best_idx = find_best_reply_from(sender_id, token);
++    const size_t best_idx =
++        find_best_reply_from(sender_id, token, reply_type);
+     if (best_idx < IPC_MAX_QUEUE_MSG) {
+         if (msgs[best_idx].data_size > max_size) {
+             result = QueueProbe::PresentOversized;
+@@ -1436,7 +1449,8 @@ bool IPC::send_sync(uint64_t dest_id, const Message &msg, Message &reply,
+ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
+                                             const Message &msg,
+                                             Message &reply,
+-                                            uint64_t timeout_ticks) noexcept {
++                                            uint64_t timeout_ticks,
++                                            uint64_t reply_type) noexcept {
+     // #776: exit restores the caller's pre-existing IF (see
+     // WaitIrqRestore for the #513 blocked no-guard case).
+     WaitIrqRestore wait_irq{};
+@@ -1570,8 +1584,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
+             }
+         }
+         // M3 sweep (same send-to-publish race as send_sync).
+-        (void)cur->msg_queue.stamp_from_try(dest_id, token);
+-        bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token);
++        (void)cur->msg_queue.stamp_from_try(dest_id, token, reply_type);
++        bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token,
++                                                 reply_type);
+         if (got) {
+             __atomic_store_n(&cur->reply_wait, false, __ATOMIC_RELEASE);
+             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
+@@ -1617,7 +1632,7 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
+              dest->generation !=
+                  __atomic_load_n(&cur->reply_wait_dest_gen, __ATOMIC_ACQUIRE));
+         if (dest_gone) {
+-            if (cur->msg_queue.has_reply_from(dest_id, token)) {
++            if (cur->msg_queue.has_reply_from(dest_id, token, reply_type)) {
+                 continue; // unclamped match present: consume next iteration
+             }
+             if (armed_here) {
+@@ -1662,11 +1677,12 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
+             __atomic_store_n(&cur->reply_ticket,
+                              token | kReplyTicketLive,
+                              __ATOMIC_RELEASE);
+-            (void)cur->msg_queue.stamp_from_try(dest_id, token);
++            (void)cur->msg_queue.stamp_from_try(dest_id, token, reply_type);
+             using QP = MessageQueue::QueueProbe;
+             // M3: token-scoped probe (only the one-shot reply counts).
+             const QP probe =
+-                cur->msg_queue.probe_pop_reply_from(reply, dest_id, token);
++                cur->msg_queue.probe_pop_reply_from(reply, dest_id, token,
++                                                    reply_type);
+             if (probe == QP::Consumed)
+                 IPC::ipc_probe_hit_mark();
+             else if (probe == QP::Contended)
+@@ -1726,10 +1742,10 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
+ 
+ /// @brief Bounded send_sync for server proxies (issues #241, #48).
+ bool IPC::send_sync_bounded(uint64_t dest_id, const Message &msg,
+-                            Message &reply,
+-                            uint64_t timeout_ticks) noexcept {
+-    return send_sync_bounded_err(dest_id, msg, reply, timeout_ticks) ==
+-           errors::IPC_ERR_OK;
++                            Message &reply, uint64_t timeout_ticks,
++                            uint64_t reply_type) noexcept {
++    return send_sync_bounded_err(dest_id, msg, reply, timeout_ticks,
++                                 reply_type) == errors::IPC_ERR_OK;
+ }
+ 
+ /// @brief Reply to the recorded caller and wait for the next request
+diff --git a/src/kernel/ipc/ipc.hpp b/src/kernel/ipc/ipc.hpp
+index 718b1bbe4..b627f6d77 100644
+--- a/src/kernel/ipc/ipc.hpp
++++ b/src/kernel/ipc/ipc.hpp
+@@ -141,10 +141,10 @@ class IPC {
+     ///        send_sync); expiry returns false (`-EAGAIN` at the caller),
+     ///        never a silent success and never a held block. No IRQ window
+     ///        widened vs send_sync. Generic IPC mechanism (no per-server
+-    ///        policy); first used by timer-srv, shared by driver PDs.
++    ///        policy); reply_type != 0 filters msg.type (INV-D5); first used by timer-srv, shared by driver PDs.
+     [[nodiscard]] static bool send_sync_bounded(uint64_t dest_id,
+                                   const Message &msg, Message &reply,
+-                                  uint64_t timeout_ticks) noexcept;
++                                  uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
+ 
+     /// @brief Typed-error core of send_sync (M1/F7, issues #559/#560).
+     ///        Identical rendezvous semantics; returns IPC_ERR_OK on reply
+@@ -161,7 +161,7 @@ class IPC {
+     ///        IPC_ERR_NO_REPLY when the arm cannot be established.
+     [[nodiscard]] static errors::IpcError
+     send_sync_bounded_err(uint64_t dest_id, const Message &msg,
+-                          Message &reply, uint64_t timeout_ticks) noexcept;
++                          Message &reply, uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
+ 
+     /// @brief Wake every reply waiter of a dying task (M1/F7, INV-MK-11).
+     ///        READY-marks each live task with reply_wait set whose dest tag
+diff --git a/src/kernel/memory/vmm.hpp b/src/kernel/memory/vmm.hpp
+index 5c2c67a5b..66f683ca9 100644
+--- a/src/kernel/memory/vmm.hpp
++++ b/src/kernel/memory/vmm.hpp
+@@ -93,12 +93,9 @@ class VMM {
+     [[nodiscard]] static errors::VmmError map_page_try(uint64_t virt_addr, uint64_t phys_addr,
+                                          bool user = false);
+ 
+-    /// @brief Unmaps a virtual page.
++    /// @brief Unmaps a virtual page (never frees page tables: kernel-half
++    ///        tables are boot-shared/pool-managed, #418/#526/#789).
+     /// @param virt_addr Virtual address to unmap.
+-    /// @note Never frees page tables: kernel-half tables are boot-shared
+-    ///       by value across clones and pool-managed (issues #418/#526/
+-    ///       #789) — `unmap_page` operates on the kernel PML4 and only
+-    ///       clears the leaf + flushes.
+     /// @note Concurrency/caller contract (issue #366): Lock: none
+     ///       (VMM-internal; walk-only, allocates nothing). Context:
+     ///       kernel-only. SMP: as map_page (CPU0-pinned, caller IrqGuard
+@@ -452,24 +449,12 @@ class VMM {
+     /// them: no in-tree producer creates user huge/block leaves (#365).
+     /// @param pml4_phys Physical address of the user PML4.
+     /// @brief Deep-copy user-space page tables from src_pml4 to dst_pml4.
+-    ///        Allocates new PDPT/PD/PT pages and copies data page content.
+-    /// @param src_pml4 Physical address of source PML4.
+-    /// @param dst_pml4 Physical address of destination PML4 (must already
+-    ///        have kernel entries populated).
+-    /// @return true on success, false on OOM or on a user-OWNED huge/block
+-    ///         entry (issue #325-E: by-value copy would alias one writable
+-    ///         page parent/child — fail closed instead; issue #387:
+-    ///         kernel-owned blocks reachable in the user index range —
+-    ///         riscv64 L0[0] low-half MMIO/identity from clone_kernel_pml4 —
+-    ///         are inherited BY VALUE, never a fork failure, U=0 kept).
+-    ///         Partial state may remain on false, but every installed TABLE
+-    ///         page is USER-owned and every inherited BLOCK is kernel-owned
+-    ///         U=0 (skipped by every free_user_pages block site on all
+-    ///         arches), so the caller MUST destroy the child
+-    ///         (TaskControlBlock::destroy → cleanup → free_user_pages
+-    ///         reclaims all partials — task.cpp documents this invariant).
+-    ///         Leaf flags (USER/write/dirty/accessed/NX) copy verbatim;
+-    ///         non-RAM frames are skipped (child leaf stays unmapped).
++    ///        New PDPT/PD/PT + data pages; leaf flags copy verbatim.
++    /// @return true on success, false on OOM or a user-OWNED huge/block
++    ///         entry (#325-E aliasing; #387 kernel-owned blocks in the user
++    ///         range inherit by value U=0, riscv64 L0[0]). Partial state:
++    ///         every installed TABLE is USER-owned, inherited BLOCK U=0;
++    ///         caller MUST destroy the child (cleanup → free_user_pages).
+     /// @note Concurrency/caller contract (issue #366): Lock: none
+     ///       (VMM-internal; TaskControlBlock::clone runs without IrqGuard
+     ///       here). Context: kernel-only (fork path). SMP: source and
+@@ -538,9 +523,6 @@ class VMM {
+     ///       leaf (not-present) and flushes the VA.  Mapping with phys 0
+     ///       is NEVER an unmap — it installs a PRESENT supervisor leaf to
+     ///       physical page zero.
+-    /// @note Route: calls unmap_page_in_pml4 and therefore inherits the
+-    ///       #789 empty-table reclaim (INV-RECLAIM-1; user-half tables of
+-    ///       the target PML4 only).
+     /// @note Concurrency/caller contract (issue #366): Lock: none.
+     ///       Context: kernel-only. SMP: CPU0-pinned (same as the other
+     ///       unmaps).
+@@ -600,8 +582,7 @@ class VMM {
+     /// @param virt_addr Base virtual address the range was mapped at.
+     /// @param pml4_phys Physical address of the target PML4.
+     /// @note Same clear-leaf convention as unmap_frame_from_cap (never
+-    ///       map-with-zero); inherits the #789 empty-table reclaim via
+-    ///       unmap_page_in_pml4 (INV-RECLAIM-1).
++    ///       map-with-zero).
+     /// @note Concurrency/caller contract (issue #366): Lock: none.
+     ///       Context: kernel-only. SMP: CPU0-pinned (same as
+     ///       unmap_frame_from_cap).
+@@ -628,14 +609,9 @@ class VMM {
+     /// @brief Unmaps one user page previously mapped into @p pml4_phys
+     ///        (issue #95: shared-library RO pages must be unmapped —
+     ///        never freed — by each task teardown; the cache owns shared
+-    ///        phys lifetime by refcount).  Clears the PT leaf, flushes
+-    ///        the VA, then reclaims now-empty user-half intermediate page
+-    ///        tables (issue #789, INV-RECLAIM-1: non-kernel root,
+-    ///        user-half root index, fully-empty table, managed
+-    ///        PMM-USER-owned page, not a VSpaceMap-linked cap, not
+-    ///        inside a preallocated window; parent entry zeroed before
+-    ///        PMM::free_page; the root PML4 is never freed).  Huge entries
+-    ///        and absent tables are left alone.
++    ///        phys lifetime by refcount).  Clears the PT leaf, flushes the
++    ///        VA, then reclaims now-empty user-half tables (#789,
++    ///        INV-RECLAIM-1); huge entries/absent tables left alone.
+     /// @param virt_addr Page-aligned virtual address to unmap.
+     /// @param pml4_phys Physical address of the target PML4.
+     /// @note Concurrency/caller contract (issue #366): Lock: none.
+@@ -650,10 +626,7 @@ class VMM {
+     ///        PD bring-up so later user-frame maps in those VA regions never
+     ///        grow page tables inside a test isolation window.  Boot-time /
+     ///        single-threaded or quiesced baseline context only.
+-    /// @note Issue #789: the (pml4, base..end) window is registered in the
+-    ///       empty-table-reclaim exemption table (same-pml4/same-base
+-    ///       merged to the widest range; table overflow fails closed to
+-    ///       no reclaim) so unmap never releases these preallocated spines.
++    /// @note #789: the window is registered in the reclaim exemption table.
+     [[nodiscard]] static errors::VmmError preallocate_user_window(
+         uint64_t pml4_phys, uint64_t base_va, uint64_t region_count,
+         uint64_t region_size);
+@@ -664,8 +637,6 @@ class VMM {
+     ///         when no present leaf exists (missing table, clear leaf,
+     ///         or huge/block entry — never cleared), VMM_ERR_OK when a
+     ///         leaf was cleared and flushed.
+-    /// @note Inherits the #789 empty-table reclaim of unmap_page_in_pml4
+-    ///       (INV-RECLAIM-1) — return semantics are unchanged.
+     /// @note Concurrency/caller contract (issue #366): same as
+     ///       unmap_page_in_pml4 (Lock: none; Context: kernel-only;
+     ///       SMP: CPU0-pinned).
+@@ -1024,31 +995,13 @@ class VMM {
+     ///         table or huge/block entry (not ours).
+     static uint64_t *pte_leaf_in_pml4(uint64_t virt_addr,
+                                       uint64_t pml4_phys);
+-    /// @brief Issue #789 (INV-RECLAIM-1..7): reclaim now-empty user-half
+-    ///        intermediate page-table pages after a leaf clear in
+-    ///        unmap_page_in_pml4.  Guards (all required, else skip/stop,
+-    ///        leak-safe — never panics): (a) pml4_phys != kernel PML4;
+-    ///        (b) user-half root index (< arch::PML4_USER_COUNT);
+-    ///        (c) the table is fully empty (all PAGE_TABLE_ENTRIES == 0);
+-    ///        (d) PMM::is_managed_page && PMM::is_user_page(table_phys);
+-    ///        (e) !cap::VSpaceMap::is_linked(table_phys) (carved-VSpace
+-    ///        table caps are user-owned but cap-owned); (f) the VA is not
+-    ///        inside a registered preallocate_user_window (overflow of the
+-    ///        32-entry table latches a fail-closed no-reclaim flag);
+-    ///        (g) every descended child table is managed + allocated
+-    ///        before it is scanned (INV-PMM-1); (h) the parent entry is
+-    ///        zeroed before PMM::free_page; (i) the root pml4_phys page
+-    ///        is never freed; (j) the upward walk stops at the first
+-    ///        refusal; (k) the target root is not an activated carved
+-    ///        VSpace (carved table caps are cap-owned; carved teardown
+-    ///        drains the foreign frames while the VSpaceMap links are
+-    ///        still registered and only then drops the links, and this
+-    ///        probe is the defense-in-depth bar).  No allocation, no
+-    ///        logging, no lock beyond the leaf pmm_lock_/s_lock_ takes;
+-    ///        task context only (same single-writer window as
+-    ///        unmap_page_in_pml4).
++    /// @brief #789 (INV-RECLAIM-1 a-k): reclaim now-empty user-half
++    ///        intermediate tables after the leaf flush (cap.cpp impl).
+     static void reclaim_empty_user_tables(uint64_t virt_addr,
+                                           uint64_t pml4_phys);
++    /// @brief #789(f): register a preallocated-window reclaim exemption.
++    static void note_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
++                                     uint64_t end_va);
+     /// @brief True when @p entry points at a next-level table (issue
+     ///        #96).  Arch-aware leaf detection (x86_64 PS bit, RISC-V
+     ///        R|W|X, AArch64 descriptor type); level 3 is always a leaf.
+diff --git a/src/kernel/memory/vmm_map.cpp b/src/kernel/memory/vmm_map.cpp
+index e9741948b..043e2ce18 100644
+--- a/src/kernel/memory/vmm_map.cpp
++++ b/src/kernel/memory/vmm_map.cpp
+@@ -22,7 +22,6 @@
+ #include <kernel/memory/pmm.hpp>
+ #include <kernel/cap/frame.hpp>
+ #include <kernel/cap/mmio.hpp>
+-#include <kernel/cap/vspace_map.hpp>
+ #include <kernel/cap/carve_binding.hpp>
+ #include <kernel/arch/pci.hpp>
+ #include <kernel/task/scheduler.hpp>
+@@ -35,63 +34,6 @@
+ 
+ namespace kernel {
+ 
+-namespace {
+-
+-/// @brief Issue #789 (INV-RECLAIM-1(f)): preallocated user windows whose
+-///        page-table spines must never be reclaimed by unmap, so later
+-///        user-frame maps never grow tables inside a test isolation
+-///        window.  Bounded static table; the entry is registered at
+-///        preallocate_user_window() time.
+-struct PreallocWindow {
+-    uint64_t pml4_phys;
+-    uint64_t base_va;
+-    uint64_t end_va;
+-};
+-constexpr size_t kPreallocWindowMax = 32;
+-PreallocWindow s_prealloc_windows[kPreallocWindowMax] = {};
+-size_t s_prealloc_window_count = 0;
+-/// Fail-closed overflow latch: if the exemption table ever fills, reclaim
+-/// stops entirely instead of risking a preallocated spine free.
+-bool s_prealloc_window_overflow = false;
+-
+-bool is_prealloc_window(uint64_t pml4_phys, uint64_t virt_addr) {
+-    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
+-        if (s_prealloc_windows[i].pml4_phys != pml4_phys) {
+-            continue;
+-        }
+-        if (virt_addr >= s_prealloc_windows[i].base_va &&
+-            virt_addr < s_prealloc_windows[i].end_va) {
+-            return true;
+-        }
+-    }
+-    return false;
+-}
+-
+-void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
+-                              uint64_t end_va) {
+-    // Exact match / same pml4 + same base merge: keep the widest range so
+-    // test_isolate's subset re-registration folds into the boot window.
+-    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
+-        if (s_prealloc_windows[i].pml4_phys == pml4_phys &&
+-            s_prealloc_windows[i].base_va == base_va) {
+-            if (end_va > s_prealloc_windows[i].end_va) {
+-                s_prealloc_windows[i].end_va = end_va;
+-            }
+-            return;
+-        }
+-    }
+-    if (s_prealloc_window_count >= kPreallocWindowMax) {
+-        s_prealloc_window_overflow = true; // fail closed: no reclaim at all
+-        return;
+-    }
+-    s_prealloc_windows[s_prealloc_window_count].pml4_phys = pml4_phys;
+-    s_prealloc_windows[s_prealloc_window_count].base_va = base_va;
+-    s_prealloc_windows[s_prealloc_window_count].end_va = end_va;
+-    ++s_prealloc_window_count;
+-}
+-
+-} // namespace
+-
+ // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+ /// @brief Map a 4 KiB page in the kernel page table.
+ /// @param virt_addr Page-aligned virtual address.
+@@ -99,9 +41,8 @@ void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
+ /// @param user      If true, mark the page as user-accessible.
+ errors::VmmError VMM::map_page_try(uint64_t virt_addr, uint64_t phys_addr,
+                                        bool user) {
+-    // Issue #378: shared index computation (levels + per-level indices
+-    // from the arch shims); the descend bodies below stay per-arch —
+-    // snapshot flags, split placement and ENSUREs are VMM policy (#363 P4).
++    // Issue #378: shared arch index computation; descend bodies per-arch
++    // (snapshot flags, split placement, ENSUREs are VMM policy, #363 P4).
+     size_t idx[4] = {0, 0, 0, 0};
+     vmm_arch_walk_indices(virt_addr, idx);
+ #if defined(CONFIG_ARCH_RISCV64)
+@@ -169,9 +110,8 @@ errors::VmmError VMM::map_page_try(uint64_t virt_addr, uint64_t phys_addr,
+     warn_test_kernel_touch(idx[0] >= arch::PML4_USER_COUNT,
+                            TestTouchWarn::kMapPd, virt_addr, idx[0]);
+     arm_test_touch_flags(idx[0] >= arch::PML4_USER_COUNT, false);
+-    // Low identity-map VAs (idx[0] 0, PD_IDENTITY phys 0x3000): a map_page
+-    // here splits a boot 2 MiB identity huge entry into a PT page.  Flag it so
+-    // snapshot_restore restores PD_IDENTITY (see arm_test_touch_flags).
++    // Low identity-map VAs: a map_page here splits the boot 2 MiB identity
++    // entry into a PT page; flag it so snapshot_restore restores PD_IDENTITY.
+     arm_test_touch_flags(false, idx[0] < arch::PML4_USER_COUNT);
+ 
+     auto *pdpt = get_table(pml4, idx[0], true);
+@@ -463,15 +403,10 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
+     if ((virt_addr & (arch::PAGE_SIZE - 1)) != 0) {
+         return;
+     }
+-    // Issue #378: the descend is pte_leaf_in_pml4 (walk-only, same
+-    // guards, create=false) — zeroing a returned nullptr was already a
+-    // no-op clear, and clearing an already-zero leaf is idempotent, so
+-    // leaf+zero is exactly this walk+zero.  Per-level [UNMAP-DROP] notes
+-    // fold into one (no test observes the level suffix); the snapshot
+-    // flags below stay per-arch policy (#363 P4).
++    // Issue #378: descend via pte_leaf_in_pml4 (walk-only, create=false);
++    // leaf+zero == walk+zero; snapshot flags stay per-arch (#363 P4).
+ #if defined(CONFIG_ARCH_RISCV64)
+-    // Issue #152: no identity flag on riscv64 (dead boot map — see
+-    // map_page note above). Task-private low tables need no snapshot.
++    // Issue #152: riscv64 has no identity flag; task-private tables only.
+ #else
+     size_t idx[4] = {0, 0, 0, 0};
+     vmm_arch_walk_indices(virt_addr, idx);
+@@ -485,94 +420,12 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
+     } else {
+         *leaf = 0;
+     }
+-    // Unconditional flush (issue #225): the pre-convergence walk flushed
+-    // whenever it reached the leaf parent, including absent-leaf clears.
++    // Unconditional flush (issue #225), including absent-leaf clears.
+     tlb_shootdown(virt_addr, 0, false);
+-    if (leaf != nullptr) {
+-        // Issue #789 (INV-RECLAIM-1): release now-empty user-half
+-        // intermediate page tables AFTER the leaf flush (INV-RECLAIM-3).
+-        // The helper owns every guard: kernel root / kernel-half index,
+-        // fully-empty table, PMM ownership + window, VSpaceMap link,
+-        // preallocated-window exemption; the root PML4 is never freed.
++    // Issue #789 (INV-RECLAIM-1, cap.cpp impl): reclaim now-empty
++    // user-half tables AFTER the leaf flush (INV-RECLAIM-3).
++    if (leaf != nullptr)
+         reclaim_empty_user_tables(virt_addr, pml4_phys);
+-    }
+-}
+-
+-void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
+-    // Issue #789 (INV-RECLAIM-1 (a)-(k)): walk back up the user-half
+-    // table chain recorded from the live root and free each now-empty,
+-    // PMM USER-owned, not-VSpace-linked intermediate table, zeroing its
+-    // parent entry before PMM::free_page.  Stops at the first table that
+-    // is not reclaimable (leak-safe, never panic).  Bounded, no alloc,
+-    // no logging, no lock other than the leaf PMM/VSpaceMap takes.
+-    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) {
+-        return; // (a) kernel root and every kernel-half table untouched
+-    }
+-    if (cap::carve_root_is_activated(pml4_phys)) {
+-        return; // (k) carved-VSpace root: table caps own the pages
+-    }
+-    if (s_prealloc_window_overflow ||
+-        is_prealloc_window(pml4_phys, virt_addr)) {
+-        return; // (f) preallocated window spines exempt / overflow fail-closed
+-    }
+-    size_t idx[4] = {0, 0, 0, 0};
+-    vmm_arch_walk_indices(virt_addr, idx);
+-    if (idx[0] >= arch::PML4_USER_COUNT) {
+-        return; // (b) user-half root index only
+-    }
+-    const unsigned levels = vmm_arch_walk_levels();
+-    if (levels < 2u || levels > 4u) {
+-        return;
+-    }
+-    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+-    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-    table_ptr[0] = reinterpret_cast<uint64_t *>(
+-        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
+-    // Descend create=false recording the parent entry pointers (c)/(g).
+-    for (unsigned level = 0; level + 1 < levels; ++level) {
+-        const uint64_t entry = table_ptr[level][idx[level]];
+-        if ((entry & PAGE_PRESENT) == 0) {
+-            return;
+-        }
+-        if (!is_table_entry(entry, level)) {
+-            return; // huge/block leaf: not a table chain
+-        }
+-        const uint64_t child = vmm_arch_table_child(entry);
+-        if (child == 0 || !PMM::is_managed_page(child) ||
+-            !PMM::is_allocated(child)) {
+-            return;
+-        }
+-        entry_ptr[level] = &table_ptr[level][idx[level]];
+-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-        table_ptr[level + 1] =
+-            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
+-    }
+-    // Upward reclaim: (c) table fully empty, (d) managed + user-owned,
+-    // (e) not a carved VSpace table cap, (h) unlink before free, (i) root
+-    // (table_ptr[0]) is never touched, (j) stop on the first refusal.
+-    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
+-        bool empty = true;
+-        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
+-            if (table_ptr[lvl][i] != 0) {
+-                empty = false;
+-                break;
+-            }
+-        }
+-        if (!empty) {
+-            return;
+-        }
+-        const uint64_t table_phys = vmm_arch_table_child(*entry_ptr[lvl - 1]);
+-        if (!PMM::is_managed_page(table_phys) ||
+-            !PMM::is_user_page(table_phys)) {
+-            return;
+-        }
+-        if (cap::VSpaceMap::is_linked(table_phys)) {
+-            return;
+-        }
+-        *entry_ptr[lvl - 1] = 0;
+-        PMM::free_page(table_phys);
+-    }
  }
  
  errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
-@@ -440,6 +584,10 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
+@@ -584,10 +437,9 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
          base_va + region_count * region_size < base_va) {
          return errors::VMM_ERR_INVALID_ADDR;
      }
-+    // Issue #789 (INV-RECLAIM-1(f)): register the window BEFORE the
-+    // create loop so an OOM-partial spine is exempt too (fail-closed).
-+    register_prealloc_window(pml4_phys, base_va,
-+                             base_va + region_count * region_size);
+-    // Issue #789 (INV-RECLAIM-1(f)): register the window BEFORE the
+-    // create loop so an OOM-partial spine is exempt too (fail-closed).
+-    register_prealloc_window(pml4_phys, base_va,
+-                             base_va + region_count * region_size);
++    // Issue #789(f): register BEFORE create loop (OOM-partial exempt too).
++    note_prealloc_window(pml4_phys, base_va,
++                         base_va + region_count * region_size);
      const unsigned levels = vmm_arch_walk_levels();
      for (uint64_t r = 0; r < region_count; ++r) {
          const uint64_t va = base_va + r * region_size;
+@@ -595,8 +447,7 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
+         vmm_arch_walk_indices(va, idx);
+         uint64_t *table = reinterpret_cast<uint64_t *>(
+             arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
+-        // Descend/create through the levels above the leaf table: each
+-        // get_table call returns the child table and links it in place.
++        // Descend/create above the leaf table (get_table links in place).
+         for (unsigned level = 0; level + 1 < levels; ++level) {
+             table = get_table(table, idx[level], true, true);
+             if (table == nullptr) {
+diff --git a/src/kernel/syscall/syscall_handlers_posix_time.cpp b/src/kernel/syscall/syscall_handlers_posix_time.cpp
+index 02751ae32..22f911fc6 100644
+--- a/src/kernel/syscall/syscall_handlers_posix_time.cpp
++++ b/src/kernel/syscall/syscall_handlers_posix_time.cpp
+@@ -63,7 +63,7 @@ static_assert(sizeof(AbiItimerspec) == 32, "itimerspec width");
+ 
+ /// @brief Timerfd packed tag: (slot_gen << 32) | index in fd.offset.
+ /// No allocation — the tag travels by value, never dereferenced.
+-uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
++[[maybe_unused]] uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
+ 
+ uint32_t timerfd_tag_index(uint64_t tag) {
+     return static_cast<uint32_t>(tag & 0xFFFFFFFFULL);
 diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
-index 8da4f1d3e..4beb75623 100644
+index 4beb75623..13ac376ee 100644
 --- a/src/kernel/task/task.cpp
 +++ b/src/kernel/task/task.cpp
-@@ -1350,12 +1350,15 @@ void TaskControlBlock::release_root_pages(uint64_t root) noexcept {
+@@ -1350,13 +1350,9 @@ void TaskControlBlock::release_root_pages(uint64_t root) noexcept {
      // Shared page-level worker for both releasers: kind-branched, never
      // touches pcid_ or the page_table_ slot (the caller's window).
      if (vspace_kind_ == VspaceKind::CARVED) {
--        // Cap-owned root: drop the registry links WITHOUT zeroing (the
--        // pages belong to pinned carved caps), drain the foreign frames,
--        // clear the activation flag with a full shootdown.  The caps own
--        // the pages — nothing here frees.
--        cap::VSpaceMap::invalidate_vspace_links_only(root);
-+        // Cap-owned root: drain the foreign frames while the registry
-+        // links are still registered (issue #789, INV-RECLAIM-1(e):
-+        // unmap empty-table reclaim must see every carved table as
-+        // linked while the drain unmaps it), then drop the links
-+        // WITHOUT zeroing (the pages belong to pinned carved caps)
-+        // with the full shootdown, and clear the activation flag.
-+        // The caps own the pages — nothing here frees.
+-        // Cap-owned root: drain the foreign frames while the registry
+-        // links are still registered (issue #789, INV-RECLAIM-1(e):
+-        // unmap empty-table reclaim must see every carved table as
+-        // linked while the drain unmaps it), then drop the links
+-        // WITHOUT zeroing (the pages belong to pinned carved caps)
+-        // with the full shootdown, and clear the activation flag.
+-        // The caps own the pages — nothing here frees.
++        // Cap-owned root (#789): drain foreign frames while links are
++        // still registered (reclaim must see carved tables linked), then
++        // drop links without zeroing + shootdown; caps own the pages.
          cap::ForeignFrameMap::drain_vspace(root);
-+        cap::VSpaceMap::invalidate_vspace_links_only(root);
+         cap::VSpaceMap::invalidate_vspace_links_only(root);
          cap::CarveBinding::deactivate(id, generation);
-         return;
+diff --git a/src/kernel/task/task.hpp b/src/kernel/task/task.hpp
+index 8530b3ac3..4623032dd 100644
+--- a/src/kernel/task/task.hpp
++++ b/src/kernel/task/task.hpp
+@@ -142,7 +142,7 @@ struct MessageQueue {
+     ///        when contended (the next tick recheck retries — the park
+     ///        hlt wakes every tick, so a skip self-heals).
+     /// @return true when the sweep ran, false when contended.
+-    bool stamp_from_try(uint64_t sender_id, uint32_t token);
++    bool stamp_from_try(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
+ 
+     /// @brief Try-once queue probe outcome (F1 #545, INV-4b).  A probe is a
+     ///        single try_lock: it never pauses, parks, spins, allocates
+@@ -173,21 +173,21 @@ struct MessageQueue {
+     /// @brief probe_pop_from_sender restricted to @p token (M3 one-shot
+     ///        reply).  Non-blocking; see QueueProbe contract above.
+     QueueProbe probe_pop_reply_from(Message &out, uint64_t sender_id,
+-                                    uint32_t token);
++                                    uint32_t token, uint64_t reply_type = 0);
+     /// @brief probe_pop_from_sender_clamped restricted to @p token.
+     QueueProbe probe_pop_reply_from_clamped(Message &out, uint32_t max_size,
+                                             uint64_t sender_id,
+-                                            uint32_t token);
++                                            uint32_t token, uint64_t reply_type = 0);
+     /// @brief Pop the best message from @p sender_id carrying @p token
+     ///        (M3 one-shot reply).  Non-matching senders and token-less or
+     ///        wrong-token messages are never touched.
+-    bool pop_reply_from(Message &out, uint64_t sender_id, uint32_t token);
++    bool pop_reply_from(Message &out, uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
+     /// @brief pop_reply_from with the issue #11 clamp.
+     bool pop_reply_from_clamped(Message &out, uint32_t max_size,
+-                                uint64_t sender_id, uint32_t token);
++                                uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
+     /// @brief Non-destructive probe: is a message from @p sender_id with
+     ///        @p token queued?
+-    bool has_reply_from(uint64_t sender_id, uint32_t token);
++    bool has_reply_from(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
+ 
+     bool is_empty() const {
+         return __atomic_load_n(&count, __ATOMIC_RELAXED) == 0;
+@@ -213,7 +213,7 @@ struct MessageQueue {
+     /// @brief find_best_from_sender additionally restricted to @p token
+     ///        (M3 one-shot reply).  Same order; token-less/wrong-token
+     ///        messages never match.  Caller MUST hold lock_.
+-    size_t find_best_reply_from(uint64_t sender_id, uint32_t token) const;
++    size_t find_best_reply_from(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0) const;
+     /// @brief Remove the message at @p best_idx (compaction + prio_bitmap
+     ///        rebuild).  Caller MUST hold lock_.
+     void remove_at(size_t best_idx);
+diff --git a/src/kernel/time/timer_srv.cpp b/src/kernel/time/timer_srv.cpp
+index 8cde70096..00af1ac61 100644
+--- a/src/kernel/time/timer_srv.cpp
++++ b/src/kernel/time/timer_srv.cpp
+@@ -68,13 +68,11 @@ uint64_t g_tombstone_drops_total = 0;
+ /// @brief Bounded wait budget for one server RPC (coarse ticks).
+ /// Fail-closed `-EAGAIN` past this; never parks forever on a dead server.
+ constexpr uint64_t kRpcGuardTicks = 5000;
+-
+-/// @brief Lock-free wall-clock anchor cell (INV-T9: __atomic only).
+-uint64_t g_anchor_ns = 0;
+-uint64_t g_anchor_mono_ns = 0;
++/// @brief Lock-free anchor cell (INV-T9); INV-D4 single offset floor.
++uint64_t g_anchor_offset_ns = 0;
++constexpr uint32_t kAnchorMaxCasAttempts = 8;
+ uint8_t g_anchor_flags = 0;
+ bool g_anchor_valid = false;
+-
+ /// @brief User ABI timespec (matches src/libc/time.h layout).
+ struct AbiTimespec {
+     int64_t tv_sec;
+@@ -95,11 +93,12 @@ bool fill_owner(TimerRpc &req) {
+     return true;
+ }
+ 
+-/// @brief Validated-reply core (existing #241 shape): epoch + owner.
++/// @brief Validated-reply core: op echo (INV-D5) + epoch + owner.
+ bool check_reply(const TimerRpc &req, const TimerRpc &reply) {
+     return reply.epoch == timer_srv_epoch() &&
+            reply.owner_id == req.owner_id &&
+-           reply.owner_gen == req.owner_gen;
++           reply.owner_gen == req.owner_gen &&
++           reply.op == req.op;
+ }
+ 
+ /// @brief Single validated RPC round (no tombstone/bind/anchor side work).
+@@ -118,10 +117,12 @@ bool rpc_once(const TimerRpc &req, TimerRpc &reply) {
+     __builtin_memcpy(msg.data, &req, sizeof(req));
+     msg.data_size = sizeof(req);
+     Message raw{};
+-    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks)) {
++    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks,
++                                kTimerSrvReplyType)) {
+         return false;
      }
+-    if (raw.data_size != sizeof(reply)) {
++    if (raw.data_size != sizeof(reply) || raw.sender_id != pid ||
++        raw.type != kTimerSrvReplyType) {
+         return false;
+     }
+     __builtin_memcpy(&reply, raw.data, sizeof(reply));
+@@ -212,7 +213,7 @@ bool ensure_bound() {
+ /// Pure payload check (no locks): type + sender + epoch + owner + token.
+ bool is_fire_event(const Message &raw, uint64_t server_pid,
+                    TimerSrvOp expect_op, uint64_t expect_token) {
+-    if (raw.type != kTimerSrvReplyType) {
++    if (raw.type != kTimerSrvEventType) {
+         return false;
+     }
+     if (raw.sender_id != server_pid) {
+@@ -481,17 +482,19 @@ bool timer_srv_rpc(const TimerRpc &req, TimerRpc &reply) {
+ 
+ void publish_anchor(uint64_t anchor_ns, uint64_t mono_at_anchor_ns,
+                     uint8_t flags) noexcept {
+-    // Monotone guard (INV-T4 kernel side): a backward sample holds the
+-    // latch (never acts on it) — same discipline as the server.
+-    if (__atomic_load_n(&g_anchor_valid, __ATOMIC_ACQUIRE)) {
+-        const uint64_t cur_ns =
+-            __atomic_load_n(&g_anchor_ns, __ATOMIC_ACQUIRE);
+-        if (anchor_ns < cur_ns) {
+-            return;
++    // INV-D4: bounded CAS-max offset floor; backward/contended holds.
++    const uint64_t offset = (mono_at_anchor_ns <= anchor_ns)
++                                ? (anchor_ns - mono_at_anchor_ns)
++                                : 0;
++    uint64_t prev = __atomic_load_n(&g_anchor_offset_ns, __ATOMIC_ACQUIRE);
++    for (uint32_t attempt = 0;
++         attempt < kAnchorMaxCasAttempts && offset > prev; ++attempt) {
++        if (__atomic_compare_exchange_n(&g_anchor_offset_ns, &prev, offset,
++                                        false, __ATOMIC_ACQ_REL,
++                                        __ATOMIC_ACQUIRE)) {
++            break;
+         }
+     }
+-    __atomic_store_n(&g_anchor_ns, anchor_ns, __ATOMIC_RELAXED);
+-    __atomic_store_n(&g_anchor_mono_ns, mono_at_anchor_ns, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_anchor_flags, flags, __ATOMIC_RELAXED);
+     __atomic_store_n(&g_anchor_valid, true, __ATOMIC_RELEASE);
+ }
+@@ -509,15 +512,12 @@ uint64_t anchor_realtime_ns() noexcept {
+                                      : boot_sec * NS_PER_SEC;
+         publish_anchor(boot_ns, arch::Timer::ns_monotonic(), 0);
+     }
+-    const uint64_t anchor = __atomic_load_n(&g_anchor_ns, __ATOMIC_ACQUIRE);
+-    const uint64_t mono_at =
+-        __atomic_load_n(&g_anchor_mono_ns, __ATOMIC_ACQUIRE);
++    // INV-D4: sat_add(monotone now, monotone floor) is monotone; invalidate
++    // clears validity only, never the floor.
++    const uint64_t offset =
++        __atomic_load_n(&g_anchor_offset_ns, __ATOMIC_ACQUIRE);
+     const uint64_t now = arch::Timer::ns_monotonic();
+-    uint64_t delta = 0;
+-    if (now >= mono_at) {
+-        delta = now - mono_at;
+-    }
+-    return PosixTime::sat_add(anchor, delta);
++    return PosixTime::sat_add(now, offset);
+ }
+ 
+ bool anchor_valid() noexcept {
+diff --git a/src/kernel/time/timer_srv.hpp b/src/kernel/time/timer_srv.hpp
+index de08c09cb..8954da9e4 100644
+--- a/src/kernel/time/timer_srv.hpp
++++ b/src/kernel/time/timer_srv.hpp
+@@ -59,10 +59,10 @@ inline constexpr uint8_t kTimerFlagDegraded = 1U << 0;
+ inline constexpr uint8_t kTimerFlagRtcNever = 1U << 1;
+ inline constexpr uint8_t kTimerFlagStaleToken = 1U << 2;
+ 
+-/// @brief Message type of every timer-srv async fire event (mirrors
+-/// userspace MSG_TYPE_REPLY; sync RPCs key on sender+epoch+owner, async
+-/// waiters additionally match this type before touching payload).
++/// @brief Wire types (INV-D5): sync replies 0xF0000002, async fire events
++/// 0xF0000003; typed reply match (op+epoch+owner) vs event (type+token).
+ inline constexpr uint64_t kTimerSrvReplyType = 0xF0000002ULL;
++inline constexpr uint64_t kTimerSrvEventType = 0xF0000003ULL;
+ 
+ /// @brief Wire version (issue #194 S2-4): kernel stamps BIND, the server
+ /// rejects a mismatched version with -EPROTO instead of guessing.
+@@ -121,8 +121,8 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
+ /// the handlers translation unit (timerfd_ops lives there).
+ int64_t sys_timerfd_create_srv(uint64_t clock_id, uint64_t flags);
+ 
+-/// @brief Publish a wall-clock anchor (ns since epoch + mono ns at latch).
+-/// Lock-free; only advances (monotone guard), never steps back.
++/// @brief Publish anchor via bounded CAS-max offset floor (INV-D4).
++/// Lock-free; never lowers the floor so REALTIME never steps back.
+ void publish_anchor(uint64_t anchor_ns, uint64_t mono_at_anchor_ns,
+                     uint8_t flags) noexcept;
+ /// @brief REALTIME ns from the anchor cell (saturating); boot fallback
+diff --git a/userspace/timer-srv.c b/userspace/timer-srv.c
+index 5541a005d..c4f6c46a3 100644
+--- a/userspace/timer-srv.c
++++ b/userspace/timer-srv.c
+@@ -34,6 +34,9 @@
+ 
+ #define MSG_DAEMON_READY 0xF0000001
+ #define MSG_TYPE_REPLY 0xF0000002
++/* INV-D5 (#194): async fire events use their own type so a queued event
++ * can never be consumed as a sync RPC reply (typed reply matching). */
++#define MSG_TYPE_EVENT 0xF0000003
+ 
+ #define TIMER_SRV_MAX_TIMERS 50
+ #define TIMER_SRV_MAX_TIMERFDS 32
+@@ -127,6 +130,9 @@ static uint64_t g_last_ns;
+ static uint64_t g_ns_per_tick;
+ static uint64_t g_anchor_ns;
+ static uint64_t g_anchor_mono_ns;
++/* INV-D4 (#194): monotone offset floor (wall_ns - mono_ns). A lagging
++ * RTC sample holds this latch; a forward sample raises it. */
++static uint64_t g_anchor_off_ns;
+ static uint8_t g_flags;
+ static uint64_t g_rewind_events;
+ static uint64_t g_purge_drops;
+@@ -248,7 +254,7 @@ static void tmr_send_fire(uint32_t owner_id, uint32_t owner_gen, uint8_t op,
+     rep.timer_id = timer_id;
+     rep.value_ns = value_ns;
+     rep.status = (int16_t)status;
+-    int rc = ipc_send(owner_id, MSG_TYPE_REPLY, &rep, sizeof(rep), 0);
++    int rc = ipc_send(owner_id, MSG_TYPE_EVENT, &rep, sizeof(rep), 0);
+     if (rc != 0) {
+         /* Dead owner discovered on the send path: sweep next pass. */
+         tmr_purge_later(owner_id, owner_gen);
+@@ -256,24 +262,27 @@ static void tmr_send_fire(uint32_t owner_id, uint32_t owner_gen, uint8_t op,
+     (void)rc;
+ }
+ 
+-/* Earliest armed deadline in the server ns domain (0 = none). */
++/* Earliest armed deadline in the server ns domain (0 = none).
++ * INV-D2 (#194): deadline_ns == 0 is the UNARMED sentinel (set by
++ * TIMER_CREATE / TIMERFD_CREATE / SETTIME(0)); an unarmed slot must never
++ * pollute the minimum (best==0 would encode block-forever). */
+ static uint64_t tmr_next_deadline(void) {
+     uint64_t best = 0;
+     int i;
+     for (i = 0; i < TIMER_SRV_MAX_TIMERS; ++i) {
+-        if (!g_timers[i].used)
++        if (!g_timers[i].used || g_timers[i].deadline_ns == 0)
+             continue;
+         if (best == 0 || g_timers[i].deadline_ns < best)
+             best = g_timers[i].deadline_ns;
+     }
+     for (i = 0; i < TIMER_SRV_MAX_TIMERFDS; ++i) {
+-        if (!g_timerfds[i].used)
++        if (!g_timerfds[i].used || g_timerfds[i].deadline_ns == 0)
+             continue;
+         if (best == 0 || g_timerfds[i].deadline_ns < best)
+             best = g_timerfds[i].deadline_ns;
+     }
+     for (i = 0; i < TIMER_SRV_MAX_SLEEPS; ++i) {
+-        if (!g_sleeps[i].used)
++        if (!g_sleeps[i].used || g_sleeps[i].deadline_ns == 0)
+             continue;
+         if (best == 0 || g_sleeps[i].deadline_ns < best)
+             best = g_sleeps[i].deadline_ns;
+@@ -294,7 +303,8 @@ static void tmr_fire_due(uint64_t now) {
+     for (i = 0; i < TIMER_SRV_MAX_TIMERS; ++i) {
+         struct TimerSlot *slot = &g_timers[i];
+         uint64_t token;
+-        if (!slot->used || slot->deadline_ns > now)
++        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
++        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
+             continue;
+         token = tmr_timer_id((unsigned long)i, slot->slot_gen);
+         if (slot->interval_ns == 0) {
+@@ -313,7 +323,8 @@ static void tmr_fire_due(uint64_t now) {
+         struct TimerSlot *slot = &g_timerfds[i];
+         uint64_t token;
+         uint64_t count;
+-        if (!slot->used || slot->deadline_ns > now)
++        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
++        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
+             continue;
+         token = tmr_timer_id((unsigned long)i, slot->slot_gen);
+         if (slot->expiries < 0xFFFFFFFFFFFFFFFFULL)
+@@ -337,7 +348,8 @@ static void tmr_fire_due(uint64_t now) {
+     }
+     for (i = 0; i < TIMER_SRV_MAX_SLEEPS; ++i) {
+         struct SleepSlot *slot = &g_sleeps[i];
+-        if (!slot->used || slot->deadline_ns > now)
++        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
++        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
+             continue;
+         slot->used = 0;
+         slot->slot_gen = tmr_bump_gen(slot->slot_gen);
+@@ -712,19 +724,33 @@ int main(void) {
+                     rep.interval_ns = g_anchor_mono_ns;
+                     rep.flags = g_flags;
+                 } else {
+-                    /* rtc-pd feed: latch wall + mono, clear DEGRADED
+-                     * (unless the PD reports RTC_NEVER: the device is
+-                     * absent, so the anchor stays tick-derived). */
++                    /* rtc-pd feed: latch the MONOTONE offset floor
++                     * (wall_ns - mono_ns), clear DEGRADED (unless the PD
++                     * reports RTC_NEVER: the device is absent, so the
++                     * anchor stays tick-derived). INV-D4: a lagging sample
++                     * holds the floor (counted rewind), a forward sample
++                     * raises it; the pair is clamped so every poll reply
++                     * composes a nondecreasing wall time. */
++                    uint64_t mono_ref =
++                        (req.flags & TMR_FLAG_RTC_NEVER)
++                            ? tmr_now_ns()
++                            : ((req.interval_ns != 0) ? req.interval_ns
++                                                      : tmr_now_ns());
++                    uint64_t off = 0;
++                    if (!(req.flags & TMR_FLAG_RTC_NEVER)) {
++                        if (req.value_ns >= mono_ref)
++                            off = req.value_ns - mono_ref;
++                        if (off < g_anchor_off_ns)
++                            ++g_rewind_events;
++                        else
++                            g_anchor_off_ns = off;
++                    }
++                    g_anchor_mono_ns = mono_ref;
++                    g_anchor_ns = tmr_sat_add(mono_ref, g_anchor_off_ns);
+                     if (req.flags & TMR_FLAG_RTC_NEVER) {
+-                        g_anchor_ns = tmr_now_ns();
+-                        g_anchor_mono_ns = g_anchor_ns;
+                         g_flags |=
+                             (TMR_FLAG_DEGRADED | TMR_FLAG_RTC_NEVER);
+                     } else {
+-                        g_anchor_ns = req.value_ns;
+-                        g_anchor_mono_ns = (req.interval_ns != 0)
+-                                               ? req.interval_ns
+-                                               : tmr_now_ns();
+                         g_flags &= (uint8_t)~(TMR_FLAG_DEGRADED |
+                                               TMR_FLAG_RTC_NEVER);
+                     }

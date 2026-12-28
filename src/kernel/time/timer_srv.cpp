@@ -68,13 +68,11 @@ uint64_t g_tombstone_drops_total = 0;
 /// @brief Bounded wait budget for one server RPC (coarse ticks).
 /// Fail-closed `-EAGAIN` past this; never parks forever on a dead server.
 constexpr uint64_t kRpcGuardTicks = 5000;
-
-/// @brief Lock-free wall-clock anchor cell (INV-T9: __atomic only).
-uint64_t g_anchor_ns = 0;
-uint64_t g_anchor_mono_ns = 0;
+/// @brief Lock-free anchor cell (INV-T9); INV-D4 single offset floor.
+uint64_t g_anchor_offset_ns = 0;
+constexpr uint32_t kAnchorMaxCasAttempts = 8;
 uint8_t g_anchor_flags = 0;
 bool g_anchor_valid = false;
-
 /// @brief User ABI timespec (matches src/libc/time.h layout).
 struct AbiTimespec {
     int64_t tv_sec;
@@ -95,11 +93,12 @@ bool fill_owner(TimerRpc &req) {
     return true;
 }
 
-/// @brief Validated-reply core (existing #241 shape): epoch + owner.
+/// @brief Validated-reply core: op echo (INV-D5) + epoch + owner.
 bool check_reply(const TimerRpc &req, const TimerRpc &reply) {
     return reply.epoch == timer_srv_epoch() &&
            reply.owner_id == req.owner_id &&
-           reply.owner_gen == req.owner_gen;
+           reply.owner_gen == req.owner_gen &&
+           reply.op == req.op;
 }
 
 /// @brief Single validated RPC round (no tombstone/bind/anchor side work).
@@ -118,10 +117,12 @@ bool rpc_once(const TimerRpc &req, TimerRpc &reply) {
     __builtin_memcpy(msg.data, &req, sizeof(req));
     msg.data_size = sizeof(req);
     Message raw{};
-    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks)) {
+    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks,
+                                kTimerSrvReplyType)) {
         return false;
     }
-    if (raw.data_size != sizeof(reply)) {
+    if (raw.data_size != sizeof(reply) || raw.sender_id != pid ||
+        raw.type != kTimerSrvReplyType) {
         return false;
     }
     __builtin_memcpy(&reply, raw.data, sizeof(reply));
@@ -212,7 +213,7 @@ bool ensure_bound() {
 /// Pure payload check (no locks): type + sender + epoch + owner + token.
 bool is_fire_event(const Message &raw, uint64_t server_pid,
                    TimerSrvOp expect_op, uint64_t expect_token) {
-    if (raw.type != kTimerSrvReplyType) {
+    if (raw.type != kTimerSrvEventType) {
         return false;
     }
     if (raw.sender_id != server_pid) {
@@ -481,17 +482,19 @@ bool timer_srv_rpc(const TimerRpc &req, TimerRpc &reply) {
 
 void publish_anchor(uint64_t anchor_ns, uint64_t mono_at_anchor_ns,
                     uint8_t flags) noexcept {
-    // Monotone guard (INV-T4 kernel side): a backward sample holds the
-    // latch (never acts on it) — same discipline as the server.
-    if (__atomic_load_n(&g_anchor_valid, __ATOMIC_ACQUIRE)) {
-        const uint64_t cur_ns =
-            __atomic_load_n(&g_anchor_ns, __ATOMIC_ACQUIRE);
-        if (anchor_ns < cur_ns) {
-            return;
+    // INV-D4: bounded CAS-max offset floor; backward/contended holds.
+    const uint64_t offset = (mono_at_anchor_ns <= anchor_ns)
+                                ? (anchor_ns - mono_at_anchor_ns)
+                                : 0;
+    uint64_t prev = __atomic_load_n(&g_anchor_offset_ns, __ATOMIC_ACQUIRE);
+    for (uint32_t attempt = 0;
+         attempt < kAnchorMaxCasAttempts && offset > prev; ++attempt) {
+        if (__atomic_compare_exchange_n(&g_anchor_offset_ns, &prev, offset,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE)) {
+            break;
         }
     }
-    __atomic_store_n(&g_anchor_ns, anchor_ns, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_anchor_mono_ns, mono_at_anchor_ns, __ATOMIC_RELAXED);
     __atomic_store_n(&g_anchor_flags, flags, __ATOMIC_RELAXED);
     __atomic_store_n(&g_anchor_valid, true, __ATOMIC_RELEASE);
 }
@@ -509,15 +512,12 @@ uint64_t anchor_realtime_ns() noexcept {
                                      : boot_sec * NS_PER_SEC;
         publish_anchor(boot_ns, arch::Timer::ns_monotonic(), 0);
     }
-    const uint64_t anchor = __atomic_load_n(&g_anchor_ns, __ATOMIC_ACQUIRE);
-    const uint64_t mono_at =
-        __atomic_load_n(&g_anchor_mono_ns, __ATOMIC_ACQUIRE);
+    // INV-D4: sat_add(monotone now, monotone floor) is monotone; invalidate
+    // clears validity only, never the floor.
+    const uint64_t offset =
+        __atomic_load_n(&g_anchor_offset_ns, __ATOMIC_ACQUIRE);
     const uint64_t now = arch::Timer::ns_monotonic();
-    uint64_t delta = 0;
-    if (now >= mono_at) {
-        delta = now - mono_at;
-    }
-    return PosixTime::sat_add(anchor, delta);
+    return PosixTime::sat_add(now, offset);
 }
 
 bool anchor_valid() noexcept {

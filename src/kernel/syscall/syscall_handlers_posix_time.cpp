@@ -63,7 +63,7 @@ static_assert(sizeof(AbiItimerspec) == 32, "itimerspec width");
 
 /// @brief Timerfd packed tag: (slot_gen << 32) | index in fd.offset.
 /// No allocation — the tag travels by value, never dereferenced.
-uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
+[[maybe_unused]] uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
 
 uint32_t timerfd_tag_index(uint64_t tag) {
     return static_cast<uint32_t>(tag & 0xFFFFFFFFULL);
