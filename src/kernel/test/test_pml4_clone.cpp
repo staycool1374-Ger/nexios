@@ -878,12 +878,15 @@ JARVIS_TEST(fork_deep_copy_huge_fails_closed, "PRE: none | POST: none") {
     // Build the tables first with a throwaway 4 KiB map, then replace the
     // block-level entry with a huge leaf (tables stay; leaf ownership
     // moves to huge). HUGE_VA is in L0[1] on Sv39 (clear of L0[0]).
+    // Keep the mapping live (do NOT unmap): issue #789 reclaims the
+    // now-empty intermediate tables on unmap, and the walk below depends
+    // on the fresh table chain remaining present. The throwaway leaf page
+    // (scratch_phys) is orphaned when the block leaf overwrites the PT
+    // entry; it and the orphaned PT are freed in the manual-restore block.
     constexpr uint64_t HUGE_VA = 0x40000000ULL;
     uint64_t scratch_phys = PMM::alloc_user_page();
     JARVIS_ASSERT(scratch_phys != 0);
     VMM::map_page_in_pml4(HUGE_VA, scratch_phys, true, false, parent_pml4);
-    VMM::unmap_page_in_pml4(HUGE_VA, parent_pml4);
-    PMM::free_page(scratch_phys);
     uint64_t huge_phys = PMM::alloc_user_page();
     JARVIS_ASSERT(huge_phys != 0);
     // Pre-mask to the 2M frame so every arch decodes the identical base.
@@ -948,6 +951,7 @@ JARVIS_TEST(fork_deep_copy_huge_fails_closed, "PRE: none | POST: none") {
     }
 
     // Restore + manual free (hand-made entry: bypass free_user_pages).
+    PMM::free_page(scratch_phys);
     PMM::free_page(huge_phys);
     PMM::free_page(orphan);
     blk_tab[ib] = 0;

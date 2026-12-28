@@ -205,14 +205,38 @@ void drop_mb2_mapping(const uint64_t *mapped_pages, size_t count) {
         }
     }
 #if defined(CONFIG_ARCH_X86_64)
-    // #775: unlink and free intermediate tables allocated for this mapping.
-    for (size_t i = mb2_alloc_table_count; i > 0; --i) {
-        auto &e = mb2_alloc_tables[i - 1];
-        if ((*e.slot & 1ULL) &&
-            (*e.slot & ~0xFFFULL) == (e.after & ~0xFFFULL)) {
-            *e.slot = e.before;
-            PMM::free_page(e.after & ~0xFFFULL);
+    // #775 + #789: the recorded tables were allocated top-down by
+    // map_page_in_pml4 (shallowest new link first). With #789 empty-table
+    // reclaim, unmap_page_in_pml4 above may already have freed the chain
+    // and cleared the shallowest link, so dereferencing the recorded slots
+    // blind would read freed pages. Validate only reachable slots top-down
+    // (entry i's slot must live in the table linked by entry i-1 and that
+    // link must still match the recorded after value), then unlink/free
+    // the verified prefix deepest-first. Pre-fix: every link present ->
+    // same manual unlink/free as before; post-fix: first link already
+    // cleared -> nothing to do (tables were reclaimed, tracker neutral).
+    // The record is reset on every path.
+    size_t verified = 0;
+    for (size_t i = 0; i < mb2_alloc_table_count; ++i) {
+        auto &e = mb2_alloc_tables[i];
+        if (i > 0) {
+            const uint64_t prev_table_phys =
+                mb2_alloc_tables[i - 1].after & ~0xFFFULL;
+            const uint64_t slot_phys =
+                (reinterpret_cast<uint64_t>(e.slot) - arch::HHDM_OFFSET) &
+                ~0xFFFULL;
+            if (slot_phys != prev_table_phys)
+                break;
         }
+        if (!(*e.slot & 1ULL) ||
+            (*e.slot & ~0xFFFULL) != (e.after & ~0xFFFULL))
+            break;
+        ++verified;
+    }
+    for (size_t i = verified; i > 0; --i) {
+        auto &e = mb2_alloc_tables[i - 1];
+        *e.slot = e.before;
+        PMM::free_page(e.after & ~0xFFFULL);
     }
     mb2_alloc_table_count = 0;
 #endif
