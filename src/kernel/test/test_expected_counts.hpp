@@ -300,7 +300,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"sched_policy_srv",     14,   14,      14      },  // #568 kernel proxy: wire/SDF/pid cell/reset/self/fallback/target-live x2/tombstone/owner-dead/epoch/live-place/forced x2 (ON bodies)
     {"log_srv",              13,   13,      13      },  // #569 kernel proxy: wire/SDF/pid cell/reset/self x2/fallback/tombstone/owner-dead/epoch/stats/live-read/forced-epoch (ON bodies)
-    {"srv_timer",             3,    0,       0      },  // #194 timer-srv acceptance: ON = timer-srv, OFF = kernel-wheel equivalent
+    {"srv_timer",             4,    0,       0      },  // #194 timer-srv acceptance: ON = timer-srv, OFF = kernel-wheel equivalent
     {"srv_sync",              10,   0,       0      },  // sync-srv stubs
 
     // Structural/semantic aggregates. Values are filled from measured
