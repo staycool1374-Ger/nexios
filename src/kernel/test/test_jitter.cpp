@@ -74,6 +74,18 @@ JARVIS_TEST(jitter_under_idle, "PRE: isolate | POST: none") {
     // leak the two TCBs (tasks/msgqueues/notifies/eventgroups).
     Scheduler::set_current(*original);
     kernel::test::terminate_and_drain2(a, b);
+    // #792 family self-exit race: the loop's set_current dispatches a and
+    // b, so they self-terminate via the entry trampoline WITHOUT joining
+    // the zombie list — the drain cannot reclaim them. Reap the
+    // still-valid TERMINATED survivors before dropping the pointers
+    // (observed on station KVM as Tasks +2 / PMM +34 [LEAK: restore]).
+    TaskControlBlock *idle_pair[2] = {a, b};
+    for (TaskControlBlock *t : idle_pair) {
+        if (t && TaskControlBlock::is_valid(t) &&
+            t->state == TaskState::TERMINATED) {
+            delete t;
+        }
+    }
 
     JARVIS_ASSERT(avg_jitter > 0);
     // Sanity cap: a single outlier sample can be inflated by a timer ISR
@@ -146,6 +158,17 @@ JARVIS_TEST(jitter_under_load, "PRE: isolate | POST: none") {
         delete load[i];
     }
     kernel::test::terminate_and_drain2(a, b);
+    // #792 family self-exit race: a and b are dispatched by the loop's
+    // set_current and self-terminate without joining the zombie list —
+    // the drain cannot reclaim them (station KVM: Tasks +2 / PMM +34
+    // [LEAK: restore], all 3 arches). Reap the survivors.
+    TaskControlBlock *load_pair[2] = {a, b};
+    for (TaskControlBlock *t : load_pair) {
+        if (t && TaskControlBlock::is_valid(t) &&
+            t->state == TaskState::TERMINATED) {
+            delete t;
+        }
+    }
 
     JARVIS_TEST_PASS();
 #endif

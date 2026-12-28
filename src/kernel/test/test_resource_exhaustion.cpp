@@ -139,6 +139,18 @@ TEST_CLASS(TaskLimitReached) {
         CHECK_NONFATAL(extra == nullptr);
     }
     if (extra) {
+        // Register before teardown: terminate_and_drain's terminate_err is
+        // refused STALE_REF (kForeign — "not the registry occupant for
+        // its own id") for a never-registered TCB, and the helper treats
+        // that refusal as "already gone" — but an unregistered task was
+        // never reachable by the scheduler at all, so the block leaks
+        // (allocated TCB + stack + IPC objects, off every list; observed
+        // on station KVM as Tasks +1 / PMM +17 [LEAK: restore] when the
+        // fast tick reaper recycles TCB slots so all 64 creates succeed
+        // and extra is non-null). add_task_named makes it reachable, then
+        // the normal terminate+drain reclaims it. On TCG the create loop
+        // exhausts the pool first (extra == nullptr), so the bug hid.
+        kernel::test::add_task_named(*extra, "limit");
         kernel::test::terminate_and_drain(*extra);
     }
 
