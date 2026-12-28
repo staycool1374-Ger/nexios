@@ -93,7 +93,7 @@ tracking issue; it is never presented as already true.
 | IPC | per-task `MessageQueue`; `send` / `recv` (optional arg3 timeout, 0 = forever) / `send_sync`; FAST register path (48 B); SHM SPSC rings; Notify | keep core; add reply object + `REPLY_RECV`, direct switch on Call/ReplyRecv, death wake of reply waiters | #190, F3, F7 |
 | Memory | PMM + `MemPool` (hard-coded table `memory/mempool.cpp:MemPool::init`) + `BufferPool`; Untyped carve (`CAP_RETYPE`, single fixed target); `FRAME_CREATE` allocates from PMM | kernel allocation-free after handover; frame/region manager PD owns Untyped; creation by retype only | #193 |
 | IRQ | `IrqDelivery` slots; modes WAIT / NOTIFY / WAIT_ACK; MSI-X; storm limiter on aarch64 + riscv64 only | kernel routes direct to the owning PD; irq-mux owns configuration, sharing and IRTE only | #192, F8 |
-| Time | 80–83 live in-kernel (`sys_clock_gettime`, `sys_nanosleep`, `sys_timer_create`, `sys_timerfd_create`); timer-srv PD + real proxy behind `CONFIG_TIMER_SRV` (default 0, increment 1: proxy + PD land, OFF leg retained, QE port gates increment 2) | kernel keeps tick + replenishment + timeout faults; POSIX time is timer-srv RPC | #194 |
+| Time | 80–83 + 34 served by the timer-srv PD via the kernel proxy (`CONFIG_TIMER_SRV` default 1, M6 flip; `0` retired `#error`; in-kernel POSIX registries deleted) | kernel keeps tick + replenishment + timeout faults; POSIX time is timer-srv RPC | #194 |
 | VFS / FS | `vfs.cpp` core + 7 backends + fd table; vfs-srv shadows the kernel path (`vfs/vfs_srv.cpp`) | capability-mediated split with per-open channels; backends in PD | #517 (supersedes #47) |
 | Block | in-kernel AHCI / ATA / virtio; block-srv live path (`driver/block_srv.cpp`) | block PD owns device via SDF caps + IOMMU domain | #517 |
 | Drivers | PD sources `userspace/console.c` + `userspace/{serial,kbd,rtc,net}-pd.c` (legacy fb/block artifacts pending S5 deletion); kernel probing retained behind per-role knobs (NET row/PD + `net_client` landed in #476 S3; kernel virtio-net probe gated OFF under `CONFIG_DRIVER_PD_NET=1`) | PDs own devices; kernel keeps routing slots only | #476 |
@@ -145,7 +145,7 @@ number retired · **RETIRE** number retired without replacement ·
 | 31 | SIGNAL | live | MOVE → proc-mgr (#164) (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
 | 32 | SIGRETURN | live | MOVE → proc-mgr (#164) (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
 | 33 | ALARM | live | KEEP (per-task tick-counter signal delivery stays kernel-internal; #194 decided STAYS, sleeper-wake leg dead under ON) |
-| 34 | GETTOD | live | MOVE → timer-srv |
+| 34 | GETTOD | live | SHIPPED → timer-srv anchor cell (M6) |
 | 35 | UNAME | live | MOVE → supervisor RPC (static data) |
 | 36 | PAUSE | RETIRED (landed, F20 #572: 0 libc callers; slot = sys_unimplemented) | — |
 | 37–40 | BUF_ALLOC, BUF_FREE, BUF_MAP, BUF_UNMAP | live | MOVE → SHM-manager |
@@ -180,7 +180,7 @@ number retired · **RETIRE** number retired without replacement ·
 | 77 | SET_AFFINITY | live (`Scheduler::set_affinity_err`) | KEEP mechanism; placement policy → sched-policy srv (proxy landed, knob 0; flip at M15) |
 | 78 | GET_AFFINITY | live | KEEP |
 | 79 | TIMES | live (`Scheduler::read_times`) | KEEP |
-| 80–83 | CLOCK_GETTIME, NANOSLEEP, TIMER_CREATE, TIMERFD_CREATE | live in-kernel | MOVE → timer-srv |
+| 80–83 | CLOCK_GETTIME, NANOSLEEP, TIMER_CREATE, TIMERFD_CREATE | live | SHIPPED → timer-srv (M6 flip) |
 | 84 | ABI_VERSION | live | KEEP |
 | 85 | TLS_SET | live | KEEP |
 | 86–90 | TASK_DEBUG_ATTACH / READ_REGS / WRITE_REGS / READ_MEM / WRITE_MEM | live under `CONFIG_DEBUG`, ENOSYS in release | KEEP-D |
@@ -694,19 +694,27 @@ Each subsection gives: (1) current vs end state and syscall mapping,
 
 ### 8.4 Timer service and timekeeping (#194)
 
-1. **State.** Increment 1 (landed, default 0): the timer-srv PD serves the
-   full deadline engine and `time/timer_srv.cpp` proxies it (wire v2,
-   `CONFIG_TIMER_SRV`); the in-kernel POSIX registries stay compiled
-   (OFF leg) until QE ports `test_posix_time` (increment 2 deletes).
-   End state: kernel keeps tick, budget replenishment and timeout
-   faults; timer-srv multiplexes all POSIX time. Syscalls: moves 34,
-   80–83; keeps 5 and 33 (ALARM stays — per-task tick-counter signal
-   delivery is kernel-internal; the sleeper-wake leg is dead under ON).
+1. **State.** Shipped (M6 flip): `CONFIG_TIMER_SRV` default 1; the
+   timer-srv PD serves the full deadline engine and `time/timer_srv.cpp`
+   proxies it (wire v2). `CONFIG_TIMER_SRV=0` is retired (`#error`); the
+   in-kernel POSIX timer/timerfd/anchor registries and OFF handler bodies
+   are deleted. Kernel keeps tick, budget replenishment and timeout
+   faults (closed-reference follow-ups #190 fault design/budget and #192
+   irq-mux — periodic RTC ticks remain polled-only in #194); timer-srv
+   multiplexes all POSIX time. The kernel-internal timed-park sleep
+   registry (`PosixTime::sleep_arm/sleep_cancel/sleep_fire/drain_owner/
+   reapply_wakes/snapshot_reset` + conversions) stays (INV-T2-R).
+   Syscalls: moves 34, 80–83; keeps 5 and 33 (ALARM stays — per-task
+   tick-counter signal delivery is kernel-internal; sleeper-wake dead).
 2. **Invariants.** timer-srv state is fixed-size; the client table size is an
    SDF parameter. Sleeping clients block in bounded `RECEIVE` or
    `NOTIFY_WAIT`, never in a kernel timer wheel after the flip.
-3. **Protocol.** 48 B `TimerRpc`; replies validated on server pid, epoch,
-   owner id + generation, timer id + slot generation (`timer-srv.md`).
+3. **Protocol.** 48 B `TimerRpc`; sync replies (`0xF0000002`) validated
+   on type + sender + op echo + epoch + owner id/generation; async fire
+   events use `0xF0000003` + token + slot generation (INV-D5 typed
+   replies, `reply_type` filter; `timer-srv.md`). Unarmed slots carry
+   `deadline_ns == 0` and never fire / never set the idle wait (INV-D2/
+   D3). Anchor uses monotone offset floors on both sides (INV-D4).
    timer-srv's own wake source is a tick Notify from the kernel —
    satisfied BY the wheel-expiry message wake (`ipc_recv_timeout`
    returns on it; no per-tick broadcast exists or is added).
@@ -1219,7 +1227,7 @@ Every rule is verified by a kill/restart cycle under `test_isolate` with
   (issue #546-A, taxonomy in `irq-preemption-contract.md` §9).
 
 - Each server lands behind `CONFIG_<X>_SRV`, default 0, following
-  `CONFIG_TIMER_SRV`.
+  `CONFIG_TIMER_SRV` (now shipped 1; `CONFIG_TIMER_SRV=0` retired).
 - A certified build SHALL select exactly one path per subsystem (kernel or
   server) at compile time. Runtime failover from a crashed server back into
   kernel code SHALL NOT exist.
@@ -1315,7 +1323,7 @@ before every kernel deletion.
 | M3 | Direct switch on Call / REPLY_RECV; reply token (F3, #398, Q2, Q3) | M2 | `ipc`, `bench` |
 | M4 | mem-mgr bootstrap: root task Untyped handover, frozen pools, BufferPool fallback removed, user-page budget (F10) | M3 | `core_memory`, `capability` |
 | M5 | Supervisor skeleton: watches all PDs, interim restart (dispose own slots + `sdf_rebind`, §8.7 item 3), epoch publish; cap-broker policy serving (#515, landed behind `ENFORCE=0`; authorize flip is the next milestone); `daemon_mgr` interim. Full revoke-then-retype restart and N2/N3 follow at M12 | M1 | `servers`, `cap_broker` |
-| M6 | timer-srv flip (increment 1 landed: proxy real, PD serves, default 0; increment 2 deletes OFF leg after the QE `test_posix_time` port; close needs `srv_timer` 3/3 + 2×3 matrix) | M3, M5 | `deadline` |
+| M6 | timer-srv flip SHIPPED (`CONFIG_TIMER_SRV=1`, OFF leg deleted, D1–D5 fixed; close needs `srv_timer` 3/3 + 2×3 matrix) | M3, M5 | `deadline` |
 | M7 | log-srv flip | M3, M5 | `logging_debug` |
 | M8 | IRQ hardening (x86 limiter, level mask, `pending` saturation, single waiter), then irq-mux config role (F8, #192) | M2 | `capability`, `drivers` |
 | M9 | Driver PDs → block-srv → VFS (#476, #517) | M4, M8 | `drivers`, `storage`, `block_srv_live`, `vfs_srv_live` |

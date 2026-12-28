@@ -649,13 +649,12 @@
 #define CONFIG_TIMER_SRV_MAX_TIMERFDS 32
 #endif
 
-/// Timer/Event externalization master switch (issue #241, strangler step a).
-/// 0 = today's in-kernel wheel (shipped default; bit-identical behavior).
-/// 1 = timer-srv PD serves async timeouts; kernel keeps tick + budget only.
-/// All timer-srv kernel code is `#if CONFIG_TIMER_SRV`-guarded (empty TU
-/// when 0); no runtime `if` on this knob. Default: 0.
+/// Timer/Event externalization master switch (issue #194, M6 flip).
+/// Shipped default 1: timer-srv PD serves all POSIX time (CLOCK_GETTIME/
+/// NANOSLEEP/TIMER_*/TIMERFD_*); kernel keeps tick + budget only.
+/// 0 is RETIRED (#error below): POSIX is out of the kernel.
 #ifndef CONFIG_TIMER_SRV
-#define CONFIG_TIMER_SRV 0
+#define CONFIG_TIMER_SRV 1
 #endif
 
 /// Timer-srv fault-injection surface (issue #241, strangler step c).
@@ -1778,8 +1777,8 @@ extern "C" void panic(const char *msg);
 #if CONFIG_WATCHDOG_GRACE_TICKS < 0
 #error "CONFIG_WATCHDOG_GRACE_TICKS must be >= 0 (default 500)"
 #endif
-#if CONFIG_TIMER_SRV != 0 && CONFIG_TIMER_SRV != 1
-#error "CONFIG_TIMER_SRV must be 0 or 1 (default 0)"
+#if CONFIG_TIMER_SRV != 1
+#error "CONFIG_TIMER_SRV=0 is retired (#194 M6): timer-srv is the only time path"
 #endif
 #if CONFIG_TIMER_SRV_FAULT_INJECT != 0 && CONFIG_TIMER_SRV_FAULT_INJECT != 1
 #error "CONFIG_TIMER_SRV_FAULT_INJECT must be 0 or 1 (default 0)"

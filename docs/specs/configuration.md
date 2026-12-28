@@ -261,11 +261,14 @@ harness recovers a digit-free-suffixed summary block (F21 residuals,
    assert; `meson compile check-config` is unchanged and still not part of `tools/meson/build.sh`.
 
 ### 1.12 Server PD externalization (issues #47, #48, #241, strangler step a)
-Defaults since #750 S5-C: `CONFIG_TIMER_SRV` (0) · `CONFIG_VFS_SRV` (1) ·
+Defaults since #750 S5-C (timer-srv flipped in #194 M6):
+`CONFIG_TIMER_SRV` (1; 0 retired `#error`) · `CONFIG_VFS_SRV` (1) ·
 `CONFIG_BLOCK_SRV` (1) · `CONFIG_DRIVER_PD_{SERIAL,KBD,RTC,FB,NET}` (1;
 `KBD` x86_64 only, 0 off-x86; retired `BLOCK` 0) ·
 `CONFIG_*_FAULT_INJECT` (0 each) · `CONFIG_DRIVER_PD_MAX_CAPS` (8).
-Explicit 0 overrides keep the legacy in-kernel behavior. Rules enforced by
+Explicit 0 overrides keep the legacy in-kernel behavior — EXCEPT
+`CONFIG_TIMER_SRV` whose 0 is retired by `#error` (single time path, M6).
+Rules enforced by
 `#error` guards in `nexios_config.h`: every knob is 0|1; fault-inject
 requires its server knob; `CONFIG_DRIVER_PD_BLOCK` is retired (#476 — the
 sole block owner is `CONFIG_BLOCK_SRV`, and enabling the retired knob

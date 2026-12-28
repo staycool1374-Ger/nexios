@@ -1,1083 +1,1861 @@
-diff --git a/src/kernel/cap/cap.cpp b/src/kernel/cap/cap.cpp
-index 292bf940b..2a060e0e3 100644
---- a/src/kernel/cap/cap.cpp
-+++ b/src/kernel/cap/cap.cpp
-@@ -45,6 +45,12 @@
- #include <kernel/task/sched_context.hpp>
- #include <kernel/task/task.hpp>
- #include <kernel/task/tick_watchdog.hpp>
-+#include <kernel/memory/vmm.hpp>
-+#include <kernel/memory/pmm.hpp>
-+#include <kernel/cap/vspace_map.hpp>
-+#include <kernel/cap/carve_binding.hpp>
-+#include <kernel/arch/page_table.hpp>
-+#include <constants.hpp>
+diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
+index 8b13e8dbb..9e2e2c640 100644
+--- a/docs/specs/configuration.md
++++ b/docs/specs/configuration.md
+@@ -261,11 +261,14 @@ harness recovers a digit-free-suffixed summary block (F21 residuals,
+    assert; `meson compile check-config` is unchanged and still not part of `tools/meson/build.sh`.
  
- // Placement new (defined in lib/new.cpp, no <new> header in freestanding)
- inline void *operator new(unsigned long, void *placement) noexcept {
-@@ -1656,5 +1662,96 @@ void cwd_set_handle(CwdState &state, const char *path,
-     cwd_pack_handle(state, ino, epoch == 0 ? 1 : epoch);
- }
+ ### 1.12 Server PD externalization (issues #47, #48, #241, strangler step a)
+-Defaults since #750 S5-C: `CONFIG_TIMER_SRV` (0) · `CONFIG_VFS_SRV` (1) ·
++Defaults since #750 S5-C (timer-srv flipped in #194 M6):
++`CONFIG_TIMER_SRV` (1; 0 retired `#error`) · `CONFIG_VFS_SRV` (1) ·
+ `CONFIG_BLOCK_SRV` (1) · `CONFIG_DRIVER_PD_{SERIAL,KBD,RTC,FB,NET}` (1;
+ `KBD` x86_64 only, 0 off-x86; retired `BLOCK` 0) ·
+ `CONFIG_*_FAULT_INJECT` (0 each) · `CONFIG_DRIVER_PD_MAX_CAPS` (8).
+-Explicit 0 overrides keep the legacy in-kernel behavior. Rules enforced by
++Explicit 0 overrides keep the legacy in-kernel behavior — EXCEPT
++`CONFIG_TIMER_SRV` whose 0 is retired by `#error` (single time path, M6).
++Rules enforced by
+ `#error` guards in `nexios_config.h`: every knob is 0|1; fault-inject
+ requires its server knob; `CONFIG_DRIVER_PD_BLOCK` is retired (#476 — the
+ sole block owner is `CONFIG_BLOCK_SRV`, and enabling the retired knob
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index 55ad72d6e..942823d3f 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -93,7 +93,7 @@ tracking issue; it is never presented as already true.
+ | IPC | per-task `MessageQueue`; `send` / `recv` (optional arg3 timeout, 0 = forever) / `send_sync`; FAST register path (48 B); SHM SPSC rings; Notify | keep core; add reply object + `REPLY_RECV`, direct switch on Call/ReplyRecv, death wake of reply waiters | #190, F3, F7 |
+ | Memory | PMM + `MemPool` (hard-coded table `memory/mempool.cpp:MemPool::init`) + `BufferPool`; Untyped carve (`CAP_RETYPE`, single fixed target); `FRAME_CREATE` allocates from PMM | kernel allocation-free after handover; frame/region manager PD owns Untyped; creation by retype only | #193 |
+ | IRQ | `IrqDelivery` slots; modes WAIT / NOTIFY / WAIT_ACK; MSI-X; storm limiter on aarch64 + riscv64 only | kernel routes direct to the owning PD; irq-mux owns configuration, sharing and IRTE only | #192, F8 |
+-| Time | 80–83 live in-kernel (`sys_clock_gettime`, `sys_nanosleep`, `sys_timer_create`, `sys_timerfd_create`); timer-srv PD + real proxy behind `CONFIG_TIMER_SRV` (default 0, increment 1: proxy + PD land, OFF leg retained, QE port gates increment 2) | kernel keeps tick + replenishment + timeout faults; POSIX time is timer-srv RPC | #194 |
++| Time | 80–83 + 34 served by the timer-srv PD via the kernel proxy (`CONFIG_TIMER_SRV` default 1, M6 flip; `0` retired `#error`; in-kernel POSIX registries deleted) | kernel keeps tick + replenishment + timeout faults; POSIX time is timer-srv RPC | #194 |
+ | VFS / FS | `vfs.cpp` core + 7 backends + fd table; vfs-srv shadows the kernel path (`vfs/vfs_srv.cpp`) | capability-mediated split with per-open channels; backends in PD | #517 (supersedes #47) |
+ | Block | in-kernel AHCI / ATA / virtio; block-srv live path (`driver/block_srv.cpp`) | block PD owns device via SDF caps + IOMMU domain | #517 |
+ | Drivers | PD sources `userspace/console.c` + `userspace/{serial,kbd,rtc,net}-pd.c` (legacy fb/block artifacts pending S5 deletion); kernel probing retained behind per-role knobs (NET row/PD + `net_client` landed in #476 S3; kernel virtio-net probe gated OFF under `CONFIG_DRIVER_PD_NET=1`) | PDs own devices; kernel keeps routing slots only | #476 |
+@@ -145,7 +145,7 @@ number retired · **RETIRE** number retired without replacement ·
+ | 31 | SIGNAL | live | MOVE → proc-mgr (#164) (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+ | 32 | SIGRETURN | live | MOVE → proc-mgr (#164) (mechanism in caller context; verdict under `CONFIG_PROC_MGR`, debug 1 / release 0; retirement gated on the release flip) |
+ | 33 | ALARM | live | KEEP (per-task tick-counter signal delivery stays kernel-internal; #194 decided STAYS, sleeper-wake leg dead under ON) |
+-| 34 | GETTOD | live | MOVE → timer-srv |
++| 34 | GETTOD | live | SHIPPED → timer-srv anchor cell (M6) |
+ | 35 | UNAME | live | MOVE → supervisor RPC (static data) |
+ | 36 | PAUSE | RETIRED (landed, F20 #572: 0 libc callers; slot = sys_unimplemented) | — |
+ | 37–40 | BUF_ALLOC, BUF_FREE, BUF_MAP, BUF_UNMAP | live | MOVE → SHM-manager |
+@@ -180,7 +180,7 @@ number retired · **RETIRE** number retired without replacement ·
+ | 77 | SET_AFFINITY | live (`Scheduler::set_affinity_err`) | KEEP mechanism; placement policy → sched-policy srv (proxy landed, knob 0; flip at M15) |
+ | 78 | GET_AFFINITY | live | KEEP |
+ | 79 | TIMES | live (`Scheduler::read_times`) | KEEP |
+-| 80–83 | CLOCK_GETTIME, NANOSLEEP, TIMER_CREATE, TIMERFD_CREATE | live in-kernel | MOVE → timer-srv |
++| 80–83 | CLOCK_GETTIME, NANOSLEEP, TIMER_CREATE, TIMERFD_CREATE | live | SHIPPED → timer-srv (M6 flip) |
+ | 84 | ABI_VERSION | live | KEEP |
+ | 85 | TLS_SET | live | KEEP |
+ | 86–90 | TASK_DEBUG_ATTACH / READ_REGS / WRITE_REGS / READ_MEM / WRITE_MEM | live under `CONFIG_DEBUG`, ENOSYS in release | KEEP-D |
+@@ -694,19 +694,27 @@ Each subsection gives: (1) current vs end state and syscall mapping,
  
+ ### 8.4 Timer service and timekeeping (#194)
+ 
+-1. **State.** Increment 1 (landed, default 0): the timer-srv PD serves the
+-   full deadline engine and `time/timer_srv.cpp` proxies it (wire v2,
+-   `CONFIG_TIMER_SRV`); the in-kernel POSIX registries stay compiled
+-   (OFF leg) until QE ports `test_posix_time` (increment 2 deletes).
+-   End state: kernel keeps tick, budget replenishment and timeout
+-   faults; timer-srv multiplexes all POSIX time. Syscalls: moves 34,
+-   80–83; keeps 5 and 33 (ALARM stays — per-task tick-counter signal
+-   delivery is kernel-internal; the sleeper-wake leg is dead under ON).
++1. **State.** Shipped (M6 flip): `CONFIG_TIMER_SRV` default 1; the
++   timer-srv PD serves the full deadline engine and `time/timer_srv.cpp`
++   proxies it (wire v2). `CONFIG_TIMER_SRV=0` is retired (`#error`); the
++   in-kernel POSIX timer/timerfd/anchor registries and OFF handler bodies
++   are deleted. Kernel keeps tick, budget replenishment and timeout
++   faults (closed-reference follow-ups #190 fault design/budget and #192
++   irq-mux — periodic RTC ticks remain polled-only in #194); timer-srv
++   multiplexes all POSIX time. The kernel-internal timed-park sleep
++   registry (`PosixTime::sleep_arm/sleep_cancel/sleep_fire/drain_owner/
++   reapply_wakes/snapshot_reset` + conversions) stays (INV-T2-R).
++   Syscalls: moves 34, 80–83; keeps 5 and 33 (ALARM stays — per-task
++   tick-counter signal delivery is kernel-internal; sleeper-wake dead).
+ 2. **Invariants.** timer-srv state is fixed-size; the client table size is an
+    SDF parameter. Sleeping clients block in bounded `RECEIVE` or
+    `NOTIFY_WAIT`, never in a kernel timer wheel after the flip.
+-3. **Protocol.** 48 B `TimerRpc`; replies validated on server pid, epoch,
+-   owner id + generation, timer id + slot generation (`timer-srv.md`).
++3. **Protocol.** 48 B `TimerRpc`; sync replies (`0xF0000002`) validated
++   on type + sender + op echo + epoch + owner id/generation; async fire
++   events use `0xF0000003` + token + slot generation (INV-D5 typed
++   replies, `reply_type` filter; `timer-srv.md`). Unarmed slots carry
++   `deadline_ns == 0` and never fire / never set the idle wait (INV-D2/
++   D3). Anchor uses monotone offset floors on both sides (INV-D4).
+    timer-srv's own wake source is a tick Notify from the kernel —
+    satisfied BY the wheel-expiry message wake (`ipc_recv_timeout`
+    returns on it; no per-tick broadcast exists or is added).
+@@ -1219,7 +1227,7 @@ Every rule is verified by a kill/restart cycle under `test_isolate` with
+   (issue #546-A, taxonomy in `irq-preemption-contract.md` §9).
+ 
+ - Each server lands behind `CONFIG_<X>_SRV`, default 0, following
+-  `CONFIG_TIMER_SRV`.
++  `CONFIG_TIMER_SRV` (now shipped 1; `CONFIG_TIMER_SRV=0` retired).
+ - A certified build SHALL select exactly one path per subsystem (kernel or
+   server) at compile time. Runtime failover from a crashed server back into
+   kernel code SHALL NOT exist.
+@@ -1315,7 +1323,7 @@ before every kernel deletion.
+ | M3 | Direct switch on Call / REPLY_RECV; reply token (F3, #398, Q2, Q3) | M2 | `ipc`, `bench` |
+ | M4 | mem-mgr bootstrap: root task Untyped handover, frozen pools, BufferPool fallback removed, user-page budget (F10) | M3 | `core_memory`, `capability` |
+ | M5 | Supervisor skeleton: watches all PDs, interim restart (dispose own slots + `sdf_rebind`, §8.7 item 3), epoch publish; cap-broker policy serving (#515, landed behind `ENFORCE=0`; authorize flip is the next milestone); `daemon_mgr` interim. Full revoke-then-retype restart and N2/N3 follow at M12 | M1 | `servers`, `cap_broker` |
+-| M6 | timer-srv flip (increment 1 landed: proxy real, PD serves, default 0; increment 2 deletes OFF leg after the QE `test_posix_time` port; close needs `srv_timer` 3/3 + 2×3 matrix) | M3, M5 | `deadline` |
++| M6 | timer-srv flip SHIPPED (`CONFIG_TIMER_SRV=1`, OFF leg deleted, D1–D5 fixed; close needs `srv_timer` 3/3 + 2×3 matrix) | M3, M5 | `deadline` |
+ | M7 | log-srv flip | M3, M5 | `logging_debug` |
+ | M8 | IRQ hardening (x86 limiter, level mask, `pending` saturation, single waiter), then irq-mux config role (F8, #192) | M2 | `capability`, `drivers` |
+ | M9 | Driver PDs → block-srv → VFS (#476, #517) | M4, M8 | `drivers`, `storage`, `block_srv_live`, `vfs_srv_live` |
+diff --git a/docs/specs/timer-srv.md b/docs/specs/timer-srv.md
+index f46d3ac9c..fd199ad26 100644
+--- a/docs/specs/timer-srv.md
++++ b/docs/specs/timer-srv.md
+@@ -1,11 +1,14 @@
+ # timer-srv — Timer/Event Externalization Proxy (issue #194)
+ 
+-Increment 1 (landed, `CONFIG_TIMER_SRV` default 0): the userspace timer-srv
+-PD serves the full deadline engine and `time/timer_srv.cpp` proxies it.
+-The in-kernel POSIX registries stay compiled (OFF leg) until QE ports
+-`test_posix_time`; increment 2 deletes the OFF bodies (close criteria:
+-POSIX provably out of kernel + `srv_timer` 3/3 + `timing_core` green on
+-the 2×3 release matrix).
++Shipped contract (`CONFIG_TIMER_SRV` default 1, issue #194 M6): the
++userspace timer-srv PD serves the complete POSIX time surface
++(CLOCK_GETTIME/NANOSLEEP/TIMER_*/TIMERFD_*) and `time/timer_srv.cpp`
++proxies it. `CONFIG_TIMER_SRV=0` is retired with a compile-time `#error`;
++the in-kernel POSIX timer/timerfd registries and the OFF handler bodies
++are deleted (INV-T7 single compile path). Only the kernel-internal
++timed-park sleep registry (`PosixTime::sleep_arm/sleep_cancel/sleep_fire/
++drain_owner/reapply_wakes/snapshot_reset` + value conversions) stays in
++`time/posix_time.cpp` (INV-T2-R: park_lock, task cleanup, tick re-apply).
+ 
+ ## Wire
+ 
+@@ -21,9 +24,14 @@ with `-EPROTO` (fail-closed, never guesses).
+ 
+ Flags: bit0 DEGRADED (RTC unavailable, tick-derived), bit1 RTC_NEVER
+ (device absent — riscv no-goldfish refuses the mtime-1970 lie), bit2
+-STALE_TOKEN (named slot missed). Async fire events use message type
+-`0xF0000002` (userspace `MSG_TYPE_REPLY`); sync RPCs key on
+-sender+epoch+owner, async waiters additionally match type + token.
++STALE_TOKEN (named slot missed). Message types (INV-D5): sync RPC replies
++use `0xF0000002` (`kTimerSrvReplyType` / `MSG_TYPE_REPLY`), async fire
++events (`TIMERFD_EXPIRED`, `SLEEP_REQUEST`) use `0xF0000003`
++(`kTimerSrvEventType` / `MSG_TYPE_EVENT`). Sync reply matching requires
++type + sender + op echo + epoch + owner (`rpc_once` / `check_reply`), and
++the kernel reply selectors take a `reply_type` filter (0 = wildcard for
++all other IPC callers) so a queued fire event can never be consumed as a
++sync RPC reply; async waiters match type + token + epoch + owner.
+ 
+ ## Lifecycle / epoch / tombstones
+ 
+@@ -58,6 +66,14 @@ that case; idle (no deadline) blocks forever and is purely
+ message-woken. Boot tick-rate calibration is bounded (64 iterations,
+ division-by-zero guarded → 1 ms/tick + DEGRADED).
+ 
++Unarmed sentinel (INV-D2/D3): `deadline_ns == 0` means "occupies a slot,
++not armed" in `g_timers`, `g_timerfds` and `g_sleeps` (set by
++TIMER_CREATE / TIMERFD_CREATE / SETTIME(value=0)). `tmr_fire_due` skips
++`deadline_ns == 0` (an unarmed slot never fires, never auto-deletes,
++never bumps its generation) and `tmr_next_deadline` skips it too (an
++unarmed slot never makes `best` 0; `tmr_next_deadline() == 0` iff no
++armed deadline exists).
 +
- } // namespace cap
-+
-+// ---------------------------------------------------------------------------
-+// Issue #789 (INV-RECLAIM-1): user-half empty page-table reclaim on unmap.
-+// Implemented in this pinned-growth TU (cap.cpp) so the footprint manifest
-+// per-file ceilings hold; VSpaceMap/carved-cap coupling lives in this
-+// subsystem.  VMM::reclaim_empty_user_tables is a VMM member declared in vmm.hpp.
-+// ---------------------------------------------------------------------------
-+namespace {
-+
-+/// @brief Preallocated user windows exempt from empty-table reclaim
-+///        (INV-RECLAIM-1(f); same-pml4/same-base merged to widest range;
-+///        overflow latches a fail-closed no-reclaim flag).
-+struct PreallocWin { uint64_t pml4; uint64_t base; uint64_t end; };
-+constexpr size_t kPreallocWinMax = 32;
-+PreallocWin g_prealloc_wins[kPreallocWinMax] = {};
-+size_t g_prealloc_win_count = 0;
-+bool g_prealloc_win_overflow = false;
-+
-+bool prealloc_window_hit(uint64_t pml4_phys, uint64_t va) {
-+    for (size_t i = 0; i < g_prealloc_win_count; ++i) {
-+        if (g_prealloc_wins[i].pml4 == pml4_phys &&
-+            va >= g_prealloc_wins[i].base && va < g_prealloc_wins[i].end) {
-+            return true;
-+        }
-+    }
-+    return false;
-+}
-+
-+} // namespace
-+
-+void VMM::note_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
-+                               uint64_t end_va) {
-+    for (size_t i = 0; i < g_prealloc_win_count; ++i) {
-+        if (g_prealloc_wins[i].pml4 == pml4_phys &&
-+            g_prealloc_wins[i].base == base_va) {
-+            if (end_va > g_prealloc_wins[i].end) g_prealloc_wins[i].end = end_va;
-+            return;
-+        }
-+    }
-+    if (g_prealloc_win_count >= kPreallocWinMax) {
-+        g_prealloc_win_overflow = true; // fail closed: no reclaim at all
-+        return;
-+    }
-+    g_prealloc_wins[g_prealloc_win_count++] =
-+        PreallocWin{pml4_phys, base_va, end_va};
-+}
-+
-+void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
-+    // Guards (a)-(k), stop at first refusal (leak-safe, never panics).
-+    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) return; // (a)
-+    if (cap::carve_root_is_activated(pml4_phys)) return;         // (k)
-+    if (g_prealloc_win_overflow ||
-+        prealloc_window_hit(pml4_phys, virt_addr)) return;       // (f)
-+    size_t idx[4] = {0, 0, 0, 0};
-+    vmm_arch_walk_indices(virt_addr, idx);
-+    if (idx[0] >= arch::PML4_USER_COUNT) return;                 // (b)
-+    const unsigned levels = vmm_arch_walk_levels();
-+    if (levels < 2u || levels > 4u) return;
-+    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
-+    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
-+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-+    table_ptr[0] = reinterpret_cast<uint64_t *>(
-+        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
-+    for (unsigned level = 0; level + 1 < levels; ++level) {      // (c)/(g)
-+        const uint64_t entry = table_ptr[level][idx[level]];
-+        if ((entry & PAGE_PRESENT) == 0 || !is_table_entry(entry, level))
-+            return;
-+        const uint64_t child = vmm_arch_table_child(entry);
-+        if (child == 0 || !PMM::is_managed_page(child) ||
-+            !PMM::is_allocated(child))
-+            return;
-+        entry_ptr[level] = &table_ptr[level][idx[level]];
-+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
-+        table_ptr[level + 1] =
-+            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
-+    }
-+    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
-+        bool empty = true;
-+        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
-+            if (table_ptr[lvl][i] != 0) { empty = false; break; }
-+        }
-+        if (!empty) return;                                      // (c)
-+        const uint64_t tp = vmm_arch_table_child(*entry_ptr[lvl - 1]);
-+        if (!PMM::is_managed_page(tp) || !PMM::is_user_page(tp)) return; // (d)
-+        if (cap::VSpaceMap::is_linked(tp)) return;               // (e)
-+        *entry_ptr[lvl - 1] = 0;                                 // (h)
-+        PMM::free_page(tp);
-+    }
-+}
-+
- } // namespace kernel
-diff --git a/src/kernel/cap/vspace_map.hpp b/src/kernel/cap/vspace_map.hpp
-index d41451cac..37fedb2cd 100644
---- a/src/kernel/cap/vspace_map.hpp
-+++ b/src/kernel/cap/vspace_map.hpp
-@@ -150,11 +150,7 @@ class VSpaceMap {
-     static void snapshot_reset() noexcept;
-     /// @brief Number of live registry slots (test accessor).
-     static size_t live_count() noexcept;
--    /// @brief True when @p table_phys holds a live link.  Production
--    ///        caller: VMM::reclaim_empty_user_tables (issue #789,
--    ///        INV-RECLAIM-1(e)) — a carved-VSpace table page is
--    ///        PMM-USER-owned but cap-owned, so unmap reclaim must never
--    ///        free or unlink it; test code also reads this accessor.
-+    /// @brief True when @p table_phys holds a live link (VMM reclaim #789 / test).
-     static bool is_linked(uint64_t table_phys) noexcept;
+ ## Cancellation exactness (INV-T5)
  
-   private:
-diff --git a/src/kernel/ipc/ipc.cpp b/src/kernel/ipc/ipc.cpp
-index ac6da7a42..4d37ef40d 100644
---- a/src/kernel/ipc/ipc.cpp
-+++ b/src/kernel/ipc/ipc.cpp
-@@ -355,7 +355,8 @@ bool MessageQueue::pop_from_sender_clamped(Message &out, uint32_t max_size,
- ///        Token-less or wrong-token messages from the same sender are
- ///        never touched — they stay queued for their real consumer.
- size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
--                                          uint32_t token) const {
-+                                          uint32_t token,
-+                                          uint64_t reply_type) const {
-     size_t best_prio = IPC_PRIORITY_LEVELS + 1;
-     size_t best_idx = IPC_MAX_QUEUE_MSG;
-     for (size_t i = 0; i < count; ++i) {
-@@ -364,6 +365,9 @@ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
-             continue;
-         if (reply_tok[idx] != token)
-             continue;
-+        // INV-D5: typed replies (reply_type 0 = wildcard, legacy).
-+        if (reply_type != 0 && msgs[idx].type != reply_type)
-+            continue;
-         if (msgs[idx].priority < best_prio) {
-             best_prio = msgs[idx].priority;
-             best_idx = idx;
-@@ -375,9 +379,9 @@ size_t MessageQueue::find_best_reply_from(uint64_t sender_id,
- }
+ Every server-issued client event carries
+@@ -80,14 +96,20 @@ period (counts split across reads, never lost, never doubled).
  
- bool MessageQueue::pop_reply_from(Message &out, uint64_t sender_id,
--                                  uint32_t token) {
-+                                  uint32_t token, uint64_t reply_type) {
-     sync::ParkLockGuard guard(lock_, "mq:pop_reply_from");
--    size_t best_idx = find_best_reply_from(sender_id, token);
-+    size_t best_idx = find_best_reply_from(sender_id, token, reply_type);
-     if (best_idx >= IPC_MAX_QUEUE_MSG)
-         return false;
+ `rtc-pd` feeds the server (`ANCHOR_PUSH`: value_ns = wall ns,
+ interval_ns = mono ns at read, flags = `RTC_NEVER` when the device is
+-absent). The server latches monotone (backward samples hold + count).
+-The kernel answers REALTIME/`SYS_GETTOD` from its lock-free anchor cell
+-(saturating `anchor + (mono - mono_at_anchor)`), wait-free once
+-published; boot fallback (one RTC read) covers early boot. The cell
+-refreshes by poll-on-stale: every sync proxy RPC refreshes while
+-invalid, and REALTIME/GETTOD poll while invalid (bounded, fail-closed);
+-`rtc-pd` restart invalidates the cell (re-poll on next read). No client
+-ever blocks on a wall-clock read; no per-tick broadcast exists.
++absent). INV-D4 — monotone offset floors on both sides: the server keeps
++`g_anchor_off_ns = max(0, wall_ns - mono_ns)` (a lagging RTC sample holds
++the floor and counts `g_rewind_events`; a forward sample raises it) and
++reports the clamped pair `(mono_ref + floor, mono_ref)`. The kernel keeps
++one atomic floor `g_anchor_offset_ns` updated by a bounded CAS-max in
++`publish_anchor` (`anchor_ns - mono_at_anchor_ns`, never lowered); the
++lock-free `anchor_realtime_ns()` returns `sat_add(ns_monotonic(), floor)`
++— monotone in both arguments by construction. `anchor_invalidate()`
++(rtc-pd restart path) clears validity only, never the floor, so an
++invalidate/refresh/re-feed cycle can never step CLOCK_REALTIME backwards.
++Boot fallback (one RTC read) covers early boot; the cell refreshes by
++poll-on-stale (sync proxy RPCs and REALTIME/GETTOD while invalid,
++bounded fail-closed). No client ever blocks on a wall-clock read; no
++per-tick broadcast exists.
+ MONOTONIC answers from the HRT clock directly (no RPC — this is also
+ what lets the server itself call `clock_gettime` without recursing).
  
-@@ -387,10 +391,10 @@ bool MessageQueue::pop_reply_from(Message &out, uint64_t sender_id,
- }
+@@ -97,9 +119,11 @@ it and resyncs forward monotonically (never backwards).
  
- bool MessageQueue::pop_reply_from_clamped(Message &out, uint32_t max_size,
--                                          uint64_t sender_id,
--                                          uint32_t token) {
-+                                          uint64_t sender_id, uint32_t token,
-+                                          uint64_t reply_type) {
-     sync::ParkLockGuard guard(lock_, "mq:pop_reply_from_clamped");
--    size_t best_idx = find_best_reply_from(sender_id, token);
-+    size_t best_idx = find_best_reply_from(sender_id, token, reply_type);
-     if (best_idx >= IPC_MAX_QUEUE_MSG)
-         return false;
-     if (msgs[best_idx].data_size > max_size)
-@@ -401,9 +405,11 @@ bool MessageQueue::pop_reply_from_clamped(Message &out, uint32_t max_size,
-     return true;
- }
+ ## Bounded wait
  
--bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token) {
-+bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token,
-+                                  uint64_t reply_type) {
-     sync::ParkLockGuard guard(lock_, "mq:has_reply_from");
--    return find_best_reply_from(sender_id, token) < IPC_MAX_QUEUE_MSG;
-+    return find_best_reply_from(sender_id, token, reply_type) <
-+           IPC_MAX_QUEUE_MSG;
- }
+-Sync RPCs: `IPC::send_sync_bounded(dest, msg, reply, timeout_ticks)` with
+-guard `kRpcGuardTicks` (5000). Expiry returns false (`-EAGAIN` at the
+-syscall) — never a silent success, never a held block.
++Sync RPCs: `IPC::send_sync_bounded(dest, msg, reply, timeout_ticks,
++reply_type)` with guard `kRpcGuardTicks` (5000) and typed reply matching
++(`reply_type = kTimerSrvReplyType`; trailing default 0 = wildcard for all
++other IPC callers). Expiry returns false (`-EAGAIN` at the syscall) —
++never a silent success, never a held block.
  
- /// @brief Stamp sweep body (M3): every queued message from @p sender_id
-@@ -411,13 +417,17 @@ bool MessageQueue::has_reply_from(uint64_t sender_id, uint32_t token) {
- ///        its ticket still matches pop_reply_from (legacy-equivalent:
- ///        the old pop_from_sender consumed the same messages as replies).
- ///        Non-blocking try: Contended leaves everything untouched.
--bool MessageQueue::stamp_from_try(uint64_t sender_id, uint32_t token) {
-+bool MessageQueue::stamp_from_try(uint64_t sender_id, uint32_t token,
-+                                  uint64_t reply_type) {
-     if (!lock_.try_lock())
-         return false;
-     sync::spinlock_annotate_site(&lock_, "mq:stamp_from_try");
-     for (size_t i = 0; i < count; ++i) {
-         const size_t idx = (head + i) % IPC_MAX_QUEUE_MSG;
--        if (msgs[idx].sender_id == sender_id)
-+        // INV-D5: a typed wait never stamps another message type (an async
-+        // event from the same sender cannot become an RPC reply).
-+        if (msgs[idx].sender_id == sender_id &&
-+            (reply_type == 0 || msgs[idx].type == reply_type))
-             reply_tok[idx] = token;
-     }
-     lock_.unlock();
-@@ -507,12 +517,13 @@ MessageQueue::QueueProbe MessageQueue::probe_pop_from_sender_clamped(
- ///        additionally restricted to @p token.  Single try_lock; every path
- ///        unlocks exactly once.
- MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from(
--    Message &out, uint64_t sender_id, uint32_t token) {
-+    Message &out, uint64_t sender_id, uint32_t token, uint64_t reply_type) {
-     if (!lock_.try_lock())
-         return QueueProbe::Contended;
-     sync::spinlock_annotate_site(&lock_, "mq:probe_pop_reply_from");
-     QueueProbe result = QueueProbe::Empty;
--    const size_t best_idx = find_best_reply_from(sender_id, token);
-+    const size_t best_idx =
-+        find_best_reply_from(sender_id, token, reply_type);
-     if (best_idx < IPC_MAX_QUEUE_MSG) {
-         out = msgs[best_idx];
-         remove_at(best_idx);
-@@ -523,12 +534,14 @@ MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from(
- }
+ Async waits (`nsleep_wait`, `timerfd_deliver`): BLOCKED + dequeue +
+ reschedule (§11.1/§11.2), no locks held, no kernel timer. Wakers: (a)
+@@ -118,17 +142,22 @@ still wakes with `-EINTR` (with `rem` reported).
+ ## What stays in kernel (decided)
  
- MessageQueue::QueueProbe MessageQueue::probe_pop_reply_from_clamped(
--    Message &out, uint32_t max_size, uint64_t sender_id, uint32_t token) {
-+    Message &out, uint32_t max_size, uint64_t sender_id, uint32_t token,
-+    uint64_t reply_type) {
-     if (!lock_.try_lock())
-         return QueueProbe::Contended;
-     sync::spinlock_annotate_site(&lock_, "mq:probe_pop_reply_from_clamped");
-     QueueProbe result = QueueProbe::Empty;
--    const size_t best_idx = find_best_reply_from(sender_id, token);
-+    const size_t best_idx =
-+        find_best_reply_from(sender_id, token, reply_type);
-     if (best_idx < IPC_MAX_QUEUE_MSG) {
-         if (msgs[best_idx].data_size > max_size) {
-             result = QueueProbe::PresentOversized;
-@@ -1436,7 +1449,8 @@ bool IPC::send_sync(uint64_t dest_id, const Message &msg, Message &reply,
- errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-                                             const Message &msg,
-                                             Message &reply,
--                                            uint64_t timeout_ticks) noexcept {
-+                                            uint64_t timeout_ticks,
-+                                            uint64_t reply_type) noexcept {
-     // #776: exit restores the caller's pre-existing IF (see
-     // WaitIrqRestore for the #513 blocked no-guard case).
-     WaitIrqRestore wait_irq{};
-@@ -1570,8 +1584,9 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-             }
-         }
-         // M3 sweep (same send-to-publish race as send_sync).
--        (void)cur->msg_queue.stamp_from_try(dest_id, token);
--        bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token);
-+        (void)cur->msg_queue.stamp_from_try(dest_id, token, reply_type);
-+        bool got = cur->msg_queue.pop_reply_from(reply, dest_id, token,
-+                                                 reply_type);
-         if (got) {
-             __atomic_store_n(&cur->reply_wait, false, __ATOMIC_RELEASE);
-             __atomic_store_n(&cur->reply_wait_dest_id, 0, __ATOMIC_RELEASE);
-@@ -1617,7 +1632,7 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-              dest->generation !=
-                  __atomic_load_n(&cur->reply_wait_dest_gen, __ATOMIC_ACQUIRE));
-         if (dest_gone) {
--            if (cur->msg_queue.has_reply_from(dest_id, token)) {
-+            if (cur->msg_queue.has_reply_from(dest_id, token, reply_type)) {
-                 continue; // unclamped match present: consume next iteration
-             }
-             if (armed_here) {
-@@ -1662,11 +1677,12 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
-             __atomic_store_n(&cur->reply_ticket,
-                              token | kReplyTicketLive,
-                              __ATOMIC_RELEASE);
--            (void)cur->msg_queue.stamp_from_try(dest_id, token);
-+            (void)cur->msg_queue.stamp_from_try(dest_id, token, reply_type);
-             using QP = MessageQueue::QueueProbe;
-             // M3: token-scoped probe (only the one-shot reply counts).
-             const QP probe =
--                cur->msg_queue.probe_pop_reply_from(reply, dest_id, token);
-+                cur->msg_queue.probe_pop_reply_from(reply, dest_id, token,
-+                                                    reply_type);
-             if (probe == QP::Consumed)
-                 IPC::ipc_probe_hit_mark();
-             else if (probe == QP::Contended)
-@@ -1726,10 +1742,10 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
- 
- /// @brief Bounded send_sync for server proxies (issues #241, #48).
- bool IPC::send_sync_bounded(uint64_t dest_id, const Message &msg,
--                            Message &reply,
--                            uint64_t timeout_ticks) noexcept {
--    return send_sync_bounded_err(dest_id, msg, reply, timeout_ticks) ==
--           errors::IPC_ERR_OK;
-+                            Message &reply, uint64_t timeout_ticks,
-+                            uint64_t reply_type) noexcept {
-+    return send_sync_bounded_err(dest_id, msg, reply, timeout_ticks,
-+                                 reply_type) == errors::IPC_ERR_OK;
- }
- 
- /// @brief Reply to the recorded caller and wait for the next request
-diff --git a/src/kernel/ipc/ipc.hpp b/src/kernel/ipc/ipc.hpp
-index 718b1bbe4..b627f6d77 100644
---- a/src/kernel/ipc/ipc.hpp
-+++ b/src/kernel/ipc/ipc.hpp
-@@ -141,10 +141,10 @@ class IPC {
-     ///        send_sync); expiry returns false (`-EAGAIN` at the caller),
-     ///        never a silent success and never a held block. No IRQ window
-     ///        widened vs send_sync. Generic IPC mechanism (no per-server
--    ///        policy); first used by timer-srv, shared by driver PDs.
-+    ///        policy); reply_type != 0 filters msg.type (INV-D5); first used by timer-srv, shared by driver PDs.
-     [[nodiscard]] static bool send_sync_bounded(uint64_t dest_id,
-                                   const Message &msg, Message &reply,
--                                  uint64_t timeout_ticks) noexcept;
-+                                  uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
- 
-     /// @brief Typed-error core of send_sync (M1/F7, issues #559/#560).
-     ///        Identical rendezvous semantics; returns IPC_ERR_OK on reply
-@@ -161,7 +161,7 @@ class IPC {
-     ///        IPC_ERR_NO_REPLY when the arm cannot be established.
-     [[nodiscard]] static errors::IpcError
-     send_sync_bounded_err(uint64_t dest_id, const Message &msg,
--                          Message &reply, uint64_t timeout_ticks) noexcept;
-+                          Message &reply, uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
- 
-     /// @brief Wake every reply waiter of a dying task (M1/F7, INV-MK-11).
-     ///        READY-marks each live task with reply_wait set whose dest tag
-diff --git a/src/kernel/memory/vmm.hpp b/src/kernel/memory/vmm.hpp
-index 5c2c67a5b..66f683ca9 100644
---- a/src/kernel/memory/vmm.hpp
-+++ b/src/kernel/memory/vmm.hpp
-@@ -93,12 +93,9 @@ class VMM {
-     [[nodiscard]] static errors::VmmError map_page_try(uint64_t virt_addr, uint64_t phys_addr,
-                                          bool user = false);
- 
--    /// @brief Unmaps a virtual page.
-+    /// @brief Unmaps a virtual page (never frees page tables: kernel-half
-+    ///        tables are boot-shared/pool-managed, #418/#526/#789).
-     /// @param virt_addr Virtual address to unmap.
--    /// @note Never frees page tables: kernel-half tables are boot-shared
--    ///       by value across clones and pool-managed (issues #418/#526/
--    ///       #789) — `unmap_page` operates on the kernel PML4 and only
--    ///       clears the leaf + flushes.
-     /// @note Concurrency/caller contract (issue #366): Lock: none
-     ///       (VMM-internal; walk-only, allocates nothing). Context:
-     ///       kernel-only. SMP: as map_page (CPU0-pinned, caller IrqGuard
-@@ -452,24 +449,12 @@ class VMM {
-     /// them: no in-tree producer creates user huge/block leaves (#365).
-     /// @param pml4_phys Physical address of the user PML4.
-     /// @brief Deep-copy user-space page tables from src_pml4 to dst_pml4.
--    ///        Allocates new PDPT/PD/PT pages and copies data page content.
--    /// @param src_pml4 Physical address of source PML4.
--    /// @param dst_pml4 Physical address of destination PML4 (must already
--    ///        have kernel entries populated).
--    /// @return true on success, false on OOM or on a user-OWNED huge/block
--    ///         entry (issue #325-E: by-value copy would alias one writable
--    ///         page parent/child — fail closed instead; issue #387:
--    ///         kernel-owned blocks reachable in the user index range —
--    ///         riscv64 L0[0] low-half MMIO/identity from clone_kernel_pml4 —
--    ///         are inherited BY VALUE, never a fork failure, U=0 kept).
--    ///         Partial state may remain on false, but every installed TABLE
--    ///         page is USER-owned and every inherited BLOCK is kernel-owned
--    ///         U=0 (skipped by every free_user_pages block site on all
--    ///         arches), so the caller MUST destroy the child
--    ///         (TaskControlBlock::destroy → cleanup → free_user_pages
--    ///         reclaims all partials — task.cpp documents this invariant).
--    ///         Leaf flags (USER/write/dirty/accessed/NX) copy verbatim;
--    ///         non-RAM frames are skipped (child leaf stays unmapped).
-+    ///        New PDPT/PD/PT + data pages; leaf flags copy verbatim.
-+    /// @return true on success, false on OOM or a user-OWNED huge/block
-+    ///         entry (#325-E aliasing; #387 kernel-owned blocks in the user
-+    ///         range inherit by value U=0, riscv64 L0[0]). Partial state:
-+    ///         every installed TABLE is USER-owned, inherited BLOCK U=0;
-+    ///         caller MUST destroy the child (cleanup → free_user_pages).
-     /// @note Concurrency/caller contract (issue #366): Lock: none
-     ///       (VMM-internal; TaskControlBlock::clone runs without IrqGuard
-     ///       here). Context: kernel-only (fork path). SMP: source and
-@@ -538,9 +523,6 @@ class VMM {
-     ///       leaf (not-present) and flushes the VA.  Mapping with phys 0
-     ///       is NEVER an unmap — it installs a PRESENT supervisor leaf to
-     ///       physical page zero.
--    /// @note Route: calls unmap_page_in_pml4 and therefore inherits the
--    ///       #789 empty-table reclaim (INV-RECLAIM-1; user-half tables of
--    ///       the target PML4 only).
-     /// @note Concurrency/caller contract (issue #366): Lock: none.
-     ///       Context: kernel-only. SMP: CPU0-pinned (same as the other
-     ///       unmaps).
-@@ -600,8 +582,7 @@ class VMM {
-     /// @param virt_addr Base virtual address the range was mapped at.
-     /// @param pml4_phys Physical address of the target PML4.
-     /// @note Same clear-leaf convention as unmap_frame_from_cap (never
--    ///       map-with-zero); inherits the #789 empty-table reclaim via
--    ///       unmap_page_in_pml4 (INV-RECLAIM-1).
-+    ///       map-with-zero).
-     /// @note Concurrency/caller contract (issue #366): Lock: none.
-     ///       Context: kernel-only. SMP: CPU0-pinned (same as
-     ///       unmap_frame_from_cap).
-@@ -628,14 +609,9 @@ class VMM {
-     /// @brief Unmaps one user page previously mapped into @p pml4_phys
-     ///        (issue #95: shared-library RO pages must be unmapped —
-     ///        never freed — by each task teardown; the cache owns shared
--    ///        phys lifetime by refcount).  Clears the PT leaf, flushes
--    ///        the VA, then reclaims now-empty user-half intermediate page
--    ///        tables (issue #789, INV-RECLAIM-1: non-kernel root,
--    ///        user-half root index, fully-empty table, managed
--    ///        PMM-USER-owned page, not a VSpaceMap-linked cap, not
--    ///        inside a preallocated window; parent entry zeroed before
--    ///        PMM::free_page; the root PML4 is never freed).  Huge entries
--    ///        and absent tables are left alone.
-+    ///        phys lifetime by refcount).  Clears the PT leaf, flushes the
-+    ///        VA, then reclaims now-empty user-half tables (#789,
-+    ///        INV-RECLAIM-1); huge entries/absent tables left alone.
-     /// @param virt_addr Page-aligned virtual address to unmap.
-     /// @param pml4_phys Physical address of the target PML4.
-     /// @note Concurrency/caller contract (issue #366): Lock: none.
-@@ -650,10 +626,7 @@ class VMM {
-     ///        PD bring-up so later user-frame maps in those VA regions never
-     ///        grow page tables inside a test isolation window.  Boot-time /
-     ///        single-threaded or quiesced baseline context only.
--    /// @note Issue #789: the (pml4, base..end) window is registered in the
--    ///       empty-table-reclaim exemption table (same-pml4/same-base
--    ///       merged to the widest range; table overflow fails closed to
--    ///       no reclaim) so unmap never releases these preallocated spines.
-+    /// @note #789: the window is registered in the reclaim exemption table.
-     [[nodiscard]] static errors::VmmError preallocate_user_window(
-         uint64_t pml4_phys, uint64_t base_va, uint64_t region_count,
-         uint64_t region_size);
-@@ -664,8 +637,6 @@ class VMM {
-     ///         when no present leaf exists (missing table, clear leaf,
-     ///         or huge/block entry — never cleared), VMM_ERR_OK when a
-     ///         leaf was cleared and flushed.
--    /// @note Inherits the #789 empty-table reclaim of unmap_page_in_pml4
--    ///       (INV-RECLAIM-1) — return semantics are unchanged.
-     /// @note Concurrency/caller contract (issue #366): same as
-     ///       unmap_page_in_pml4 (Lock: none; Context: kernel-only;
-     ///       SMP: CPU0-pinned).
-@@ -1024,31 +995,13 @@ class VMM {
-     ///         table or huge/block entry (not ours).
-     static uint64_t *pte_leaf_in_pml4(uint64_t virt_addr,
-                                       uint64_t pml4_phys);
--    /// @brief Issue #789 (INV-RECLAIM-1..7): reclaim now-empty user-half
--    ///        intermediate page-table pages after a leaf clear in
--    ///        unmap_page_in_pml4.  Guards (all required, else skip/stop,
--    ///        leak-safe — never panics): (a) pml4_phys != kernel PML4;
--    ///        (b) user-half root index (< arch::PML4_USER_COUNT);
--    ///        (c) the table is fully empty (all PAGE_TABLE_ENTRIES == 0);
--    ///        (d) PMM::is_managed_page && PMM::is_user_page(table_phys);
--    ///        (e) !cap::VSpaceMap::is_linked(table_phys) (carved-VSpace
--    ///        table caps are user-owned but cap-owned); (f) the VA is not
--    ///        inside a registered preallocate_user_window (overflow of the
--    ///        32-entry table latches a fail-closed no-reclaim flag);
--    ///        (g) every descended child table is managed + allocated
--    ///        before it is scanned (INV-PMM-1); (h) the parent entry is
--    ///        zeroed before PMM::free_page; (i) the root pml4_phys page
--    ///        is never freed; (j) the upward walk stops at the first
--    ///        refusal; (k) the target root is not an activated carved
--    ///        VSpace (carved table caps are cap-owned; carved teardown
--    ///        drains the foreign frames while the VSpaceMap links are
--    ///        still registered and only then drops the links, and this
--    ///        probe is the defense-in-depth bar).  No allocation, no
--    ///        logging, no lock beyond the leaf pmm_lock_/s_lock_ takes;
--    ///        task context only (same single-writer window as
--    ///        unmap_page_in_pml4).
-+    /// @brief #789 (INV-RECLAIM-1 a-k): reclaim now-empty user-half
-+    ///        intermediate tables after the leaf flush (cap.cpp impl).
-     static void reclaim_empty_user_tables(uint64_t virt_addr,
-                                           uint64_t pml4_phys);
-+    /// @brief #789(f): register a preallocated-window reclaim exemption.
-+    static void note_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
-+                                     uint64_t end_va);
-     /// @brief True when @p entry points at a next-level table (issue
-     ///        #96).  Arch-aware leaf detection (x86_64 PS bit, RISC-V
-     ///        R|W|X, AArch64 descriptor type); level 3 is always a leaf.
-diff --git a/src/kernel/memory/vmm_map.cpp b/src/kernel/memory/vmm_map.cpp
-index e9741948b..043e2ce18 100644
---- a/src/kernel/memory/vmm_map.cpp
-+++ b/src/kernel/memory/vmm_map.cpp
-@@ -22,7 +22,6 @@
- #include <kernel/memory/pmm.hpp>
- #include <kernel/cap/frame.hpp>
- #include <kernel/cap/mmio.hpp>
--#include <kernel/cap/vspace_map.hpp>
- #include <kernel/cap/carve_binding.hpp>
- #include <kernel/arch/pci.hpp>
- #include <kernel/task/scheduler.hpp>
-@@ -35,63 +34,6 @@
- 
- namespace kernel {
- 
--namespace {
+ Syscall 33 ALARM stays: per-task tick-counter signal delivery is
+-kernel-internal; only the ALARM sleeper-wake leg goes dead under ON
+-(no sleeper sets `sleep_armed` there anymore). `PosixTime::reapply_wakes`
+-is a no-op stub under ON (the `scheduler_tick.cpp` scan stays but finds
+-nothing — bounded reads, fence intact). The event-timer wheel stays for
+-kernel-internal waits only (bounded IPC receives, delivery timeouts,
+-watchdog); the ON leg's only `arm()` callers are those paths.
 -
--/// @brief Issue #789 (INV-RECLAIM-1(f)): preallocated user windows whose
--///        page-table spines must never be reclaimed by unmap, so later
--///        user-frame maps never grow tables inside a test isolation
--///        window.  Bounded static table; the entry is registered at
--///        preallocate_user_window() time.
--struct PreallocWindow {
--    uint64_t pml4_phys;
--    uint64_t base_va;
--    uint64_t end_va;
--};
--constexpr size_t kPreallocWindowMax = 32;
--PreallocWindow s_prealloc_windows[kPreallocWindowMax] = {};
--size_t s_prealloc_window_count = 0;
--/// Fail-closed overflow latch: if the exemption table ever fills, reclaim
--/// stops entirely instead of risking a preallocated spine free.
--bool s_prealloc_window_overflow = false;
+-## Pre-flip → increment-1 status
 -
--bool is_prealloc_window(uint64_t pml4_phys, uint64_t virt_addr) {
--    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
--        if (s_prealloc_windows[i].pml4_phys != pml4_phys) {
--            continue;
--        }
--        if (virt_addr >= s_prealloc_windows[i].base_va &&
--            virt_addr < s_prealloc_windows[i].end_va) {
--            return true;
--        }
--    }
--    return false;
--}
--
--void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
--                              uint64_t end_va) {
--    // Exact match / same pml4 + same base merge: keep the widest range so
--    // test_isolate's subset re-registration folds into the boot window.
--    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
--        if (s_prealloc_windows[i].pml4_phys == pml4_phys &&
--            s_prealloc_windows[i].base_va == base_va) {
--            if (end_va > s_prealloc_windows[i].end_va) {
--                s_prealloc_windows[i].end_va = end_va;
--            }
--            return;
--        }
--    }
--    if (s_prealloc_window_count >= kPreallocWindowMax) {
--        s_prealloc_window_overflow = true; // fail closed: no reclaim at all
--        return;
--    }
--    s_prealloc_windows[s_prealloc_window_count].pml4_phys = pml4_phys;
--    s_prealloc_windows[s_prealloc_window_count].base_va = base_va;
--    s_prealloc_windows[s_prealloc_window_count].end_va = end_va;
--    ++s_prealloc_window_count;
--}
--
--} // namespace
--
- // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
- /// @brief Map a 4 KiB page in the kernel page table.
- /// @param virt_addr Page-aligned virtual address.
-@@ -99,9 +41,8 @@ void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
- /// @param user      If true, mark the page as user-accessible.
- errors::VmmError VMM::map_page_try(uint64_t virt_addr, uint64_t phys_addr,
-                                        bool user) {
--    // Issue #378: shared index computation (levels + per-level indices
--    // from the arch shims); the descend bodies below stay per-arch —
--    // snapshot flags, split placement and ENSUREs are VMM policy (#363 P4).
-+    // Issue #378: shared arch index computation; descend bodies per-arch
-+    // (snapshot flags, split placement, ENSUREs are VMM policy, #363 P4).
-     size_t idx[4] = {0, 0, 0, 0};
-     vmm_arch_walk_indices(virt_addr, idx);
- #if defined(CONFIG_ARCH_RISCV64)
-@@ -169,9 +110,8 @@ errors::VmmError VMM::map_page_try(uint64_t virt_addr, uint64_t phys_addr,
-     warn_test_kernel_touch(idx[0] >= arch::PML4_USER_COUNT,
-                            TestTouchWarn::kMapPd, virt_addr, idx[0]);
-     arm_test_touch_flags(idx[0] >= arch::PML4_USER_COUNT, false);
--    // Low identity-map VAs (idx[0] 0, PD_IDENTITY phys 0x3000): a map_page
--    // here splits a boot 2 MiB identity huge entry into a PT page.  Flag it so
--    // snapshot_restore restores PD_IDENTITY (see arm_test_touch_flags).
-+    // Low identity-map VAs: a map_page here splits the boot 2 MiB identity
-+    // entry into a PT page; flag it so snapshot_restore restores PD_IDENTITY.
-     arm_test_touch_flags(false, idx[0] < arch::PML4_USER_COUNT);
+-80–83 + 34 handlers delegate unconditionally under `CONFIG_TIMER_SRV`
+-(no runtime dual path); the OFF bodies stay behind `#if` (both legs
+-green) until the QE port lands. `test_isolate.cpp` `snapshot_reset`
+-hookup is QE-owned (`testbed`); dev ships `timer_srv::snapshot_reset`
+-unconnected-but-specified.
++kernel-internal; only the ALARM sleeper-wake leg is dead (no POSIX
++sleeper sets `sleep_armed`). `PosixTime::reapply_wakes` is a no-op stub
++(the `scheduler_tick.cpp` scan stays but finds nothing — bounded reads,
++fence intact). The event-timer wheel stays for kernel-internal waits
++only (bounded IPC receives, delivery timeouts, watchdog, and the
++kernel-internal park_lock sleep registry); the POSIX path's only `arm()`
++callers are those paths. The timed-park sleep registry
++(`sleep_arm/sleep_cancel/sleep_fire/drain_owner/snapshot_reset` on
++`PosixTime`) is retained kernel-internal state (INV-T2-R).
++
++## Shipped state (issue #194 M6)
++
++80–83 + 34 handlers delegate unconditionally to timer-srv (no runtime
++dual path; the OFF bodies and retired `PosixTime` timer/timerfd/anchor
++registries are deleted). `CONFIG_TIMER_SRV=0` fails compilation with
++`#error` ("retired (#194 M6)"). `test_isolate.cpp` wires
++`timer_srv::snapshot_reset()` per test boundary (INV-T6, landed on
++`testbed`). `tools/timer-srv-parity.sh` is the shipped-ON acceptance
++gate (`srv_timer` 3/3 + `posix_time` 13/13).
+diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
+index f882fe4e2..a27867a04 100644
+--- a/src/kernel/nexios_config.h
++++ b/src/kernel/nexios_config.h
+@@ -649,13 +649,12 @@
+ #define CONFIG_TIMER_SRV_MAX_TIMERFDS 32
+ #endif
  
-     auto *pdpt = get_table(pml4, idx[0], true);
-@@ -463,15 +403,10 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
-     if ((virt_addr & (arch::PAGE_SIZE - 1)) != 0) {
-         return;
-     }
--    // Issue #378: the descend is pte_leaf_in_pml4 (walk-only, same
--    // guards, create=false) — zeroing a returned nullptr was already a
--    // no-op clear, and clearing an already-zero leaf is idempotent, so
--    // leaf+zero is exactly this walk+zero.  Per-level [UNMAP-DROP] notes
--    // fold into one (no test observes the level suffix); the snapshot
--    // flags below stay per-arch policy (#363 P4).
-+    // Issue #378: descend via pte_leaf_in_pml4 (walk-only, create=false);
-+    // leaf+zero == walk+zero; snapshot flags stay per-arch (#363 P4).
- #if defined(CONFIG_ARCH_RISCV64)
--    // Issue #152: no identity flag on riscv64 (dead boot map — see
--    // map_page note above). Task-private low tables need no snapshot.
-+    // Issue #152: riscv64 has no identity flag; task-private tables only.
- #else
-     size_t idx[4] = {0, 0, 0, 0};
-     vmm_arch_walk_indices(virt_addr, idx);
-@@ -485,94 +420,12 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
-     } else {
-         *leaf = 0;
-     }
--    // Unconditional flush (issue #225): the pre-convergence walk flushed
--    // whenever it reached the leaf parent, including absent-leaf clears.
-+    // Unconditional flush (issue #225), including absent-leaf clears.
-     tlb_shootdown(virt_addr, 0, false);
--    if (leaf != nullptr) {
--        // Issue #789 (INV-RECLAIM-1): release now-empty user-half
--        // intermediate page tables AFTER the leaf flush (INV-RECLAIM-3).
--        // The helper owns every guard: kernel root / kernel-half index,
--        // fully-empty table, PMM ownership + window, VSpaceMap link,
--        // preallocated-window exemption; the root PML4 is never freed.
-+    // Issue #789 (INV-RECLAIM-1, cap.cpp impl): reclaim now-empty
-+    // user-half tables AFTER the leaf flush (INV-RECLAIM-3).
-+    if (leaf != nullptr)
-         reclaim_empty_user_tables(virt_addr, pml4_phys);
--    }
--}
--
--void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
--    // Issue #789 (INV-RECLAIM-1 (a)-(k)): walk back up the user-half
--    // table chain recorded from the live root and free each now-empty,
--    // PMM USER-owned, not-VSpace-linked intermediate table, zeroing its
--    // parent entry before PMM::free_page.  Stops at the first table that
--    // is not reclaimable (leak-safe, never panic).  Bounded, no alloc,
--    // no logging, no lock other than the leaf PMM/VSpaceMap takes.
--    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) {
--        return; // (a) kernel root and every kernel-half table untouched
--    }
--    if (cap::carve_root_is_activated(pml4_phys)) {
--        return; // (k) carved-VSpace root: table caps own the pages
--    }
--    if (s_prealloc_window_overflow ||
--        is_prealloc_window(pml4_phys, virt_addr)) {
--        return; // (f) preallocated window spines exempt / overflow fail-closed
--    }
--    size_t idx[4] = {0, 0, 0, 0};
--    vmm_arch_walk_indices(virt_addr, idx);
--    if (idx[0] >= arch::PML4_USER_COUNT) {
--        return; // (b) user-half root index only
--    }
--    const unsigned levels = vmm_arch_walk_levels();
--    if (levels < 2u || levels > 4u) {
--        return;
--    }
--    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
--    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
--    // NOLINTNEXTLINE(performance-no-int-to-ptr)
--    table_ptr[0] = reinterpret_cast<uint64_t *>(
--        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
--    // Descend create=false recording the parent entry pointers (c)/(g).
--    for (unsigned level = 0; level + 1 < levels; ++level) {
--        const uint64_t entry = table_ptr[level][idx[level]];
--        if ((entry & PAGE_PRESENT) == 0) {
--            return;
--        }
--        if (!is_table_entry(entry, level)) {
--            return; // huge/block leaf: not a table chain
--        }
--        const uint64_t child = vmm_arch_table_child(entry);
--        if (child == 0 || !PMM::is_managed_page(child) ||
--            !PMM::is_allocated(child)) {
--            return;
--        }
--        entry_ptr[level] = &table_ptr[level][idx[level]];
--        // NOLINTNEXTLINE(performance-no-int-to-ptr)
--        table_ptr[level + 1] =
--            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
--    }
--    // Upward reclaim: (c) table fully empty, (d) managed + user-owned,
--    // (e) not a carved VSpace table cap, (h) unlink before free, (i) root
--    // (table_ptr[0]) is never touched, (j) stop on the first refusal.
--    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
--        bool empty = true;
--        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
--            if (table_ptr[lvl][i] != 0) {
--                empty = false;
--                break;
--            }
--        }
--        if (!empty) {
--            return;
--        }
--        const uint64_t table_phys = vmm_arch_table_child(*entry_ptr[lvl - 1]);
--        if (!PMM::is_managed_page(table_phys) ||
--            !PMM::is_user_page(table_phys)) {
--            return;
--        }
--        if (cap::VSpaceMap::is_linked(table_phys)) {
--            return;
--        }
--        *entry_ptr[lvl - 1] = 0;
--        PMM::free_page(table_phys);
--    }
- }
+-/// Timer/Event externalization master switch (issue #241, strangler step a).
+-/// 0 = today's in-kernel wheel (shipped default; bit-identical behavior).
+-/// 1 = timer-srv PD serves async timeouts; kernel keeps tick + budget only.
+-/// All timer-srv kernel code is `#if CONFIG_TIMER_SRV`-guarded (empty TU
+-/// when 0); no runtime `if` on this knob. Default: 0.
++/// Timer/Event externalization master switch (issue #194, M6 flip).
++/// Shipped default 1: timer-srv PD serves all POSIX time (CLOCK_GETTIME/
++/// NANOSLEEP/TIMER_*/TIMERFD_*); kernel keeps tick + budget only.
++/// 0 is RETIRED (#error below): POSIX is out of the kernel.
+ #ifndef CONFIG_TIMER_SRV
+-#define CONFIG_TIMER_SRV 0
++#define CONFIG_TIMER_SRV 1
+ #endif
  
- errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
-@@ -584,10 +437,9 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
-         base_va + region_count * region_size < base_va) {
-         return errors::VMM_ERR_INVALID_ADDR;
-     }
--    // Issue #789 (INV-RECLAIM-1(f)): register the window BEFORE the
--    // create loop so an OOM-partial spine is exempt too (fail-closed).
--    register_prealloc_window(pml4_phys, base_va,
--                             base_va + region_count * region_size);
-+    // Issue #789(f): register BEFORE create loop (OOM-partial exempt too).
-+    note_prealloc_window(pml4_phys, base_va,
-+                         base_va + region_count * region_size);
-     const unsigned levels = vmm_arch_walk_levels();
-     for (uint64_t r = 0; r < region_count; ++r) {
-         const uint64_t va = base_va + r * region_size;
-@@ -595,8 +447,7 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
-         vmm_arch_walk_indices(va, idx);
-         uint64_t *table = reinterpret_cast<uint64_t *>(
-             arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
--        // Descend/create through the levels above the leaf table: each
--        // get_table call returns the child table and links it in place.
-+        // Descend/create above the leaf table (get_table links in place).
-         for (unsigned level = 0; level + 1 < levels; ++level) {
-             table = get_table(table, idx[level], true, true);
-             if (table == nullptr) {
+ /// Timer-srv fault-injection surface (issue #241, strangler step c).
+@@ -1778,8 +1777,8 @@ extern "C" void panic(const char *msg);
+ #if CONFIG_WATCHDOG_GRACE_TICKS < 0
+ #error "CONFIG_WATCHDOG_GRACE_TICKS must be >= 0 (default 500)"
+ #endif
+-#if CONFIG_TIMER_SRV != 0 && CONFIG_TIMER_SRV != 1
+-#error "CONFIG_TIMER_SRV must be 0 or 1 (default 0)"
++#if CONFIG_TIMER_SRV != 1
++#error "CONFIG_TIMER_SRV=0 is retired (#194 M6): timer-srv is the only time path"
+ #endif
+ #if CONFIG_TIMER_SRV_FAULT_INJECT != 0 && CONFIG_TIMER_SRV_FAULT_INJECT != 1
+ #error "CONFIG_TIMER_SRV_FAULT_INJECT must be 0 or 1 (default 0)"
+diff --git a/src/kernel/syscall/syscall_handlers_misc.cpp b/src/kernel/syscall/syscall_handlers_misc.cpp
+index 92e34c0f2..847b06995 100644
+--- a/src/kernel/syscall/syscall_handlers_misc.cpp
++++ b/src/kernel/syscall/syscall_handlers_misc.cpp
+@@ -222,16 +222,9 @@ uint64_t Syscall::sys_gettod(uint64_t arg0, uint64_t, uint64_t, uint64_t,
+     if (syscall_is_user_task() && !tv_ptr.valid())
+         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+ 
+-    uint64_t secs = 0;
+-#if CONFIG_TIMER_SRV
+     // Issue #194 flip: RTC is PD-owned; the wall value comes from the
+     // published anchor cell (boot fallback retained inside the cell).
+-    secs = time::timer_srv::anchor_realtime_ns() / 1000000000ULL;
+-#else
+-    // #476 S1: runtime RTC consumers go through rtc_client (rtc-pd read
+-    // in task context when RTC PD owns the device; ISR/early cache only).
+-    secs = time::rtc_client::read_seconds();
+-#endif
++    uint64_t secs = time::timer_srv::anchor_realtime_ns() / 1000000000ULL;
+     Timeval tv = {};
+     tv.tv_sec = static_cast<int64_t>(secs);
+     tv.tv_usec = 0;
 diff --git a/src/kernel/syscall/syscall_handlers_posix_time.cpp b/src/kernel/syscall/syscall_handlers_posix_time.cpp
-index 02751ae32..22f911fc6 100644
+index 22f911fc6..db21a70e3 100644
 --- a/src/kernel/syscall/syscall_handlers_posix_time.cpp
 +++ b/src/kernel/syscall/syscall_handlers_posix_time.cpp
-@@ -63,7 +63,7 @@ static_assert(sizeof(AbiItimerspec) == 32, "itimerspec width");
+@@ -46,25 +46,6 @@ constexpr uint64_t kNeg(int64_t err) {
+     return static_cast<uint64_t>(-err);
+ }
  
- /// @brief Timerfd packed tag: (slot_gen << 32) | index in fd.offset.
- /// No allocation — the tag travels by value, never dereferenced.
--uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
-+[[maybe_unused]] uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
- 
+-/// @brief User ABI timespec (matches src/libc/time.h layout).
+-struct AbiTimespec {
+-    int64_t tv_sec;
+-    int64_t tv_nsec;
+-};
+-static_assert(sizeof(AbiTimespec) == 16, "timespec width");
+-
+-/// @brief User ABI itimerspec (POSIX order: interval + value, matches
+-/// src/libc/time.h struct itimerspec).
+-struct AbiItimerspec {
+-    AbiTimespec it_interval;
+-    AbiTimespec it_value;
+-};
+-static_assert(sizeof(AbiItimerspec) == 32, "itimerspec width");
+-
+-/// @brief Timerfd packed tag: (slot_gen << 32) | index in fd.offset.
+-/// No allocation — the tag travels by value, never dereferenced.
+-[[maybe_unused]] uint64_t timerfd_tag(const cap::FileDescription &fd) { return fd.offset; }
+-
  uint32_t timerfd_tag_index(uint64_t tag) {
      return static_cast<uint32_t>(tag & 0xFFFFFFFFULL);
-diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
-index 4beb75623..13ac376ee 100644
---- a/src/kernel/task/task.cpp
-+++ b/src/kernel/task/task.cpp
-@@ -1350,13 +1350,9 @@ void TaskControlBlock::release_root_pages(uint64_t root) noexcept {
-     // Shared page-level worker for both releasers: kind-branched, never
-     // touches pcid_ or the page_table_ slot (the caller's window).
-     if (vspace_kind_ == VspaceKind::CARVED) {
--        // Cap-owned root: drain the foreign frames while the registry
--        // links are still registered (issue #789, INV-RECLAIM-1(e):
--        // unmap empty-table reclaim must see every carved table as
--        // linked while the drain unmaps it), then drop the links
--        // WITHOUT zeroing (the pages belong to pinned carved caps)
--        // with the full shootdown, and clear the activation flag.
--        // The caps own the pages — nothing here frees.
-+        // Cap-owned root (#789): drain foreign frames while links are
-+        // still registered (reclaim must see carved tables linked), then
-+        // drop links without zeroing + shootdown; caps own the pages.
-         cap::ForeignFrameMap::drain_vspace(root);
-         cap::VSpaceMap::invalidate_vspace_links_only(root);
-         cap::CarveBinding::deactivate(id, generation);
-diff --git a/src/kernel/task/task.hpp b/src/kernel/task/task.hpp
-index 8530b3ac3..4623032dd 100644
---- a/src/kernel/task/task.hpp
-+++ b/src/kernel/task/task.hpp
-@@ -142,7 +142,7 @@ struct MessageQueue {
-     ///        when contended (the next tick recheck retries — the park
-     ///        hlt wakes every tick, so a skip self-heals).
-     /// @return true when the sweep ran, false when contended.
--    bool stamp_from_try(uint64_t sender_id, uint32_t token);
-+    bool stamp_from_try(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
- 
-     /// @brief Try-once queue probe outcome (F1 #545, INV-4b).  A probe is a
-     ///        single try_lock: it never pauses, parks, spins, allocates
-@@ -173,21 +173,21 @@ struct MessageQueue {
-     /// @brief probe_pop_from_sender restricted to @p token (M3 one-shot
-     ///        reply).  Non-blocking; see QueueProbe contract above.
-     QueueProbe probe_pop_reply_from(Message &out, uint64_t sender_id,
--                                    uint32_t token);
-+                                    uint32_t token, uint64_t reply_type = 0);
-     /// @brief probe_pop_from_sender_clamped restricted to @p token.
-     QueueProbe probe_pop_reply_from_clamped(Message &out, uint32_t max_size,
-                                             uint64_t sender_id,
--                                            uint32_t token);
-+                                            uint32_t token, uint64_t reply_type = 0);
-     /// @brief Pop the best message from @p sender_id carrying @p token
-     ///        (M3 one-shot reply).  Non-matching senders and token-less or
-     ///        wrong-token messages are never touched.
--    bool pop_reply_from(Message &out, uint64_t sender_id, uint32_t token);
-+    bool pop_reply_from(Message &out, uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
-     /// @brief pop_reply_from with the issue #11 clamp.
-     bool pop_reply_from_clamped(Message &out, uint32_t max_size,
--                                uint64_t sender_id, uint32_t token);
-+                                uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
-     /// @brief Non-destructive probe: is a message from @p sender_id with
-     ///        @p token queued?
--    bool has_reply_from(uint64_t sender_id, uint32_t token);
-+    bool has_reply_from(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0);
- 
-     bool is_empty() const {
-         return __atomic_load_n(&count, __ATOMIC_RELAXED) == 0;
-@@ -213,7 +213,7 @@ struct MessageQueue {
-     /// @brief find_best_from_sender additionally restricted to @p token
-     ///        (M3 one-shot reply).  Same order; token-less/wrong-token
-     ///        messages never match.  Caller MUST hold lock_.
--    size_t find_best_reply_from(uint64_t sender_id, uint32_t token) const;
-+    size_t find_best_reply_from(uint64_t sender_id, uint32_t token, uint64_t reply_type = 0) const;
-     /// @brief Remove the message at @p best_idx (compaction + prio_bitmap
-     ///        rebuild).  Caller MUST hold lock_.
-     void remove_at(size_t best_idx);
-diff --git a/src/kernel/time/timer_srv.cpp b/src/kernel/time/timer_srv.cpp
-index 8cde70096..00af1ac61 100644
---- a/src/kernel/time/timer_srv.cpp
-+++ b/src/kernel/time/timer_srv.cpp
-@@ -68,13 +68,11 @@ uint64_t g_tombstone_drops_total = 0;
- /// @brief Bounded wait budget for one server RPC (coarse ticks).
- /// Fail-closed `-EAGAIN` past this; never parks forever on a dead server.
- constexpr uint64_t kRpcGuardTicks = 5000;
--
--/// @brief Lock-free wall-clock anchor cell (INV-T9: __atomic only).
--uint64_t g_anchor_ns = 0;
--uint64_t g_anchor_mono_ns = 0;
-+/// @brief Lock-free anchor cell (INV-T9); INV-D4 single offset floor.
-+uint64_t g_anchor_offset_ns = 0;
-+constexpr uint32_t kAnchorMaxCasAttempts = 8;
- uint8_t g_anchor_flags = 0;
- bool g_anchor_valid = false;
--
- /// @brief User ABI timespec (matches src/libc/time.h layout).
- struct AbiTimespec {
-     int64_t tv_sec;
-@@ -95,11 +93,12 @@ bool fill_owner(TimerRpc &req) {
-     return true;
+ }
+@@ -73,54 +54,10 @@ uint32_t timerfd_tag_gen(uint64_t tag) {
+     return static_cast<uint32_t>((tag >> 32) & 0xFFFFFFFFULL);
  }
  
--/// @brief Validated-reply core (existing #241 shape): epoch + owner.
-+/// @brief Validated-reply core: op echo (INV-D5) + epoch + owner.
- bool check_reply(const TimerRpc &req, const TimerRpc &reply) {
-     return reply.epoch == timer_srv_epoch() &&
-            reply.owner_id == req.owner_id &&
--           reply.owner_gen == req.owner_gen;
-+           reply.owner_gen == req.owner_gen &&
-+           reply.op == req.op;
+-[[maybe_unused]] uint64_t make_timerfd_tag(uint32_t index, uint32_t gen) {
++uint64_t make_timerfd_tag(uint32_t index, uint32_t gen) {
+     return (static_cast<uint64_t>(gen) << 32) | static_cast<uint64_t>(index);
  }
  
- /// @brief Single validated RPC round (no tombstone/bind/anchor side work).
-@@ -118,10 +117,12 @@ bool rpc_once(const TimerRpc &req, TimerRpc &reply) {
-     __builtin_memcpy(msg.data, &req, sizeof(req));
-     msg.data_size = sizeof(req);
-     Message raw{};
--    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks)) {
-+    if (!IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks,
-+                                kTimerSrvReplyType)) {
-         return false;
-     }
--    if (raw.data_size != sizeof(reply)) {
-+    if (raw.data_size != sizeof(reply) || raw.sender_id != pid ||
-+        raw.type != kTimerSrvReplyType) {
-         return false;
-     }
-     __builtin_memcpy(&reply, raw.data, sizeof(reply));
-@@ -212,7 +213,7 @@ bool ensure_bound() {
- /// Pure payload check (no locks): type + sender + epoch + owner + token.
- bool is_fire_event(const Message &raw, uint64_t server_pid,
-                    TimerSrvOp expect_op, uint64_t expect_token) {
--    if (raw.type != kTimerSrvReplyType) {
-+    if (raw.type != kTimerSrvEventType) {
-         return false;
-     }
-     if (raw.sender_id != server_pid) {
-@@ -481,17 +482,19 @@ bool timer_srv_rpc(const TimerRpc &req, TimerRpc &reply) {
- 
- void publish_anchor(uint64_t anchor_ns, uint64_t mono_at_anchor_ns,
-                     uint8_t flags) noexcept {
--    // Monotone guard (INV-T4 kernel side): a backward sample holds the
--    // latch (never acts on it) — same discipline as the server.
--    if (__atomic_load_n(&g_anchor_valid, __ATOMIC_ACQUIRE)) {
--        const uint64_t cur_ns =
--            __atomic_load_n(&g_anchor_ns, __ATOMIC_ACQUIRE);
--        if (anchor_ns < cur_ns) {
--            return;
-+    // INV-D4: bounded CAS-max offset floor; backward/contended holds.
-+    const uint64_t offset = (mono_at_anchor_ns <= anchor_ns)
-+                                ? (anchor_ns - mono_at_anchor_ns)
-+                                : 0;
-+    uint64_t prev = __atomic_load_n(&g_anchor_offset_ns, __ATOMIC_ACQUIRE);
-+    for (uint32_t attempt = 0;
-+         attempt < kAnchorMaxCasAttempts && offset > prev; ++attempt) {
-+        if (__atomic_compare_exchange_n(&g_anchor_offset_ns, &prev, offset,
-+                                        false, __ATOMIC_ACQ_REL,
-+                                        __ATOMIC_ACQUIRE)) {
-+            break;
-         }
-     }
--    __atomic_store_n(&g_anchor_ns, anchor_ns, __ATOMIC_RELAXED);
--    __atomic_store_n(&g_anchor_mono_ns, mono_at_anchor_ns, __ATOMIC_RELAXED);
-     __atomic_store_n(&g_anchor_flags, flags, __ATOMIC_RELAXED);
-     __atomic_store_n(&g_anchor_valid, true, __ATOMIC_RELEASE);
- }
-@@ -509,15 +512,12 @@ uint64_t anchor_realtime_ns() noexcept {
-                                      : boot_sec * NS_PER_SEC;
-         publish_anchor(boot_ns, arch::Timer::ns_monotonic(), 0);
-     }
--    const uint64_t anchor = __atomic_load_n(&g_anchor_ns, __ATOMIC_ACQUIRE);
--    const uint64_t mono_at =
--        __atomic_load_n(&g_anchor_mono_ns, __ATOMIC_ACQUIRE);
-+    // INV-D4: sat_add(monotone now, monotone floor) is monotone; invalidate
-+    // clears validity only, never the floor.
-+    const uint64_t offset =
-+        __atomic_load_n(&g_anchor_offset_ns, __ATOMIC_ACQUIRE);
-     const uint64_t now = arch::Timer::ns_monotonic();
--    uint64_t delta = 0;
--    if (now >= mono_at) {
--        delta = now - mono_at;
+-[[maybe_unused]] bool copy_timespec_in(const AbiTimespec *user_ptr, bool is_user,
+-                      time::TimespecU &out) {
+-    if (user_ptr == nullptr) {
+-        return false;
 -    }
--    return PosixTime::sat_add(anchor, delta);
-+    return PosixTime::sat_add(now, offset);
+-    AbiTimespec local{};
+-    if (is_user) {
+-        auto checked_ptr = checked(user_ptr);
+-        if (!checked_ptr.valid()) {
+-            return false;
+-        }
+-        if (!safe_copy_from_user(&local, checked_ptr.unsafe_ptr(), 1)) {
+-            return false;
+-        }
+-    } else {
+-        local = *user_ptr;
+-    }
+-    out.sec = local.tv_sec;
+-    out.nsec = local.tv_nsec;
+-    return true;
+-}
+-
+-[[maybe_unused]] bool copy_timespec_out(AbiTimespec *user_ptr, bool is_user,
+-                       const time::TimespecU &value) {
+-    if (user_ptr == nullptr) {
+-        return false;
+-    }
+-    AbiTimespec local{};
+-    local.tv_sec = value.sec;
+-    local.tv_nsec = value.nsec;
+-    if (is_user) {
+-        auto checked_ptr = checked(user_ptr);
+-        if (!checked_ptr.valid()) {
+-            return false;
+-        }
+-        if (!safe_copy_to_user(checked_ptr.unsafe_ptr(), &local, 1)) {
+-            return false;
+-        }
+-    } else {
+-        *user_ptr = local;
+-    }
+-    return true;
+-}
+-
+ } // namespace
+ 
+ /// @brief True when a descriptor is a POSIX timerfd (external linkage
+@@ -131,7 +68,6 @@ bool is_timerfd_fd(const cap::FileDescription &fd) {
+ 
+ uint64_t Syscall::sys_clock_gettime(uint64_t arg0, uint64_t arg1, uint64_t,
+                                     uint64_t, uint64_t *) {
+-#if CONFIG_TIMER_SRV
+     // Issue #194 flip: server path serves the read unconditionally
+     // (INV-T7: no runtime fallback — double-serve would double-fire).
+     const int64_t proxied = time::timer_srv::sys_clock_gettime_srv(arg0, arg1);
+@@ -139,38 +75,10 @@ uint64_t Syscall::sys_clock_gettime(uint64_t arg0, uint64_t arg1, uint64_t,
+         return kNeg(-proxied);
+     }
+     return static_cast<uint64_t>(proxied);
+-#else
+-    const uint64_t clock_id = arg0;
+-    if (clock_id != static_cast<uint64_t>(time::PosixClock::REALTIME) &&
+-        clock_id != static_cast<uint64_t>(time::PosixClock::MONOTONIC)) {
+-        return kNeg(time::kPosixErrInvalid);
+-    }
+-    if (arg1 == 0) {
+-        return kNeg(time::kPosixErrFault);
+-    }
+-    uint64_t now_ns = 0;
+-    if (clock_id == static_cast<uint64_t>(time::PosixClock::MONOTONIC)) {
+-        now_ns = time::PosixTime::clock_monotonic_ns();
+-    } else {
+-        now_ns = time::PosixTime::clock_realtime_ns();
+-    }
+-    const time::TimespecU split = time::PosixTime::ns_to_timespec(now_ns);
+-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-    auto out_ptr = checked(reinterpret_cast<AbiTimespec *>(arg1));
+-    const bool is_user = syscall_is_user_task();
+-    if (is_user && !out_ptr.valid()) {
+-        return kNeg(time::kPosixErrFault);
+-    }
+-    if (!copy_timespec_out(out_ptr.unsafe_ptr(), is_user, split)) {
+-        return kNeg(time::kPosixErrFault);
+-    }
+-    return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-#endif
  }
  
- bool anchor_valid() noexcept {
-diff --git a/src/kernel/time/timer_srv.hpp b/src/kernel/time/timer_srv.hpp
-index de08c09cb..8954da9e4 100644
---- a/src/kernel/time/timer_srv.hpp
-+++ b/src/kernel/time/timer_srv.hpp
-@@ -59,10 +59,10 @@ inline constexpr uint8_t kTimerFlagDegraded = 1U << 0;
- inline constexpr uint8_t kTimerFlagRtcNever = 1U << 1;
- inline constexpr uint8_t kTimerFlagStaleToken = 1U << 2;
- 
--/// @brief Message type of every timer-srv async fire event (mirrors
--/// userspace MSG_TYPE_REPLY; sync RPCs key on sender+epoch+owner, async
--/// waiters additionally match this type before touching payload).
-+/// @brief Wire types (INV-D5): sync replies 0xF0000002, async fire events
-+/// 0xF0000003; typed reply match (op+epoch+owner) vs event (type+token).
- inline constexpr uint64_t kTimerSrvReplyType = 0xF0000002ULL;
-+inline constexpr uint64_t kTimerSrvEventType = 0xF0000003ULL;
- 
- /// @brief Wire version (issue #194 S2-4): kernel stamps BIND, the server
- /// rejects a mismatched version with -EPROTO instead of guessing.
-@@ -121,8 +121,8 @@ int64_t sys_timer_create_srv(uint64_t op, uint64_t arg1, uint64_t arg2,
- /// the handlers translation unit (timerfd_ops lives there).
- int64_t sys_timerfd_create_srv(uint64_t clock_id, uint64_t flags);
- 
--/// @brief Publish a wall-clock anchor (ns since epoch + mono ns at latch).
--/// Lock-free; only advances (monotone guard), never steps back.
-+/// @brief Publish anchor via bounded CAS-max offset floor (INV-D4).
-+/// Lock-free; never lowers the floor so REALTIME never steps back.
- void publish_anchor(uint64_t anchor_ns, uint64_t mono_at_anchor_ns,
-                     uint8_t flags) noexcept;
- /// @brief REALTIME ns from the anchor cell (saturating); boot fallback
-diff --git a/userspace/timer-srv.c b/userspace/timer-srv.c
-index 5541a005d..c4f6c46a3 100644
---- a/userspace/timer-srv.c
-+++ b/userspace/timer-srv.c
-@@ -34,6 +34,9 @@
- 
- #define MSG_DAEMON_READY 0xF0000001
- #define MSG_TYPE_REPLY 0xF0000002
-+/* INV-D5 (#194): async fire events use their own type so a queued event
-+ * can never be consumed as a sync RPC reply (typed reply matching). */
-+#define MSG_TYPE_EVENT 0xF0000003
- 
- #define TIMER_SRV_MAX_TIMERS 50
- #define TIMER_SRV_MAX_TIMERFDS 32
-@@ -127,6 +130,9 @@ static uint64_t g_last_ns;
- static uint64_t g_ns_per_tick;
- static uint64_t g_anchor_ns;
- static uint64_t g_anchor_mono_ns;
-+/* INV-D4 (#194): monotone offset floor (wall_ns - mono_ns). A lagging
-+ * RTC sample holds this latch; a forward sample raises it. */
-+static uint64_t g_anchor_off_ns;
- static uint8_t g_flags;
- static uint64_t g_rewind_events;
- static uint64_t g_purge_drops;
-@@ -248,7 +254,7 @@ static void tmr_send_fire(uint32_t owner_id, uint32_t owner_gen, uint8_t op,
-     rep.timer_id = timer_id;
-     rep.value_ns = value_ns;
-     rep.status = (int16_t)status;
--    int rc = ipc_send(owner_id, MSG_TYPE_REPLY, &rep, sizeof(rep), 0);
-+    int rc = ipc_send(owner_id, MSG_TYPE_EVENT, &rep, sizeof(rep), 0);
-     if (rc != 0) {
-         /* Dead owner discovered on the send path: sweep next pass. */
-         tmr_purge_later(owner_id, owner_gen);
-@@ -256,24 +262,27 @@ static void tmr_send_fire(uint32_t owner_id, uint32_t owner_gen, uint8_t op,
-     (void)rc;
+ uint64_t Syscall::sys_nanosleep(uint64_t arg0, uint64_t arg1, uint64_t,
+                                 uint64_t, uint64_t *) {
+-#if CONFIG_TIMER_SRV
+     // Issue #194 flip: bounded server wait, unconditional (INV-T7).
+     // Carried limitation: no EINTR path for signal delivery to
+     // recv-parked sleepers (documented, QE-pinned).
+@@ -179,109 +87,10 @@ uint64_t Syscall::sys_nanosleep(uint64_t arg0, uint64_t arg1, uint64_t,
+         return kNeg(-proxied);
+     }
+     return static_cast<uint64_t>(proxied);
+-#else
+-    auto *cur = syscall_task();
+-    if (cur == nullptr) {
+-        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+-    }
+-    if (sched_context_forbids_blocking_wait(cur)) {
+-        return kNeg(time::kPosixErrAgain);
+-    }
+-    const bool is_user = syscall_is_user_task();
+-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-    const auto *req_ptr = reinterpret_cast<const AbiTimespec *>(arg0);
+-    time::TimespecU req{};
+-    if (!copy_timespec_in(req_ptr, is_user, req)) {
+-        return kNeg(time::kPosixErrFault);
+-    }
+-    uint64_t total_ns = 0;
+-    if (!time::PosixTime::timespec_to_ns(req, total_ns)) {
+-        return kNeg(time::kPosixErrInvalid);
+-    }
+-    // Zero timeout returns immediately: no arm, no block (§11.3 — no
+-    // infinite-wait encoding exists on this call).
+-    if (total_ns == 0) {
+-        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-    }
+-    if (!time::PosixTime::sleep_arm(*cur, total_ns)) {
+-        return kNeg(time::kPosixErrAgain);
+-    }
+-    // §11.1/11.2 block (sys_receive shape): no locks held across the
+-    // reschedule; BLOCKED always leaves the ready queue. The
+-    // pending-signal probe and the park are one IrqGuard critical
+-    // section (issue #278, owner review): with IF=0 no async interrupt
+-    // can land between observing a clear mask and parking, so a signal
+-    // set before this point takes the EINTR path without parking. A
+-    // signal set after the park is woken by the delivery paths
+-    // (sys_kill / alarm tick re-READY sleepers).
+-    bool skip_park = false;
+-    {
+-        arch::IrqGuard guard{};
+-        if (__atomic_load_n(&cur->pending_signals, __ATOMIC_ACQUIRE) !=
+-            0) {
+-            skip_park = true;
+-        } else {
+-            cur->state = TaskState::BLOCKED;
+-            Scheduler::note_block_transition("posix_nanosleep_wait", cur);
+-            Scheduler::dequeue_ready(*cur);
+-        }
+-    }
+-    if (!skip_park) {
+-        Scheduler::reschedule();
+-        // Re-check on wake (the switch above parks a BLOCKED caller
+-        // until woken — INV-4a — or returns immediately for
+-        // gate-denied contexts): a signal that landed after the guard
+-        // dropped but before parking would otherwise sleep unobserved
+-        // (delivery saw RUNNING and skipped its wake). set_task_ready
+-        // is idempotent and deferral-safe; the spin below re-checks
+-        // in all cases.
+-        if (__atomic_load_n(&cur->pending_signals, __ATOMIC_ACQUIRE) !=
+-                0 &&
+-            cur->state == TaskState::BLOCKED)
+-            Scheduler::set_task_ready(*cur);
+-        if (cur->is_user_) {
+-            arch::sti();
+-            arch::hlt();
+-            arch::cli();
+-        }
+-    }
+-    // Resume: expiry beats signals; signals beat re-block. The wheel
+-    // guarantees the expiry fires, so this spin is bounded (§11.3).
+-    while (cur->state == TaskState::BLOCKED &&
+-           !__atomic_load_n(&cur->sleep_expired, __ATOMIC_ACQUIRE) &&
+-           __atomic_load_n(&cur->pending_signals, __ATOMIC_ACQUIRE) == 0) {
+-        arch::pause();
+-    }
+-    const bool expired =
+-        __atomic_load_n(&cur->sleep_expired, __ATOMIC_ACQUIRE);
+-    const bool signaled =
+-        __atomic_load_n(&cur->pending_signals, __ATOMIC_ACQUIRE) != 0;
+-    time::PosixTime::sleep_cancel(*cur);
+-    if (signaled && !expired) {
+-        // Report the remainder (saturating, never negative).
+-        if (arg1 != 0) {
+-            const uint64_t now_ns = time::PosixTime::clock_monotonic_ns();
+-            uint64_t remaining_ns = 0;
+-            if (cur->sleep_expiry_ns > now_ns) {
+-                remaining_ns = cur->sleep_expiry_ns - now_ns;
+-            }
+-            const time::TimespecU rem =
+-                time::PosixTime::ns_to_timespec(remaining_ns);
+-            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-            auto *rem_ptr = reinterpret_cast<AbiTimespec *>(arg1);
+-            if (!copy_timespec_out(rem_ptr, is_user, rem)) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-        }
+-        return kNeg(time::kPosixErrIntr);
+-    }
+-    return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-#endif
  }
  
--/* Earliest armed deadline in the server ns domain (0 = none). */
-+/* Earliest armed deadline in the server ns domain (0 = none).
-+ * INV-D2 (#194): deadline_ns == 0 is the UNARMED sentinel (set by
-+ * TIMER_CREATE / TIMERFD_CREATE / SETTIME(0)); an unarmed slot must never
-+ * pollute the minimum (best==0 would encode block-forever). */
- static uint64_t tmr_next_deadline(void) {
-     uint64_t best = 0;
-     int i;
-     for (i = 0; i < TIMER_SRV_MAX_TIMERS; ++i) {
--        if (!g_timers[i].used)
-+        if (!g_timers[i].used || g_timers[i].deadline_ns == 0)
-             continue;
-         if (best == 0 || g_timers[i].deadline_ns < best)
-             best = g_timers[i].deadline_ns;
+ uint64_t Syscall::sys_timer_create(uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                                    uint64_t arg3, uint64_t *) {
+-#if CONFIG_TIMER_SRV
+     // Issue #194 flip: full op multiplex proxies to the server;
+     // user-pointer copy/validation stays in-kernel there (INV-T7:
+     // unconditional under CONFIG_TIMER_SRV, no runtime fallback).
+@@ -291,129 +100,6 @@ uint64_t Syscall::sys_timer_create(uint64_t arg0, uint64_t arg1, uint64_t arg2,
+         return kNeg(-proxied);
      }
-     for (i = 0; i < TIMER_SRV_MAX_TIMERFDS; ++i) {
--        if (!g_timerfds[i].used)
-+        if (!g_timerfds[i].used || g_timerfds[i].deadline_ns == 0)
-             continue;
-         if (best == 0 || g_timerfds[i].deadline_ns < best)
-             best = g_timerfds[i].deadline_ns;
+     return static_cast<uint64_t>(proxied);
+-#else
+-    auto *cur = syscall_task();
+-    if (cur == nullptr) {
+-        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+-    }
+-    const bool is_user = syscall_is_user_task();
+-    const uint64_t op = arg0;
+-    if (op == static_cast<uint64_t>(time::PosixTimerOp::CREATE)) {
+-        uint64_t timer_id = 0;
+-        const int64_t created = time::PosixTime::timer_create(
+-            arg1, cur->id, cur->generation, timer_id);
+-        if (created != 0) {
+-            return kNeg(-created);
+-        }
+-        if (arg2 == 0) {
+-            time::PosixTime::timer_delete(timer_id, cur->id, cur->generation);
+-            return kNeg(time::kPosixErrFault);
+-        }
+-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-        auto *out_ptr = reinterpret_cast<uint64_t *>(arg2);
+-        if (is_user) {
+-            auto checked_ptr = checked(out_ptr);
+-            if (!checked_ptr.valid()) {
+-                time::PosixTime::timer_delete(timer_id, cur->id,
+-                                             cur->generation);
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            checked_ptr.write(timer_id, 0);
+-        } else {
+-            *out_ptr = timer_id;
+-        }
+-        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-    }
+-    if (op == static_cast<uint64_t>(time::PosixTimerOp::SETTIME)) {
+-        const bool is_timerfd = (arg3 & 0x1ULL) != 0;
+-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-        const auto *spec_ptr = reinterpret_cast<const AbiItimerspec *>(arg2);
+-        time::TimespecU value{};
+-        time::TimespecU interval{};
+-        if (spec_ptr == nullptr) {
+-            return kNeg(time::kPosixErrFault);
+-        }
+-        AbiItimerspec local{};
+-        if (is_user) {
+-            auto checked_ptr = checked(spec_ptr);
+-            if (!checked_ptr.valid()) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            if (!safe_copy_from_user(&local, checked_ptr.unsafe_ptr(), 1)) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-        } else {
+-            local = *spec_ptr;
+-        }
+-        value.sec = local.it_value.tv_sec;
+-        value.nsec = local.it_value.tv_nsec;
+-        interval.sec = local.it_interval.tv_sec;
+-        interval.nsec = local.it_interval.tv_nsec;
+-        const time::ItimerspecU spec{value, interval};
+-        if (!is_timerfd) {
+-            const int64_t armed = time::PosixTime::timer_settime(
+-                arg1, spec, cur->id, cur->generation);
+-            if (armed != 0) {
+-                return kNeg(-armed);
+-            }
+-            return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-        }
+-        const int timerfd_fd = static_cast<int>(arg1);
+-        auto *desc = cur->fd_table.get(timerfd_fd);
+-        if (desc == nullptr || !is_timerfd_fd(*desc)) {
+-            return kNeg(time::kPosixErrBadFd);
+-        }
+-        const uint64_t tag =
+-            time::timerfd::resolve_tag(timerfd_tag(*desc));
+-        const uint32_t resolved_index = timerfd_tag_index(tag);
+-        const uint32_t resolved_gen = timerfd_tag_gen(tag);
+-        const int64_t armed = time::PosixTime::timerfd_settime(
+-            resolved_index, resolved_gen, spec, cur->id, cur->generation);
+-        if (armed != 0) {
+-            return kNeg(-armed);
+-        }
+-        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-    }
+-    if (op == static_cast<uint64_t>(time::PosixTimerOp::GETTIME)) {
+-        if (arg2 == 0) {
+-            return kNeg(time::kPosixErrFault);
+-        }
+-        time::ItimerspecU spec{};
+-        const int64_t read = time::PosixTime::timer_gettime(
+-            arg1, spec, cur->id, cur->generation);
+-        if (read != 0) {
+-            return kNeg(-read);
+-        }
+-        AbiItimerspec local{};
+-        local.it_value.tv_sec = spec.value.sec;
+-        local.it_value.tv_nsec = spec.value.nsec;
+-        local.it_interval.tv_sec = spec.interval.sec;
+-        local.it_interval.tv_nsec = spec.interval.nsec;
+-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-        auto *out_ptr = reinterpret_cast<AbiItimerspec *>(arg2);
+-        if (is_user) {
+-            auto checked_ptr = checked(out_ptr);
+-            if (!checked_ptr.valid()) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            if (!safe_copy_to_user(checked_ptr.unsafe_ptr(), &local, 1)) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-        } else {
+-            *out_ptr = local;
+-        }
+-        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-    }
+-    if (op == static_cast<uint64_t>(time::PosixTimerOp::DELETE)) {
+-        const int64_t deleted = time::PosixTime::timer_delete(
+-            arg1, cur->id, cur->generation);
+-        if (deleted != 0) {
+-            return kNeg(-deleted);
+-        }
+-        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+-    }
+-    return kNeg(time::kPosixErrInvalid);
+-#endif
+ }
+ 
+ uint64_t Syscall::sys_timerfd_create(uint64_t arg0, uint64_t arg1, uint64_t,
+@@ -422,7 +108,6 @@ uint64_t Syscall::sys_timerfd_create(uint64_t arg0, uint64_t arg1, uint64_t,
+     if (cur == nullptr) {
+         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
      }
-     for (i = 0; i < TIMER_SRV_MAX_SLEEPS; ++i) {
--        if (!g_sleeps[i].used)
-+        if (!g_sleeps[i].used || g_sleeps[i].deadline_ns == 0)
-             continue;
-         if (best == 0 || g_sleeps[i].deadline_ns < best)
-             best = g_sleeps[i].deadline_ns;
-@@ -294,7 +303,8 @@ static void tmr_fire_due(uint64_t now) {
-     for (i = 0; i < TIMER_SRV_MAX_TIMERS; ++i) {
-         struct TimerSlot *slot = &g_timers[i];
-         uint64_t token;
--        if (!slot->used || slot->deadline_ns > now)
-+        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
-+        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
-             continue;
-         token = tmr_timer_id((unsigned long)i, slot->slot_gen);
-         if (slot->interval_ns == 0) {
-@@ -313,7 +323,8 @@ static void tmr_fire_due(uint64_t now) {
-         struct TimerSlot *slot = &g_timerfds[i];
-         uint64_t token;
-         uint64_t count;
--        if (!slot->used || slot->deadline_ns > now)
-+        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
-+        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
-             continue;
-         token = tmr_timer_id((unsigned long)i, slot->slot_gen);
-         if (slot->expiries < 0xFFFFFFFFFFFFFFFFULL)
-@@ -337,7 +348,8 @@ static void tmr_fire_due(uint64_t now) {
+-#if CONFIG_TIMER_SRV
+     // Issue #194 flip: RPC alloc; the tag is the server-issued (slot,
+     // slot_gen) token (INV-T5).  S4: fd kind TIMERFD, no vnode.
+     const int64_t packed = time::timer_srv::sys_timerfd_create_srv(arg0, arg1);
+@@ -448,41 +133,6 @@ uint64_t Syscall::sys_timerfd_create(uint64_t arg0, uint64_t arg1, uint64_t,
+     d.open_id = 0;
+ #endif
+     return static_cast<uint64_t>(created_fd);
+-#else
+-    const uint64_t flags = arg1;
+-    const uint64_t known_flags = static_cast<uint64_t>(vfs::O_NONBLOCK);
+-    if ((flags & ~known_flags) != 0) {
+-        return kNeg(time::kPosixErrInvalid);
+-    }
+-    const int64_t allocated = time::PosixTime::timerfd_slot_alloc(
+-        arg0, cur->id, cur->generation);
+-    if (allocated < 0) {
+-        return kNeg(-allocated);
+-    }
+-    const uint32_t index = static_cast<uint32_t>(allocated);
+-    const uint32_t slot_gen = time::PosixTime::timerfd_slot_gen_for_owner(
+-        index, cur->id, cur->generation);
+-    if (slot_gen == 0) {
+-        time::PosixTime::timerfd_slot_free(index, 0, cur->id, cur->generation);
+-        return kNeg(time::kPosixErrInvalid);
+-    }
+-    const int created_fd = cur->fd_table.alloc();
+-    if (created_fd < 0) {
+-        time::PosixTime::timerfd_slot_free(index, slot_gen, cur->id,
+-                                           cur->generation);
+-        return kNeg(time::kPosixErrAgain);
+-    }
+-    cap::FileDescription &d = cur->fd_table.fds[created_fd];
+-    d.object_id = 0;
+-    d.offset = make_timerfd_tag(index, slot_gen);
+-    d.flags = flags;
+-    d.used = true;
+-    d.kind = static_cast<uint8_t>(cap::FdKind::TIMERFD);
+-#if CONFIG_VFS_SRV
+-    d.open_id = 0;
+-#endif
+-    return static_cast<uint64_t>(created_fd);
+-#endif
+ }
+ 
+ /// @brief Blocking timerfd read helper (sys_read branch target).
+@@ -504,7 +154,6 @@ uint64_t timerfd_read_entry(uint64_t tag, uint8_t *buffer, uint64_t count,
+     const uint32_t index = timerfd_tag_index(tag);
+     const uint32_t slot_gen = timerfd_tag_gen(tag);
+     const bool is_user = syscall_is_user_task();
+-#if CONFIG_TIMER_SRV
+     // Issue #194 flip (INV-T5 drop site): the vnode tag IS the token
+     // expectation — the fire event must echo (slot, slot_gen) before
+     // anybody wakes. Stale reuse and post-delete in-flight events die
+@@ -534,133 +183,6 @@ uint64_t timerfd_read_entry(uint64_t tag, uint8_t *buffer, uint64_t count,
+         }
+         return 8;
      }
-     for (i = 0; i < TIMER_SRV_MAX_SLEEPS; ++i) {
-         struct SleepSlot *slot = &g_sleeps[i];
--        if (!slot->used || slot->deadline_ns > now)
-+        /* INV-D2: deadline_ns == 0 = unarmed, never fires. */
-+        if (!slot->used || slot->deadline_ns == 0 || slot->deadline_ns > now)
-             continue;
-         slot->used = 0;
-         slot->slot_gen = tmr_bump_gen(slot->slot_gen);
-@@ -712,19 +724,33 @@ int main(void) {
-                     rep.interval_ns = g_anchor_mono_ns;
-                     rep.flags = g_flags;
-                 } else {
--                    /* rtc-pd feed: latch wall + mono, clear DEGRADED
--                     * (unless the PD reports RTC_NEVER: the device is
--                     * absent, so the anchor stays tick-derived). */
-+                    /* rtc-pd feed: latch the MONOTONE offset floor
-+                     * (wall_ns - mono_ns), clear DEGRADED (unless the PD
-+                     * reports RTC_NEVER: the device is absent, so the
-+                     * anchor stays tick-derived). INV-D4: a lagging sample
-+                     * holds the floor (counted rewind), a forward sample
-+                     * raises it; the pair is clamped so every poll reply
-+                     * composes a nondecreasing wall time. */
-+                    uint64_t mono_ref =
-+                        (req.flags & TMR_FLAG_RTC_NEVER)
-+                            ? tmr_now_ns()
-+                            : ((req.interval_ns != 0) ? req.interval_ns
-+                                                      : tmr_now_ns());
-+                    uint64_t off = 0;
-+                    if (!(req.flags & TMR_FLAG_RTC_NEVER)) {
-+                        if (req.value_ns >= mono_ref)
-+                            off = req.value_ns - mono_ref;
-+                        if (off < g_anchor_off_ns)
-+                            ++g_rewind_events;
-+                        else
-+                            g_anchor_off_ns = off;
-+                    }
-+                    g_anchor_mono_ns = mono_ref;
-+                    g_anchor_ns = tmr_sat_add(mono_ref, g_anchor_off_ns);
-                     if (req.flags & TMR_FLAG_RTC_NEVER) {
--                        g_anchor_ns = tmr_now_ns();
--                        g_anchor_mono_ns = g_anchor_ns;
-                         g_flags |=
-                             (TMR_FLAG_DEGRADED | TMR_FLAG_RTC_NEVER);
-                     } else {
--                        g_anchor_ns = req.value_ns;
--                        g_anchor_mono_ns = (req.interval_ns != 0)
--                                               ? req.interval_ns
--                                               : tmr_now_ns();
-                         g_flags &= (uint8_t)~(TMR_FLAG_DEGRADED |
-                                               TMR_FLAG_RTC_NEVER);
-                     }
+-#else
+-    // Fast path: data already available — no wait, no waiter state.
+-    uint64_t expiries = 0;
+-    int64_t consumed = time::PosixTime::timerfd_consume(
+-        index, slot_gen, cur->id, cur->generation, expiries);
+-    if (consumed == 0) {
+-        if (is_user) {
+-            auto checked_ptr = checked(reinterpret_cast<uint64_t *>(buffer));
+-            if (!checked_ptr.valid()) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            checked_ptr.write(expiries, 0);
+-        } else {
+-            if (buffer == nullptr) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-            *reinterpret_cast<uint64_t *>(buffer) = expiries;
+-        }
+-        return 8;
+-    }
+-    if (consumed != -time::kPosixErrAgain) {
+-        // Stale/foreign slot: fail closed (EBADF), never block.
+-        return kNeg(-consumed);
+-    }
+-    if (nonblock) {
+-        return kNeg(time::kPosixErrAgain);
+-    }
+-    // Blocking wait (§11.1/11.2 shape): arm the waiter BEFORE the
+-    // re-check (no lost wakeup), release everything, then block.
+-    if (!time::PosixTime::timerfd_waiter_arm(index, slot_gen, *cur)) {
+-        return kNeg(time::kPosixErrBadFd);
+-    }
+-    consumed = time::PosixTime::timerfd_consume(
+-        index, slot_gen, cur->id, cur->generation, expiries);
+-    if (consumed == 0) {
+-        time::PosixTime::timerfd_waiter_clear(index, slot_gen, *cur);
+-        if (is_user) {
+-            auto checked_ptr = checked(reinterpret_cast<uint64_t *>(buffer));
+-            if (!checked_ptr.valid()) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            checked_ptr.write(expiries, 0);
+-        } else {
+-            if (buffer == nullptr) {
+-                return kNeg(time::kPosixErrFault);
+-            }
+-            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-            *reinterpret_cast<uint64_t *>(buffer) = expiries;
+-        }
+-        return 8;
+-    }
+-    if (consumed != -time::kPosixErrAgain) {
+-        time::PosixTime::timerfd_waiter_clear(index, slot_gen, *cur);
+-        return kNeg(-consumed);
+-    }
+-    cur->state = TaskState::BLOCKED;
+-    Scheduler::note_block_transition("posix_timerfd_wait", cur);
+-    Scheduler::dequeue_ready(*cur);
+-    Scheduler::reschedule();
+-    if (cur->is_user_) {
+-        arch::sti();
+-        arch::hlt();
+-        arch::cli();
+-    }
+-    // Bounded by the armed expiry or owner death (§11.3): the waiter is
+-    // always consumed by reapply_wakes or drain_owner.
+-    while (cur->state == TaskState::BLOCKED &&
+-           __atomic_load_n(&cur->pending_signals, __ATOMIC_ACQUIRE) == 0) {
+-        // Peek without clearing: the scan consumes waiter state on wake.
+-        uint64_t peek = 0;
+-        const int64_t peeked = time::PosixTime::timerfd_consume(
+-            index, slot_gen, cur->id, cur->generation, peek);
+-        if (peeked == 0) {
+-            // Data arrived but the wake has not been applied yet — unwind
+-            // the waiter and serve immediately (no double-consume: the
+-            // counter was already cleared by this consume).
+-            time::PosixTime::timerfd_waiter_clear(index, slot_gen, *cur);
+-            expiries = peek;
+-            if (is_user) {
+-                auto checked_ptr =
+-                    checked(reinterpret_cast<uint64_t *>(buffer));
+-                if (!checked_ptr.valid()) {
+-                    return kNeg(time::kPosixErrFault);
+-                }
+-                checked_ptr.write(expiries, 0);
+-            } else {
+-                if (buffer == nullptr) {
+-                    return kNeg(time::kPosixErrFault);
+-                }
+-                // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-                *reinterpret_cast<uint64_t *>(buffer) = expiries;
+-            }
+-            return 8;
+-        }
+-        if (peeked != -time::kPosixErrAgain) {
+-            time::PosixTime::timerfd_waiter_clear(index, slot_gen, *cur);
+-            return kNeg(-peeked);
+-        }
+-        arch::pause();
+-    }
+-    const bool signaled =
+-        __atomic_load_n(&cur->pending_signals, __ATOMIC_ACQUIRE) != 0;
+-    time::PosixTime::timerfd_waiter_clear(index, slot_gen, *cur);
+-    if (signaled) {
+-        return kNeg(time::kPosixErrIntr);
+-    }
+-    consumed = time::PosixTime::timerfd_consume(
+-        index, slot_gen, cur->id, cur->generation, expiries);
+-    if (consumed != 0) {
+-        return kNeg(-consumed);
+-    }
+-    if (is_user) {
+-        auto checked_ptr = checked(reinterpret_cast<uint64_t *>(buffer));
+-        if (!checked_ptr.valid()) {
+-            return kNeg(time::kPosixErrFault);
+-        }
+-        checked_ptr.write(expiries, 0);
+-    } else {
+-        if (buffer == nullptr) {
+-            return kNeg(time::kPosixErrFault);
+-        }
+-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+-        *reinterpret_cast<uint64_t *>(buffer) = expiries;
+-    }
+-    return 8;
+-#endif
+ }
+ 
+ } // namespace kernel
+diff --git a/src/kernel/time/posix_time.cpp b/src/kernel/time/posix_time.cpp
+index c1506ffb3..dc3b3c5eb 100644
+--- a/src/kernel/time/posix_time.cpp
++++ b/src/kernel/time/posix_time.cpp
+@@ -17,7 +17,7 @@
+  */
+ 
+ /// @file posix_time.cpp
+-/// @brief POSIX time/timer registries over the HRT clock + wheel (issue #76).
++/// @brief Kernel-internal sleep registry + conversions (issue #194).
+ 
+ #include <kernel/time/posix_time.hpp>
+ #include <kernel/time/timerfd.hpp>
+@@ -223,13 +223,6 @@ bool push_anchor_epoch() noexcept {
+ 
+ } // namespace rtc_client
+ 
+-sync::SpinLock PosixTime::lock_;
+-PosixTime::TimerSlot PosixTime::timers_[kMaxPosixTimers];
+-PosixTime::TimerFdSlot PosixTime::timerfds_[kMaxTimerfds];
+-bool PosixTime::anchor_latched_ = false;
+-uint64_t PosixTime::anchor_ns_ = 0;
+-uint64_t PosixTime::mono_at_anchor_ns_ = 0;
+-
+ #if CONFIG_PARK_DIAG
+ namespace {
+ // Wake-latency diagnostics (#647, DEBUG-only): TU-local, bounded,
+@@ -297,385 +290,25 @@ TimespecU PosixTime::ns_to_timespec(uint64_t total_ns) noexcept {
+     return out;
+ }
+ 
+-void PosixTime::boot_latch(uint64_t epoch_sec) noexcept {
+-    sync::IrqSpinLockGuard guard(lock_);
+-    if (anchor_latched_) {
+-        return;
+-    }
+-    if (epoch_sec > kUint64Max / kNsPerSec) {
+-        anchor_ns_ = kUint64Max;
+-    } else {
+-        anchor_ns_ = epoch_sec * kNsPerSec;
+-    }
+-    mono_at_anchor_ns_ = arch::Timer::ns_monotonic();
+-    anchor_latched_ = true;
+-}
+ 
+-uint64_t PosixTime::clock_monotonic_ns() noexcept {
+-    return arch::Timer::ns_monotonic();
+-}
+ 
+-uint64_t PosixTime::clock_realtime_ns() noexcept {
+-    if (!anchor_latched_) {
+-        boot_latch(rtc_client::read_seconds());
+-    }
+-    const uint64_t now = arch::Timer::ns_monotonic();
+-    uint64_t delta = 0;
+-    if (now >= mono_at_anchor_ns_) {
+-        delta = now - mono_at_anchor_ns_;
+-    }
+-    return sat_add(anchor_ns_, delta);
+-}
+ 
+-void PosixTime::anchor_reset_for_test() noexcept {
+-    sync::IrqSpinLockGuard guard(lock_);
+-    anchor_latched_ = false;
+-    anchor_ns_ = 0;
+-    mono_at_anchor_ns_ = 0;
+-}
+ 
+-bool PosixTime::decode_timer_id(uint64_t timer_id, uint32_t &out_index,
+-                                uint32_t &out_gen) noexcept {
+-    const uint32_t index =
+-        static_cast<uint32_t>(timer_id & 0xFFULL);
+-    const uint32_t gen =
+-        static_cast<uint32_t>((timer_id >> kTimerIdIndexBits) & 0xFFFFFFULL);
+-    if (index >= kMaxPosixTimers || gen == TimerWheel::kInvalidGeneration) {
+-        return false;
+-    }
+-    out_index = index;
+-    out_gen = gen;
+-    return true;
+-}
+ 
+-uint64_t PosixTime::encode_timer_id(uint32_t index, uint32_t gen) noexcept {
+-    return (static_cast<uint64_t>(gen & 0xFFFFFFU) << kTimerIdIndexBits) |
+-           static_cast<uint64_t>(index);
+-}
+ 
+-uint32_t PosixTime::bump_gen(uint32_t old_gen) noexcept {
+-    uint32_t next = old_gen + 1;
+-    if (next == TimerWheel::kInvalidGeneration) {
+-        ++next;
+-    }
+-    return next;
+-}
+ 
+-void PosixTime::free_timer_slot_locked(uint32_t index) noexcept {
+-    TimerSlot &slot = timers_[index];
+-    if (slot.armed) {
+-        TimerWheel::cancel(slot.wheel_h);
+-        slot.armed = false;
+-    }
+-    slot.used = false;
+-    slot.gen = bump_gen(slot.gen);
+-    slot.expiries = 0;
+-    test::ResourceTracker::instance().track_posix_timer_remove();
+-}
+ 
+-void PosixTime::free_timerfd_slot_locked(uint32_t index) noexcept {
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (slot.armed) {
+-        TimerWheel::cancel(slot.wheel_h);
+-        slot.armed = false;
+-    }
+-    slot.used = false;
+-    slot.gen = bump_gen(slot.gen);
+-    slot.expiries = 0;
+-    // Wake any waiter with EBADF: the scan observes waiter_dead and wakes
+-    // the task; the reader then sees the generation mismatch (fail-closed).
+-    if (slot.waiter_armed && slot.waiter != nullptr) {
+-        slot.waiter_dead = true;
+-        slot.waiter_done = true;
+-    }
+-    test::ResourceTracker::instance().track_posix_timerfd_remove();
+-}
+ 
+-int64_t PosixTime::timer_create(uint64_t clock_id, uint64_t owner_id,
+-                                uint32_t owner_gen, uint64_t &out_id) noexcept {
+-    if (clock_id != static_cast<uint64_t>(PosixClock::MONOTONIC)) {
+-        return -kPosixErrInvalid;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    for (uint32_t i = 0; i < kMaxPosixTimers; ++i) {
+-        TimerSlot &slot = timers_[i];
+-        if (slot.used) {
+-            continue;
+-        }
+-        slot.used = true;
+-        slot.gen = bump_gen(slot.gen);
+-        slot.owner_id = owner_id;
+-        slot.owner_gen = owner_gen;
+-        slot.armed = false;
+-        slot.periodic = false;
+-        slot.period_ns = 0;
+-        slot.expiry_ns = 0;
+-        slot.expiries = 0;
+-        slot.wheel_h = {0, 0, TimerWheel::kInvalidGeneration};
+-        out_id = encode_timer_id(i, slot.gen);
+-        test::ResourceTracker::instance().track_posix_timer_add();
+-        return 0;
+-    }
+-    return -kPosixErrAgain;
+-}
+ 
+-int64_t PosixTime::timer_settime(uint64_t timer_id, const ItimerspecU &spec,
+-                                 uint64_t owner_id,
+-                                 uint32_t owner_gen) noexcept {
+-    uint32_t index = 0;
+-    uint32_t gen = 0;
+-    if (!decode_timer_id(timer_id, index, gen)) {
+-        return -kPosixErrInvalid;
+-    }
+-    uint64_t value_ns = 0;
+-    uint64_t interval_ns = 0;
+-    if (!timespec_to_ns(spec.value, value_ns) ||
+-        !timespec_to_ns(spec.interval, interval_ns)) {
+-        return -kPosixErrInvalid;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerSlot &slot = timers_[index];
+-    if (!slot.used || slot.gen != gen || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return -kPosixErrInvalid;
+-    }
+-    if (slot.armed) {
+-        TimerWheel::cancel(slot.wheel_h);
+-        slot.armed = false;
+-    }
+-    // Zero value = disarm (no arm, slot retained).
+-    if (value_ns == 0) {
+-        slot.periodic = false;
+-        slot.period_ns = 0;
+-        return 0;
+-    }
+-    const uint64_t now_ns = arch::Timer::ns_monotonic();
+-    uint64_t expiry_ns = sat_add(now_ns, value_ns);
+-    if (expiry_ns < now_ns) {
+-        expiry_ns = kUint64Max;
+-    }
+-    void *context = reinterpret_cast<void *>(static_cast<uintptr_t>(index));
+-    if (!TimerWheel::arm(0, expiry_ns, timer_fire, context, &slot.wheel_h)) {
+-        return -kPosixErrAgain;
+-    }
+-    slot.armed = true;
+-    slot.periodic = (interval_ns != 0);
+-    slot.period_ns = interval_ns;
+-    slot.expiry_ns = expiry_ns;
+-    return 0;
+-}
+ 
+-int64_t PosixTime::timer_gettime(uint64_t timer_id, ItimerspecU &out_spec,
+-                                 uint64_t owner_id,
+-                                 uint32_t owner_gen) noexcept {
+-    uint32_t index = 0;
+-    uint32_t gen = 0;
+-    if (!decode_timer_id(timer_id, index, gen)) {
+-        return -kPosixErrInvalid;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    const TimerSlot &slot = timers_[index];
+-    if (!slot.used || slot.gen != gen || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return -kPosixErrInvalid;
+-    }
+-    ItimerspecU out{};
+-    if (slot.armed) {
+-        const uint64_t now_ns = arch::Timer::ns_monotonic();
+-        uint64_t remaining = 0;
+-        if (slot.expiry_ns > now_ns) {
+-            remaining = slot.expiry_ns - now_ns;
+-        }
+-        out.value = ns_to_timespec(remaining);
+-    }
+-    if (slot.periodic) {
+-        out.interval = ns_to_timespec(slot.period_ns);
+-    }
+-    out_spec = out;
+-    return 0;
+-}
+ 
+-int64_t PosixTime::timer_delete(uint64_t timer_id, uint64_t owner_id,
+-                                uint32_t owner_gen) noexcept {
+-    uint32_t index = 0;
+-    uint32_t gen = 0;
+-    if (!decode_timer_id(timer_id, index, gen)) {
+-        return -kPosixErrInvalid;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerSlot &slot = timers_[index];
+-    if (!slot.used || slot.gen != gen || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return -kPosixErrInvalid;
+-    }
+-    free_timer_slot_locked(index);
+-    return 0;
+-}
+ 
+-int64_t PosixTime::timerfd_slot_alloc(uint64_t clock_id, uint64_t owner_id,
+-                                      uint32_t owner_gen) noexcept {
+-    if (clock_id != static_cast<uint64_t>(PosixClock::MONOTONIC)) {
+-        return -kPosixErrInvalid;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    for (uint32_t i = 0; i < kMaxTimerfds; ++i) {
+-        TimerFdSlot &slot = timerfds_[i];
+-        if (slot.used) {
+-            continue;
+-        }
+-        slot.used = true;
+-        slot.gen = bump_gen(slot.gen);
+-        slot.owner_id = owner_id;
+-        slot.owner_gen = owner_gen;
+-        slot.armed = false;
+-        slot.periodic = false;
+-        slot.period_ns = 0;
+-        slot.expiry_ns = 0;
+-        slot.expiries = 0;
+-        slot.wheel_h = {0, 0, TimerWheel::kInvalidGeneration};
+-        slot.waiter = nullptr;
+-        slot.waiter_gen = 0;
+-        slot.waiter_armed = false;
+-        slot.waiter_done = false;
+-        slot.waiter_dead = false;
+-        test::ResourceTracker::instance().track_posix_timerfd_add();
+-        return static_cast<int64_t>(i);
+-    }
+-    return -kPosixErrAgain;
+-}
+ 
+-uint32_t PosixTime::timerfd_slot_gen_for_owner(uint32_t index,
+-                                               uint64_t owner_id,
+-                                               uint32_t owner_gen) noexcept {
+-    if (index >= kMaxTimerfds) {
+-        return 0;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    const TimerFdSlot &slot = timerfds_[index];
+-    if (!slot.used || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return 0;
+-    }
+-    return slot.gen;
+-}
+ 
+-int64_t PosixTime::timerfd_settime(uint32_t index, uint32_t slot_gen,
+-                                   const ItimerspecU &spec, uint64_t owner_id,
+-                                   uint32_t owner_gen) noexcept {
+-    if (index >= kMaxTimerfds) {
+-        return -kPosixErrInvalid;
+-    }
+-    uint64_t value_ns = 0;
+-    uint64_t interval_ns = 0;
+-    if (!timespec_to_ns(spec.value, value_ns) ||
+-        !timespec_to_ns(spec.interval, interval_ns)) {
+-        return -kPosixErrInvalid;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (!slot.used || slot.gen != slot_gen || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return -kPosixErrInvalid;
+-    }
+-    if (slot.armed) {
+-        TimerWheel::cancel(slot.wheel_h);
+-        slot.armed = false;
+-    }
+-    if (value_ns == 0) {
+-        slot.periodic = false;
+-        slot.period_ns = 0;
+-        return 0;
+-    }
+-    const uint64_t now_ns = arch::Timer::ns_monotonic();
+-    uint64_t expiry_ns = sat_add(now_ns, value_ns);
+-    if (expiry_ns < now_ns) {
+-        expiry_ns = kUint64Max;
+-    }
+-    void *context = reinterpret_cast<void *>(static_cast<uintptr_t>(index));
+-    if (!TimerWheel::arm(0, expiry_ns, timerfd_fire, context, &slot.wheel_h)) {
+-        return -kPosixErrAgain;
+-    }
+-    slot.armed = true;
+-    slot.periodic = (interval_ns != 0);
+-    slot.period_ns = interval_ns;
+-    slot.expiry_ns = expiry_ns;
+-    return 0;
+-}
+ 
+-int64_t PosixTime::timerfd_consume(uint32_t index, uint32_t slot_gen,
+-                                   uint64_t owner_id, uint32_t owner_gen,
+-                                   uint64_t &out_count) noexcept {
+-    if (index >= kMaxTimerfds) {
+-        return -kPosixErrBadFd;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (!slot.used || slot.gen != slot_gen || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return -kPosixErrBadFd;
+-    }
+-    if (slot.expiries == 0) {
+-        return -kPosixErrAgain;
+-    }
+-    out_count = slot.expiries;
+-    slot.expiries = 0;
+-    return 0;
+-}
+ 
+-bool PosixTime::timerfd_waiter_arm(uint32_t index, uint32_t slot_gen,
+-                                   TaskControlBlock &task) noexcept {
+-    if (index >= kMaxTimerfds) {
+-        return false;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (!slot.used || slot.gen != slot_gen) {
+-        return false;
+-    }
+-    slot.waiter = &task;
+-    slot.waiter_gen = task.generation;
+-    slot.waiter_armed = true;
+-    slot.waiter_done = false;
+-    slot.waiter_dead = false;
+-    return true;
+-}
+ 
+-void PosixTime::timerfd_waiter_clear(uint32_t index, uint32_t slot_gen,
+-                                     const TaskControlBlock &task) noexcept {
+-    if (index >= kMaxTimerfds) {
+-        return;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (slot.gen != slot_gen || slot.waiter != &task) {
+-        return;
+-    }
+-    slot.waiter = nullptr;
+-    slot.waiter_armed = false;
+-    slot.waiter_done = false;
+-    slot.waiter_dead = false;
+-}
+ 
+-void PosixTime::timerfd_slot_free(uint32_t index, uint32_t slot_gen,
+-                                  uint64_t owner_id,
+-                                  uint32_t owner_gen) noexcept {
+-    if (index >= kMaxTimerfds) {
+-        return;
+-    }
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (!slot.used || slot.owner_id != owner_id ||
+-        slot.owner_gen != owner_gen) {
+-        return;
+-    }
+-    // Generation 0 is the invalid sentinel (bump_gen never yields it):
+-    // accept it as an owner-validated wildcard for the create-path
+-    // rollback, which otherwise leaks the just-allocated slot.
+-    if (slot_gen != 0 && slot.gen != slot_gen) {
+-        return;
+-    }
+-    free_timerfd_slot_locked(index);
+-}
+ 
+ bool PosixTime::sleep_arm(TaskControlBlock &task,
+                           uint64_t budget_ns) noexcept {
+@@ -752,88 +385,11 @@ void PosixTime::sleep_cancel(TaskControlBlock &task) noexcept {
+ 
+ void PosixTime::drain_owner(TaskControlBlock &task) noexcept {
+     sleep_cancel(task);
+-    sync::IrqSpinLockGuard guard(lock_);
+-    const uint64_t owner_id = task.id;
+-    const uint32_t owner_gen = task.generation;
+-    for (uint32_t i = 0; i < kMaxPosixTimers; ++i) {
+-        TimerSlot &slot = timers_[i];
+-        if (slot.used && slot.owner_id == owner_id &&
+-            slot.owner_gen == owner_gen) {
+-            free_timer_slot_locked(i);
+-        }
+-    }
+-    for (uint32_t i = 0; i < kMaxTimerfds; ++i) {
+-        TimerFdSlot &slot = timerfds_[i];
+-        if (slot.used && slot.owner_id == owner_id &&
+-            slot.owner_gen == owner_gen) {
+-            free_timerfd_slot_locked(i);
+-        }
+-        // Clear waiter registrations held by the dying task (§12.3: no
+-        // waiter may outlive its task — the scan validates magic + gen,
+-        // this clear is the deterministic teardown).
+-        if (slot.waiter_armed && slot.waiter == &task) {
+-            slot.waiter = nullptr;
+-            slot.waiter_armed = false;
+-            slot.waiter_done = false;
+-            slot.waiter_dead = false;
+-        }
+-    }
+ }
+ 
+ void PosixTime::reapply_wakes(uint32_t sched_cpu) noexcept {
+-#if CONFIG_TIMER_SRV
+-    // Issue #194 (INV-T3): no-op under ON by construction — no sleeper
+-    // ever sets sleep_armed there (park happens in IPC::recv) and no
+-    // timerfd waiter is ever armed (OFF-leg only), so the scan below
+-    // would provably find nothing. The scheduler_tick.cpp call site is
+-    // fenced (issue #600) and stays untouched; the stub lives here.
++    // Issue #194 INV-T3: no POSIX waiters live in the kernel any more.
+     (void)sched_cpu;
+-#else
+-    sync::IrqSpinLockGuard guard(lock_);
+-    for (uint32_t i = 0; i < kMaxTimerfds; ++i) {
+-        TimerFdSlot &slot = timerfds_[i];
+-        if (!slot.waiter_armed || !slot.waiter_done || slot.waiter == nullptr) {
+-            continue;
+-        }
+-        TaskControlBlock *waiter = slot.waiter;
+-        if (!TaskControlBlock::is_valid(waiter)) {
+-            slot.waiter = nullptr;
+-            slot.waiter_armed = false;
+-            continue;
+-        }
+-        if (waiter->generation != slot.waiter_gen) {
+-            slot.waiter = nullptr;
+-            slot.waiter_armed = false;
+-            continue;
+-        }
+-        if (Scheduler::queue_target(*waiter) != sched_cpu) {
+-            continue;
+-        }
+-        // F4 INV-ADM-1 layer a (issue #557): absorb before the READY
+-        // write below — the parked task keeps its timerfd waiter.
+-        if (Scheduler::admin_absorb_wake(*waiter)) {
+-            continue;
+-        }
+-        if (!sched_context_mark_ready_guarded(*waiter)) {
+-            continue;
+-        }
+-        if (waiter->state == TaskState::BLOCKED) {
+-            waiter->state = TaskState::READY;
+-        } else if (waiter->state != TaskState::READY) {
+-            // RUNNING/TERMINATED/REAPED: never queue (H2 + dead-state
+-            // filter — mirrors the recv_timeout re-apply guard).
+-            continue;
+-        }
+-        Scheduler::enqueue_ready(*waiter);
+-        __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                         __ATOMIC_RELEASE);
+-        // Consumed: the reader re-arms on its next blocking read.
+-        slot.waiter = nullptr;
+-        slot.waiter_armed = false;
+-        slot.waiter_done = false;
+-        slot.waiter_dead = false;
+-    }
+-#endif
+ }
+ 
+ void PosixTime::sleep_fire(void *context) noexcept {
+@@ -900,94 +456,11 @@ void PosixTime::sleep_fire(void *context) noexcept {
+     __atomic_store_n(&task->sleep_expired, true, __ATOMIC_RELEASE);
+ }
+ 
+-void PosixTime::timer_fire(void *context) noexcept {
+-    const auto raw = reinterpret_cast<uintptr_t>(context);
+-    if (raw >= kMaxPosixTimers) {
+-        return;
+-    }
+-    const uint32_t index = static_cast<uint32_t>(raw);
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerSlot &slot = timers_[index];
+-    if (!slot.used || !slot.armed) {
+-        return;
+-    }
+-    if (slot.expiries < kUint64Max) {
+-        ++slot.expiries;
+-    }
+-    if (!slot.periodic) {
+-        slot.armed = false;
+-        return;
+-    }
+-    // Periodic re-arm chain: next expiry from the last one (no drift
+-    // accumulation), saturating. Wheel-full keeps the slot armed with a
+-    // past expiry — the next tick's fire attempt re-arms (bounded retry
+-    // by tick rate, no backlog growth).
+-    uint64_t next_ns = sat_add(slot.expiry_ns, slot.period_ns);
+-    if (next_ns < slot.expiry_ns) {
+-        next_ns = kUint64Max;
+-    }
+-    void *ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(index));
+-    if (TimerWheel::arm(0, next_ns, timer_fire, ctx, &slot.wheel_h)) {
+-        slot.expiry_ns = next_ns;
+-    }
+-}
+ 
+-void PosixTime::timerfd_fire(void *context) noexcept {
+-    const auto raw = reinterpret_cast<uintptr_t>(context);
+-    if (raw >= kMaxTimerfds) {
+-        return;
+-    }
+-    const uint32_t index = static_cast<uint32_t>(raw);
+-    sync::IrqSpinLockGuard guard(lock_);
+-    TimerFdSlot &slot = timerfds_[index];
+-    if (!slot.used || !slot.armed) {
+-        return;
+-    }
+-    if (slot.expiries < kUint64Max) {
+-        ++slot.expiries;
+-    }
+-    if (!slot.periodic) {
+-        slot.armed = false;
+-    } else {
+-        uint64_t next_ns = sat_add(slot.expiry_ns, slot.period_ns);
+-        if (next_ns < slot.expiry_ns) {
+-            next_ns = kUint64Max;
+-        }
+-        void *ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(index));
+-        if (TimerWheel::arm(0, next_ns, timerfd_fire, ctx, &slot.wheel_h)) {
+-            slot.expiry_ns = next_ns;
+-        }
+-    }
+-    if (slot.waiter_armed && slot.waiter != nullptr) {
+-        slot.waiter_done = true;
+-    }
+-}
+ 
+ void PosixTime::snapshot_reset() noexcept {
+-    sync::IrqSpinLockGuard guard(lock_);
+-    for (uint32_t i = 0; i < kMaxPosixTimers; ++i) {
+-        TimerSlot &slot = timers_[i];
+-        slot.used = false;
+-        slot.gen = bump_gen(slot.gen);
+-        slot.armed = false;
+-        slot.periodic = false;
+-        slot.expiries = 0;
+-    }
+-    for (uint32_t i = 0; i < kMaxTimerfds; ++i) {
+-        TimerFdSlot &slot = timerfds_[i];
+-        slot.used = false;
+-        slot.gen = bump_gen(slot.gen);
+-        slot.armed = false;
+-        slot.periodic = false;
+-        slot.expiries = 0;
+-        slot.waiter = nullptr;
+-        slot.waiter_armed = false;
+-        slot.waiter_done = false;
+-        slot.waiter_dead = false;
+-    }
+-    anchor_latched_ = false;
+-    anchor_ns_ = 0;
+-    mono_at_anchor_ns_ = 0;
++    // Issue #194: no in-kernel timer/timerfd/anchor state remains; keep
++    // the tracker baseline alignment only.
+     test::ResourceTracker::instance().track_posix_timer_reset();
+     test::ResourceTracker::instance().track_posix_timerfd_reset();
+ }
+@@ -1129,44 +602,9 @@ bool share_ref_release(uint64_t tag, uint64_t &out_resolved) noexcept {
+ 
+ } // namespace
+ 
+-int64_t create(uint64_t clock_id, uint64_t owner_id, uint32_t owner_gen,
+-               uint32_t &out_slot, uint32_t &out_gen) noexcept {
+-    out_slot = 0;
+-    out_gen = 0;
+-    const int64_t idx = PosixTime::timerfd_slot_alloc(clock_id, owner_id,
+-                                                      owner_gen);
+-    if (idx < 0) {
+-        return idx;
+-    }
+-    const uint32_t gen =
+-        PosixTime::timerfd_slot_gen_for_owner(static_cast<uint32_t>(idx),
+-                                              owner_id, owner_gen);
+-    if (gen == 0) {
+-        PosixTime::timerfd_slot_free(static_cast<uint32_t>(idx), 0, owner_id,
+-                                     owner_gen);
+-        return -kPosixErrBadFd;
+-    }
+-    out_slot = static_cast<uint32_t>(idx);
+-    out_gen = gen;
+-    return 0;
+-}
+ 
+-int64_t settime(uint32_t slot, uint32_t slot_gen, const ItimerspecU &spec,
+-                uint64_t owner_id, uint32_t owner_gen) noexcept {
+-    return PosixTime::timerfd_settime(slot, slot_gen, spec, owner_id,
+-                                      owner_gen);
+-}
+ 
+-int64_t read(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+-             uint32_t owner_gen, uint64_t &out_count) noexcept {
+-    return PosixTime::timerfd_consume(slot, slot_gen, owner_id, owner_gen,
+-                                      out_count);
+-}
+ 
+-void close(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+-           uint32_t owner_gen) noexcept {
+-    PosixTime::timerfd_slot_free(slot, slot_gen, owner_id, owner_gen);
+-}
+ 
+ uint64_t resolve_tag(uint64_t tag) noexcept {
+     return share_ref_resolve(tag);
+@@ -1189,13 +627,9 @@ void close_tag(uint64_t tag, uint64_t owner_id, uint32_t owner_gen) noexcept {
+     const uint32_t slot = static_cast<uint32_t>(resolved & 0xFFFFFFFFULL);
+     const uint32_t gen =
+         static_cast<uint32_t>((resolved >> 32) & 0xFFFFFFFFULL);
+-#if CONFIG_TIMER_SRV
+     timer_srv::timerfd_disarm(slot, gen);
+     (void)owner_id;
+     (void)owner_gen;
+-#else
+-    PosixTime::timerfd_slot_free(slot, gen, owner_id, owner_gen);
+-#endif
+ }
+ 
+ } // namespace timerfd
+diff --git a/src/kernel/time/posix_time.hpp b/src/kernel/time/posix_time.hpp
+index 1be338447..d3d0e1d23 100644
+--- a/src/kernel/time/posix_time.hpp
++++ b/src/kernel/time/posix_time.hpp
+@@ -17,28 +17,25 @@
+  */
+ 
+ /// @file posix_time.hpp
+-/// @brief POSIX time/timer surface over the HRT clock + event-timer wheel
+-/// (issue #76, v0.5.0). CLOCK_MONOTONIC/CLOCK_REALTIME, wheel-armed bounded
+-/// nanosleep, one-shot/periodic posix timers, and timerfd expiry counters.
+-///
+-/// Locking: one leaf IrqSpinLockGuard-ordered SpinLock. Wheel callbacks run
+-/// with the wheel lock released and may run under the outer scheduler_lock_
+-/// (on_tick path), so the registry lock is scheduler_lock_->posix_lock
+-/// ordered: task-context paths must NEVER acquire scheduler services while
+-/// holding it (§11.1 — release before BLOCKED + dequeue + reschedule).
++/// @brief Kernel-internal sleep-timer helpers (issue #194 INV-T2-R).
++///        The POSIX time surface (CLOCK_GETTIME/NANOSLEEP/TIMER_*/
++///        TIMERFD_*) lives in the timer-srv userspace PD behind
++///        CONFIG_TIMER_SRV=1 (0 retired). Only the kernel-internal
++///        timed-park sleep registry stays here: sleep_arm/sleep_cancel/
++///        sleep_fire (park_lock, task.cpp cleanup, scheduler_tick.cpp
++///        reapply_wakes) + value conversions shared with the proxy.
+ 
+ #pragma once
+ 
+ #include <types.hpp>
+ #include <kernel/nexios_config.h>
+-#include <kernel/sync/spinlock.hpp>
+ #include <kernel/task/task.hpp>
+ #include <kernel/time/timer_wheel.hpp>
+ 
+ namespace kernel {
+ namespace time {
+ 
+-/// @brief POSIX clock IDs (Linux values).
++/// @brief POSIX clock IDs (Linux values; ABI mirror used by the proxy).
+ enum class PosixClock : uint64_t {
+     REALTIME = 0,
+     MONOTONIC = 1,
+@@ -50,13 +47,7 @@ struct TimespecU {
+     int64_t nsec;
+ };
+ 
+-/// @brief Kernel-local itimerspec (value + interval).
+-struct ItimerspecU {
+-    TimespecU value;
+-    TimespecU interval;
+-};
+-
+-/// @brief TIMER_CREATE multiplex operations.
++/// @brief TIMER_CREATE multiplex operations (proxy op codes).
+ enum class PosixTimerOp : uint64_t {
+     CREATE = 0,
+     SETTIME = 1,
+@@ -72,107 +63,35 @@ constexpr int64_t kPosixErrIntr = 4;       // EINTR
+ constexpr int64_t kPosixErrBadFd = 9;      // EBADF
+ constexpr int64_t kPosixErrNoSys = 38;     // ENOSYS
+ 
+-/// @brief POSIX time/timer registries + clock sources (issue #76).
++/// @brief Kernel-internal sleep registry + conversions (issue #194).
+ class PosixTime {
+   public:
+-    /// @brief Static timer slots (bounded; table-full fails closed).
+-    static constexpr uint32_t kMaxPosixTimers = 32;
+-    /// @brief Static timerfd slots (bounded; table-full fails closed).
+-    static constexpr uint32_t kMaxTimerfds = 32;
+-    /// @brief Timer ID layout: (generation << 8) | index.
+-    static constexpr uint32_t kTimerIdIndexBits = 8;
+-
+     /// @brief Saturating 64-bit add (absurd values clamp, never wrap).
+     static uint64_t sat_add(uint64_t left, uint64_t right) noexcept;
+     /// @brief Timespec to ns with range check (tv_nsec in [0, 1e9)).
+-    /// @return True + out ns on success; false on range violation.
+     static bool timespec_to_ns(const TimespecU &spec,
+                                uint64_t &out_ns) noexcept;
+     /// @brief Ns to saturating timespec split.
+     static TimespecU ns_to_timespec(uint64_t total_ns) noexcept;
+ 
+-    /// @brief Latch the REALTIME boot anchor (idempotent, first wins).
+-    /// @param epoch_sec Wall seconds at latch time (RTC read).
+-    static void boot_latch(uint64_t epoch_sec) noexcept;
+-    /// @brief MONOTONIC ns (HRT clock, never RTC-dependent after boot).
+-    static uint64_t clock_monotonic_ns() noexcept;
+-    /// @brief REALTIME ns (anchor + monotonic delta, saturating).
+-    static uint64_t clock_realtime_ns() noexcept;
+-    /// @brief Test hook: reset the anchor latch (test isolation only).
+-    static void anchor_reset_for_test() noexcept;
+-
+-    /// @brief Create a timer slot owned by (owner_id, owner_gen).
+-    /// @return 0 + out timer id, or negative -errno (EINVAL/AGAIN).
+-    static int64_t timer_create(uint64_t clock_id, uint64_t owner_id,
+-                                uint32_t owner_gen, uint64_t &out_id) noexcept;
+-    /// @brief Arm/disarm/re-arm a timer (zero value = disarm).
+-    /// @return 0 or negative -errno (EINVAL/AGAIN on wheel-full).
+-    static int64_t timer_settime(uint64_t timer_id, const ItimerspecU &spec,
+-                                 uint64_t owner_id,
+-                                 uint32_t owner_gen) noexcept;
+-    /// @brief Read remaining + period of a timer.
+-    /// @return 0 or negative -errno (EINVAL on stale/foreign id).
+-    static int64_t timer_gettime(uint64_t timer_id, ItimerspecU &out_spec,
+-                                 uint64_t owner_id,
+-                                 uint32_t owner_gen) noexcept;
+-    /// @brief Delete a timer (cancel arm, free slot, track_remove).
+-    /// @return 0 or negative -errno (EINVAL on stale/foreign id).
+-    static int64_t timer_delete(uint64_t timer_id, uint64_t owner_id,
+-                                uint32_t owner_gen) noexcept;
+-
+-    /// @brief Allocate a timerfd slot owned by (owner_id, owner_gen).
+-    /// @return Slot index >= 0, or negative -errno (EINVAL/AGAIN).
+-    static int64_t timerfd_slot_alloc(uint64_t clock_id, uint64_t owner_id,
+-                                      uint32_t owner_gen) noexcept;
+-    /// @brief Owner-validated generation peek for vnode tagging.
+-    /// @return Live generation, or 0 when slot unused/foreign.
+-    static uint32_t timerfd_slot_gen_for_owner(uint32_t index,
+-                                               uint64_t owner_id,
+-                                               uint32_t owner_gen) noexcept;
+-    /// @brief Arm/disarm a timerfd slot (zero value = disarm).
+-    /// @return 0 or negative -errno.
+-    static int64_t timerfd_settime(uint32_t index, uint32_t slot_gen,
+-                                   const ItimerspecU &spec, uint64_t owner_id,
+-                                   uint32_t owner_gen) noexcept;
+-    /// @brief Read-and-clear the expiry counter.
+-    /// @return 0 + out count, -EAGAIN when empty, -EBADF when stale.
+-    static int64_t timerfd_consume(uint32_t index, uint32_t slot_gen,
+-                                   uint64_t owner_id, uint32_t owner_gen,
+-                                   uint64_t &out_count) noexcept;
+-    /// @brief Register a BLOCKED waiter on a timerfd slot.
+-    /// @return True when armed; false when slot stale (caller fails EBADF).
+-    static bool timerfd_waiter_arm(uint32_t index, uint32_t slot_gen,
+-                                   TaskControlBlock &task) noexcept;
+-    /// @brief Clear the waiter registration (wake observed or cancelled).
+-    static void timerfd_waiter_clear(uint32_t index, uint32_t slot_gen,
+-                                     const TaskControlBlock &task) noexcept;
+-    /// @brief Free a timerfd slot (close path; wakes any waiter with EBADF).
+-    static void timerfd_slot_free(uint32_t index, uint32_t slot_gen,
+-                                  uint64_t owner_id,
+-                                  uint32_t owner_gen) noexcept;
+-
+-    /// @brief Arm a bounded nanosleep on a TCB (caller holds no locks).
++    /// @brief Arm a bounded wait on a TCB (caller holds no locks).
+     /// @return True when armed (or zero budget, which never arms).
+     static bool sleep_arm(TaskControlBlock &task,
+                           uint64_t budget_ns) noexcept;
+-    /// @brief Cancel a nanosleep arm (idempotent, fail-closed stale).
++    /// @brief Cancel a sleep arm (idempotent, fail-closed stale).
+     static void sleep_cancel(TaskControlBlock &task) noexcept;
+ 
+-    /// @brief Death-drain: disarm sleep + free owned timers/timerfds +
+-    /// clear waiter registrations of a dying task (cleanup path, §12.3).
++    /// @brief Death-drain: cancel the task's sleep arm (cleanup path).
+     static void drain_owner(TaskControlBlock &task) noexcept;
+ 
+-    /// @brief Scheduler re-apply: wake sleep-expired + timerfd-ready
+-    /// BLOCKED tasks (level-triggered; call under scheduler_lock_).
++    /// @brief Scheduler re-apply hook (no-op: no POSIX waiters in kernel).
+     /// @param sched_cpu Servicing CPU index.
+     static void reapply_wakes(uint32_t sched_cpu) noexcept;
+ 
+-    /// @brief Wheel callback: nanosleep expiry (flag-store only).
++    /// @brief Wheel callback: sleep expiry (flag-store only).
+     static void sleep_fire(void *context) noexcept;
+ #if CONFIG_PARK_DIAG
+     /// @brief Wake-latency diagnostic snapshot (#647, DEBUG-only).
+-    /// POD aggregate: lifetime counters + one generation-validated arm
+-    /// record. Read by the park exhaustion dump; read by no gate.
+     struct SleepDiagSnapshot {
+         uint64_t arm_total = 0;
+         uint64_t fire_total = 0;
+@@ -191,66 +110,14 @@ class PosixTime {
+         uint32_t fired = 0;
+     };
+     /// @brief Snapshot the arm record for (task_id, generation).
+-    /// Generation mismatch (recycled TCB) reads fired=0, not stale data.
+     static void posix_time_diag_sleep_get(uint64_t task_id,
+                                           uint32_t generation,
+                                           SleepDiagSnapshot &out) noexcept;
+     /// @brief Snapshot aggregate counters + latency histogram.
+     static void posix_time_diag_snapshot(SleepDiagSnapshot &out) noexcept;
+ #endif
+-    /// @brief Wheel callback: posix timer expiry (+ periodic re-arm).
+-    static void timer_fire(void *context) noexcept;
+-    /// @brief Wheel callback: timerfd expiry (count + waiter flag).
+-    static void timerfd_fire(void *context) noexcept;
+-
+-    /// @brief Disarm everything, invalidate handles, zero counters
+-    /// (test isolation; bumps all generations fail-closed).
++    /// @brief Align the ResourceTracker sleep/timerfd baselines (no state).
+     static void snapshot_reset() noexcept;
+-
+-  private:
+-    struct TimerSlot {
+-        bool used;
+-        uint32_t gen;
+-        uint64_t owner_id;
+-        uint32_t owner_gen;
+-        bool armed;
+-        bool periodic;
+-        uint64_t period_ns;
+-        uint64_t expiry_ns;
+-        uint64_t expiries;
+-        time::TimerWheel::Handle wheel_h;
+-    };
+-    struct TimerFdSlot {
+-        bool used;
+-        uint32_t gen;
+-        uint64_t owner_id;
+-        uint32_t owner_gen;
+-        bool armed;
+-        bool periodic;
+-        uint64_t period_ns;
+-        uint64_t expiry_ns;
+-        uint64_t expiries;
+-        time::TimerWheel::Handle wheel_h;
+-        TaskControlBlock *waiter;
+-        uint32_t waiter_gen;
+-        bool waiter_armed;
+-        bool waiter_done;
+-        bool waiter_dead;
+-    };
+-
+-    static bool decode_timer_id(uint64_t timer_id, uint32_t &out_index,
+-                                uint32_t &out_gen) noexcept;
+-    static uint64_t encode_timer_id(uint32_t index, uint32_t gen) noexcept;
+-    static uint32_t bump_gen(uint32_t old_gen) noexcept;
+-    static void free_timer_slot_locked(uint32_t index) noexcept;
+-    static void free_timerfd_slot_locked(uint32_t index) noexcept;
+-
+-    static sync::SpinLock lock_;
+-    static TimerSlot timers_[kMaxPosixTimers];
+-    static TimerFdSlot timerfds_[kMaxTimerfds];
+-    static bool anchor_latched_;
+-    static uint64_t anchor_ns_;
+-    static uint64_t mono_at_anchor_ns_;
+ };
+ 
+ } // namespace time
+diff --git a/src/kernel/time/timerfd.hpp b/src/kernel/time/timerfd.hpp
+index f0b874325..8b8b1ed14 100644
+--- a/src/kernel/time/timerfd.hpp
++++ b/src/kernel/time/timerfd.hpp
+@@ -21,7 +21,9 @@
+ /// @file timerfd.hpp
+ /// @brief POSIX timerfd fd-kind semantics (issue #476 S4): timerfd lives
+ ///        in the kernel fd table as FdKind::TIMERFD (no vnode policy).
+-///        Implementation lives in src/kernel/time/posix_time.cpp.
++///        Issue #194: server-issued tag sharing/disarm helpers only;
++///        expire/create/settime/read are timer-srv RPCs. Implementation
++///        lives in src/kernel/time/posix_time.cpp.
+ 
+ #include <types.hpp>
+ #include <kernel/cap/fd_table.hpp>
+@@ -39,25 +41,12 @@ inline constexpr bool is_timerfd_kind(cap::FdKind kind) noexcept {
+     return kind == kFdKind;
+ }
+ 
+-/// @brief Allocate a timerfd slot owned by (owner_id, owner_gen).
+-/// @return slot index >= 0 or negative -errno; fills slot/gen on success.
+-int64_t create(uint64_t clock_id, uint64_t owner_id, uint32_t owner_gen,
+-               uint32_t &out_slot, uint32_t &out_gen) noexcept;
+-/// @brief Arm/disarm a timerfd slot (zero value = disarm).
+-int64_t settime(uint32_t slot, uint32_t slot_gen, const ItimerspecU &spec,
+-                uint64_t owner_id, uint32_t owner_gen) noexcept;
+-/// @brief Read/consume the timerfd expiry counter.
+-int64_t read(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+-             uint32_t owner_gen, uint64_t &out_count) noexcept;
+-/// @brief Release a timerfd slot (close path).
+-void close(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
+-           uint32_t owner_gen) noexcept;
+ /// @brief Retain a shared descriptor reference for a packed fd tag
+ ///        (dup/dup2/fork); close_tag frees only on the final release.
+ void retain_tag(uint64_t tag) noexcept;
+ /// @brief Close by packed fd tag ((gen << 32) | index): disarms the
+-///        timer-srv arm (when enabled) or frees the local slot, then
+-///        releases the slot iff the closer owns it.
++///        timer-srv arm, then releases the shared slot iff the closer
++///        owns it (issue #194: timer-srv is the only time path).
+ void close_tag(uint64_t tag, uint64_t owner_id, uint32_t owner_gen) noexcept;
+ /// @brief Resolve a possibly stale packed fd tag to the current tag shared
+ ///        by dup/fork siblings after a TIMER_SRV disarm generation bump.
+diff --git a/tools/timer-srv-parity.sh b/tools/timer-srv-parity.sh
+index ff3bfedb4..9e87aa881 100755
+--- a/tools/timer-srv-parity.sh
++++ b/tools/timer-srv-parity.sh
+@@ -1,13 +1,40 @@
+ #!/bin/bash
+-# timer-srv loopback/parity harness (issue #241, strangler step b).
+-# Builds OFF (default) + ON (-DCONFIG_TIMER_SRV=1) ISOs, captures
+-# `S TMR` lines via timer-srv-parity.exp, diffs the filtered sets.
+-# Usage: tools/timer-srv-parity.sh   (artifacts: build/timer-srv-parity/<UTC>/)
++# timer-srv shipped-ON acceptance gate (issue #194 M6).
++# Requires the shipped default CONFIG_TIMER_SRV=1 (0 is retired #error;
++# there is no OFF build leg any more). Runs the two timer-srv-visible
++# classes on x86_64 debug and fails unless both pass (srv_timer 3/3,
++# posix_time 13/13). Artifacts: build/timer-srv-parity/<UTC>/
+ set -u
++ROOT="$(cd "$(dirname "$0")/.." && pwd)"
++cd "$ROOT" || exit 2
+ UTC=$(date -u +%Y%m%dT%H%M%SZ)
+ OUT="build/timer-srv-parity/$UTC"
+ mkdir -p "$OUT"
+-echo "timer-srv PARITY $UTC (OFF default vs ON shim)"
+-echo "NOTE: pre-flip the server implements BIND/CLOCK_GETTIME/CANCEL only;"
+-echo "full-op parity is a QE T1 gate after the flip, not this script."
+-echo "ARTIFACT-DIR: $OUT"
++: > "$OUT/verdict.txt"
++echo "timer-srv parity gate $UTC (shipped CONFIG_TIMER_SRV=1)"
++if ! grep -qE '^#define CONFIG_TIMER_SRV 1$' src/kernel/nexios_config.h; then
++    echo "FAIL: CONFIG_TIMER_SRV is not the shipped default 1" | tee -a "$OUT/verdict.txt"
++    exit 1
++fi
++fail=0
++for cls in srv_timer posix_time; do
++    log="$OUT/$cls.log"
++    python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class "$cls" > "$log" 2>&1
++    rc=$?
++    light=$(sed 's/\x1b\[[0-9;]*m//g' "$log")
++    if [ $rc -ne 0 ] || ! echo "$light" | grep -qE '^RESULT: PASS'; then
++        echo "FAIL: $cls (rc=$rc)" | tee -a "$OUT/verdict.txt"
++        fail=1
++        continue
++    fi
++    if ! echo "$light" | grep -qE 'FAILED:[[:space:]]+0([^0-9]|$)'; then
++        echo "FAIL: $cls FAILED != 0" | tee -a "$OUT/verdict.txt"
++        fail=1
++    fi
++done
++if [ $fail -ne 0 ]; then
++    echo "VERDICT: FAIL (artifacts: $OUT)" | tee -a "$OUT/verdict.txt"
++    exit 1
++fi
++echo "VERDICT: PASS (srv_timer 3/3 + posix_time 13/13; artifacts: $OUT)" | tee -a "$OUT/verdict.txt"
++exit 0

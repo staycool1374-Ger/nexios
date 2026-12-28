@@ -21,7 +21,9 @@
 /// @file timerfd.hpp
 /// @brief POSIX timerfd fd-kind semantics (issue #476 S4): timerfd lives
 ///        in the kernel fd table as FdKind::TIMERFD (no vnode policy).
-///        Implementation lives in src/kernel/time/posix_time.cpp.
+///        Issue #194: server-issued tag sharing/disarm helpers only;
+///        expire/create/settime/read are timer-srv RPCs. Implementation
+///        lives in src/kernel/time/posix_time.cpp.
 
 #include <types.hpp>
 #include <kernel/cap/fd_table.hpp>
@@ -39,25 +41,12 @@ inline constexpr bool is_timerfd_kind(cap::FdKind kind) noexcept {
     return kind == kFdKind;
 }
 
-/// @brief Allocate a timerfd slot owned by (owner_id, owner_gen).
-/// @return slot index >= 0 or negative -errno; fills slot/gen on success.
-int64_t create(uint64_t clock_id, uint64_t owner_id, uint32_t owner_gen,
-               uint32_t &out_slot, uint32_t &out_gen) noexcept;
-/// @brief Arm/disarm a timerfd slot (zero value = disarm).
-int64_t settime(uint32_t slot, uint32_t slot_gen, const ItimerspecU &spec,
-                uint64_t owner_id, uint32_t owner_gen) noexcept;
-/// @brief Read/consume the timerfd expiry counter.
-int64_t read(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
-             uint32_t owner_gen, uint64_t &out_count) noexcept;
-/// @brief Release a timerfd slot (close path).
-void close(uint32_t slot, uint32_t slot_gen, uint64_t owner_id,
-           uint32_t owner_gen) noexcept;
 /// @brief Retain a shared descriptor reference for a packed fd tag
 ///        (dup/dup2/fork); close_tag frees only on the final release.
 void retain_tag(uint64_t tag) noexcept;
 /// @brief Close by packed fd tag ((gen << 32) | index): disarms the
-///        timer-srv arm (when enabled) or frees the local slot, then
-///        releases the slot iff the closer owns it.
+///        timer-srv arm, then releases the shared slot iff the closer
+///        owns it (issue #194: timer-srv is the only time path).
 void close_tag(uint64_t tag, uint64_t owner_id, uint32_t owner_gen) noexcept;
 /// @brief Resolve a possibly stale packed fd tag to the current tag shared
 ///        by dup/fork siblings after a TIMER_SRV disarm generation bump.
