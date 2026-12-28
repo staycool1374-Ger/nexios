@@ -616,6 +616,22 @@ JARVIS_TEST(kbd_dec_pump_consumes_loopback_bytes,
 // Depends: input::serial loopback window
 JARVIS_TEST(kbd_dec_pump_inert_while_loopback, "PRE: iocd | POST: none") {
     Keyboard::init();
+#if CONFIG_DRIVER_PD_SERIAL
+    {
+        // #476 S1: serial-pd owns the UART — loopback_begin refuses
+        // fail-closed (see serial_16550_loopback_roundtrip), so the
+        // window contract under PD ownership is: no window latches, no
+        // capture suspension, and the pump stays inert (nothing looped).
+        JARVIS_ASSERT(!kernel::input::serial::loopback_begin());
+        JARVIS_ASSERT(!kernel::input::serial::loopback_active());
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(0),
+                         static_cast<uint64_t>(Keyboard::pump_serial()));
+        char c = 0;
+        JARVIS_ASSERT(!Keyboard::getchar(c));
+        JARVIS_TEST_PASS();
+        return;
+    }
+#endif
     bool entered = kernel::input::serial::loopback_begin();
     size_t pushed = 0;
     if (entered) {

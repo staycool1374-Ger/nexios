@@ -645,6 +645,19 @@ JARVIS_TEST(serial_16550_snapshot_init_state, "PRE: iocd | POST: none") {
 // Expect: 'A', then '\r'; drain terminates; MCR after == MCR before.
 // Depends: arch::Serial MCR accessors, input::serial loopback window
 JARVIS_TEST(serial_16550_loopback_roundtrip, "PRE: iocd | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns the UART — the kernel MCR seam is gated
+    // off and loopback_begin must refuse fail-closed (the PD loopback
+    // test RPC is the S1+ path). Pin the gate instead of the pre-PD
+    // roundtrip: no window latches, LOOP never set, MCR untouched.
+    JARVIS_ASSERT(!kernel::input::serial::loopback_begin());
+    JARVIS_ASSERT(!kernel::input::serial::loopback_active());
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(0),
+                     static_cast<uint64_t>(Serial::uart_mcr() &
+                                          arch::Serial::UART_MCR_LOOP));
+    JARVIS_TEST_PASS();
+    return;
+#endif
     uint8_t mcr_before = Serial::uart_mcr();
     bool entered = kernel::input::serial::loopback_begin();
     char got_a = 0;
@@ -686,6 +699,18 @@ JARVIS_TEST(serial_16550_loopback_roundtrip, "PRE: iocd | POST: none") {
 //         unmodified by the refusals; re-entry true; final MCR == pre-test.
 // Depends: arch::Serial MCR accessors, input::serial loopback window
 JARVIS_TEST(serial_16550_loopback_fail_closed, "PRE: iocd | POST: none") {
+#if CONFIG_DRIVER_PD_SERIAL
+    // #476 S1: serial-pd owns the UART — the window seam is gated off
+    // (see serial_16550_loopback_roundtrip). The fail-closed contract
+    // under PD ownership: begin refuses, nothing latches, MCR untouched.
+    JARVIS_ASSERT(!kernel::input::serial::loopback_begin());
+    JARVIS_ASSERT(!kernel::input::serial::loopback_active());
+    JARVIS_ASSERT_EQ(static_cast<uint64_t>(0),
+                     static_cast<uint64_t>(Serial::uart_mcr() &
+                                          arch::Serial::UART_MCR_LOOP));
+    JARVIS_TEST_PASS();
+    return;
+#endif
     uint8_t pre = Serial::uart_mcr();
     bool first = kernel::input::serial::loopback_begin();
     bool nested = kernel::input::serial::loopback_begin();
