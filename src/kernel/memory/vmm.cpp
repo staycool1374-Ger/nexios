@@ -566,14 +566,14 @@ uint64_t VMM::current_pml4() {
     return arch::read_cr3();
 }
 
-// Weak default: single-CPU runs need no cross-CPU invalidation.  SMP
-// ports override this symbol (tracked separately from #386).
-__attribute__((weak)) void VMM::smp_tlb_shootdown_hook(uint64_t va,
-                                                       uint16_t context_id,
-                                                       bool all) {
+// Weak default: single-CPU runs need no cross-CPU invalidation.
+__attribute__((weak)) bool VMM::smp_tlb_shootdown_hook(
+    uint64_t va, uint16_t context_id, bool all, bool acknowledged) noexcept {
     (void)va;
     (void)context_id;
     (void)all;
+    (void)acknowledged;
+    return true;
 }
 
 void VMM::tlb_shootdown(uint64_t va, uint16_t context_id, bool all) {
@@ -582,7 +582,7 @@ void VMM::tlb_shootdown(uint64_t va, uint16_t context_id, bool all) {
     } else {
         arch::ArchPageTable::tlb_flush_va_asid(va, context_id);
     }
-    smp_tlb_shootdown_hook(va, context_id, all);
+    (void)smp_tlb_shootdown_hook(va, context_id, all, false);
 }
 
 // F5 VSPACE_MAP arch seams (issue #558): single tail calls onto the

@@ -206,7 +206,7 @@ void VSpaceMap::invalidate_table(uint64_t table_phys) noexcept {
     // Never narrowed to (ASID, VA): no ASID/PCID is assigned to a carved
     // space at link time.  Activation re-validates the whole subtree —
     // no VA under this tree is translatable until then.
-    VMM::tlb_shootdown(0, 0, true);
+    VMM::release_table_shootdown();
     {
         // The zero re-takes the registry lock so it stays mutually
         // exclusive with link()'s child scrub + store (INV-VS-9: the
@@ -231,7 +231,7 @@ void VSpaceMap::invalidate_vspace(uint64_t vspace_phys) noexcept {
     }
     // INV-VS-5 (amended): flush BEFORE the zero (same S1 rationale as
     // invalidate_table).
-    VMM::tlb_shootdown(0, 0, true);
+    VMM::release_table_shootdown();
     {
         SpinLockGuard<sync::SpinLock> guard(s_lock_);
         // One bounded store kills every link inside the root, whatever
@@ -257,7 +257,7 @@ void VSpaceMap::invalidate_vspace_links_only(uint64_t vspace_phys) noexcept {
         }
         drop_dependents_locked(vspace_phys);
     }
-    VMM::tlb_shootdown(0, 0, true);
+    VMM::release_table_shootdown();
 }
 
 void VSpaceMap::snapshot_reset() noexcept {

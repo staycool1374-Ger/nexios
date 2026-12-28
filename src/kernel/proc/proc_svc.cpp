@@ -64,6 +64,32 @@
 #if CONFIG_PROC_MGR_CARVE_FORK
 #include <kernel/proc/proc_fork_carve.hpp>
 #endif
+// Issue #791: VMM acknowledged-shootdown helpers, deferred-release gate and
+// x86 ShootdownBatch method definitions live in this pinned-growth TU.
+#include <kernel/memory/vmm.hpp>
+#include <kernel/arch/cpu_context.hpp>
+#include <kernel/arch/hal/ipi.hpp>
+#include <kernel/arch/hal/irq_guard.hpp>
+#include <kernel/arch/hal/timer.hpp>
+#include <kernel/arch/io.hpp>
+#include <kernel/arch/page_table.hpp>
+#include <kernel/sync/irq_spinlock_guard.hpp>
+#include <kernel/sync/spinlock_order.hpp>
+#include <assert.hpp>
+#if defined(CONFIG_ARCH_X86_64)
+#include <kernel/arch/x86_64/hal/shootdown_ipi.hpp>
+#include <kernel/arch/x86_64/hal/page_table_impl.hpp>
+#include <kernel/arch/x86_64/hal/smp.hpp>
+#include <kernel/arch/x86_64/hal/percpu.hpp>
+#elif defined(CONFIG_ARCH_AARCH64)
+#include <kernel/arch/aarch64/hal/smp.hpp>
+#include <kernel/arch/aarch64/hal/gic.hpp>
+#elif defined(CONFIG_ARCH_RISCV64)
+#include <kernel/arch/riscv64/hal/smp.hpp>
+#include <kernel/arch/riscv64/hal/io_impl.hpp>
+#include <kernel/arch/riscv64/hal/percpu.hpp>
+#endif
+#include <kernel/sync/spinlock.hpp>
 
 namespace kernel::proc {
 
@@ -1233,3 +1259,365 @@ bool procfs_render_path(const char *path, uint8_t *buf, uint64_t cap,
 }
 
 } // namespace kernel::proc
+
+// ---------------------------------------------------------------------------
+// Issue #791: gated cross-CPU acknowledged shootdown helpers.
+// Gate false (CPU0-pinned user roots) keeps every existing release path
+// byte-identical; gate true swaps the four release families to the
+// acknowledged full shootdown (INV-TLB-ACK-0..5, docs/specs/memory.md §2).
+// Hosted in this pinned-growth TU so zero-slack files stay within ceilings.
+// ---------------------------------------------------------------------------
+namespace kernel {
+
+namespace {
+
+bool g_cross_cpu_user_roots_live = false;
+uint64_t g_ack_failures = 0;
+uint64_t g_full_seq = 0;
+uint64_t g_full_done[CONFIG_MAX_CPUS] = {};
+
+constexpr uint64_t kAckSpinLimit = 50000000ULL;
+constexpr uint64_t kAckTickLimit = 100ULL;
+
+[[maybe_unused]] bool ack_wait_done(uint64_t mask, uint64_t token) noexcept {
+    if (token == 0)
+        return false;
+    if (mask == 0)
+        return true;
+    uint64_t spins = 0;
+    const uint64_t start = arch::Timer::ticks();
+    while (!VMM::full_seq_done(mask, token)) {
+        if (++spins >= kAckSpinLimit ||
+            (arch::Timer::ticks() - start) >= kAckTickLimit)
+            return false;
+        arch::pause();
+    }
+    return true;
+}
+
+} // namespace
+
+bool VMM::cross_cpu_user_roots_live() noexcept {
+    return __atomic_load_n(&g_cross_cpu_user_roots_live, __ATOMIC_ACQUIRE);
+}
+
+void VMM::set_cross_cpu_user_roots_live_for_test(bool live) noexcept {
+    __atomic_store_n(&g_cross_cpu_user_roots_live, live, __ATOMIC_RELEASE);
+}
+
+bool VMM::release_context_safe() noexcept {
+    return (arch::cpu_index() % CONFIG_MAX_CPUS) == 0 &&
+           arch::interrupts_enabled() && !arch::in_syscall_trap_level() &&
+           kernel::isr_nesting_own() == 0 &&
+           sync::spinlock_held_by_current_count() == 0;
+}
+
+uint64_t VMM::shootdown_ack_failures() noexcept {
+    return __atomic_load_n(&g_ack_failures, __ATOMIC_RELAXED);
+}
+
+bool VMM::tlb_shootdown_acknowledged(uint64_t va, uint16_t context_id,
+                                     bool all) noexcept {
+    if (!release_context_safe()) {
+        __atomic_fetch_add(&g_ack_failures, 1ULL, __ATOMIC_RELAXED);
+        panic("VMM: acknowledged shootdown outside release-safe context");
+    }
+    if (all) {
+        arch::ArchPageTable::tlb_flush_all();
+    } else {
+        arch::ArchPageTable::tlb_flush_va_asid(va, context_id);
+    }
+    if (!smp_tlb_shootdown_hook(va, context_id, all, true)) {
+        __atomic_fetch_add(&g_ack_failures, 1ULL, __ATOMIC_RELAXED);
+        panic("VMM: acknowledged shootdown failed");
+    }
+    return true;
+}
+
+void VMM::release_table_shootdown() noexcept {
+    if (cross_cpu_user_roots_live()) {
+        (void)tlb_shootdown_acknowledged(0, 0, true);
+    } else {
+        tlb_shootdown(0, 0, true);
+    }
+}
+
+uint64_t VMM::full_seq_begin() noexcept {
+    return __atomic_add_fetch(&g_full_seq, 1ULL, __ATOMIC_ACQ_REL);
+}
+
+uint64_t VMM::full_seq_snapshot() noexcept {
+    return __atomic_load_n(&g_full_seq, __ATOMIC_ACQUIRE);
+}
+
+void VMM::full_seq_commit(uint64_t cpu, uint64_t snap) noexcept {
+    uint64_t &slot = g_full_done[cpu % CONFIG_MAX_CPUS];
+    uint64_t cur = __atomic_load_n(&slot, __ATOMIC_ACQUIRE);
+    while (snap > cur) {
+        if (__atomic_compare_exchange_n(&slot, &cur, snap, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+}
+
+bool VMM::full_seq_done(uint64_t mask, uint64_t token) noexcept {
+    if (token == 0)
+        return false;
+    if (mask == 0)
+        return true;
+    for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if ((mask & (1ULL << cpu)) == 0)
+            continue;
+        if (__atomic_load_n(&g_full_done[cpu], __ATOMIC_ACQUIRE) < token)
+            return false;
+    }
+    return true;
+}
+
+bool VMM::smp_shootdown_ack_impl(uint64_t va, uint16_t context_id,
+                                 bool all) noexcept {
+    (void)va;
+    (void)context_id;
+    (void)all;
+#if defined(CONFIG_ARCH_X86_64)
+    if (!kernel::smp::scheduler_started() ||
+        kernel::smp::ap_count() == 0)
+        return true;
+    const uint64_t self_cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+    const uint64_t up_count = static_cast<uint64_t>(kernel::smp::ap_count());
+    bool have_target = false;
+    bool ok = true;
+    for (uint64_t cpu = 0; cpu <= up_count && cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if (cpu == self_cpu)
+            continue;
+        have_target = true;
+        uint64_t ticket = 0;
+        if (!arch::ShootdownBatch::queue_remote_ticket(cpu, va, context_id,
+                                                       all, &ticket)) {
+            (void)arch::ShootdownBatch::flush_target(cpu);
+            if (!arch::ShootdownBatch::queue_remote_ticket(cpu, va, context_id,
+                                                           all, &ticket)) {
+                arch::ShootdownBatch::note_queue_drop();
+                ok = false;
+                continue;
+            }
+        }
+        if (!arch::ShootdownBatch::flush_target_ack(cpu, ticket))
+            ok = false;
+    }
+    return have_target && ok;
+#elif defined(CONFIG_ARCH_AARCH64)
+    if (!kernel::smp::scheduler_started() ||
+        kernel::smp::ap_count() == 0)
+        return true;
+    const uint64_t self_cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+    const uint64_t up_count = static_cast<uint64_t>(kernel::smp::ap_count());
+    uint64_t mask = 0;
+    for (uint64_t cpu = 0; cpu <= up_count && cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if (cpu == self_cpu)
+            continue;
+        if (kernel::smp::cpu_aff0(static_cast<uint8_t>(cpu)) == 0xFFU)
+            continue;
+        mask |= (1ULL << cpu);
+    }
+    if (mask == 0)
+        return false;
+    asm volatile("dsb ish" ::: "memory");
+    const uint64_t token = full_seq_begin();
+    asm volatile("dsb ish" ::: "memory");
+    for (uint64_t cpu = 0; cpu <= up_count && cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if ((mask & (1ULL << cpu)) == 0)
+            continue;
+        if (!arch::send_shootdown_ipi(cpu)) {
+            kernel::smp::note_shootdown_send_failure();
+            return false;
+        }
+    }
+    return ack_wait_done(mask, token);
+#elif defined(CONFIG_ARCH_RISCV64)
+    if (!kernel::smp::scheduler_started() ||
+        kernel::smp::ap_count() == 0)
+        return true;
+    if (kernel::smp::rfence_tlb_shootdown_full(va, all))
+        return true;
+    const uint64_t self_cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
+    const uint64_t up_count = static_cast<uint64_t>(kernel::smp::ap_count());
+    uint64_t mask = 0;
+    for (uint64_t cpu = 0; cpu <= up_count && cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if (cpu == self_cpu)
+            continue;
+        mask |= (1ULL << cpu);
+    }
+    if (mask == 0)
+        return false;
+    asm volatile("fence iorw, iorw" ::: "memory");
+    const uint64_t token = full_seq_begin();
+    asm volatile("fence iorw, iorw" ::: "memory");
+    for (uint64_t cpu = 0; cpu <= up_count && cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if ((mask & (1ULL << cpu)) == 0)
+            continue;
+        if (!kernel::smp::arm_full_fence_token(cpu, token)) {
+            kernel::smp::note_shootdown_send_failure();
+            return false;
+        }
+    }
+    asm volatile("fence iorw, iorw" ::: "memory");
+    for (uint64_t cpu = 0; cpu <= up_count && cpu < CONFIG_MAX_CPUS; ++cpu) {
+        if ((mask & (1ULL << cpu)) == 0)
+            continue;
+        if (!arch::send_shootdown_ipi(cpu)) {
+            kernel::smp::note_shootdown_send_failure();
+            return false;
+        }
+    }
+    return ack_wait_done(mask, token);
+#else
+    (void)va;
+    (void)context_id;
+    (void)all;
+    return false;
+#endif
+}
+
+#if defined(CONFIG_ARCH_X86_64)
+} // namespace kernel
+
+namespace arch {
+
+bool ShootdownBatch::queue_remote_ticket(uint64_t cpu, uint64_t va,
+                                         uint16_t pcid, bool all,
+                                         uint64_t *ticket_out) noexcept {
+    if (cpu >= CONFIG_MAX_CPUS || ticket_out == nullptr)
+        return false;
+    if ((va & (arch::PAGE_SIZE - 1)) != 0)
+        return false;
+    kernel::sync::IrqSpinLockGuard lock(slot_locks_[cpu]);
+    CpuSlot &slot = slots_[cpu];
+    uint64_t count = __atomic_load_n(&slot.count, __ATOMIC_ACQUIRE);
+    if (count >= BATCH_SLOTS)
+        return false;
+    uint64_t ticket = __atomic_add_fetch(&slot.issued, 1ULL, __ATOMIC_ACQ_REL);
+    uint64_t pos = count;
+    while (pos > 0 && slot.entries[pos - 1].va > va) {
+        slot.entries[pos] = slot.entries[pos - 1];
+        --pos;
+    }
+    slot.entries[pos].va = va;
+    slot.entries[pos].pcid = pcid;
+    slot.entries[pos].all = all;
+    __atomic_store_n(&slot.count, count + 1ULL, __ATOMIC_RELEASE);
+    *ticket_out = ticket;
+    return true;
+}
+
+bool ShootdownBatch::queue_remote(uint64_t cpu, uint64_t va, uint16_t pcid) {
+    return queue_remote(cpu, va, pcid, false);
+}
+
+bool ShootdownBatch::queue_remote(uint64_t cpu, uint64_t va, uint16_t pcid,
+                                  bool all) {
+    uint64_t ticket = 0;
+    return queue_remote_ticket(cpu, va, pcid, all, &ticket);
+}
+
+uint64_t ShootdownBatch::flush_target(uint64_t cpu) noexcept {
+    if (cpu >= CONFIG_MAX_CPUS)
+        return 0;
+    uint64_t sends = 0;
+    CpuSlot &slot = slots_[cpu];
+    uint64_t ticket = __atomic_load_n(&slot.issued, __ATOMIC_ACQUIRE);
+    while (__atomic_load_n(&slot.applied, __ATOMIC_ACQUIRE) < ticket) {
+        if (!arch::send_shootdown_ipi(cpu)) {
+            __atomic_fetch_add(&send_failures_, 1ULL, __ATOMIC_RELAXED);
+            break;
+        }
+        __atomic_fetch_add(&sends_, 1ULL, __ATOMIC_RELAXED);
+        ++sends;
+        uint64_t spins = 0;
+        while (__atomic_load_n(&slot.applied, __ATOMIC_ACQUIRE) < ticket) {
+            if (++spins > 1000000ULL) {
+                __atomic_fetch_add(&drain_timeouts_, 1ULL, __ATOMIC_RELAXED);
+                return sends;
+            }
+            arch::pause();
+        }
+        if (__atomic_load_n(&slot.count, __ATOMIC_ACQUIRE) == 0)
+            break;
+        ticket = __atomic_load_n(&slot.issued, __ATOMIC_ACQUIRE);
+    }
+    return sends;
+}
+
+bool ShootdownBatch::flush_target_ack(uint64_t cpu, uint64_t ticket) noexcept {
+    if (cpu >= CONFIG_MAX_CPUS || ticket == 0)
+        return false;
+    CpuSlot &slot = slots_[cpu];
+    if (__atomic_load_n(&slot.applied, __ATOMIC_ACQUIRE) >= ticket)
+        return true;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!arch::send_shootdown_ipi(cpu)) {
+        __atomic_fetch_add(&send_failures_, 1ULL, __ATOMIC_RELAXED);
+        return false;
+    }
+    __atomic_fetch_add(&sends_, 1ULL, __ATOMIC_RELAXED);
+    uint64_t spins = 0;
+    const uint64_t start = arch::Timer::ticks();
+    while (__atomic_load_n(&slot.applied, __ATOMIC_ACQUIRE) < ticket) {
+        if (++spins >= kernel::kAckSpinLimit ||
+            (arch::Timer::ticks() - start) >= kernel::kAckTickLimit) {
+            __atomic_fetch_add(&drain_timeouts_, 1ULL, __ATOMIC_RELAXED);
+            return false;
+        }
+        arch::pause();
+    }
+    return true;
+}
+
+void ShootdownBatch::handle_cpu(uint64_t cpu) noexcept {
+    if (cpu >= CONFIG_MAX_CPUS)
+        return;
+    CpuSlot &slot = slots_[cpu];
+    BatchEntry local[BATCH_SLOTS];
+    uint64_t count = 0;
+    uint64_t batch_issued = 0;
+    {
+        kernel::sync::IrqSpinLockGuard lock(slot_locks_[cpu]);
+        count = __atomic_load_n(&slot.count, __ATOMIC_ACQUIRE);
+        if (count > BATCH_SLOTS)
+            count = BATCH_SLOTS;
+        for (uint64_t i = 0; i < count; ++i)
+            local[i] = slot.entries[i];
+        batch_issued = __atomic_load_n(&slot.issued, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&slot.count, 0ULL, __ATOMIC_RELEASE);
+    }
+    for (uint64_t i = 0; i < count; ++i) {
+        if (local[i].all) {
+            tlb_purge_all();
+        } else {
+            ArchPageTable::tlb_flush_va_asid(local[i].va, local[i].pcid);
+        }
+        uint64_t idx = __atomic_load_n(&applied_log_count_, __ATOMIC_RELAXED);
+        while (idx < APPLIED_LOG &&
+               !__atomic_compare_exchange_n(&applied_log_count_, &idx, idx + 1,
+                                            false, __ATOMIC_RELAXED,
+                                            __ATOMIC_RELAXED)) {
+        }
+        if (idx < APPLIED_LOG)
+            __atomic_store_n(&applied_log_[idx], local[i].va,
+                             __ATOMIC_RELAXED);
+    }
+    if (count > 0)
+        __atomic_fetch_add(&applied_, count, __ATOMIC_RELAXED);
+    uint64_t cur = __atomic_load_n(&slot.applied, __ATOMIC_ACQUIRE);
+    while (batch_issued > cur) {
+        if (__atomic_compare_exchange_n(&slot.applied, &cur, batch_issued,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            break;
+    }
+}
+
+} // namespace arch
+#else
+} // namespace kernel
+#endif

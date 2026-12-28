@@ -17,25 +17,8 @@
  */
 
 /// @file smp_shootdown.cpp
-/// @brief RISC-V64 strong cross-CPU TLB-shootdown hook (issue #389).
-///        Overrides the weak `VMM::smp_tlb_shootdown_hook` no-op.
-///        PRIMARY: `sbi_remote_sfence_vma` RFENCE broadcast (SBI EID
-///        0x52464E43, FID 1 `remote_sfence_vma(hart_mask,
-///        hart_mask_base, start, size)`; FID 2 ASID variant explicitly
-///        NOT used — FID 1's VA form covers all ASIDs, safe superset).
-///        `all=true` uses the spec full-range encoding (start and size
-///        both zero = whole-TLB fence).  SYNCHRONOUS-BLOCK: the ecall
-///        returns only after remote harts fence, so exposure is bounded
-///        by discipline, not timeout — hart mask restricted to
-///        verified-up harts, SBI error falls back immediately (no retry
-///        loop).  FALLBACK (RFENCE absent or send refused): the existing
-///        `shoot_slots_` mailbox + S-soft `apply_shootdowns` path
-///        (per-VA entries; all=true via `request_full_fence`, whose
-///        empty-slot-with-bit the apply side fences whole).
-/// @note Concurrency/caller contract: Lock: none.  Context: any-task.
-///       SMP: single RFENCE ecall or straight-line mailbox sends; the
-///       sync-block ecall runs with the verified-up mask only, so a
-///       down hart can cost the bounded wait, never a hang.
+/// @brief RISC-V64 strong shootdown hook + RFENCE ack helper (#389/#791).
+///        RFENCE primary is synchronous; mailbox fallback per-VA/full.
 
 #include <kernel/memory/vmm.hpp>
 #include <kernel/arch/riscv64/hal/smp.hpp>
@@ -125,56 +108,53 @@ void clear_sbi_rfence_for_test() {
     __atomic_store_n(&s_rfence_override, -1, __ATOMIC_RELAXED);
 }
 
+bool rfence_tlb_shootdown_full(uint64_t va, bool all) noexcept {
+    if (!rfence_usable())
+        return false;
+    const uint64_t up_count = static_cast<uint64_t>(ap_count());
+    uint64_t mask = 0;
+    for (uint64_t cpu = 0; cpu <= up_count; ++cpu) {
+        if (cpu >= CONFIG_MAX_CPUS)
+            break;
+        const uint64_t hart = cpu_hart(static_cast<uint8_t>(cpu));
+        if (hart >= 64U)
+            return false; // never pass the ~0 sentinel to SBI
+        mask |= (1ULL << hart);
+    }
+    asm volatile("fence iorw, iorw" ::: "memory");
+    const uint64_t start = all ? 0U : va;
+    const uint64_t size = all ? 0U : arch::PAGE_SIZE;
+    SbiRet ret = sbi_call4(SBI_EID_RFENCE, SBI_RFENCE_SFENCE_VMA, mask, 0U,
+                           start, size);
+    if (ret.error == 0U) {
+        note_shootdown_applied();
+        return true;
+    }
+    note_shootdown_send_failure();
+    return false;
+}
+
 } // namespace kernel::smp
 
 namespace kernel {
 
-void VMM::smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id, bool all) {
+bool VMM::smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id, bool all,
+                                 bool acknowledged) noexcept {
     (void)context_id;
-    // Pre-gate the parked harts cannot drain (RFENCE would block until
-    // they enable interrupts — after this hook's caller): local was
-    // already flushed by the choke — fan out only when live.
+    if (acknowledged) {
+        return smp_shootdown_ack_impl(va, context_id, all);
+    }
+    // Pre-gate the parked harts cannot drain: local was already flushed.
     if (!kernel::smp::scheduler_started()) {
-        return;
+        return true;
     }
     const uint64_t up_count =
         static_cast<uint64_t>(kernel::smp::ap_count());
     if (up_count == 0U) {
-        return;
+        return true;
     }
-    if (rfence_usable()) {
-        uint64_t mask = 0;
-        for (uint64_t cpu = 0; cpu <= up_count; ++cpu) {
-            if (cpu >= CONFIG_MAX_CPUS) {
-                break;
-            }
-            const uint64_t hart =
-                kernel::smp::cpu_hart(static_cast<uint8_t>(cpu));
-            if (hart >= 64U) {
-                mask = ~0ULL;
-                break;
-            }
-            mask |= (1ULL << hart);
-        }
-        if (mask != ~0ULL) {
-            const uint64_t start = all ? 0U : va;
-            const uint64_t size = all ? 0U : arch::PAGE_SIZE;
-            SbiRet ret = sbi_call4(SBI_EID_RFENCE, SBI_RFENCE_SFENCE_VMA,
-                                   mask, 0U, start, size);
-            if (ret.error == 0U) {
-                // Issue #529: the SBI call returns only after remote
-                // harts fence, so the invalidation landed synchronously
-                // with no AP ISR run — account it exactly like an
-                // applied entry or the applied counter under-reports
-                // completed work (test polled it forever).
-                kernel::smp::note_shootdown_applied();
-                return;
-            }
-            kernel::smp::note_shootdown_send_failure();
-        }
-        // Probed present but unusable mask/send: fall through to the
-        // mailbox path (report failure upstream by delivering anyway —
-        // never silently drop the shootdown).
+    if (kernel::smp::rfence_tlb_shootdown_full(va, all)) {
+        return true;
     }
     for (uint64_t cpu = 0; cpu <= up_count; ++cpu) {
         if (cpu >= CONFIG_MAX_CPUS) {
@@ -196,6 +176,7 @@ void VMM::smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id, bool all) {
             }
         }
     }
+    return true;
 }
 
 } // namespace kernel

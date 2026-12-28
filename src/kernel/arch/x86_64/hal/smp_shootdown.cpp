@@ -17,22 +17,8 @@
  */
 
 /// @file smp_shootdown.cpp
-/// @brief x86_64 strong cross-CPU TLB-shootdown hook (issue #389).
-///        Overrides the weak `VMM::smp_tlb_shootdown_hook` no-op: fans
-///        each shootdown out to every up CPU through the existing
-///        `ShootdownBatch` transport (queue collapse/order/overflow +
-///        bounded 1M-spin drain, issue #159 protocol untouched).  The
-///        choke point already flushed local first, so self is skipped
-///        (a self-IPI under IF=0 cannot land — the skip is load-bearing,
-///        not an optimization); all up CPUs minus self are targeted
-///        (BSP included when invoked from an AP, issue #390).  PCID travels in the slot and is honored
-///        on apply; the all-flag selects a full purge.  No new IDT vector
-///        (ABI frozen): delivery reuses SHOOTDOWN_BATCH_VECTOR, whose ISR
-///        is registered in kernel.cpp (shared IDT serves BSP and APs).
-/// @note Concurrency/caller contract: Lock: none.  Context: any-task.
-///       SMP: fan-out to up CPUs only; per-leg bounded (1M-spin drain;
-///       a down target never drains — entries stay queued for the next
-///       flush instead of spinning forever).
+/// @brief x86_64 strong shootdown hook (#389/#791): async fan-out via
+///        ShootdownBatch; acknowledged leg in proc_svc.cpp (#791 gate).
 
 #include <kernel/memory/vmm.hpp>
 #include <kernel/arch/x86_64/hal/shootdown_ipi.hpp>
@@ -41,31 +27,33 @@
 
 namespace kernel {
 
-void VMM::smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id, bool all) {
-    // Pre-gate the parked APs cannot drain (IF=0 until scheduler start):
-    // local was already flushed by the choke — fan out only when live.
+bool VMM::smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id, bool all,
+                                 bool acknowledged) noexcept {
+    if (acknowledged) {
+        return smp_shootdown_ack_impl(va, context_id, all);
+    }
+    // Pre-gate the parked APs cannot drain (IF=0 until scheduler start).
     if (!kernel::smp::scheduler_started()) {
-        return;
+        return true;
     }
     const uint64_t self_cpu = arch::cpu_index() % CONFIG_MAX_CPUS;
     const uint64_t up_count =
         static_cast<uint64_t>(kernel::smp::ap_count());
     for (uint64_t cpu = 0; cpu <= up_count; ++cpu) {
-        if (cpu >= CONFIG_MAX_CPUS) {
+        if (cpu >= CONFIG_MAX_CPUS)
             break;
-        }
-        if (cpu == self_cpu) {
+        if (cpu == self_cpu)
             continue;
-        }
         if (!arch::ShootdownBatch::queue_remote(cpu, va, context_id, all)) {
             arch::ShootdownBatch::flush_target(cpu);
             if (!arch::ShootdownBatch::queue_remote(cpu, va, context_id,
-                                                   all)) {
+                                                    all)) {
                 arch::ShootdownBatch::note_queue_drop();
             }
         }
         arch::ShootdownBatch::flush_target(cpu);
     }
+    return true;
 }
 
 } // namespace kernel

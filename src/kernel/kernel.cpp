@@ -1487,7 +1487,10 @@ extern "C" void higherhalf_entry(uint64_t magic, uint64_t mb_info) {
     // eoi() would trip the ownership guard as unmatched).
     arch::IDT::register_handler_raw(
         arch::SMP_SHOOTDOWN_SGI, [](uint64_t, uint64_t, uint64_t) {
+            const uint64_t h = arch::cpu_index() % CONFIG_MAX_CPUS;
+            const uint64_t snap = kernel::VMM::full_seq_snapshot();
             arch::ArchPageTable::tlb_flush_all();
+            kernel::VMM::full_seq_commit(h, snap);
             kernel::smp::note_shootdown_applied();
         });
 #endif

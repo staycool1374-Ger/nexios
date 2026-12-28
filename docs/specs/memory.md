@@ -57,10 +57,40 @@ USER_SPACE_LIMIT = 0x00007FFFFFFFFFFF (x86_64)
   frames while their VSpaceMap links are still registered and only then
   drops the links.  `VMM::unmap_page` (kernel PML4) never frees page
   tables — kernel-half tables are boot-shared by value across clones and
-  pool-managed (#418/#526; `wcet_vmm_map_unmap`).  SMP residual: reclaim
-  frees pages after the single-VA leaf flush; cross-CPU root teardown that
-  releases table pages while a remote CPU may be walking them requires an
-  acknowledged/full shootdown — tracked in #791 (#386 family).
+  pool-managed (#418/#526; `wcet_vmm_map_unmap`).  **Cross-CPU
+  acknowledged shootdown (issue #791, INV-TLB-ACK-0..5).** Today user
+  address spaces are CPU0-pinned (`scheduler_queue.cpp` clamp: user tasks
+  CPU0-only, APs run only kernel tasks on the kernel root), so no remote
+  CPU walks a user root or holds a user TLB entry; existing async paths
+  remain sufficient. `VMM::cross_cpu_user_roots_live()` is an atomic gate
+  (false in production today; QE test hook
+  `set_cross_cpu_user_roots_live_for_test` only). Gate false keeps the
+  four release families byte-identical: reclaim suffix loop,
+  `free_user_pages` tail `tlb_shootdown(0,0,true)`, `VSpaceMap::{
+  invalidate_table,invalidate_vspace,invalidate_vspace_links_only}`, and
+  `CarveBinding::deactivate`. Gate true swaps each to the acknowledged
+  full shootdown (`VMM::tlb_shootdown_acknowledged`/
+  `release_table_shootdown`): local full flush then per-arch ack (x86
+  hook-free per-slot lock + monotonic `issued`/`applied` tickets + bounded
+  wait; aarch64 `dsb ish` barriers + `full_seq` ACQ_REL token, SGI-10
+  handler snapshot before `tlb_flush_all` and monotonic commit after;
+  riscv `fence iorw,iorw` + synchronous SBI RFENCE or mailbox
+  `full_fence_token` max-CAS payload with full-branch-only commit and
+  receiver fence). Only a `release_context_safe()` context (CPU0, IF==1,
+  not syscall trap, `isr_nesting==0`, no spinlock held) may run the
+  blocking wait; unsafe or unacknowledged calls increment
+  `shootdown_ack_failures()` and panic fail-closed before any free.
+  Gate-true reclaim uses the stop-not-abort suffix algorithm (guards
+  (a)-(k) above; zero parents before ack before free). Flipping the gate
+  in production is the future cross-CPU-user-root milestone's
+  responsibility and requires converting every currently release-unsafe
+  caller (thread-group teardown under IrqGuard+SpinLock,
+  waitpid/thread-join/tick-ISR zombie cleanup, carve dispose/revoke and
+  unmap/ELF syscall paths, `cleanup_step_try`, `irq_thread` destroy) to
+  release-safe context or a deferred-release design, plus dead-task root
+  quiescence and per-root software-walker quiescence (acknowledged
+  shootdown is not a walker lock). This contract replaces the #789 #791
+  residual note.
 - Huge-page splitting: 2 MiB → new PT + 512×4 KiB copies; 1 GiB → 512 PD
   entries (fork spec).
 - **Remap hazard [OPEN]:** `map_page_in_pml4` unconditionally overwrites a
@@ -369,7 +399,7 @@ and how teardown treats each.  All values x86_64; other arches analogous.
 | HHDM continuation (phys >= 512 GiB, PML4 idx 257 on x86_64) | 257 | PDPT/PD/PT | **shared** (exists only when firmware placed a 64-bit BAR there — not a boot invariant, #651) | inherited by value from the live kernel PML4 | **No** — boot-owned when present |
 | kslot window (`CONFIG_KSTACK_WINDOW_BASE`, PML4 idx 498) | 498 | PDPT/PD/PT | **shared by reference** (window tables wired once at `init_kstack_window()`) | PD/PT entries inherited **by value**; no per-task tables | **No** — window tables boot-shared; per-slot guard pages remain |
 | Deadline-monitor / misc kernel mappings | kernel half | — | shared | by value | No |
-| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` at teardown (user pages only) and empty-table reclaim on unmap (#789); preallocated windows exempt |
+| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` at teardown (user pages only) and empty-table reclaim on unmap (#789); preallocated windows exempt; acknowledged cross-CPU shootdown gate when cross-CPU user roots live (#791, INV-TLB-ACK) |
 | Per-task kernel stack VA | inside kslot window | PT | private slot (guard page below) | slot allocated in shared window | slot/guard reclaimed by kslot allocator |
 
 Classification rules (authoritative):

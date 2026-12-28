@@ -444,7 +444,7 @@ void CarveBinding::deactivate(uint64_t pid, uint32_t gen) noexcept {
         return; // nothing activated (bare slot or TCB-only binding)
     // Full shootdown after the unlock (no ASID narrowing — no ASID is
     // assigned to a carved root).  Never held across the flush.
-    VMM::tlb_shootdown(0, 0, true);
+    VMM::release_table_shootdown();
 }
 
 void CarveBinding::snapshot_reset() noexcept {

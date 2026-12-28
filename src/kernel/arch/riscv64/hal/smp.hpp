@@ -91,14 +91,12 @@ uint64_t ap_hart(uint8_t logical_id);
 /// @return Hart ID, or ~0ULL when unmapped (fail-closed).
 uint64_t cpu_hart(uint8_t logical_id);
 
-/// @brief Request a full-fence shootdown on an AP (issue #389).
-/// Sets the AP's mailbox SHOOTDOWN bit with an empty slot — the apply
-/// side treats empty-slot-with-bit as a whole-TLB fence — and sends the
-/// S-soft IPI. RFENCE-absent fallback for all=true (the batch slots
-/// carry per-VA entries only, never a full-fence encoding).
-/// @param logical_id Target AP index (1..CONFIG_MAX_CPUS-1).
-/// @return true when the SBI call was accepted, false otherwise.
+/// @brief #389: request a full-fence shootdown on an AP (empty-slot bit).
 bool request_full_fence(uint64_t logical_id);
+/// @brief #791: arm a token-tagged full fence (no IPI; max-CAS payload).
+bool arm_full_fence_token(uint64_t logical_id, uint64_t token) noexcept;
+/// @brief #791: RFENCE synchronous acknowledged full/VA shootdown.
+bool rfence_tlb_shootdown_full(uint64_t va, bool all) noexcept;
 
 /// @brief Bring up application processors (called once at boot, after
 ///        Timer::init, under interrupt guard).  Fail-closed: HSM absent,

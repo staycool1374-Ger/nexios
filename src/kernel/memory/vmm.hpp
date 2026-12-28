@@ -165,24 +165,34 @@ class VMM {
     /// @brief Encode the installable link word for @p child_phys.
     static uint64_t table_link_word(uint64_t child_phys) noexcept;
 
-    /// @brief Cross-CPU shootdown hook, overridden by SMP ports (issue
-    ///        #352).  Weak no-op default: single-CPU runs need only the
-    ///        local invalidate in tlb_shootdown.  SMP enablement replaces
-    ///        this (tracked separately — not #386, which owns globals).
-    /// @note Concurrency/caller contract: Lock: none.  Context: any-task.
-    ///       SMP: N/A (default body).
-    static void smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id,
-                                       bool all);
-
-    /// @brief Invalidate TLB state for an address space (issue #352):
-    ///        local arch invalidate (full flush for all=true, else
-    ///        VA+context-ID targeted) followed by the SMP hook above.
-    ///        Test-facing entry point for shootdown-hook invocation
-    ///        coverage.  No callers yet — unmap/teardown paths keep their
-    ///        existing local invalidates until QE adopts this choke point.
-    /// @note Concurrency/caller contract (issue #366): Lock: none.
-    ///       Context: any-task. SMP: local-only + hook.
+    /// @brief Cross-CPU shootdown hook overridden by SMP ports (#352/#791).
+    ///        Weak default returns true (single-CPU).  acknowledged selects
+    ///        the acknowledged full-shootdown leg (INV-TLB-ACK-2).
+    static bool smp_tlb_shootdown_hook(uint64_t va, uint16_t context_id,
+                                       bool all, bool acknowledged) noexcept;
+    /// @brief Local invalidate then async SMP hook (unchanged semantics).
     static void tlb_shootdown(uint64_t va, uint16_t context_id, bool all);
+    /// @brief True once user roots may run on multiple CPUs (#791 gate).
+    static bool cross_cpu_user_roots_live() noexcept;
+    /// @brief Test-only gate override (ScopeGuard-restored).
+    static void set_cross_cpu_user_roots_live_for_test(bool live) noexcept;
+    /// @brief True in a release-safe context (INV-TLB-ACK-4).
+    static bool release_context_safe() noexcept;
+    /// @brief Gate dispatch: acknowledged full shootdown iff cross-CPU live.
+    static void release_table_shootdown() noexcept;
+    /// @brief Local flush + acknowledged full shootdown (INV-TLB-ACK-1/2).
+    static bool tlb_shootdown_acknowledged(uint64_t va, uint16_t context_id,
+                                           bool all) noexcept;
+    /// @brief Monotonic count of acknowledged-shootdown failures.
+    static uint64_t shootdown_ack_failures() noexcept;
+    /// @brief Monotonic acknowledgement-token helpers (aarch64/riscv).
+    static uint64_t full_seq_begin() noexcept;
+    static uint64_t full_seq_snapshot() noexcept;
+    static void full_seq_commit(uint64_t cpu, uint64_t snap) noexcept;
+    static bool full_seq_done(uint64_t mask, uint64_t token) noexcept;
+    /// @brief Per-arch acknowledged leg (defined in proc_svc.cpp slack TU).
+    static bool smp_shootdown_ack_impl(uint64_t va, uint16_t context_id,
+                                       bool all) noexcept;
 
     /// @brief Creates a fresh PML4: zeroes user entries (0-255),
     /// copies kernel entries (256-511). Used during exec/load —
@@ -1025,32 +1035,13 @@ class VMM {
     static uint64_t vmm_arch_encode_ro(uint64_t leaf, bool executable);
     static bool vmm_arch_leaf_is_ro(uint64_t leaf, bool *executable_out);
     static bool vmm_arch_leaf_is_executable(uint64_t leaf);
-    /// @brief Ensure EL1/kernel-mode executability on a kernel-half leaf
-    ///        (issue #376 boot-text W^X). The 5-arg map path installs
-    ///        non-executable kernel leaves by policy (slice-1 data default),
-    ///        so the harden pass restores X on text leaves through this
-    ///        hook after the RO encode. Kernel-half only — never applied
-    ///        to user pages (aarch64 keeps PXN there as ret2usr backstop).
-    ///        x86_64 clears NX; aarch64 clears UXN+PXN; riscv64 sets X.
+    /// @brief #376 boot-text W^X: restore X on a kernel-half text leaf.
     static uint64_t vmm_arch_kernel_text_exec(uint64_t leaf);
     static uint64_t vmm_arch_block_base(uint64_t entry, bool huge);
-    /// @brief Ownership test for a huge/block entry hit during fork
-    ///        deep-copy (issue #387): true iff the block is user-owned —
-    ///        the entry's USER bit is set OR the frame came from a user
-    ///        page allocation (PMM::is_user_page).  Kernel-owned blocks
-    ///        reachable in the user index range (riscv64 L0[0] low-half
-    ///        MMIO/identity inherited from clone_kernel_pml4) are NOT
-    ///        user-owned: the copy inherits them by value instead of
-    ///        failing the fork.  No new privilege (U=0 preserved).
-    /// @note Lock: none. Context: any. SMP: N/A (pre-publish window).
+    /// @brief #387: true iff a fork huge/block entry is user-owned.
     [[nodiscard]] static bool vmm_leaf_is_user_owned(uint64_t entry,
                                                      uint64_t frame) noexcept;
-    /// @brief Extract the flag bits of a 4 KiB leaf entry (issue #352):
-    ///        everything except the frame address (x86/aarch64: complement
-    ///        of the frame mask; riscv: low-10 flag bits plus high
-    ///        reserved bits [63:54], never the PPN).  One definition per
-    ///        arch TU; used by deep-copy so flag handling stays in the
-    ///        codec home instead of open-coded per call site.
+    /// @brief #352: extract flag bits (frame address masked out).
     static uint64_t vmm_arch_leaf_flags(uint64_t entry);
     /// @brief Walk geometry shims (issue #378): table levels from the root
     ///        (4 on x86_64/aarch64, 3 on Sv39 riscv64) + the per-level VA

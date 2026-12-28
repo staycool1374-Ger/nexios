@@ -1740,18 +1740,47 @@ void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
         table_ptr[level + 1] =
             reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
     }
-    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
-        bool empty = true;
-        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
-            if (table_ptr[lvl][i] != 0) { empty = false; break; }
+    if (!cross_cpu_user_roots_live()) {
+        for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
+            bool empty = true;
+            for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
+                if (table_ptr[lvl][i] != 0) { empty = false; break; }
+            }
+            if (!empty) return;                                  // (c)
+            const uint64_t tp =
+                vmm_arch_table_child(*entry_ptr[lvl - 1]);
+            if (!PMM::is_managed_page(tp) || !PMM::is_user_page(tp))
+                return;                                         // (d)
+            if (cap::VSpaceMap::is_linked(tp)) return;           // (e)
+            *entry_ptr[lvl - 1] = 0;                             // (h)
+            PMM::free_page(tp);
         }
-        if (!empty) return;                                      // (c)
-        const uint64_t tp = vmm_arch_table_child(*entry_ptr[lvl - 1]);
-        if (!PMM::is_managed_page(tp) || !PMM::is_user_page(tp)) return; // (d)
-        if (cap::VSpaceMap::is_linked(tp)) return;               // (e)
-        *entry_ptr[lvl - 1] = 0;                                 // (h)
-        PMM::free_page(tp);
+        return;
     }
+    // #791 gated branch: collect empty suffix, zero parents, ack, then free.
+    uint64_t rec_tp[3] = {0, 0, 0};
+    uint64_t *rec_entry[3] = {nullptr, nullptr, nullptr};
+    unsigned free_count = 0;
+    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
+        bool only_child = true;
+        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
+            if (i == idx[lvl]) continue;
+            if (table_ptr[lvl][i] != 0) { only_child = false; break; }
+        }
+        if (!only_child) break;                                  // (c) stop
+        const uint64_t tp = vmm_arch_table_child(*entry_ptr[lvl - 1]);
+        if (!PMM::is_managed_page(tp) || !PMM::is_user_page(tp))
+            return;                                             // (d) abort
+        if (cap::VSpaceMap::is_linked(tp)) return;               // (e) abort
+        if (free_count >= 3u) return;
+        rec_tp[free_count] = tp;
+        rec_entry[free_count] = entry_ptr[lvl - 1];
+        ++free_count;
+    }
+    if (free_count == 0) return;
+    for (unsigned i = 0; i < free_count; ++i) *rec_entry[i] = 0; // (h)
+    (void)tlb_shootdown_acknowledged(0, 0, true);
+    for (unsigned i = 0; i < free_count; ++i) PMM::free_page(rec_tp[i]);
 }
 
 } // namespace kernel

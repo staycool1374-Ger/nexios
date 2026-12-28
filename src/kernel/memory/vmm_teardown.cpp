@@ -43,10 +43,10 @@ namespace kernel {
 ///        code segments).  Yields every 64 leaf entries so higher-priority
 ///        tasks can run during teardown of large address spaces.
 void VMM::free_user_pages(uint64_t pml4_phys) {
-    // v0.3.11: bounded diagnostic — log page-table pages skipped because
-    // their owner bit is KERNEL or their block base is misaligned
-    // (free_user_pages only frees USER-owned, level-aligned block bases).
-    // Hoisted above the arch split so riscv64 shares the same diagnostic.
+    const bool ack_live = cross_cpu_user_roots_live();
+    if (ack_live)
+        (void)tlb_shootdown_acknowledged(0, 0, true);
+    // v0.3.11: bounded diagnostic for skipped non-USER/misaligned tables.
     static uint64_t s_fup_skip_log = 0;
     auto log_skip = [](const char *lvl, uint64_t phys) {
         if (__atomic_load_n(&s_fup_skip_log, __ATOMIC_RELAXED) >=
@@ -78,6 +78,7 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
             }
             if (!PMM::is_user_page(page))
                 continue;
+            l0[l0_idx] = 0;
             PMM::free_page(page);
             continue;
         }
@@ -100,6 +101,7 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
                 }
                 if (!PMM::is_user_page(page))
                     continue;
+                l1[l1_idx] = 0;
                 PMM::free_page(page);
                 continue;
             }
@@ -117,15 +119,16 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
                 uint64_t leaf = VMM::sv39_pte_phys(l2[l2_idx]);
                 if (!PMM::is_user_page(leaf))
                     continue;
+                l2[l2_idx] = 0;
                 PMM::free_page(leaf);
                 if ((l2_idx & 0x3F) == 0x3F)
                     Scheduler::cleanup_step_try();
             }
+            l1[l1_idx] = 0; // clear L1 entry before child free
             PMM::free_page(l2_phys);
-            l1[l1_idx] = 0; // clear L1 entry to prevent re-walk
         }
-        PMM::free_page(l1_phys);
         l0[l0_idx] = 0;
+        PMM::free_page(l1_phys);
     }
 #else
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -146,13 +149,9 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
         for (int pdpt_idx = 0; pdpt_idx < 512; ++pdpt_idx) {
             if (!(pdpt[pdpt_idx] & PAGE_PRESENT))
                 continue;
-            // 1 GiB block at PDPT (x86_64) / L1 (aarch64): same level.
-            // No in-tree producer creates user 1 GiB leaves, so this site
-            // is defensive — the arch-decoded base must be 1 GiB-aligned
-            // (decode_block_base, issue #365) or the entry is skipped,
-            // never freed. A skip preserves integrity (at worst a 4 KiB
-            // leak); halting a dead-task teardown path would trade a
-            // defensive state for an availability fault.
+            // 1 GiB block at PDPT (defensive): decode_block_base (#365)
+            // alignment-validates; a misaligned entry is skipped (leak),
+            // never freed, to avoid a teardown availability fault.
             if (!is_table_entry(pdpt[pdpt_idx], 1)) {
                 uint64_t raw =
                     vmm_arch_block_base(pdpt[pdpt_idx], /*huge=*/true);
@@ -163,6 +162,7 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
                 }
                 if (!PMM::is_user_page(page))
                     continue;
+                pdpt[pdpt_idx] = 0;
                 PMM::free_page(page);
                 continue;
             }
@@ -189,6 +189,7 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
                     }
                     if (!PMM::is_user_page(page))
                         continue;
+                    pd[pd_idx] = 0;
                     PMM::free_page(page);
                     continue;
                 }
@@ -207,25 +208,23 @@ void VMM::free_user_pages(uint64_t pml4_phys) {
                     uint64_t leaf = vmm_arch_block_base(pt[pt_idx], false);
                     if (!PMM::is_user_page(leaf))
                         continue;
+                    pt[pt_idx] = 0;
                     PMM::free_page(leaf);
                     if ((pt_idx & 0x3F) == 0x3F)
                         Scheduler::cleanup_step_try();
                 }
+                pd[pd_idx] = 0; // clear PD entry before child free
                 PMM::free_page(pt_phys);
-                pd[pd_idx] = 0; // clear PD entry to prevent re-walk
             }
+            pdpt[pdpt_idx] = 0; // clear PDPT entry before child free
             PMM::free_page(pd_phys);
-            pdpt[pdpt_idx] = 0; // clear PDPT entry to prevent re-walk
         }
-        PMM::free_page(pdpt_phys);
         pml4[pml4_idx] = 0;
+        PMM::free_page(pdpt_phys);
     }
 #endif
-    // Issue #389: purge remote CPUs at AS teardown — they may hold
-    // entries tagged with the dying ASID, and the ASID allocator can
-    // recycle it to a live AS (local purge rides the choke; the CR3
-    // reload path keeps its own local responsibility).
-    tlb_shootdown(0, 0, true);
+    if (!ack_live)
+        tlb_shootdown(0, 0, true);
 }
 
 /// @brief Ownership test for a huge/block entry hit during fork

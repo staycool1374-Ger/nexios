@@ -17,23 +17,11 @@
  */
 
 /// @file smp.cpp
-/// @brief RISC-V64 SMP AP bring-up (issue #351, slice-3).  The BSP walks
-///        the DTB hart nodes (slice-1 helpers), probes SBI HSM, then wakes
-///        each secondary with HSM hart_start (the MMU-off ap_entry stub as
-///        start_addr, logical id as opaque).  No spin-table or CLINT
-///        fallback exists: absent HSM support fails closed.  IPIs use the
-///        legacy SBI hart-mask ecall (C2); the single S-mode software
-///        interrupt fans out via a per-hart mailbox (reschedule /
-///        shootdown / loopback).  TLB shootdown applies per-batch-entry
-///        SFENCE.VMA with a bounded full-fence fallback.  Woken APs run
-///        ap_main() and idle with timer ticks live (Phase C scheduling
-///        lands in slice-4/5).  Runs once at boot under interrupt guard;
-///        any failure parks with zero APs or panics naming the hart ID —
-///        never half-woken.  Single-hart topologies are a silent no-op.
-///        RISC-V-only.
+/// @brief RISC-V64 SMP bring-up + IPI mailboxes (#351; #791 ack tokens).
 
 #include <kernel/arch/riscv64/hal/smp.hpp>
 
+#include <kernel/memory/vmm.hpp>
 #include <kernel/arch/riscv64/hal/percpu.hpp>
 #include <kernel/arch/riscv64/hal/plic.hpp>
 #include <kernel/arch/hal/io.hpp>
@@ -97,14 +85,11 @@ uint64_t s_ap_hart[CONFIG_MAX_CPUS] = {};
 // Per-logical AP param-block PA (PMM page; 0 = unwoken). BSP-owned.
 uint64_t s_ap_param_pa[CONFIG_MAX_CPUS] = {};
 
-// Set by ap_main() after per-hart + PLIC + timer init; polled by the BSP.
 volatile uint8_t ap_ready[CONFIG_MAX_CPUS] = {};
 
-// BSP-observed parked-AP count (published at the end of bring_up()).
 uint8_t g_aps_up = 0;
 
-// Per-hart IPI mailbox (BSP-written, AP-drained; C=0 not required here —
-// RISC-V TCG is coherent and all accesses are explicit atomics anyway).
+// Per-hart IPI mailbox (BSP-written, AP-drained; explicit atomics).
 volatile uint64_t ipi_mailbox_[CONFIG_MAX_CPUS] = {};
 
 // SGI-style loopback acks, one slot per logical hart (BSP polls).
@@ -116,6 +101,7 @@ struct ShootSlot {
     static constexpr uint64_t SLOTS = 16;
     uint64_t addrs[SLOTS];
     uint64_t count;
+    uint64_t full_fence_token;
 };
 ShootSlot shoot_slots_[CONFIG_MAX_CPUS] = {};
 uint64_t shoot_applied_ = 0; // Test readback: entries applied by AP ISRs.
@@ -233,6 +219,26 @@ bool request_full_fence(uint64_t logical) {
     return sbi_send_ipi_mask(1ULL << hart);
 }
 
+bool arm_full_fence_token(uint64_t logical, uint64_t token) noexcept {
+    if (logical >= CONFIG_MAX_CPUS || token == 0)
+        return false;
+    const uint64_t hart =
+        (logical == 0) ? arch::per_cpu[0].hart_id : s_ap_hart[logical];
+    if (hart >= 64U)
+        return false;
+    ShootSlot &slot = shoot_slots_[logical];
+    uint64_t cur = __atomic_load_n(&slot.full_fence_token, __ATOMIC_ACQUIRE);
+    while (token > cur) {
+        if (__atomic_compare_exchange_n(&slot.full_fence_token, &cur, token,
+                                        false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+            break;
+    }
+    __atomic_fetch_or(&ipi_mailbox_[logical], SMP_IPI_SHOOTDOWN,
+                      __ATOMIC_RELEASE);
+    return true;
+}
+
 void publish_scheduler_ready() {
     __atomic_store_n(&scheduler_ready_, true, __ATOMIC_RELEASE);
 }
@@ -299,31 +305,36 @@ uint64_t flush_shootdowns(uint64_t logical) {
 void apply_shootdowns() {
     const uint64_t here = arch::cpu_index() % CONFIG_MAX_CPUS;
     ShootSlot &slot = shoot_slots_[here];
+    const uint64_t snap = VMM::full_seq_snapshot();
+    const uint64_t tok = __atomic_exchange_n(&slot.full_fence_token, 0ULL,
+                                             __ATOMIC_ACQ_REL);
+    asm volatile("fence iorw, iorw" ::: "memory");
     uint64_t count = __atomic_load_n(&slot.count, __ATOMIC_ACQUIRE);
-    if (count == 0U) {
-        // Full-fence request (issue #389): SHOOTDOWN bit with an empty
-        // slot means the sender needs a whole-TLB fence (RFENCE-absent
-        // fallback for all=true). Bounded single fence, never a wait.
-        // Issue #390 S3-5: the full-fence leg is AP-visible via the
-        // same applied counter as the per-entry leg.
+    const bool corrupt = count > ShootSlot::SLOTS;
+    const bool full = (tok != 0) || (count == 0U) || corrupt;
+    if (full) {
         arch::sfence_vma();
         __atomic_fetch_add(&shoot_applied_, 1ULL, __ATOMIC_RELAXED);
-        return;
-    }
-    if (count > ShootSlot::SLOTS) {
-        // Corrupt count (never written by the bounded BSP path): full
-        // fence once, drop the batch — fail-closed and bounded.
-        arch::sfence_vma();
-        __atomic_fetch_add(&shoot_applied_, 1ULL, __ATOMIC_RELAXED);
+        if (corrupt) {
+            count = 0;
+        } else if (count > 0) {
+            for (uint64_t idx = 0; idx < count; ++idx) {
+                arch::sfence_vma_va(slot.addrs[idx]);
+                __atomic_fetch_add(&shoot_applied_, 1ULL, __ATOMIC_RELAXED);
+            }
+        }
         __atomic_store_n(&slot.count, 0, __ATOMIC_RELEASE);
-        return;
+    } else {
+        for (uint64_t idx = 0; idx < count; ++idx) {
+            arch::sfence_vma_va(slot.addrs[idx]);
+            __atomic_fetch_add(&shoot_applied_, 1ULL, __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&slot.count, 0, __ATOMIC_RELEASE);
     }
-    for (uint64_t idx = 0; idx < count; ++idx) {
-        // Per-entry range form (rs1 = VA): bounded, no blanket invalidation.
-        arch::sfence_vma_va(slot.addrs[idx]);
-        __atomic_fetch_add(&shoot_applied_, 1ULL, __ATOMIC_RELAXED);
+    if (full) {
+        asm volatile("fence iorw, iorw" ::: "memory");
+        VMM::full_seq_commit(here, tok > snap ? tok : snap);
     }
-    __atomic_store_n(&slot.count, 0, __ATOMIC_RELEASE);
 }
 
 uint64_t shootdown_applied() {
@@ -361,9 +372,7 @@ void bring_up() {
     arch::IrqGuard guard{}; // boot is not yet preemptible-safe: no ticks here
     const void *dtb = kernel::boot::dtb_from_boot_info();
     if (dtb == nullptr) {
-        // No DTB: topology unprovable — warn and park (BSP-only behavior).
-        // OpenSBI always passes a live DTB; a missing one means firmware
-        // skew, never a guessable topology.
+        // No DTB: topology unprovable — warn and park.
         kernel::Logger::warn("SMP: no DTB — parking with 0 APs");
         return;
     }
@@ -384,9 +393,7 @@ void bring_up() {
         return; // single-hart: silent no-op, BSP-only behavior
     }
 
-    // HSM probe (spec §5 risk-a + C2): no HSM => no bring-up primitive.
-    // There is no spin-table or CLINT fallback by design (silent fallbacks
-    // strand secondaries in firmware holds with no kernel supervision).
+    // HSM probe: no spin-table/CLINT fallback (fail closed).
     if (!sbi_probe_extension(SBI_EID_HSM)) {
         kernel::Logger::warn("SMP: SBI HSM absent — parking with 0 APs");
         return;
@@ -399,9 +406,7 @@ void bring_up() {
     // low-VMA distance and truncate at link). Fail closed on nonsense.
     const uint64_t entry_pa = rv64_ap_entry_pa();
     if (entry_pa == 0U) {
-        // The HSM start_addr must be the MMU-off PA; a zero/out-of-range
-        // slot means the linker contract broke — fail closed, never boot
-        // a secondary into unmapped space.
+        // Zero/out-of-range entry PA: linker contract broke — fail closed.
         panic("SMP: AP entry address unusable");
     }
     // Live kernel root (VMM tables): the AP installs the identical regime
@@ -419,9 +424,7 @@ void bring_up() {
         if (cpu_hart == bsp_hart) {
             continue; // never re-enter the BSP
         }
-        // Per-AP handoff block + 4 KiB stack, both PMM-owned (PA native —
-        // no VA translation needed; the HHDM alias covers post-MMU use).
-        // Permanent boot allocation, like the x86 trampoline reservation.
+        // Per-AP handoff block + 4 KiB stack (permanent boot allocation).
         const uint64_t param_pa = kernel::PMM::alloc_page();
         const uint64_t stack_pa = kernel::PMM::alloc_page();
         if (param_pa == 0U || stack_pa == 0U) {
@@ -443,10 +446,7 @@ void bring_up() {
         ap_ready[logical] = 0;
         __atomic_store_n(&s_ipi_ack[logical], 0, __ATOMIC_RELEASE);
 
-        // HSM start (hartid, entry PA, opaque = param-block PA).  A refusal
-        // (firmware cannot start this hart) parks with zero APs — the
-        // live DTB lists only real harts, so any refusal is a fault,
-        // never an expected absence.
+        // HSM start (hartid, entry PA, opaque = param-block PA).
         SbiRet start_ret = sbi_call(SBI_EID_HSM, SBI_HSM_HART_START,
                                     cpu_hart, entry_pa, param_pa);
         if (start_ret.error != 0U) {
