@@ -44,6 +44,9 @@
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/sync/semaphore.hpp>
+#include <kernel/cap/vspace_map.hpp>
+#include <kernel/cap/carve_binding.hpp>
+#include <kernel/test/resource_tracker.hpp>
 #include <initrd/initrd.hpp>
 #include <scope_guard.hpp>
 #include "test_sched_helpers.hpp"
@@ -312,6 +315,42 @@ __attribute__((unused)) bool applied_log_contains_va(uint64_t virt_addr) {
     return true;
 #endif
 }
+
+#if defined(CONFIG_ARCH_X86_64)
+// #791 test 2 vehicle: AP kernel task that walks the OBSERVER half of a
+// scratch root while CPU0 unmaps/reclaims the disjoint target half.
+struct DisjointWalkerState {
+    volatile uint64_t root_phys;
+    volatile uint64_t observer_va;
+    volatile uint64_t observer_phys;
+    volatile uint64_t mismatches;
+    volatile uint64_t started;
+    volatile uint64_t done;
+    volatile uint64_t stop;
+};
+DisjointWalkerState g_disjoint_walker{};
+
+void disjoint_walker_entry() {
+    g_disjoint_walker.started = 1;
+    const uint64_t budget = 4000ULL;
+    const uint64_t t0 = arch::Timer::ticks();
+    while (!g_disjoint_walker.stop &&
+           arch::Timer::ticks() - t0 < budget) {
+        if (VMM::virt_to_phys_in_pml4(g_disjoint_walker.observer_va,
+                                      g_disjoint_walker.root_phys) !=
+            g_disjoint_walker.observer_phys) {
+            __atomic_fetch_add(&g_disjoint_walker.mismatches, 1ULL,
+                               __ATOMIC_RELAXED);
+        }
+        arch::pause();
+    }
+    g_disjoint_walker.done = 1;
+    Scheduler::terminate(*Scheduler::current_task(), 0);
+    for (;;) {
+        arch::hlt();
+    }
+}
+#endif
 
 } // namespace
 
@@ -645,6 +684,367 @@ JARVIS_TEST(shootdown_teardown_refault, "PRE: none | POST: none") {
 }
 
 // Runmode: kernel
+// Testidea: #791 test 1 — reclaiming an emptied user-half page table with
+//        the cross-CPU gate TRUE runs the acknowledged full shootdown
+//        (local flush + per-arch AP ack) before the table page is
+//        released: ack failures stay 0, the AP apply counter advances
+//        (only provable with >=2 CPUs), the table is actually freed
+//        (walk 0 + PMM balance), and the gate-FALSE legacy leg still
+//        reclaims without failures. riscv64 repeats the gate-true leg
+//        under the forced S-soft mailbox fallback (#529 forcing).
+// Input: scratch clone_kernel_pml4 root, one fresh user leaf; unmap
+//        (empties PT -> #789 reclaim path, gate-dispatched ack).
+// Expect: failures delta 0; applied delta > 0 iff ap_count()>=1; walk 0;
+//        ResourceTracker balanced; legacy leg green (applied NOT asserted
+//        — legacy async fanout may advance counters).
+// Depends: VMM::reclaim_empty_user_tables, #791 gate dispatch
+JARVIS_TEST(smp_table_release_reclaim_acked, "PRE: none | POST: none") {
+    auto &rt = kernel::test::ResourceTracker::instance();
+    kernel::test::ResourceCounters rt_before{};
+    rt.capture(rt_before);
+    const uint64_t failures_before = VMM::shootdown_ack_failures();
+    const bool has_ap = kernel::smp::ap_count() >= 1;
+    constexpr uint64_t kScratchVa = 0x14000000ULL;
+
+    auto leg = [&](bool force_mailbox) {
+#if !defined(CONFIG_ARCH_RISCV64)
+        (void)force_mailbox; // mailbox forcing is riscv64-only
+#endif
+        uint64_t root = VMM::clone_kernel_pml4();
+        JARVIS_ASSERT(root != 0);
+        VMM::set_cross_cpu_user_roots_live_for_test(true);
+#if defined(CONFIG_ARCH_RISCV64)
+        if (force_mailbox && kernel::smp::set_sbi_rfence_for_test != nullptr)
+            kernel::smp::set_sbi_rfence_for_test(false);
+#endif
+        uint64_t leaf = PMM::alloc_user_page();
+        JARVIS_ASSERT(leaf != 0);
+        VMM::map_page_in_pml4(kScratchVa, leaf, true, false, root);
+        JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kScratchVa, root) == leaf);
+        const uint64_t applied_before =
+            applied_counter_available() ? applied_counter_now() : 0ULL;
+        // Unmap empties the PT -> #789 reclaim frees the chain; gate TRUE
+        // dispatches the acknowledged full shootdown before the release.
+        VMM::unmap_page_in_pml4(kScratchVa, root);
+        PMM::free_page(leaf);
+        JARVIS_ASSERT_EQ(failures_before, VMM::shootdown_ack_failures());
+        if (has_ap) {
+            const uint64_t start_tick = arch::Timer::ticks();
+            while (applied_counter_now() == applied_before) {
+                if (arch::Timer::ticks() - start_tick >
+                    SWEEP_POLL_BOUND_TICKS) {
+                    break;
+                }
+                arch::pause();
+            }
+            JARVIS_ASSERT_FMT(applied_counter_now() > applied_before,
+                              "ack leg never reached the AP");
+        }
+        // Table freed: the leaf VA no longer resolves through the root.
+        JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(kScratchVa, root));
+#if defined(CONFIG_ARCH_RISCV64)
+        if (force_mailbox &&
+            kernel::smp::clear_sbi_rfence_for_test != nullptr)
+            kernel::smp::clear_sbi_rfence_for_test();
+#endif
+        VMM::set_cross_cpu_user_roots_live_for_test(false);
+        VMM::free_user_pages(root);
+        PMM::free_page(root);
+    };
+
+    // Gate-true leg (riscv64: default RFENCE).
+    leg(false);
+#if defined(CONFIG_ARCH_RISCV64)
+    // Mailbox leg: force the S-soft fallback so the AP-apply
+    // acknowledgement path runs end to end (#529 forcing).
+    leg(true);
+#endif
+
+    // Gate-false legacy leg: unmap/reclaim still frees the table and
+    // reports no ack failures (applied delta deliberately NOT asserted —
+    // the legacy async fanout may legitimately advance counters).
+    {
+        uint64_t root = VMM::clone_kernel_pml4();
+        JARVIS_ASSERT(root != 0);
+        uint64_t leaf = PMM::alloc_user_page();
+        JARVIS_ASSERT(leaf != 0);
+        VMM::map_page_in_pml4(kScratchVa, leaf, true, false, root);
+        JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kScratchVa, root) == leaf);
+        JARVIS_ASSERT(!VMM::cross_cpu_user_roots_live());
+        VMM::unmap_page_in_pml4(kScratchVa, root);
+        PMM::free_page(leaf);
+        JARVIS_ASSERT_EQ(failures_before, VMM::shootdown_ack_failures());
+        JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(kScratchVa, root));
+        VMM::free_user_pages(root);
+        PMM::free_page(root);
+    }
+
+    kernel::test::ResourceCounters rt_after{};
+    rt.capture(rt_after);
+    JARVIS_ASSERT_EQ(rt_before.pmm_pages_used, rt_after.pmm_pages_used);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
+// Testidea: #791 test 2 — disjoint-table analogue of the issue's
+//        concurrent fault-walk: PT_A (target VA) and PT_B (observer VA)
+//        are siblings under one PD; an AP kernel task walks the observer
+//        path continuously while CPU0 maps/unmaps (and reclaims) the
+//        target PT with the gate TRUE. The acknowledged shootdown before
+//        the release must keep the remote walker safe: no panic/UAF, the
+//        observer lookup stays stable, the target PT is freed, and the
+//        applied/send counters advance. True same-table concurrent
+//        fault-walk needs future per-root walker quiescence
+//        (INV-TLB-ACK-5) — this is the provable disjoint subset.
+//        Off-x86 the AP kernel-task dispatch is unproven (witness note
+//        above), so the leg is x86-only; tests 1/3 carry the SGI/RFENCE
+//        protocol proof off-x86.
+// Input: scratch root with target @0x14000000 + observer @0x14200000
+//        (same PD, distinct PTs); AP walker pinned to CPU1; 2 map/unmap
+//        cycles on the target from CPU0.
+// Expect: mismatches 0; target walk 0; observer walk stable; sends and
+//        applied advance (x86 2-CPU); ack failures 0; balanced; bounded
+//        join.
+// Depends: #791 acknowledged release path, AP dispatch (x86 only)
+JARVIS_TEST(smp_table_release_concurrent_walk_disjoint,
+            "PRE: none | POST: none") {
+#if !defined(CONFIG_ARCH_X86_64)
+    // Off-x86: AP kernel-task dispatch unproven (see witness note) —
+    // skip-PASS keeps the leg counted in the class on every arch.
+    JARVIS_TEST_PASS();
+    return;
+#else
+    if (kernel::smp::ap_count() < 1) {
+        JARVIS_TEST_PASS();
+        return;
+    }
+    auto &rt = kernel::test::ResourceTracker::instance();
+    kernel::test::ResourceCounters rt_before{};
+    rt.capture(rt_before);
+    const uint64_t failures_before = VMM::shootdown_ack_failures();
+    constexpr uint64_t kTargetVa = 0x14000000ULL;  // PD entry idx 160
+    constexpr uint64_t kObserverVa = 0x14200000ULL; // PD entry idx 161
+
+    uint64_t root = VMM::clone_kernel_pml4();
+    JARVIS_ASSERT(root != 0);
+    uint64_t target_phys = PMM::alloc_user_page();
+    JARVIS_ASSERT(target_phys != 0);
+    uint64_t observer_phys = PMM::alloc_user_page();
+    JARVIS_ASSERT(observer_phys != 0);
+    VMM::map_page_in_pml4(kTargetVa, target_phys, true, false, root);
+    VMM::map_page_in_pml4(kObserverVa, observer_phys, true, false, root);
+    JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kTargetVa, root) ==
+                  target_phys);
+    JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kObserverVa, root) ==
+                  observer_phys);
+
+    // Walker vehicle on the AP.
+    g_disjoint_walker.root_phys = root;
+    g_disjoint_walker.observer_va = kObserverVa;
+    g_disjoint_walker.observer_phys = observer_phys;
+    g_disjoint_walker.mismatches = 0;
+    g_disjoint_walker.started = 0;
+    g_disjoint_walker.done = 0;
+    g_disjoint_walker.stop = 0;
+    auto *walker =
+        TaskControlBlock::create(disjoint_walker_entry, SWEEP_PRIO,
+                                 SWEEP_PRIO);
+    JARVIS_ASSERT(walker != nullptr);
+    JARVIS_ASSERT(Scheduler::set_affinity_err(*walker, SWEEP_AP_MASK) ==
+                  errors::SCHED_ERR_OK);
+
+    VMM::set_cross_cpu_user_roots_live_for_test(true);
+    auto gate_guard = ScopeGuard([]() {
+        VMM::set_cross_cpu_user_roots_live_for_test(false);
+    });
+    arch::ShootdownBatch::reset_for_test();
+    const uint64_t sends_before = arch::ShootdownBatch::sends_for_test();
+    const uint64_t applied_before = applied_counter_now();
+    {
+        arch::IrqGuard irq_guard{};
+        Scheduler::add_task(*walker);
+    }
+    Scheduler::reschedule();
+    JARVIS_ASSERT_FMT(
+        poll_flag_stage(
+            reinterpret_cast<volatile unsigned long *>(
+                &g_disjoint_walker.started),
+            0, 1, SWEEP_POLL_BOUND_TICKS),
+        "AP walker never started on CPU1");
+
+    // CPU0: map/unmap cycles on the target PT while the AP walks the
+    // observer path. Each unmap empties PT_A -> reclaim + acknowledged
+    // full shootdown before the release (PT_B and the shared PD stay).
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        VMM::map_page_in_pml4(kTargetVa, target_phys, true, false, root);
+        JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kTargetVa, root) ==
+                      target_phys);
+        VMM::unmap_page_in_pml4(kTargetVa, root);
+    }
+    PMM::free_page(target_phys);
+
+    // Stop + bounded join, then drain only once the AP is back on idle.
+    g_disjoint_walker.stop = 1;
+    JARVIS_ASSERT_FMT(
+        poll_flag_stage(
+            reinterpret_cast<volatile unsigned long *>(
+                &g_disjoint_walker.done),
+            0, 1, SWEEP_POLL_BOUND_TICKS),
+        "AP walker never finished its bounded loop");
+    JARVIS_ASSERT_FMT(poll_ap_idle(SWEEP_POLL_BOUND_TICKS),
+                      "AP still on walker at drain");
+    kernel::test::terminate_and_drain(*walker);
+
+    // Observer stayed translatable and stable across the whole window.
+    JARVIS_ASSERT_EQ(0ULL, g_disjoint_walker.mismatches);
+    JARVIS_ASSERT(VMM::virt_to_phys_in_pml4(kObserverVa, root) ==
+                  observer_phys);
+    // Target freed (reclaim) and the ack protocol fired on both ends.
+    JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(kTargetVa, root));
+    JARVIS_ASSERT_FMT(arch::ShootdownBatch::sends_for_test() > sends_before,
+                      "ack releases sent nothing cross-CPU");
+    const uint64_t start_tick = arch::Timer::ticks();
+    while (applied_counter_now() == applied_before) {
+        if (arch::Timer::ticks() - start_tick > SWEEP_POLL_BOUND_TICKS) {
+            break;
+        }
+        arch::pause();
+    }
+    JARVIS_ASSERT_FMT(applied_counter_now() > applied_before,
+                      "AP never applied the acknowledged releases");
+    JARVIS_ASSERT_EQ(failures_before, VMM::shootdown_ack_failures());
+
+    VMM::unmap_page_in_pml4(kObserverVa, root);
+    PMM::free_page(observer_phys);
+    VMM::free_user_pages(root);
+    PMM::free_page(root);
+    kernel::test::ResourceCounters rt_after{};
+    rt.capture(rt_after);
+    JARVIS_ASSERT_EQ(rt_before.pmm_pages_used, rt_after.pmm_pages_used);
+    JARVIS_TEST_PASS();
+#endif
+}
+
+// Runmode: kernel
+// Testidea: #791 test 3 — gate contract: gate FALSE keeps the legacy
+//        reclaim/free behavior with zero ack failures; gate TRUE makes
+//        every release site run the acknowledged full shootdown: a direct
+//        tlb_shootdown_acknowledged(0,0,true) returns true in the
+//        release-safe harness context, free_user_pages on a scratch root
+//        acknowledges at the top, VSpaceMap::invalidate_table
+//        acknowledges before the zero (scratch page MUST be PMM-backed),
+//        and CarveBinding::deactivate on an unbound (pid,gen) is the
+//        documented early-return no-op (an activated-binding fixture is
+//        not available to QE; the matched path is the same
+//        release_table_shootdown dispatch proven by the VSpaceMap leg).
+//        The unsafe-context leg is NOT tested (panics by contract).
+// Input: scratch roots/pages per leg; per-arch applied counter baseline.
+// Expect: failures delta 0 everywhere; applied delta > 0 iff
+//        ap_count()>=1 on the ack'd legs; balanced PMM accounting.
+// Depends: #791 gate dispatch at every release site
+JARVIS_TEST(smp_table_release_gate_contract, "PRE: none | POST: none") {
+    auto &rt = kernel::test::ResourceTracker::instance();
+    kernel::test::ResourceCounters rt_before{};
+    rt.capture(rt_before);
+    const uint64_t failures_before = VMM::shootdown_ack_failures();
+    const bool has_ap = kernel::smp::ap_count() >= 1;
+    constexpr uint64_t kScratchVa = 0x15000000ULL;
+
+    auto poll_applied_advance = [&](uint64_t applied_before) {
+        if (!has_ap) {
+            return;
+        }
+        const uint64_t start_tick = arch::Timer::ticks();
+        while (applied_counter_now() == applied_before) {
+            if (arch::Timer::ticks() - start_tick > SWEEP_POLL_BOUND_TICKS) {
+                break;
+            }
+            arch::pause();
+        }
+        JARVIS_ASSERT_FMT(applied_counter_now() > applied_before,
+                          "ack leg never reached the AP");
+    };
+
+    // Gate FALSE: legacy behavior, no ack failures, tables reclaimed.
+    {
+        uint64_t root = VMM::clone_kernel_pml4();
+        JARVIS_ASSERT(root != 0);
+        uint64_t leaf = PMM::alloc_user_page();
+        JARVIS_ASSERT(leaf != 0);
+        VMM::map_page_in_pml4(kScratchVa, leaf, true, false, root);
+        JARVIS_ASSERT(!VMM::cross_cpu_user_roots_live());
+        VMM::unmap_page_in_pml4(kScratchVa, root);
+        PMM::free_page(leaf);
+        JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(kScratchVa, root));
+        JARVIS_ASSERT_EQ(failures_before, VMM::shootdown_ack_failures());
+        VMM::free_user_pages(root);
+        PMM::free_page(root);
+    }
+
+    // Gate TRUE: every release site acknowledges.
+    {
+        VMM::set_cross_cpu_user_roots_live_for_test(true);
+        auto gate_guard = ScopeGuard([]() {
+            VMM::set_cross_cpu_user_roots_live_for_test(false);
+        });
+        JARVIS_ASSERT(VMM::cross_cpu_user_roots_live());
+
+        // Direct acknowledged call in the release-safe harness context.
+        JARVIS_ASSERT(VMM::tlb_shootdown_acknowledged(0, 0, true));
+        JARVIS_ASSERT_EQ(failures_before, VMM::shootdown_ack_failures());
+
+        // free_user_pages acknowledges at the top before any free.
+        {
+            uint64_t root = VMM::clone_kernel_pml4();
+            JARVIS_ASSERT(root != 0);
+            uint64_t leaf = PMM::alloc_user_page();
+            JARVIS_ASSERT(leaf != 0);
+            VMM::map_page_in_pml4(kScratchVa, leaf, true, false, root);
+            const uint64_t applied_before = applied_counter_available()
+                                                ? applied_counter_now()
+                                                : 0ULL;
+            VMM::free_user_pages(root); // ack'd full at top (reclaims leaf)
+            PMM::free_page(root);
+            poll_applied_advance(applied_before);
+            JARVIS_ASSERT_EQ(failures_before,
+                             VMM::shootdown_ack_failures());
+        }
+
+        // VSpaceMap::invalidate_table: acknowledged full before the zero;
+        // the scratch page MUST be PMM-backed (zero_page writes via HHDM).
+        {
+            uint64_t scratch = PMM::alloc_page();
+            JARVIS_ASSERT(scratch != 0);
+            const uint64_t applied_before = applied_counter_available()
+                                                ? applied_counter_now()
+                                                : 0ULL;
+            cap::VSpaceMap::invalidate_table(scratch);
+            poll_applied_advance(applied_before);
+            JARVIS_ASSERT_EQ(failures_before,
+                             VMM::shootdown_ack_failures());
+            PMM::free_page(scratch);
+        }
+
+        // CarveBinding::deactivate on an unbound (pid, gen): the
+        // documented early-return no-op (no activated-binding fixture is
+        // available to QE; the matched path dispatches the same
+        // release_table_shootdown proven above).
+        {
+            const size_t live = cap::CarveBinding::live_count();
+            cap::CarveBinding::deactivate(0xFFFFDEADULL, 0xDEADu);
+            JARVIS_ASSERT_EQ(live, cap::CarveBinding::live_count());
+            JARVIS_ASSERT_EQ(failures_before,
+                             VMM::shootdown_ack_failures());
+        }
+    }
+
+    kernel::test::ResourceCounters rt_after{};
+    rt.capture(rt_after);
+    JARVIS_ASSERT_EQ(rt_before.pmm_pages_used, rt_after.pmm_pages_used);
+    JARVIS_TEST_PASS();
+}
+
+// Runmode: kernel
 // Testidea: Registers all cross-CPU TLB shootdown E2E tests.
 // Input: None
 // Expect: All tests registered
@@ -652,4 +1052,10 @@ void register_tlb_shootdown_tests() {
     JARVIS_REGISTER_TEST(shootdown_apply_lands);
     JARVIS_REGISTER_TEST(shootdown_apply_nohook_stale);
     JARVIS_REGISTER_TEST(shootdown_teardown_refault);
+    // #791 gate-true acknowledged-release legs (INV-TLB-ACK): run both in
+    // the standalone single-CPU class (local-trivial ack) and the 2-CPU
+    // smp_multicpu aggregate (real cross-CPU acknowledgement).
+    JARVIS_REGISTER_TEST(smp_table_release_reclaim_acked);
+    JARVIS_REGISTER_TEST(smp_table_release_concurrent_walk_disjoint);
+    JARVIS_REGISTER_TEST(smp_table_release_gate_contract);
 }
