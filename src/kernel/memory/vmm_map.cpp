@@ -22,7 +22,6 @@
 #include <kernel/memory/pmm.hpp>
 #include <kernel/cap/frame.hpp>
 #include <kernel/cap/mmio.hpp>
-#include <kernel/cap/vspace_map.hpp>
 #include <kernel/cap/carve_binding.hpp>
 #include <kernel/arch/pci.hpp>
 #include <kernel/task/scheduler.hpp>
@@ -35,63 +34,6 @@
 
 namespace kernel {
 
-namespace {
-
-/// @brief Issue #789 (INV-RECLAIM-1(f)): preallocated user windows whose
-///        page-table spines must never be reclaimed by unmap, so later
-///        user-frame maps never grow tables inside a test isolation
-///        window.  Bounded static table; the entry is registered at
-///        preallocate_user_window() time.
-struct PreallocWindow {
-    uint64_t pml4_phys;
-    uint64_t base_va;
-    uint64_t end_va;
-};
-constexpr size_t kPreallocWindowMax = 32;
-PreallocWindow s_prealloc_windows[kPreallocWindowMax] = {};
-size_t s_prealloc_window_count = 0;
-/// Fail-closed overflow latch: if the exemption table ever fills, reclaim
-/// stops entirely instead of risking a preallocated spine free.
-bool s_prealloc_window_overflow = false;
-
-bool is_prealloc_window(uint64_t pml4_phys, uint64_t virt_addr) {
-    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
-        if (s_prealloc_windows[i].pml4_phys != pml4_phys) {
-            continue;
-        }
-        if (virt_addr >= s_prealloc_windows[i].base_va &&
-            virt_addr < s_prealloc_windows[i].end_va) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
-                              uint64_t end_va) {
-    // Exact match / same pml4 + same base merge: keep the widest range so
-    // test_isolate's subset re-registration folds into the boot window.
-    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
-        if (s_prealloc_windows[i].pml4_phys == pml4_phys &&
-            s_prealloc_windows[i].base_va == base_va) {
-            if (end_va > s_prealloc_windows[i].end_va) {
-                s_prealloc_windows[i].end_va = end_va;
-            }
-            return;
-        }
-    }
-    if (s_prealloc_window_count >= kPreallocWindowMax) {
-        s_prealloc_window_overflow = true; // fail closed: no reclaim at all
-        return;
-    }
-    s_prealloc_windows[s_prealloc_window_count].pml4_phys = pml4_phys;
-    s_prealloc_windows[s_prealloc_window_count].base_va = base_va;
-    s_prealloc_windows[s_prealloc_window_count].end_va = end_va;
-    ++s_prealloc_window_count;
-}
-
-} // namespace
-
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 /// @brief Map a 4 KiB page in the kernel page table.
 /// @param virt_addr Page-aligned virtual address.
@@ -99,9 +41,8 @@ void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
 /// @param user      If true, mark the page as user-accessible.
 errors::VmmError VMM::map_page_try(uint64_t virt_addr, uint64_t phys_addr,
                                        bool user) {
-    // Issue #378: shared index computation (levels + per-level indices
-    // from the arch shims); the descend bodies below stay per-arch —
-    // snapshot flags, split placement and ENSUREs are VMM policy (#363 P4).
+    // Issue #378: shared arch index computation; descend bodies per-arch
+    // (snapshot flags, split placement, ENSUREs are VMM policy, #363 P4).
     size_t idx[4] = {0, 0, 0, 0};
     vmm_arch_walk_indices(virt_addr, idx);
 #if defined(CONFIG_ARCH_RISCV64)
@@ -169,9 +110,8 @@ errors::VmmError VMM::map_page_try(uint64_t virt_addr, uint64_t phys_addr,
     warn_test_kernel_touch(idx[0] >= arch::PML4_USER_COUNT,
                            TestTouchWarn::kMapPd, virt_addr, idx[0]);
     arm_test_touch_flags(idx[0] >= arch::PML4_USER_COUNT, false);
-    // Low identity-map VAs (idx[0] 0, PD_IDENTITY phys 0x3000): a map_page
-    // here splits a boot 2 MiB identity huge entry into a PT page.  Flag it so
-    // snapshot_restore restores PD_IDENTITY (see arm_test_touch_flags).
+    // Low identity-map VAs: a map_page here splits the boot 2 MiB identity
+    // entry into a PT page; flag it so snapshot_restore restores PD_IDENTITY.
     arm_test_touch_flags(false, idx[0] < arch::PML4_USER_COUNT);
 
     auto *pdpt = get_table(pml4, idx[0], true);
@@ -463,15 +403,10 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
     if ((virt_addr & (arch::PAGE_SIZE - 1)) != 0) {
         return;
     }
-    // Issue #378: the descend is pte_leaf_in_pml4 (walk-only, same
-    // guards, create=false) — zeroing a returned nullptr was already a
-    // no-op clear, and clearing an already-zero leaf is idempotent, so
-    // leaf+zero is exactly this walk+zero.  Per-level [UNMAP-DROP] notes
-    // fold into one (no test observes the level suffix); the snapshot
-    // flags below stay per-arch policy (#363 P4).
+    // Issue #378: descend via pte_leaf_in_pml4 (walk-only, create=false);
+    // leaf+zero == walk+zero; snapshot flags stay per-arch (#363 P4).
 #if defined(CONFIG_ARCH_RISCV64)
-    // Issue #152: no identity flag on riscv64 (dead boot map — see
-    // map_page note above). Task-private low tables need no snapshot.
+    // Issue #152: riscv64 has no identity flag; task-private tables only.
 #else
     size_t idx[4] = {0, 0, 0, 0};
     vmm_arch_walk_indices(virt_addr, idx);
@@ -485,94 +420,12 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
     } else {
         *leaf = 0;
     }
-    // Unconditional flush (issue #225): the pre-convergence walk flushed
-    // whenever it reached the leaf parent, including absent-leaf clears.
+    // Unconditional flush (issue #225), including absent-leaf clears.
     tlb_shootdown(virt_addr, 0, false);
-    if (leaf != nullptr) {
-        // Issue #789 (INV-RECLAIM-1): release now-empty user-half
-        // intermediate page tables AFTER the leaf flush (INV-RECLAIM-3).
-        // The helper owns every guard: kernel root / kernel-half index,
-        // fully-empty table, PMM ownership + window, VSpaceMap link,
-        // preallocated-window exemption; the root PML4 is never freed.
+    // Issue #789 (INV-RECLAIM-1, cap.cpp impl): reclaim now-empty
+    // user-half tables AFTER the leaf flush (INV-RECLAIM-3).
+    if (leaf != nullptr)
         reclaim_empty_user_tables(virt_addr, pml4_phys);
-    }
-}
-
-void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
-    // Issue #789 (INV-RECLAIM-1 (a)-(k)): walk back up the user-half
-    // table chain recorded from the live root and free each now-empty,
-    // PMM USER-owned, not-VSpace-linked intermediate table, zeroing its
-    // parent entry before PMM::free_page.  Stops at the first table that
-    // is not reclaimable (leak-safe, never panic).  Bounded, no alloc,
-    // no logging, no lock other than the leaf PMM/VSpaceMap takes.
-    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) {
-        return; // (a) kernel root and every kernel-half table untouched
-    }
-    if (cap::carve_root_is_activated(pml4_phys)) {
-        return; // (k) carved-VSpace root: table caps own the pages
-    }
-    if (s_prealloc_window_overflow ||
-        is_prealloc_window(pml4_phys, virt_addr)) {
-        return; // (f) preallocated window spines exempt / overflow fail-closed
-    }
-    size_t idx[4] = {0, 0, 0, 0};
-    vmm_arch_walk_indices(virt_addr, idx);
-    if (idx[0] >= arch::PML4_USER_COUNT) {
-        return; // (b) user-half root index only
-    }
-    const unsigned levels = vmm_arch_walk_levels();
-    if (levels < 2u || levels > 4u) {
-        return;
-    }
-    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
-    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
-    // NOLINTNEXTLINE(performance-no-int-to-ptr)
-    table_ptr[0] = reinterpret_cast<uint64_t *>(
-        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
-    // Descend create=false recording the parent entry pointers (c)/(g).
-    for (unsigned level = 0; level + 1 < levels; ++level) {
-        const uint64_t entry = table_ptr[level][idx[level]];
-        if ((entry & PAGE_PRESENT) == 0) {
-            return;
-        }
-        if (!is_table_entry(entry, level)) {
-            return; // huge/block leaf: not a table chain
-        }
-        const uint64_t child = vmm_arch_table_child(entry);
-        if (child == 0 || !PMM::is_managed_page(child) ||
-            !PMM::is_allocated(child)) {
-            return;
-        }
-        entry_ptr[level] = &table_ptr[level][idx[level]];
-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
-        table_ptr[level + 1] =
-            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
-    }
-    // Upward reclaim: (c) table fully empty, (d) managed + user-owned,
-    // (e) not a carved VSpace table cap, (h) unlink before free, (i) root
-    // (table_ptr[0]) is never touched, (j) stop on the first refusal.
-    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
-        bool empty = true;
-        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
-            if (table_ptr[lvl][i] != 0) {
-                empty = false;
-                break;
-            }
-        }
-        if (!empty) {
-            return;
-        }
-        const uint64_t table_phys = vmm_arch_table_child(*entry_ptr[lvl - 1]);
-        if (!PMM::is_managed_page(table_phys) ||
-            !PMM::is_user_page(table_phys)) {
-            return;
-        }
-        if (cap::VSpaceMap::is_linked(table_phys)) {
-            return;
-        }
-        *entry_ptr[lvl - 1] = 0;
-        PMM::free_page(table_phys);
-    }
 }
 
 errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
@@ -584,10 +437,9 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
         base_va + region_count * region_size < base_va) {
         return errors::VMM_ERR_INVALID_ADDR;
     }
-    // Issue #789 (INV-RECLAIM-1(f)): register the window BEFORE the
-    // create loop so an OOM-partial spine is exempt too (fail-closed).
-    register_prealloc_window(pml4_phys, base_va,
-                             base_va + region_count * region_size);
+    // Issue #789(f): register BEFORE create loop (OOM-partial exempt too).
+    note_prealloc_window(pml4_phys, base_va,
+                         base_va + region_count * region_size);
     const unsigned levels = vmm_arch_walk_levels();
     for (uint64_t r = 0; r < region_count; ++r) {
         const uint64_t va = base_va + r * region_size;
@@ -595,8 +447,7 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
         vmm_arch_walk_indices(va, idx);
         uint64_t *table = reinterpret_cast<uint64_t *>(
             arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
-        // Descend/create through the levels above the leaf table: each
-        // get_table call returns the child table and links it in place.
+        // Descend/create above the leaf table (get_table links in place).
         for (unsigned level = 0; level + 1 < levels; ++level) {
             table = get_table(table, idx[level], true, true);
             if (table == nullptr) {

@@ -45,6 +45,12 @@
 #include <kernel/task/sched_context.hpp>
 #include <kernel/task/task.hpp>
 #include <kernel/task/tick_watchdog.hpp>
+#include <kernel/memory/vmm.hpp>
+#include <kernel/memory/pmm.hpp>
+#include <kernel/cap/vspace_map.hpp>
+#include <kernel/cap/carve_binding.hpp>
+#include <kernel/arch/page_table.hpp>
+#include <constants.hpp>
 
 // Placement new (defined in lib/new.cpp, no <new> header in freestanding)
 inline void *operator new(unsigned long, void *placement) noexcept {
@@ -1656,5 +1662,96 @@ void cwd_set_handle(CwdState &state, const char *path,
     cwd_pack_handle(state, ino, epoch == 0 ? 1 : epoch);
 }
 
+
 } // namespace cap
+
+// ---------------------------------------------------------------------------
+// Issue #789 (INV-RECLAIM-1): user-half empty page-table reclaim on unmap.
+// Implemented in this pinned-growth TU (cap.cpp) so the footprint manifest
+// per-file ceilings hold; VSpaceMap/carved-cap coupling lives in this
+// subsystem.  VMM::reclaim_empty_user_tables is a VMM member declared in vmm.hpp.
+// ---------------------------------------------------------------------------
+namespace {
+
+/// @brief Preallocated user windows exempt from empty-table reclaim
+///        (INV-RECLAIM-1(f); same-pml4/same-base merged to widest range;
+///        overflow latches a fail-closed no-reclaim flag).
+struct PreallocWin { uint64_t pml4; uint64_t base; uint64_t end; };
+constexpr size_t kPreallocWinMax = 32;
+PreallocWin g_prealloc_wins[kPreallocWinMax] = {};
+size_t g_prealloc_win_count = 0;
+bool g_prealloc_win_overflow = false;
+
+bool prealloc_window_hit(uint64_t pml4_phys, uint64_t va) {
+    for (size_t i = 0; i < g_prealloc_win_count; ++i) {
+        if (g_prealloc_wins[i].pml4 == pml4_phys &&
+            va >= g_prealloc_wins[i].base && va < g_prealloc_wins[i].end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void VMM::note_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
+                               uint64_t end_va) {
+    for (size_t i = 0; i < g_prealloc_win_count; ++i) {
+        if (g_prealloc_wins[i].pml4 == pml4_phys &&
+            g_prealloc_wins[i].base == base_va) {
+            if (end_va > g_prealloc_wins[i].end) g_prealloc_wins[i].end = end_va;
+            return;
+        }
+    }
+    if (g_prealloc_win_count >= kPreallocWinMax) {
+        g_prealloc_win_overflow = true; // fail closed: no reclaim at all
+        return;
+    }
+    g_prealloc_wins[g_prealloc_win_count++] =
+        PreallocWin{pml4_phys, base_va, end_va};
+}
+
+void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
+    // Guards (a)-(k), stop at first refusal (leak-safe, never panics).
+    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) return; // (a)
+    if (cap::carve_root_is_activated(pml4_phys)) return;         // (k)
+    if (g_prealloc_win_overflow ||
+        prealloc_window_hit(pml4_phys, virt_addr)) return;       // (f)
+    size_t idx[4] = {0, 0, 0, 0};
+    vmm_arch_walk_indices(virt_addr, idx);
+    if (idx[0] >= arch::PML4_USER_COUNT) return;                 // (b)
+    const unsigned levels = vmm_arch_walk_levels();
+    if (levels < 2u || levels > 4u) return;
+    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    table_ptr[0] = reinterpret_cast<uint64_t *>(
+        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
+    for (unsigned level = 0; level + 1 < levels; ++level) {      // (c)/(g)
+        const uint64_t entry = table_ptr[level][idx[level]];
+        if ((entry & PAGE_PRESENT) == 0 || !is_table_entry(entry, level))
+            return;
+        const uint64_t child = vmm_arch_table_child(entry);
+        if (child == 0 || !PMM::is_managed_page(child) ||
+            !PMM::is_allocated(child))
+            return;
+        entry_ptr[level] = &table_ptr[level][idx[level]];
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        table_ptr[level + 1] =
+            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
+    }
+    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
+        bool empty = true;
+        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
+            if (table_ptr[lvl][i] != 0) { empty = false; break; }
+        }
+        if (!empty) return;                                      // (c)
+        const uint64_t tp = vmm_arch_table_child(*entry_ptr[lvl - 1]);
+        if (!PMM::is_managed_page(tp) || !PMM::is_user_page(tp)) return; // (d)
+        if (cap::VSpaceMap::is_linked(tp)) return;               // (e)
+        *entry_ptr[lvl - 1] = 0;                                 // (h)
+        PMM::free_page(tp);
+    }
+}
+
 } // namespace kernel
