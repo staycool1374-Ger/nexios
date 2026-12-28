@@ -1350,12 +1350,15 @@ void TaskControlBlock::release_root_pages(uint64_t root) noexcept {
     // Shared page-level worker for both releasers: kind-branched, never
     // touches pcid_ or the page_table_ slot (the caller's window).
     if (vspace_kind_ == VspaceKind::CARVED) {
-        // Cap-owned root: drop the registry links WITHOUT zeroing (the
-        // pages belong to pinned carved caps), drain the foreign frames,
-        // clear the activation flag with a full shootdown.  The caps own
-        // the pages — nothing here frees.
-        cap::VSpaceMap::invalidate_vspace_links_only(root);
+        // Cap-owned root: drain the foreign frames while the registry
+        // links are still registered (issue #789, INV-RECLAIM-1(e):
+        // unmap empty-table reclaim must see every carved table as
+        // linked while the drain unmaps it), then drop the links
+        // WITHOUT zeroing (the pages belong to pinned carved caps)
+        // with the full shootdown, and clear the activation flag.
+        // The caps own the pages — nothing here frees.
         cap::ForeignFrameMap::drain_vspace(root);
+        cap::VSpaceMap::invalidate_vspace_links_only(root);
         cap::CarveBinding::deactivate(id, generation);
         return;
     }

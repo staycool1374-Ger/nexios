@@ -1,155 +1,415 @@
-diff --git a/packaging/meson.build b/packaging/meson.build
-index b2e7ddf95..214b5325f 100644
---- a/packaging/meson.build
-+++ b/packaging/meson.build
-@@ -153,9 +153,13 @@ endforeach
+diff --git a/docs/specs/memory.md b/docs/specs/memory.md
+index a6ea36bb1..04180aefc 100644
+--- a/docs/specs/memory.md
++++ b/docs/specs/memory.md
+@@ -39,6 +39,28 @@ USER_SPACE_LIMIT = 0x00007FFFFFFFFFFF (x86_64)
+ - All newly allocated page-table pages MUST use `PMM::alloc_user_page()` for
+   user-space hierarchies so `VMM::free_user_pages()` can free them
+   (fork spec, IMPLEMENTED).
++- **Empty-table reclaim (issue #789, INV-RECLAIM-1).** `unmap_page_in_pml4`
++  clears the leaf, flushes the VA, then walks back up the user-half table
++  chain and releases every now-empty intermediate table (PDPT/PD/PT on
++  x86_64/aarch64; L1/L2 on Sv39) only while ALL guards hold: (a) target
++  PML4 is not the kernel PML4; (b) root index < `arch::PML4_USER_COUNT`;
++  (c) all `PAGE_TABLE_ENTRIES` entries are zero; (d) `PMM::is_managed_page`
++  && `PMM::is_user_page`; (e) `!cap::VSpaceMap::is_linked(table_phys)`
++  (carved-VSpace table caps are user-owned but cap-owned); (f) the VA is
++  outside every registered `preallocate_user_window` (same-pml4/same-base
++  ranges merge; table overflow latches a fail-closed no-reclaim flag);
++  (g) every descended child table is managed + allocated before scanning
++  (INV-PMM-1); (h) the parent entry is zeroed before `PMM::free_page`;
++  (i) the root PML4 page is never freed; (j) the walk stops at the first
++  refusal (leak-safe); (k) the root is not an activated carved VSpace:
++  carved table caps are cap-owned, so carved teardown drains the foreign
++  frames while their VSpaceMap links are still registered and only then
++  drops the links.  `VMM::unmap_page` (kernel PML4) never frees page
++  tables — kernel-half tables are boot-shared by value across clones and
++  pool-managed (#418/#526; `wcet_vmm_map_unmap`).  SMP residual: reclaim
++  frees pages after the single-VA leaf flush; cross-CPU root teardown that
++  releases table pages while a remote CPU may be walking them requires an
++  acknowledged/full shootdown — tracked in #791 (#386 family).
+ - Huge-page splitting: 2 MiB → new PT + 512×4 KiB copies; 1 GiB → 512 PD
+   entries (fork spec).
+ - **Remap hazard [OPEN]:** `map_page_in_pml4` unconditionally overwrites a
+@@ -317,7 +339,11 @@ copied **by value** from the boot kernel PML4 via `VMM::clone_kernel_pml4()`:
+   Per-task private kstack page tables are NOT allocated.  Stack isolation is
+   enforced by the guard page below each slot and by the MP-6 hook.
+ - **User half** (entries 0..255): zeroed in every kernel task's PML4; user
+-  tasks populate it via ELF load / `create_user()` / fork deep copy.
++  tasks populate it via ELF load / `create_user()` / fork deep copy.  A
++  kernel task's user half is empty at clone but may hold transiently
++  allocated USER-owned tables (e.g. test/scratch mappings); unmap of the
++  last leaf in such a table releases it (issue #789 empty-table reclaim),
++  except inside a preallocated `preallocate_user_window` spine.
  
- # --- Picolibc sysroot + glue + verify program (x86_64 only, like Make) ---
- if arch == 'x86_64'
-+  # The stamp is created by run_checks.py only after build-picolibc.sh
-+  # succeeds (fail-closed), so ninja skips the picolibc rebuild once it
-+  # exists; delete packaging/sysroot-stamp to force a rebuild.
-   sysroot_stamp = custom_target('picolibc-sysroot',
-     output : 'sysroot-stamp',
--    command : [py3, files('../tools/meson/run_checks.py'), 'picolibc'],
-+    command : [py3, files('../tools/meson/run_checks.py'), 'picolibc',
-+               '--stamp', '@OUTPUT@'],
-     build_by_default : false,
-   )
-   sysroot_inc = meson.project_source_root() / 'build' / 'picolibc' / 'sysroot' / 'include'
-diff --git a/tools/meson/run_checks.py b/tools/meson/run_checks.py
-index dfb704246..b56f2e44f 100644
---- a/tools/meson/run_checks.py
-+++ b/tools/meson/run_checks.py
-@@ -2,7 +2,11 @@
- """Non-test run_target implementations (issue #170 Phase 6).
+ Consequences (authoritative discriminator change):
+ - `page_table_ != 0` no longer identifies a user task — use `is_user_`.
+@@ -343,18 +369,26 @@ and how teardown treats each.  All values x86_64; other arches analogous.
+ | HHDM continuation (phys >= 512 GiB, PML4 idx 257 on x86_64) | 257 | PDPT/PD/PT | **shared** (exists only when firmware placed a 64-bit BAR there — not a boot invariant, #651) | inherited by value from the live kernel PML4 | **No** — boot-owned when present |
+ | kslot window (`CONFIG_KSTACK_WINDOW_BASE`, PML4 idx 498) | 498 | PDPT/PD/PT | **shared by reference** (window tables wired once at `init_kstack_window()`) | PD/PT entries inherited **by value**; no per-task tables | **No** — window tables boot-shared; per-slot guard pages remain |
+ | Deadline-monitor / misc kernel mappings | kernel half | — | shared | by value | No |
+-| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` (user pages only) |
++| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` at teardown (user pages only) and empty-table reclaim on unmap (#789); preallocated windows exempt |
+ | Per-task kernel stack VA | inside kslot window | PT | private slot (guard page below) | slot allocated in shared window | slot/guard reclaimed by kslot allocator |
  
- Usage:
--    python3 tools/meson/run_checks.py <name>
-+    python3 tools/meson/run_checks.py <name> [arch] [--stamp <path>]
+ Classification rules (authoritative):
+ 1. **Per-task-private:** only the user half (0..255) and the per-slot stack
+-   guard region.  Kernel tasks own an *empty* user half — exactly one PML4
+-   page is private and freed at teardown.
++   guard region.  Kernel tasks own an *empty* user half at clone; any
++   transient USER-owned tables allocated there (scratch/debug mappings) are
++   private and released on unmap when emptied (#789) or at teardown —
++   exactly one PML4 page plus any live user-half tables are private.
+ 2. **Shared-readonly / shared:** every kernel-half entry (256..511) is copied
+    **by value** from the boot kernel PML4 by `clone_kernel_pml4()`.  The
+    underlying PD/PT pages are boot-owned; `free_user_pages()` never touches
+    them because `PMM::is_user_page()` is false for all kernel PD/PT/leaf
+-   pages.  No task ever allocates a private kernel-half table.
++   pages, and #789 reclaim never touches them either (kernel root and
++   kernel-owned tables are gated off).  No task ever allocates a private
++   kernel-half table.  riscv64 exception: `clone_kernel_pml4()` deep-copies
++   the L0[0] identity/MMIO subtree into USER-owned private tables
++   (`vmm_clone.cpp:76,105`); those copies pass the USER-owned guard and an
++   emptied L0[0] table may be reclaimed, while their U=0 copied kernel
++   leaves keep the tables non-empty while present.
+ 3. **CR3 contract (MP-1.3):** because every task's `page_table_` is non-zero
+    (a private PML4), `switch_to_task` always publishes
+    `scheduler_load_cr3_from = next.page_table_`, and the ISR epilogue loads it
+@@ -367,7 +401,10 @@ Classification rules (authoritative):
+    walks only user entries and frees only `PMM::is_user_page` pages (empty for
+    a kernel task), then `PMM::free_page(page_table_)` reclaims the single
+    private PML4 page.  The kslot window, HHDM and kernel text/data/bss pages
+-   are boot-shared and intentionally NOT freed individually.
++   are boot-shared and intentionally NOT freed individually.  Earlier, on a
++   live address space, unmap of the last leaf in a user-half table releases
++   the emptied table (issue #789, INV-RECLAIM-1) unless it is cap-owned
++   (VSpaceMap-linked) or inside a preallocated window.
+ 
+ ### 7.1.2 aarch64 TTBR0/TTBR1 split (issue #524)
+ 
+diff --git a/src/kernel/cap/vspace_map.hpp b/src/kernel/cap/vspace_map.hpp
+index 94fe59107..d41451cac 100644
+--- a/src/kernel/cap/vspace_map.hpp
++++ b/src/kernel/cap/vspace_map.hpp
+@@ -150,7 +150,11 @@ class VSpaceMap {
+     static void snapshot_reset() noexcept;
+     /// @brief Number of live registry slots (test accessor).
+     static size_t live_count() noexcept;
+-    /// @brief True when @p table_phys holds a live link (test accessor).
++    /// @brief True when @p table_phys holds a live link.  Production
++    ///        caller: VMM::reclaim_empty_user_tables (issue #789,
++    ///        INV-RECLAIM-1(e)) — a carved-VSpace table page is
++    ///        PMM-USER-owned but cap-owned, so unmap reclaim must never
++    ///        free or unlink it; test code also reads this accessor.
+     static bool is_linked(uint64_t table_phys) noexcept;
+ 
+   private:
+diff --git a/src/kernel/memory/vmm.hpp b/src/kernel/memory/vmm.hpp
+index 8958cd017..5c2c67a5b 100644
+--- a/src/kernel/memory/vmm.hpp
++++ b/src/kernel/memory/vmm.hpp
+@@ -95,6 +95,10 @@ class VMM {
+ 
+     /// @brief Unmaps a virtual page.
+     /// @param virt_addr Virtual address to unmap.
++    /// @note Never frees page tables: kernel-half tables are boot-shared
++    ///       by value across clones and pool-managed (issues #418/#526/
++    ///       #789) — `unmap_page` operates on the kernel PML4 and only
++    ///       clears the leaf + flushes.
+     /// @note Concurrency/caller contract (issue #366): Lock: none
+     ///       (VMM-internal; walk-only, allocates nothing). Context:
+     ///       kernel-only. SMP: as map_page (CPU0-pinned, caller IrqGuard
+@@ -534,6 +538,9 @@ class VMM {
+     ///       leaf (not-present) and flushes the VA.  Mapping with phys 0
+     ///       is NEVER an unmap — it installs a PRESENT supervisor leaf to
+     ///       physical page zero.
++    /// @note Route: calls unmap_page_in_pml4 and therefore inherits the
++    ///       #789 empty-table reclaim (INV-RECLAIM-1; user-half tables of
++    ///       the target PML4 only).
+     /// @note Concurrency/caller contract (issue #366): Lock: none.
+     ///       Context: kernel-only. SMP: CPU0-pinned (same as the other
+     ///       unmaps).
+@@ -593,7 +600,8 @@ class VMM {
+     /// @param virt_addr Base virtual address the range was mapped at.
+     /// @param pml4_phys Physical address of the target PML4.
+     /// @note Same clear-leaf convention as unmap_frame_from_cap (never
+-    ///       map-with-zero).
++    ///       map-with-zero); inherits the #789 empty-table reclaim via
++    ///       unmap_page_in_pml4 (INV-RECLAIM-1).
+     /// @note Concurrency/caller contract (issue #366): Lock: none.
+     ///       Context: kernel-only. SMP: CPU0-pinned (same as
+     ///       unmap_frame_from_cap).
+@@ -620,8 +628,14 @@ class VMM {
+     /// @brief Unmaps one user page previously mapped into @p pml4_phys
+     ///        (issue #95: shared-library RO pages must be unmapped —
+     ///        never freed — by each task teardown; the cache owns shared
+-    ///        phys lifetime by refcount).  Clears the PT leaf and flushes
+-    ///        the VA; huge entries and absent tables are left alone.
++    ///        phys lifetime by refcount).  Clears the PT leaf, flushes
++    ///        the VA, then reclaims now-empty user-half intermediate page
++    ///        tables (issue #789, INV-RECLAIM-1: non-kernel root,
++    ///        user-half root index, fully-empty table, managed
++    ///        PMM-USER-owned page, not a VSpaceMap-linked cap, not
++    ///        inside a preallocated window; parent entry zeroed before
++    ///        PMM::free_page; the root PML4 is never freed).  Huge entries
++    ///        and absent tables are left alone.
+     /// @param virt_addr Page-aligned virtual address to unmap.
+     /// @param pml4_phys Physical address of the target PML4.
+     /// @note Concurrency/caller contract (issue #366): Lock: none.
+@@ -636,6 +650,10 @@ class VMM {
+     ///        PD bring-up so later user-frame maps in those VA regions never
+     ///        grow page tables inside a test isolation window.  Boot-time /
+     ///        single-threaded or quiesced baseline context only.
++    /// @note Issue #789: the (pml4, base..end) window is registered in the
++    ///       empty-table-reclaim exemption table (same-pml4/same-base
++    ///       merged to the widest range; table overflow fails closed to
++    ///       no reclaim) so unmap never releases these preallocated spines.
+     [[nodiscard]] static errors::VmmError preallocate_user_window(
+         uint64_t pml4_phys, uint64_t base_va, uint64_t region_count,
+         uint64_t region_size);
+@@ -646,6 +664,8 @@ class VMM {
+     ///         when no present leaf exists (missing table, clear leaf,
+     ///         or huge/block entry — never cleared), VMM_ERR_OK when a
+     ///         leaf was cleared and flushed.
++    /// @note Inherits the #789 empty-table reclaim of unmap_page_in_pml4
++    ///       (INV-RECLAIM-1) — return semantics are unchanged.
+     /// @note Concurrency/caller contract (issue #366): same as
+     ///       unmap_page_in_pml4 (Lock: none; Context: kernel-only;
+     ///       SMP: CPU0-pinned).
+@@ -1004,6 +1024,31 @@ class VMM {
+     ///         table or huge/block entry (not ours).
+     static uint64_t *pte_leaf_in_pml4(uint64_t virt_addr,
+                                       uint64_t pml4_phys);
++    /// @brief Issue #789 (INV-RECLAIM-1..7): reclaim now-empty user-half
++    ///        intermediate page-table pages after a leaf clear in
++    ///        unmap_page_in_pml4.  Guards (all required, else skip/stop,
++    ///        leak-safe — never panics): (a) pml4_phys != kernel PML4;
++    ///        (b) user-half root index (< arch::PML4_USER_COUNT);
++    ///        (c) the table is fully empty (all PAGE_TABLE_ENTRIES == 0);
++    ///        (d) PMM::is_managed_page && PMM::is_user_page(table_phys);
++    ///        (e) !cap::VSpaceMap::is_linked(table_phys) (carved-VSpace
++    ///        table caps are user-owned but cap-owned); (f) the VA is not
++    ///        inside a registered preallocate_user_window (overflow of the
++    ///        32-entry table latches a fail-closed no-reclaim flag);
++    ///        (g) every descended child table is managed + allocated
++    ///        before it is scanned (INV-PMM-1); (h) the parent entry is
++    ///        zeroed before PMM::free_page; (i) the root pml4_phys page
++    ///        is never freed; (j) the upward walk stops at the first
++    ///        refusal; (k) the target root is not an activated carved
++    ///        VSpace (carved table caps are cap-owned; carved teardown
++    ///        drains the foreign frames while the VSpaceMap links are
++    ///        still registered and only then drops the links, and this
++    ///        probe is the defense-in-depth bar).  No allocation, no
++    ///        logging, no lock beyond the leaf pmm_lock_/s_lock_ takes;
++    ///        task context only (same single-writer window as
++    ///        unmap_page_in_pml4).
++    static void reclaim_empty_user_tables(uint64_t virt_addr,
++                                          uint64_t pml4_phys);
+     /// @brief True when @p entry points at a next-level table (issue
+     ///        #96).  Arch-aware leaf detection (x86_64 PS bit, RISC-V
+     ///        R|W|X, AArch64 descriptor type); level 3 is always a leaf.
+diff --git a/src/kernel/memory/vmm_map.cpp b/src/kernel/memory/vmm_map.cpp
+index ae917ba93..e9741948b 100644
+--- a/src/kernel/memory/vmm_map.cpp
++++ b/src/kernel/memory/vmm_map.cpp
+@@ -22,6 +22,8 @@
+ #include <kernel/memory/pmm.hpp>
+ #include <kernel/cap/frame.hpp>
+ #include <kernel/cap/mmio.hpp>
++#include <kernel/cap/vspace_map.hpp>
++#include <kernel/cap/carve_binding.hpp>
+ #include <kernel/arch/pci.hpp>
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/arch/io.hpp>
+@@ -33,6 +35,63 @@
+ 
+ namespace kernel {
+ 
++namespace {
 +
-+`--stamp` is picolibc-only; relative paths resolve against the process cwd
-+(Meson custom_target cwd is the builddir root), and the stamp file is
-+written only after tools/build-picolibc.sh succeeds.
++/// @brief Issue #789 (INV-RECLAIM-1(f)): preallocated user windows whose
++///        page-table spines must never be reclaimed by unmap, so later
++///        user-frame maps never grow tables inside a test isolation
++///        window.  Bounded static table; the entry is registered at
++///        preallocate_user_window() time.
++struct PreallocWindow {
++    uint64_t pml4_phys;
++    uint64_t base_va;
++    uint64_t end_va;
++};
++constexpr size_t kPreallocWindowMax = 32;
++PreallocWindow s_prealloc_windows[kPreallocWindowMax] = {};
++size_t s_prealloc_window_count = 0;
++/// Fail-closed overflow latch: if the exemption table ever fills, reclaim
++/// stops entirely instead of risking a preallocated spine free.
++bool s_prealloc_window_overflow = false;
++
++bool is_prealloc_window(uint64_t pml4_phys, uint64_t virt_addr) {
++    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
++        if (s_prealloc_windows[i].pml4_phys != pml4_phys) {
++            continue;
++        }
++        if (virt_addr >= s_prealloc_windows[i].base_va &&
++            virt_addr < s_prealloc_windows[i].end_va) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void register_prealloc_window(uint64_t pml4_phys, uint64_t base_va,
++                              uint64_t end_va) {
++    // Exact match / same pml4 + same base merge: keep the widest range so
++    // test_isolate's subset re-registration folds into the boot window.
++    for (size_t i = 0; i < s_prealloc_window_count; ++i) {
++        if (s_prealloc_windows[i].pml4_phys == pml4_phys &&
++            s_prealloc_windows[i].base_va == base_va) {
++            if (end_va > s_prealloc_windows[i].end_va) {
++                s_prealloc_windows[i].end_va = end_va;
++            }
++            return;
++        }
++    }
++    if (s_prealloc_window_count >= kPreallocWindowMax) {
++        s_prealloc_window_overflow = true; // fail closed: no reclaim at all
++        return;
++    }
++    s_prealloc_windows[s_prealloc_window_count].pml4_phys = pml4_phys;
++    s_prealloc_windows[s_prealloc_window_count].base_va = base_va;
++    s_prealloc_windows[s_prealloc_window_count].end_va = end_va;
++    ++s_prealloc_window_count;
++}
++
++} // namespace
++
+ // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+ /// @brief Map a 4 KiB page in the kernel page table.
+ /// @param virt_addr Page-aligned virtual address.
+@@ -429,6 +488,91 @@ void VMM::unmap_page_in_pml4(uint64_t virt_addr, uint64_t pml4_phys) {
+     // Unconditional flush (issue #225): the pre-convergence walk flushed
+     // whenever it reached the leaf parent, including absent-leaf clears.
+     tlb_shootdown(virt_addr, 0, false);
++    if (leaf != nullptr) {
++        // Issue #789 (INV-RECLAIM-1): release now-empty user-half
++        // intermediate page tables AFTER the leaf flush (INV-RECLAIM-3).
++        // The helper owns every guard: kernel root / kernel-half index,
++        // fully-empty table, PMM ownership + window, VSpaceMap link,
++        // preallocated-window exemption; the root PML4 is never freed.
++        reclaim_empty_user_tables(virt_addr, pml4_phys);
++    }
++}
++
++void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
++    // Issue #789 (INV-RECLAIM-1 (a)-(k)): walk back up the user-half
++    // table chain recorded from the live root and free each now-empty,
++    // PMM USER-owned, not-VSpace-linked intermediate table, zeroing its
++    // parent entry before PMM::free_page.  Stops at the first table that
++    // is not reclaimable (leak-safe, never panic).  Bounded, no alloc,
++    // no logging, no lock other than the leaf PMM/VSpaceMap takes.
++    if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) {
++        return; // (a) kernel root and every kernel-half table untouched
++    }
++    if (cap::carve_root_is_activated(pml4_phys)) {
++        return; // (k) carved-VSpace root: table caps own the pages
++    }
++    if (s_prealloc_window_overflow ||
++        is_prealloc_window(pml4_phys, virt_addr)) {
++        return; // (f) preallocated window spines exempt / overflow fail-closed
++    }
++    size_t idx[4] = {0, 0, 0, 0};
++    vmm_arch_walk_indices(virt_addr, idx);
++    if (idx[0] >= arch::PML4_USER_COUNT) {
++        return; // (b) user-half root index only
++    }
++    const unsigned levels = vmm_arch_walk_levels();
++    if (levels < 2u || levels > 4u) {
++        return;
++    }
++    uint64_t *entry_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
++    uint64_t *table_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
++    // NOLINTNEXTLINE(performance-no-int-to-ptr)
++    table_ptr[0] = reinterpret_cast<uint64_t *>(
++        arch::HHDM_OFFSET + (pml4_phys & PAGE_TABLE_ADDR_MASK));
++    // Descend create=false recording the parent entry pointers (c)/(g).
++    for (unsigned level = 0; level + 1 < levels; ++level) {
++        const uint64_t entry = table_ptr[level][idx[level]];
++        if ((entry & PAGE_PRESENT) == 0) {
++            return;
++        }
++        if (!is_table_entry(entry, level)) {
++            return; // huge/block leaf: not a table chain
++        }
++        const uint64_t child = vmm_arch_table_child(entry);
++        if (child == 0 || !PMM::is_managed_page(child) ||
++            !PMM::is_allocated(child)) {
++            return;
++        }
++        entry_ptr[level] = &table_ptr[level][idx[level]];
++        // NOLINTNEXTLINE(performance-no-int-to-ptr)
++        table_ptr[level + 1] =
++            reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET + child);
++    }
++    // Upward reclaim: (c) table fully empty, (d) managed + user-owned,
++    // (e) not a carved VSpace table cap, (h) unlink before free, (i) root
++    // (table_ptr[0]) is never touched, (j) stop on the first refusal.
++    for (int lvl = static_cast<int>(levels) - 1; lvl >= 1; --lvl) {
++        bool empty = true;
++        for (size_t i = 0; i < PAGE_TABLE_ENTRIES; ++i) {
++            if (table_ptr[lvl][i] != 0) {
++                empty = false;
++                break;
++            }
++        }
++        if (!empty) {
++            return;
++        }
++        const uint64_t table_phys = vmm_arch_table_child(*entry_ptr[lvl - 1]);
++        if (!PMM::is_managed_page(table_phys) ||
++            !PMM::is_user_page(table_phys)) {
++            return;
++        }
++        if (cap::VSpaceMap::is_linked(table_phys)) {
++            return;
++        }
++        *entry_ptr[lvl - 1] = 0;
++        PMM::free_page(table_phys);
++    }
+ }
  
- Each entry mirrors the corresponding Make target with absolute paths
- (run_targets execute with cwd=builddir, so no relative paths allowed).
-@@ -19,7 +23,7 @@ REPO = Path(__file__).resolve().parent.parent.parent
- 
- def run(cmd, **kwargs):
-     """Run a command from the repo root, echoing it first."""
--    print("  %-7s %s" % ("RUN", " ".join(str(c) for c in cmd)))
-+    print("  %-7s %s" % ("RUN", " ".join(str(c) for c in cmd)), flush=True)
-     kwargs.setdefault("cwd", str(REPO))
-     subprocess.run(cmd, check=True, **kwargs)
- 
-@@ -53,7 +57,7 @@ def audit(_arch):
-     return 0
- 
- 
--def picolibc(_arch):
-+def picolibc(_arch, stamp_path=None):
-     """Mirror the `picolibc` target (sysroot build, pinned version)."""
-     version = "1.8.12"
-     lines = (REPO / "meson.options").read_text().splitlines()
-@@ -67,8 +71,47 @@ def picolibc(_arch):
-                 if token and token[0].isdigit() and "." in token:
-                     version = token.rstrip(",")
-     env = dict(os.environ, PICOLIBC_VERSION=version)
--    run(["sh", str(REPO / "tools" / "build-picolibc.sh")], env=env,
--        cwd=str(REPO))
-+    stamp = None
-+    if stamp_path is not None:
-+        stamp = Path(stamp_path)
-+        if not stamp.is_absolute():
-+            stamp = Path.cwd() / stamp
-+        if stamp.is_dir():
-+            print("error: --stamp path is a directory: %s" % stamp,
-+                  file=sys.stderr)
-+            return 1
-+        tmp = Path(str(stamp) + ".tmp")
-+        try:
-+            stamp.unlink(missing_ok=True)
-+            tmp.unlink(missing_ok=True)
-+        except OSError as exc:
-+            print("error: cannot clear stamp %s: %s" % (stamp, exc),
-+                  file=sys.stderr)
-+            return 1
-+    try:
-+        run(["sh", str(REPO / "tools" / "build-picolibc.sh")], env=env,
-+            cwd=str(REPO))
-+    except (subprocess.CalledProcessError, OSError) as exc:
-+        suffix = " (sysroot-stamp NOT written)" if stamp_path is not None else ""
-+        print("error: picolibc build failed: %s%s" % (exc, suffix),
-+              file=sys.stderr)
-+        return 1
-+    if stamp_path is not None:
-+        tmp = Path(str(stamp) + ".tmp")
-+        try:
-+            stamp.parent.mkdir(parents=True, exist_ok=True)
-+            tmp.write_text("picolibc %s sysroot built\n" % version,
-+                           encoding="utf-8")
-+            os.replace(str(tmp), str(stamp))
-+        except OSError as exc:
-+            try:
-+                tmp.unlink(missing_ok=True)
-+            except OSError:
-+                pass
-+            print("error: cannot write stamp %s: %s "
-+                  "(sysroot-stamp NOT written)" % (stamp, exc),
-+                  file=sys.stderr)
-+            return 1
-     return 0
- 
- 
-@@ -113,11 +156,46 @@ ACTIONS = {
- 
- def main():
-     """Dispatch one named check."""
--    if len(sys.argv) not in (2, 3) or sys.argv[1] not in ACTIONS:
--        print("usage: run_checks.py {%s} [arch]" % "|".join(sorted(ACTIONS)))
-+    usage = "usage: run_checks.py {%s} [arch] [--stamp <path>]" % (
-+        "|".join(sorted(ACTIONS)))
-+    args = sys.argv[1:]
-+    if not args or args[0] not in ACTIONS:
-+        print(usage)
-+        return 2
-+    name = args[0]
-+    arch = None
-+    stamp = None
-+    rest = args[1:]
-+    i = 0
-+    while i < len(rest):
-+        tok = rest[i]
-+        if tok == "--stamp":
-+            if stamp is not None or i + 1 >= len(rest):
-+                print(usage)
-+                return 2
-+            val = rest[i + 1]
-+            if not val or val.startswith("-"):
-+                print(usage)
-+                return 2
-+            stamp = val
-+            i += 2
-+            continue
-+        if tok.startswith("-"):
-+            print(usage)
-+            return 2
-+        if arch is not None:
-+            print(usage)
-+            return 2
-+        arch = tok
-+        i += 1
-+    if stamp is not None and name != "picolibc":
-+        print(usage)
-         return 2
--    arch = sys.argv[2] if len(sys.argv) == 3 else "x86_64"
--    return ACTIONS[sys.argv[1]](arch)
-+    if arch is None:
-+        arch = "x86_64"
-+    if name == "picolibc" and stamp is not None:
-+        return picolibc(arch, stamp)
-+    return ACTIONS[name](arch)
- 
- 
- if __name__ == "__main__":
+ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
+@@ -440,6 +584,10 @@ errors::VmmError VMM::preallocate_user_window(uint64_t pml4_phys,
+         base_va + region_count * region_size < base_va) {
+         return errors::VMM_ERR_INVALID_ADDR;
+     }
++    // Issue #789 (INV-RECLAIM-1(f)): register the window BEFORE the
++    // create loop so an OOM-partial spine is exempt too (fail-closed).
++    register_prealloc_window(pml4_phys, base_va,
++                             base_va + region_count * region_size);
+     const unsigned levels = vmm_arch_walk_levels();
+     for (uint64_t r = 0; r < region_count; ++r) {
+         const uint64_t va = base_va + r * region_size;
+diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
+index 8da4f1d3e..4beb75623 100644
+--- a/src/kernel/task/task.cpp
++++ b/src/kernel/task/task.cpp
+@@ -1350,12 +1350,15 @@ void TaskControlBlock::release_root_pages(uint64_t root) noexcept {
+     // Shared page-level worker for both releasers: kind-branched, never
+     // touches pcid_ or the page_table_ slot (the caller's window).
+     if (vspace_kind_ == VspaceKind::CARVED) {
+-        // Cap-owned root: drop the registry links WITHOUT zeroing (the
+-        // pages belong to pinned carved caps), drain the foreign frames,
+-        // clear the activation flag with a full shootdown.  The caps own
+-        // the pages — nothing here frees.
+-        cap::VSpaceMap::invalidate_vspace_links_only(root);
++        // Cap-owned root: drain the foreign frames while the registry
++        // links are still registered (issue #789, INV-RECLAIM-1(e):
++        // unmap empty-table reclaim must see every carved table as
++        // linked while the drain unmaps it), then drop the links
++        // WITHOUT zeroing (the pages belong to pinned carved caps)
++        // with the full shootdown, and clear the activation flag.
++        // The caps own the pages — nothing here frees.
+         cap::ForeignFrameMap::drain_vspace(root);
++        cap::VSpaceMap::invalidate_vspace_links_only(root);
+         cap::CarveBinding::deactivate(id, generation);
+         return;
+     }

@@ -150,7 +150,11 @@ class VSpaceMap {
     static void snapshot_reset() noexcept;
     /// @brief Number of live registry slots (test accessor).
     static size_t live_count() noexcept;
-    /// @brief True when @p table_phys holds a live link (test accessor).
+    /// @brief True when @p table_phys holds a live link.  Production
+    ///        caller: VMM::reclaim_empty_user_tables (issue #789,
+    ///        INV-RECLAIM-1(e)) — a carved-VSpace table page is
+    ///        PMM-USER-owned but cap-owned, so unmap reclaim must never
+    ///        free or unlink it; test code also reads this accessor.
     static bool is_linked(uint64_t table_phys) noexcept;
 
   private:

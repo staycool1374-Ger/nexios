@@ -39,6 +39,28 @@ USER_SPACE_LIMIT = 0x00007FFFFFFFFFFF (x86_64)
 - All newly allocated page-table pages MUST use `PMM::alloc_user_page()` for
   user-space hierarchies so `VMM::free_user_pages()` can free them
   (fork spec, IMPLEMENTED).
+- **Empty-table reclaim (issue #789, INV-RECLAIM-1).** `unmap_page_in_pml4`
+  clears the leaf, flushes the VA, then walks back up the user-half table
+  chain and releases every now-empty intermediate table (PDPT/PD/PT on
+  x86_64/aarch64; L1/L2 on Sv39) only while ALL guards hold: (a) target
+  PML4 is not the kernel PML4; (b) root index < `arch::PML4_USER_COUNT`;
+  (c) all `PAGE_TABLE_ENTRIES` entries are zero; (d) `PMM::is_managed_page`
+  && `PMM::is_user_page`; (e) `!cap::VSpaceMap::is_linked(table_phys)`
+  (carved-VSpace table caps are user-owned but cap-owned); (f) the VA is
+  outside every registered `preallocate_user_window` (same-pml4/same-base
+  ranges merge; table overflow latches a fail-closed no-reclaim flag);
+  (g) every descended child table is managed + allocated before scanning
+  (INV-PMM-1); (h) the parent entry is zeroed before `PMM::free_page`;
+  (i) the root PML4 page is never freed; (j) the walk stops at the first
+  refusal (leak-safe); (k) the root is not an activated carved VSpace:
+  carved table caps are cap-owned, so carved teardown drains the foreign
+  frames while their VSpaceMap links are still registered and only then
+  drops the links.  `VMM::unmap_page` (kernel PML4) never frees page
+  tables — kernel-half tables are boot-shared by value across clones and
+  pool-managed (#418/#526; `wcet_vmm_map_unmap`).  SMP residual: reclaim
+  frees pages after the single-VA leaf flush; cross-CPU root teardown that
+  releases table pages while a remote CPU may be walking them requires an
+  acknowledged/full shootdown — tracked in #791 (#386 family).
 - Huge-page splitting: 2 MiB → new PT + 512×4 KiB copies; 1 GiB → 512 PD
   entries (fork spec).
 - **Remap hazard [OPEN]:** `map_page_in_pml4` unconditionally overwrites a
@@ -317,7 +339,11 @@ copied **by value** from the boot kernel PML4 via `VMM::clone_kernel_pml4()`:
   Per-task private kstack page tables are NOT allocated.  Stack isolation is
   enforced by the guard page below each slot and by the MP-6 hook.
 - **User half** (entries 0..255): zeroed in every kernel task's PML4; user
-  tasks populate it via ELF load / `create_user()` / fork deep copy.
+  tasks populate it via ELF load / `create_user()` / fork deep copy.  A
+  kernel task's user half is empty at clone but may hold transiently
+  allocated USER-owned tables (e.g. test/scratch mappings); unmap of the
+  last leaf in such a table releases it (issue #789 empty-table reclaim),
+  except inside a preallocated `preallocate_user_window` spine.
 
 Consequences (authoritative discriminator change):
 - `page_table_ != 0` no longer identifies a user task — use `is_user_`.
@@ -343,18 +369,26 @@ and how teardown treats each.  All values x86_64; other arches analogous.
 | HHDM continuation (phys >= 512 GiB, PML4 idx 257 on x86_64) | 257 | PDPT/PD/PT | **shared** (exists only when firmware placed a 64-bit BAR there — not a boot invariant, #651) | inherited by value from the live kernel PML4 | **No** — boot-owned when present |
 | kslot window (`CONFIG_KSTACK_WINDOW_BASE`, PML4 idx 498) | 498 | PDPT/PD/PT | **shared by reference** (window tables wired once at `init_kstack_window()`) | PD/PT entries inherited **by value**; no per-task tables | **No** — window tables boot-shared; per-slot guard pages remain |
 | Deadline-monitor / misc kernel mappings | kernel half | — | shared | by value | No |
-| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` (user pages only) |
+| User half (0xFFFF800000000000 below, PML4 idx 0..255) | 0..255 | — | **per-task-private** | zeroed for kernel tasks; ELF/deep-copy populated for user tasks | **Yes** — via `free_user_pages()` at teardown (user pages only) and empty-table reclaim on unmap (#789); preallocated windows exempt |
 | Per-task kernel stack VA | inside kslot window | PT | private slot (guard page below) | slot allocated in shared window | slot/guard reclaimed by kslot allocator |
 
 Classification rules (authoritative):
 1. **Per-task-private:** only the user half (0..255) and the per-slot stack
-   guard region.  Kernel tasks own an *empty* user half — exactly one PML4
-   page is private and freed at teardown.
+   guard region.  Kernel tasks own an *empty* user half at clone; any
+   transient USER-owned tables allocated there (scratch/debug mappings) are
+   private and released on unmap when emptied (#789) or at teardown —
+   exactly one PML4 page plus any live user-half tables are private.
 2. **Shared-readonly / shared:** every kernel-half entry (256..511) is copied
    **by value** from the boot kernel PML4 by `clone_kernel_pml4()`.  The
    underlying PD/PT pages are boot-owned; `free_user_pages()` never touches
    them because `PMM::is_user_page()` is false for all kernel PD/PT/leaf
-   pages.  No task ever allocates a private kernel-half table.
+   pages, and #789 reclaim never touches them either (kernel root and
+   kernel-owned tables are gated off).  No task ever allocates a private
+   kernel-half table.  riscv64 exception: `clone_kernel_pml4()` deep-copies
+   the L0[0] identity/MMIO subtree into USER-owned private tables
+   (`vmm_clone.cpp:76,105`); those copies pass the USER-owned guard and an
+   emptied L0[0] table may be reclaimed, while their U=0 copied kernel
+   leaves keep the tables non-empty while present.
 3. **CR3 contract (MP-1.3):** because every task's `page_table_` is non-zero
    (a private PML4), `switch_to_task` always publishes
    `scheduler_load_cr3_from = next.page_table_`, and the ISR epilogue loads it
@@ -367,7 +401,10 @@ Classification rules (authoritative):
    walks only user entries and frees only `PMM::is_user_page` pages (empty for
    a kernel task), then `PMM::free_page(page_table_)` reclaims the single
    private PML4 page.  The kslot window, HHDM and kernel text/data/bss pages
-   are boot-shared and intentionally NOT freed individually.
+   are boot-shared and intentionally NOT freed individually.  Earlier, on a
+   live address space, unmap of the last leaf in a user-half table releases
+   the emptied table (issue #789, INV-RECLAIM-1) unless it is cap-owned
+   (VSpaceMap-linked) or inside a preallocated window.
 
 ### 7.1.2 aarch64 TTBR0/TTBR1 split (issue #524)
 

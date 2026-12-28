@@ -1,55 +1,97 @@
-diff --git a/docs/specs/irq-early-init.md b/docs/specs/irq-early-init.md
---- a/docs/specs/irq-early-init.md
-+++ b/docs/specs/irq-early-init.md
-@@ -89,11 +89,14 @@
-   (mtimecmp parked at maximum — S-mode cannot clear a pending STIP).
- - AArch64 `oneshot(0)`/`periodic(0)` disarm via CTL disable (was a
-   divide-by-zero on `period_ticks == 0`).
- - `arch::Timer::system_tick_armed()` (#777): x86_64 returns true
-   (`oneshot`/`periodic(0)` only clear the software deadline; APIC/PIT
-   periodic tick continues); aarch64 reads `CNTP_CTL_EL0.ENABLE`; riscv64
--  uses a software latch stored after `sbi_set_timer` (race direction only
--  ever "disarmed", never "armed while parked").
-+  uses a software latch stored after `sbi_set_timer`. Single-hart race
-+  direction is only ever "disarmed" (self-heals on the next tick), never
-+  "armed while parked"; cross-hart SMP interleaving (an AP `handle_irq`
-+  clearing the shared latch while the BSP is parked) is an accepted
-+  residual — console flush is BSP-only.
- - Console TX tick-disarmed contract (#777): `serial_client::ensure_bound()`
-   (epoch-miss path) and `tx_flush_ack()` fail closed instead of issuing a
-   tick-bounded `send_sync_bounded` RPC while the system tick is disarmed;
-diff --git a/src/kernel/arch/hal/timer.hpp b/src/kernel/arch/hal/timer.hpp
---- a/src/kernel/arch/hal/timer.hpp
-+++ b/src/kernel/arch/hal/timer.hpp
-@@ -126,7 +126,8 @@ class Timer {
-     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
-     /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
-     static uint64_t raw_counter_freq_hz();
--    /// @brief True when the system tick IRQ can still fire (timer armed).
-+    /// @brief x86_64: always true (disarm clears only deadline_tsc_;
-+    ///        APIC/PIT periodic system tick keeps firing).
-     static bool system_tick_armed();
- 
-   private:
-@@ -205,9 +206,9 @@ class Timer {
-     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
-     /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
-     static uint64_t raw_counter_freq_hz();
--    /// @brief True when the system tick IRQ can still fire (timer armed).
-+    /// @brief True when CNTP_CTL_EL0.ENABLE is set (aarch64 timer armed).
-     static bool system_tick_armed();
- 
-   private:
-     static constinit uint64_t ticks_;
-     static constinit uint64_t counter_freq_hz_;
-@@ -271,9 +272,9 @@ class Timer {
-     /// @brief Raw counter frequency in Hz, no init dependency (issue #45).
-     /// x86 TSC / aarch64 cntfrq_el0 / riscv mtime; 0 = unusable, fail closed.
-     static uint64_t raw_counter_freq_hz();
--    /// @brief True when the system tick IRQ can still fire (timer armed).
-+    /// @brief True until disarmed; stores strictly follow sbi_set_timer.
-     static bool system_tick_armed();
- 
-   private:
-     static constinit uint64_t ticks_;
-     static constinit uint64_t timer_freq_hz_;
+diff --git a/docs/specs/memory.md b/docs/specs/memory.md
+--- a/docs/specs/memory.md
++++ b/docs/specs/memory.md
+@@ -52,5 +52,8 @@
+   (g) every descended child table is managed + allocated before scanning
+   (INV-PMM-1); (h) the parent entry is zeroed before `PMM::free_page`;
+-  (i) the root PML4 page is never freed; (j) the walk stops at the first
+-  refusal (leak-safe).  `VMM::unmap_page` (kernel PML4) never frees page
++  (i) the root PML4 page is never freed; (j) the walk stops at the first
++  refusal (leak-safe); (k) the root is not an activated carved VSpace:
++  carved table caps are cap-owned, so carved teardown drains the foreign
++  frames while their VSpaceMap links are still registered and only then
++  drops the links.  `VMM::unmap_page` (kernel PML4) never frees page
+   tables — kernel-half tables are boot-shared by value across clones and
+diff --git a/src/kernel/memory/vmm.hpp b/src/kernel/memory/vmm.hpp
+--- a/src/kernel/memory/vmm.hpp
++++ b/src/kernel/memory/vmm.hpp
+@@ -1034,13 +1034,18 @@ class VMM {
+     ///        (e) !cap::VSpaceMap::is_linked(table_phys) (carved-VSpace
+     ///        table caps are user-owned but cap-owned); (f) the VA is not
+     ///        inside a registered preallocate_user_window (overflow of the
+     ///        32-entry table latches a fail-closed no-reclaim flag);
+     ///        (g) every descended child table is managed + allocated
+     ///        before it is scanned (INV-PMM-1); (h) the parent entry is
+     ///        zeroed before PMM::free_page; (i) the root pml4_phys page
+     ///        is never freed; (j) the upward walk stops at the first
+-    ///        refusal.  No allocation, no logging, no lock beyond the
+-    ///        leaf pmm_lock_/s_lock_ takes; task context only (same
+-    ///        single-writer window as unmap_page_in_pml4).
++    ///        refusal; (k) the target root is not an activated carved
++    ///        VSpace (carved table caps are cap-owned; carved teardown
++    ///        drains the foreign frames while the VSpaceMap links are
++    ///        still registered and only then drops the links, and this
++    ///        probe is the defense-in-depth bar).  No allocation, no
++    ///        logging, no lock beyond the leaf pmm_lock_/s_lock_ takes;
++    ///        task context only (same single-writer window as
++    ///        unmap_page_in_pml4).
+     static void reclaim_empty_user_tables(uint64_t virt_addr,
+                                           uint64_t pml4_phys);
+diff --git a/src/kernel/memory/vmm_map.cpp b/src/kernel/memory/vmm_map.cpp
+--- a/src/kernel/memory/vmm_map.cpp
++++ b/src/kernel/memory/vmm_map.cpp
+@@ -22,7 +22,8 @@
+ #include <kernel/memory/pmm.hpp>
+ #include <kernel/cap/frame.hpp>
+ #include <kernel/cap/mmio.hpp>
+ #include <kernel/cap/vspace_map.hpp>
++#include <kernel/cap/carve_binding.hpp>
+ #include <kernel/arch/pci.hpp>
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/arch/io.hpp>
+@@ -500,14 +500,18 @@ void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
+ void VMM::reclaim_empty_user_tables(uint64_t virt_addr, uint64_t pml4_phys) {
+-    // Issue #789 (INV-RECLAIM-1 (a)-(j)): walk back up the user-half
++    // Issue #789 (INV-RECLAIM-1 (a)-(k)): walk back up the user-half
+     // table chain recorded from the live root and free each now-empty,
+     // PMM USER-owned, not-VSpace-linked intermediate table, zeroing its
+     // parent entry before PMM::free_page.  Stops at the first table that
+     // is not reclaimable (leak-safe, never panic).  Bounded, no alloc,
+     // no logging, no lock other than the leaf PMM/VSpaceMap takes.
+     if (pml4_phys == 0 || pml4_phys == get_kernel_pml4()) {
+         return; // (a) kernel root and every kernel-half table untouched
+     }
+-    if (s_prealloc_window_overflow || is_prealloc_window(pml4_phys, virt_addr)) {
++    if (cap::carve_root_is_activated(pml4_phys)) {
++        return; // (k) carved-VSpace root: table caps own the pages
++    }
++    if (s_prealloc_window_overflow ||
++        is_prealloc_window(pml4_phys, virt_addr)) {
+         return; // (f) preallocated window spines exempt / overflow fail-closed
+     }
+     size_t idx[4] = {0, 0, 0, 0};
+diff --git a/src/kernel/task/task.cpp b/src/kernel/task/task.cpp
+--- a/src/kernel/task/task.cpp
++++ b/src/kernel/task/task.cpp
+@@ -1350,12 +1350,15 @@ void TaskControlBlock::release_root_pages(uint64_t root) noexcept {
+     // Shared page-level worker for both releasers: kind-branched, never
+     // touches pcid_ or the page_table_ slot (the caller's window).
+     if (vspace_kind_ == VspaceKind::CARVED) {
+-        // Cap-owned root: drop the registry links WITHOUT zeroing (the
+-        // pages belong to pinned carved caps), drain the foreign frames,
+-        // clear the activation flag with a full shootdown.  The caps own
+-        // the pages — nothing here frees.
+-        cap::VSpaceMap::invalidate_vspace_links_only(root);
+-        cap::ForeignFrameMap::drain_vspace(root);
++        // Cap-owned root: drain the foreign frames while the registry
++        // links are still registered (issue #789, INV-RECLAIM-1(e):
++        // unmap empty-table reclaim must see every carved table as
++        // linked while the drain unmaps it), then drop the links
++        // WITHOUT zeroing (the pages belong to pinned carved caps)
++        // with the full shootdown, and clear the activation flag.
++        // The caps own the pages — nothing here frees.
++        cap::ForeignFrameMap::drain_vspace(root);
++        cap::VSpaceMap::invalidate_vspace_links_only(root);
+         cap::CarveBinding::deactivate(id, generation);
+         return;
+     }

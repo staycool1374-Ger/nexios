@@ -95,6 +95,10 @@ class VMM {
 
     /// @brief Unmaps a virtual page.
     /// @param virt_addr Virtual address to unmap.
+    /// @note Never frees page tables: kernel-half tables are boot-shared
+    ///       by value across clones and pool-managed (issues #418/#526/
+    ///       #789) — `unmap_page` operates on the kernel PML4 and only
+    ///       clears the leaf + flushes.
     /// @note Concurrency/caller contract (issue #366): Lock: none
     ///       (VMM-internal; walk-only, allocates nothing). Context:
     ///       kernel-only. SMP: as map_page (CPU0-pinned, caller IrqGuard
@@ -534,6 +538,9 @@ class VMM {
     ///       leaf (not-present) and flushes the VA.  Mapping with phys 0
     ///       is NEVER an unmap — it installs a PRESENT supervisor leaf to
     ///       physical page zero.
+    /// @note Route: calls unmap_page_in_pml4 and therefore inherits the
+    ///       #789 empty-table reclaim (INV-RECLAIM-1; user-half tables of
+    ///       the target PML4 only).
     /// @note Concurrency/caller contract (issue #366): Lock: none.
     ///       Context: kernel-only. SMP: CPU0-pinned (same as the other
     ///       unmaps).
@@ -593,7 +600,8 @@ class VMM {
     /// @param virt_addr Base virtual address the range was mapped at.
     /// @param pml4_phys Physical address of the target PML4.
     /// @note Same clear-leaf convention as unmap_frame_from_cap (never
-    ///       map-with-zero).
+    ///       map-with-zero); inherits the #789 empty-table reclaim via
+    ///       unmap_page_in_pml4 (INV-RECLAIM-1).
     /// @note Concurrency/caller contract (issue #366): Lock: none.
     ///       Context: kernel-only. SMP: CPU0-pinned (same as
     ///       unmap_frame_from_cap).
@@ -620,8 +628,14 @@ class VMM {
     /// @brief Unmaps one user page previously mapped into @p pml4_phys
     ///        (issue #95: shared-library RO pages must be unmapped —
     ///        never freed — by each task teardown; the cache owns shared
-    ///        phys lifetime by refcount).  Clears the PT leaf and flushes
-    ///        the VA; huge entries and absent tables are left alone.
+    ///        phys lifetime by refcount).  Clears the PT leaf, flushes
+    ///        the VA, then reclaims now-empty user-half intermediate page
+    ///        tables (issue #789, INV-RECLAIM-1: non-kernel root,
+    ///        user-half root index, fully-empty table, managed
+    ///        PMM-USER-owned page, not a VSpaceMap-linked cap, not
+    ///        inside a preallocated window; parent entry zeroed before
+    ///        PMM::free_page; the root PML4 is never freed).  Huge entries
+    ///        and absent tables are left alone.
     /// @param virt_addr Page-aligned virtual address to unmap.
     /// @param pml4_phys Physical address of the target PML4.
     /// @note Concurrency/caller contract (issue #366): Lock: none.
@@ -636,6 +650,10 @@ class VMM {
     ///        PD bring-up so later user-frame maps in those VA regions never
     ///        grow page tables inside a test isolation window.  Boot-time /
     ///        single-threaded or quiesced baseline context only.
+    /// @note Issue #789: the (pml4, base..end) window is registered in the
+    ///       empty-table-reclaim exemption table (same-pml4/same-base
+    ///       merged to the widest range; table overflow fails closed to
+    ///       no reclaim) so unmap never releases these preallocated spines.
     [[nodiscard]] static errors::VmmError preallocate_user_window(
         uint64_t pml4_phys, uint64_t base_va, uint64_t region_count,
         uint64_t region_size);
@@ -646,6 +664,8 @@ class VMM {
     ///         when no present leaf exists (missing table, clear leaf,
     ///         or huge/block entry — never cleared), VMM_ERR_OK when a
     ///         leaf was cleared and flushed.
+    /// @note Inherits the #789 empty-table reclaim of unmap_page_in_pml4
+    ///       (INV-RECLAIM-1) — return semantics are unchanged.
     /// @note Concurrency/caller contract (issue #366): same as
     ///       unmap_page_in_pml4 (Lock: none; Context: kernel-only;
     ///       SMP: CPU0-pinned).
@@ -1004,6 +1024,31 @@ class VMM {
     ///         table or huge/block entry (not ours).
     static uint64_t *pte_leaf_in_pml4(uint64_t virt_addr,
                                       uint64_t pml4_phys);
+    /// @brief Issue #789 (INV-RECLAIM-1..7): reclaim now-empty user-half
+    ///        intermediate page-table pages after a leaf clear in
+    ///        unmap_page_in_pml4.  Guards (all required, else skip/stop,
+    ///        leak-safe — never panics): (a) pml4_phys != kernel PML4;
+    ///        (b) user-half root index (< arch::PML4_USER_COUNT);
+    ///        (c) the table is fully empty (all PAGE_TABLE_ENTRIES == 0);
+    ///        (d) PMM::is_managed_page && PMM::is_user_page(table_phys);
+    ///        (e) !cap::VSpaceMap::is_linked(table_phys) (carved-VSpace
+    ///        table caps are user-owned but cap-owned); (f) the VA is not
+    ///        inside a registered preallocate_user_window (overflow of the
+    ///        32-entry table latches a fail-closed no-reclaim flag);
+    ///        (g) every descended child table is managed + allocated
+    ///        before it is scanned (INV-PMM-1); (h) the parent entry is
+    ///        zeroed before PMM::free_page; (i) the root pml4_phys page
+    ///        is never freed; (j) the upward walk stops at the first
+    ///        refusal; (k) the target root is not an activated carved
+    ///        VSpace (carved table caps are cap-owned; carved teardown
+    ///        drains the foreign frames while the VSpaceMap links are
+    ///        still registered and only then drops the links, and this
+    ///        probe is the defense-in-depth bar).  No allocation, no
+    ///        logging, no lock beyond the leaf pmm_lock_/s_lock_ takes;
+    ///        task context only (same single-writer window as
+    ///        unmap_page_in_pml4).
+    static void reclaim_empty_user_tables(uint64_t virt_addr,
+                                          uint64_t pml4_phys);
     /// @brief True when @p entry points at a next-level table (issue
     ///        #96).  Arch-aware leaf detection (x86_64 PS bit, RISC-V
     ///        R|W|X, AArch64 descriptor type); level 3 is always a leaf.
