@@ -537,6 +537,10 @@ JARVIS_TEST(kernel_half_runtime_map_nx, "PRE: none | POST: none") {
                                                 (boot_aa_l0e & kAaPhysMask));
     const uint64_t boot_aa_l1e = aa_l1[aa_l1_idx];
     const bool aa_l1_was_block = ((boot_aa_l1e & 0x3ULL) == 0x1ULL);
+    // Fail loud on an unmapped boot shape (would need a full L1-subtree
+    // restore): the kernel-half walk must reach at least an L1 block.
+    JARVIS_ASSERT((boot_aa_l1e & 0x3ULL) == 0x3ULL ||
+                  (boot_aa_l1e & 0x3ULL) == 0x1ULL);
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto *aa_l2 = ((boot_aa_l1e & 0x3ULL) == 0x3ULL)
                       ? reinterpret_cast<uint64_t *>(
@@ -573,7 +577,7 @@ JARVIS_TEST(kernel_half_runtime_map_nx, "PRE: none | POST: none") {
             JARVIS_ASSERT(PMM::is_allocated(l2phys));
             PMM::free_page(l2phys);
             aa_l1[aa_l1_idx] = boot_aa_l1e;
-        } else {
+        } else if (aa_l2 != nullptr) {
             // Observed aarch64 boot shape (instrumented): the L1 entry is
             // already a table and the L2 slot holds an invalid/garbage
             // entry — the scratch VA is NOT a boot huge entry on aarch64.
