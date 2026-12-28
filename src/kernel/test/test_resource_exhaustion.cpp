@@ -153,9 +153,22 @@ TEST_CLASS(TaskLimitReached) {
         if (!tasks[i])
             continue;
         kernel::test::terminate_if_live(tasks[i]);
-        tasks[i] = nullptr;
     }
     Scheduler::drain_zombie_list();
+    // #792 family self-exit race: empty-bodied fill tasks that RAN self-
+    // terminate via the entry trampoline WITHOUT joining the zombie list,
+    // so the drain above cannot reclaim them.  Reap the still-valid
+    // TERMINATED survivors explicitly (is_valid skips blocks the drain
+    // already freed) before dropping the pointers.
+    for (uint64_t i = 0; i < created; ++i) {
+        if (!tasks[i])
+            continue;
+        if (TaskControlBlock::is_valid(tasks[i]) &&
+            tasks[i]->state == TaskState::TERMINATED) {
+            delete tasks[i];
+        }
+        tasks[i] = nullptr;
+    }
 
     CHECK_NONFATAL(Scheduler::task_count() == baseline);
 #undef CHECK_NONFATAL
