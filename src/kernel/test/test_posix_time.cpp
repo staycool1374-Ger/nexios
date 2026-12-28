@@ -103,12 +103,6 @@ void sleep_entry() {
 // Expect: Second sample >= first.
 // Depends: PosixTime::clock_monotonic_ns, arch::Timer::ns_monotonic
 JARVIS_TEST(posix_clock_monotonic_nondecreasing, "PRE: none | POST: none") {
-#if CONFIG_TIMER_SRV
-    if (kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-#endif
     AbiTs first{};
     AbiTs second{};
     JARVIS_ASSERT_EQ(0ULL, sys_call(80, 1, reinterpret_cast<uint64_t>(&first),
@@ -128,12 +122,6 @@ JARVIS_TEST(posix_clock_monotonic_nondecreasing, "PRE: none | POST: none") {
 // Expect: REALTIME within tolerance of anchor + delta; sec/nsec in range.
 // Depends: PosixTime::boot_latch, arch::RTC::read_seconds
 JARVIS_TEST(posix_clock_realtime_anchored, "PRE: none | POST: none") {
-#if CONFIG_TIMER_SRV
-    if (kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-#endif
     AbiTs mono{};
     AbiTs real{};
     JARVIS_ASSERT_EQ(0ULL, sys_call(80, 1, reinterpret_cast<uint64_t>(&mono),
@@ -154,12 +142,6 @@ JARVIS_TEST(posix_clock_realtime_anchored, "PRE: none | POST: none") {
 // Expect: -EINVAL, -EFAULT; errno path intact.
 // Depends: Syscall::sys_clock_gettime argument validation
 JARVIS_TEST(posix_clock_bad_id, "PRE: none | POST: none") {
-#if CONFIG_TIMER_SRV
-    if (kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-#endif
     AbiTs out{};
     JARVIS_ASSERT_EQ(kNegErrno(22),
                      sys_call(80, 99, reinterpret_cast<uint64_t>(&out), 0, 0));
@@ -173,19 +155,13 @@ JARVIS_TEST(posix_clock_bad_id, "PRE: none | POST: none") {
 // Expect: Returns 0; wheel live_count unchanged.
 // Depends: Syscall::sys_nanosleep zero fast-path
 JARVIS_TEST(posix_nanosleep_zero_returns, "PRE: none | POST: none") {
-#if CONFIG_TIMER_SRV
-    if (kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-#endif
     const uint32_t live_before = time::TimerWheel::live_count(0);
     AbiTs req{};
     req.tv_sec = 0;
     req.tv_nsec = 0;
     JARVIS_ASSERT_EQ(0ULL, sys_call(81, reinterpret_cast<uint64_t>(&req), 0,
                                     0, 0));
-    JARVIS_ASSERT_EQ(live_before, time::TimerWheel::live_count(0));
+    JARVIS_ASSERT_EQ(live_before, drain_wheel_to_baseline(live_before));
     JARVIS_TEST_PASS();
 }
 
@@ -195,19 +171,13 @@ JARVIS_TEST(posix_nanosleep_zero_returns, "PRE: none | POST: none") {
 // Expect: -EINVAL; no wheel arm.
 // Depends: Syscall::sys_nanosleep range check
 JARVIS_TEST(posix_nanosleep_bad_nsec, "PRE: none | POST: none") {
-#if CONFIG_TIMER_SRV
-    if (kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-#endif
     const uint32_t live_before = time::TimerWheel::live_count(0);
     AbiTs req{};
     req.tv_sec = 0;
     req.tv_nsec = 2000000000;
     JARVIS_ASSERT_EQ(kNegErrno(22),
                      sys_call(81, reinterpret_cast<uint64_t>(&req), 0, 0, 0));
-    JARVIS_ASSERT_EQ(live_before, time::TimerWheel::live_count(0));
+    JARVIS_ASSERT_EQ(live_before, drain_wheel_to_baseline(live_before));
     JARVIS_TEST_PASS();
 }
 
@@ -217,12 +187,6 @@ JARVIS_TEST(posix_nanosleep_bad_nsec, "PRE: none | POST: none") {
 // Expect: Returns 0; elapsed >= budget; wheel residue zero; arm cleared.
 // Depends: sleep_fire, scheduler on_tick sleep re-apply scan
 JARVIS_TEST(posix_nanosleep_expiry_bound, "PRE: none | POST: none") {
-#if CONFIG_TIMER_SRV
-    if (kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-#endif
     SleepCtx ctx{};
     ctx.budget_ns = 20000000ULL;
     ctx.result = 0xAAAAAAAAAAAAAAAAULL;
@@ -268,6 +232,41 @@ JARVIS_TEST(posix_nanosleep_expiry_bound, "PRE: none | POST: none") {
 JARVIS_TEST(posix_nanosleep_killed_by_signal, "PRE: none | POST: none") {
 #if CONFIG_TIMER_SRV
     if (kernel::time::timer_srv::timer_srv_alive()) {
+        // Issue #194 carried limitation: a signal does NOT interrupt a
+        // server-parked sleep (the sleeper blocks in the proxy fire wait
+        // with sleep_armed never set, so the OFF-leg EINTR delivery wake
+        // cannot reach it). The reply arrives first with the full interval
+        // elapsed — no EINTR, no hang, no stray wake.
+        SleepCtx ctx{};
+        ctx.budget_ns = 30000000ULL; // 30 ms short budget (ON leg)
+        ctx.result = 0xAAAAAAAAAAAAAAAAULL;
+        ctx.elapsed_ns = 0;
+        g_sleep_ctx = &ctx;
+        const uint64_t live_before = time::TimerWheel::live_count(0);
+        auto *sleeper =
+            TaskControlBlock::create([]() { sleep_entry(); }, 11, 100);
+        JARVIS_ASSERT(sleeper != nullptr);
+        {
+            arch::IrqGuard guard;
+            Scheduler::add_task(*sleeper);
+        }
+        auto *original = Scheduler::current_task();
+        test::yield_as(*sleeper);
+        Scheduler::reschedule();
+        __atomic_store_n(&sleeper->pending_signals, 0x1ULL,
+                         __ATOMIC_RELEASE);
+        if (sleeper->state == TaskState::BLOCKED)
+            Scheduler::set_task_ready(*sleeper);
+        test::wait_for_termination_safe(sleeper);
+        Scheduler::set_current(*original);
+        JARVIS_ASSERT_EQ(0ULL, ctx.result);
+        JARVIS_ASSERT(ctx.elapsed_ns >= ctx.budget_ns);
+        JARVIS_ASSERT(ctx.elapsed_ns < 10000000000ULL);
+        JARVIS_ASSERT_EQ(live_before,
+                         drain_wheel_to_baseline(live_before));
+        JARVIS_ASSERT(!sleeper->sleep_armed);
+        test::terminate_and_drain(*sleeper);
+        g_sleep_ctx = nullptr;
         JARVIS_TEST_PASS();
         return;
     }
@@ -318,6 +317,62 @@ JARVIS_TEST(posix_nanosleep_killed_by_signal, "PRE: none | POST: none") {
 JARVIS_TEST(posix_timer_oneshot_and_periodic, "PRE: none | POST: none") {
 #if CONFIG_TIMER_SRV
     if (kernel::time::timer_srv::timer_srv_alive()) {
+        // ON leg: timers live in timer-srv (INV-T2 — no kernel registry,
+        // no wheel arm). CREATE/SETTIME/GETTIME/DELETE are server RPCs;
+        // GETTIME reports the server's remaining time + period.
+        uint64_t timer_id = 0;
+        const uint64_t live_before = time::TimerWheel::live_count(0);
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 0, 1,
+                                        reinterpret_cast<uint64_t>(&timer_id),
+                                        0));
+        JARVIS_ASSERT(timer_id != 0);
+        AbiItimer spec{};
+        spec.it_value.tv_sec = 0;
+        spec.it_value.tv_nsec = 10000000;
+        spec.it_interval.tv_sec = 0;
+        spec.it_interval.tv_nsec = 0;
+        {
+            const uint64_t arm_rc =
+                sys_call(82, 1, timer_id,
+                         reinterpret_cast<uint64_t>(&spec), 0);
+            JARVIS_ASSERT_FMT(arm_rc == 0ULL, "settime rc=0x%lx id=0x%lx",
+                              arm_rc, timer_id);
+        }
+        AbiItimer readback{};
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 2, timer_id,
+                                        reinterpret_cast<uint64_t>(&readback),
+                                        0));
+        JARVIS_ASSERT_EQ(0, readback.it_interval.tv_sec);
+        JARVIS_ASSERT_EQ(0, readback.it_interval.tv_nsec);
+        JARVIS_ASSERT_EQ(0, readback.it_value.tv_sec);
+        JARVIS_ASSERT(readback.it_value.tv_nsec >= 0 &&
+                      readback.it_value.tv_nsec <= 10000000);
+        // Periodic arm: 10 ms period reported back by GETTIME.
+        spec.it_interval.tv_nsec = 10000000;
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 1, timer_id,
+                                        reinterpret_cast<uint64_t>(&spec), 0));
+        AbiItimer periodic{};
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 2, timer_id,
+                                        reinterpret_cast<uint64_t>(&periodic),
+                                        0));
+        JARVIS_ASSERT_EQ(0, periodic.it_interval.tv_sec);
+        JARVIS_ASSERT_EQ(10000000, periodic.it_interval.tv_nsec);
+        // Disarm: value 0 leaves it_value 0 and the handle valid.
+        AbiItimer disarm{};
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 1, timer_id,
+                                        reinterpret_cast<uint64_t>(&disarm),
+                                        0));
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 2, timer_id,
+                                        reinterpret_cast<uint64_t>(&readback),
+                                        0));
+        JARVIS_ASSERT_EQ(0, readback.it_value.tv_sec);
+        JARVIS_ASSERT_EQ(0, readback.it_value.tv_nsec);
+        // DELETE frees the slot and bumps slot_gen: the stale id fails
+        // closed with -EINVAL (INV-T5).
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 3, timer_id, 0, 0));
+        JARVIS_ASSERT_EQ(kNegErrno(22), sys_call(82, 3, timer_id, 0, 0));
+        JARVIS_ASSERT_EQ(live_before,
+                         drain_wheel_to_baseline(live_before));
         JARVIS_TEST_PASS();
         return;
     }
@@ -366,6 +421,46 @@ JARVIS_TEST(posix_timer_oneshot_and_periodic, "PRE: none | POST: none") {
 JARVIS_TEST(posix_timer_table_full, "PRE: none | POST: none") {
 #if CONFIG_TIMER_SRV
     if (kernel::time::timer_srv::timer_srv_alive()) {
+        // ON leg: the bound is the server's 50-slot g_timers table
+        // (CONFIG_TIMER_SRV_MAX_TIMERS mirrors TIMER_SRV_MAX_TIMERS).
+        // Past it CREATE fails closed with -EAGAIN (no eviction), and a
+        // DELETE releases exactly one slot.
+        uint64_t ids[CONFIG_TIMER_SRV_MAX_TIMERS] = {0};
+        const uint64_t live_before = time::TimerWheel::live_count(0);
+        size_t created = 0;
+        for (;;) {
+            uint64_t id = 0;
+            const uint64_t rc = sys_call(82, 0, 1,
+                                         reinterpret_cast<uint64_t>(&id), 0);
+            if (rc == kNegErrno(11)) {
+                break;
+            }
+            JARVIS_ASSERT_EQ(0ULL, rc);
+            JARVIS_ASSERT(created < CONFIG_TIMER_SRV_MAX_TIMERS);
+            JARVIS_ASSERT(id != 0);
+            ids[created++] = id;
+        }
+        JARVIS_ASSERT_EQ(static_cast<size_t>(CONFIG_TIMER_SRV_MAX_TIMERS),
+                         created);
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 3, ids[0], 0, 0));
+        uint64_t again = 0;
+        JARVIS_ASSERT_EQ(0ULL,
+                         sys_call(82, 0, 1,
+                                  reinterpret_cast<uint64_t>(&again), 0));
+        JARVIS_ASSERT(again != 0);
+        for (size_t i = 1; i < created; ++i) {
+            JARVIS_ASSERT_EQ(0ULL, sys_call(82, 3, ids[i], 0, 0));
+        }
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 3, again, 0, 0));
+        // All slots drained: a fresh CREATE succeeds again.
+        uint64_t fresh = 0;
+        JARVIS_ASSERT_EQ(0ULL,
+                         sys_call(82, 0, 1,
+                                  reinterpret_cast<uint64_t>(&fresh), 0));
+        JARVIS_ASSERT(fresh != 0);
+        JARVIS_ASSERT_EQ(0ULL, sys_call(82, 3, fresh, 0, 0));
+        JARVIS_ASSERT_EQ(live_before,
+                         drain_wheel_to_baseline(live_before));
         JARVIS_TEST_PASS();
         return;
     }
@@ -401,6 +496,39 @@ JARVIS_TEST(posix_timer_table_full, "PRE: none | POST: none") {
 JARVIS_TEST(posix_timerfd_read_semantics, "PRE: none | POST: none") {
 #if CONFIG_TIMER_SRV
     if (kernel::time::timer_srv::timer_srv_alive()) {
+        // ON leg: the server owns the deadline; the blocking read parks in
+        // timerfd_deliver and wakes on the token-matched expiry (INV-T5),
+        // toggling the 8-byte count. Nonblock read of an unfired fd is
+        // -EAGAIN; close disarms the slot server-side (timerfd_disarm).
+        const uint64_t live_before = time::TimerWheel::live_count(0);
+        const uint64_t fd = sys_call(83, 1, 0, 0, 0);
+        JARVIS_ASSERT(fd <= 0x7FFFFFFFULL);
+        const int timer_fd = static_cast<int>(fd);
+        AbiItimer spec{};
+        spec.it_value.tv_sec = 0;
+        spec.it_value.tv_nsec = 10000000;
+        spec.it_interval.tv_sec = 0;
+        spec.it_interval.tv_nsec = 0;
+        JARVIS_ASSERT_EQ(
+            0ULL, sys_call(82, 1, static_cast<uint64_t>(timer_fd),
+                           reinterpret_cast<uint64_t>(&spec), 1));
+        uint64_t count = 0;
+        JARVIS_ASSERT_EQ(8ULL, sys_call(10, static_cast<uint64_t>(timer_fd),
+                                        reinterpret_cast<uint64_t>(&count), 8,
+                                        0));
+        JARVIS_ASSERT(count >= 1);
+        const uint64_t fd_nb = sys_call(83, 1, 0x800, 0, 0); // O_NONBLOCK
+        JARVIS_ASSERT(fd_nb <= 0x7FFFFFFFULL);
+        uint64_t empty_count = 0xDEADBEEFULL;
+        JARVIS_ASSERT_EQ(kNegErrno(11),
+                         sys_call(10, fd_nb,
+                                  reinterpret_cast<uint64_t>(&empty_count), 8,
+                                  0));
+        JARVIS_ASSERT_EQ(0ULL, sys_call(11, static_cast<uint64_t>(timer_fd), 0,
+                                        0, 0));
+        JARVIS_ASSERT_EQ(0ULL, sys_call(11, fd_nb, 0, 0, 0));
+        JARVIS_ASSERT_EQ(live_before,
+                         drain_wheel_to_baseline(live_before));
         JARVIS_TEST_PASS();
         return;
     }
@@ -437,71 +565,6 @@ JARVIS_TEST(posix_timerfd_read_semantics, "PRE: none | POST: none") {
                      drain_wheel_to_baseline(live_before));
     JARVIS_TEST_PASS();
 }
-
-#if CONFIG_TIMER_SRV
-// Runmode: kernel
-// Testidea: ON stub-shape — 80 CLOCK_GETTIME returns -ENOSYS without hang.
-// Input: clock_gettime(MONOTONIC) via syscall 80 while the PD is live.
-// Expect: -ENOSYS (38); returns immediately (no server round-trip yet).
-// Depends: sys_clock_gettime_srv stub (strangler step a, #241).
-JARVIS_TEST(posix_stub_clock_gettime_enosys, "PRE: timer-srv live | POST: none") {
-    if (!kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    AbiTs out{};
-    JARVIS_ASSERT_EQ(kNegErrno(38),
-                     sys_call(80, 1, reinterpret_cast<uint64_t>(&out), 0, 0));
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: ON stub-shape — 81 NANOSLEEP returns -ENOSYS without hang.
-// Input: nanosleep via syscall 81 while the PD is live.
-// Expect: -ENOSYS (38); returns immediately, no wheel arm, no block.
-// Depends: sys_nanosleep_srv stub (strangler step a, #241).
-JARVIS_TEST(posix_stub_nanosleep_enosys, "PRE: timer-srv live | POST: none") {
-    if (!kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    AbiTs req{};
-    req.tv_nsec = 1000000;
-    AbiTs rem{};
-    JARVIS_ASSERT_EQ(kNegErrno(38),
-                     sys_call(81, reinterpret_cast<uint64_t>(&req),
-                              reinterpret_cast<uint64_t>(&rem), 0, 0));
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: ON stub-shape — 82 TIMER_CREATE returns -ENOSYS without hang.
-// Input: timer_create via syscall 82 while the PD is live.
-// Expect: -ENOSYS (38); returns immediately.
-// Depends: sys_timer_create_srv stub (strangler step a, #241).
-JARVIS_TEST(posix_stub_timer_create_enosys, "PRE: timer-srv live | POST: none") {
-    if (!kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    JARVIS_ASSERT_EQ(kNegErrno(38), sys_call(82, 0, 0, 0, 0));
-    JARVIS_TEST_PASS();
-}
-
-// Runmode: kernel
-// Testidea: ON stub-shape — 83 TIMERFD_CREATE returns -ENOSYS without hang.
-// Input: timerfd_create via syscall 83 while the PD is live.
-// Expect: -ENOSYS (38); returns immediately.
-// Depends: sys_timerfd_create_srv stub (strangler step a, #241).
-JARVIS_TEST(posix_stub_timerfd_create_enosys, "PRE: timer-srv live | POST: none") {
-    if (!kernel::time::timer_srv::timer_srv_alive()) {
-        JARVIS_TEST_PASS();
-        return;
-    }
-    JARVIS_ASSERT_EQ(kNegErrno(38), sys_call(83, 1, 0, 0, 0));
-    JARVIS_TEST_PASS();
-}
-#endif
 
 // ---- Drift-free periodic wait (issue #744) ----
 // The user ABI has only relative NANOSLEEP; an absolute-deadline periodic
@@ -585,12 +648,6 @@ JARVIS_TEST(posix_periodic_wait_clock_cross_check,
 void register_posix_time_tests() {
     Logger::info("Registering POSIX time tests");
     JARVIS_REGISTER_TEST(posix_clock_monotonic_nondecreasing);
-#if CONFIG_TIMER_SRV
-    JARVIS_REGISTER_TEST(posix_stub_clock_gettime_enosys);
-    JARVIS_REGISTER_TEST(posix_stub_nanosleep_enosys);
-    JARVIS_REGISTER_TEST(posix_stub_timer_create_enosys);
-    JARVIS_REGISTER_TEST(posix_stub_timerfd_create_enosys);
-#endif
     JARVIS_REGISTER_TEST(posix_clock_realtime_anchored);
     JARVIS_REGISTER_TEST(posix_clock_bad_id);
     JARVIS_REGISTER_TEST(posix_nanosleep_zero_returns);

@@ -59,6 +59,7 @@
 #include <kernel/memory/tlb_shootdown.hpp>
 #include <kernel/time/timer_wheel.hpp>
 #include <kernel/time/posix_time.hpp>
+#include <kernel/time/timer_srv.hpp>
 #include <kernel/gcov/gcov_handler.hpp>
 #include <kernel/arch/gdt.hpp>
 #include <kernel/arch/hal/iopb.hpp>
@@ -2076,6 +2077,13 @@ bool snapshot_restore(const char *test_name) {
     // leak across snapshot cycles (wheel reset above already disarmed all
     // wheel entries; this rewinds the registry side fail-closed).
     kernel::time::PosixTime::snapshot_reset();
+#if CONFIG_TIMER_SRV
+    // Issue #194 (INV-T6): epoch bump + tombstone clear so a pre-restore
+    // timer-srv slot/token can never fire into the restored suite. The
+    // hook lives here (QE-owned call site); the server side is
+    // timer_srv::snapshot_reset().
+    kernel::time::timer_srv::snapshot_reset();
+#endif
     // Reset the gcov instrument mask/capture/status (issue #717): a test that
     // fails while a capture is armed must never leave the stale buffer
     // pointer armed for the next dump (S1 in the #717 plan).

@@ -216,7 +216,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
 
     // timing
     {"timing_core",          19,    0,       0      },  // tick accounting, alarm, RMS, deadline list
-    {"posix_time",           10,    0,       0      },  // clock/nanosleep/timer over HRT wheel
+    {"posix_time",           13,    0,       0      },  // clock/nanosleep/timer (10) + #744 periodic-wait stubs (3); ON leg adds no extra tests after #194 port
 
     // hal
     {"hal_core",             14,    0,       0      },  // HAL page tables, context, interrupts, timers, IO, CPUID
@@ -300,7 +300,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"sched_policy_srv",     14,   14,      14      },  // #568 kernel proxy: wire/SDF/pid cell/reset/self/fallback/target-live x2/tombstone/owner-dead/epoch/live-place/forced x2 (ON bodies)
     {"log_srv",              13,   13,      13      },  // #569 kernel proxy: wire/SDF/pid cell/reset/self x2/fallback/tombstone/owner-dead/epoch/stats/live-read/forced-epoch (ON bodies)
-    {"srv_timer",             3,    0,       0      },  // timer-srv stubs for #194
+    {"srv_timer",             3,    0,       0      },  // #194 timer-srv acceptance: ON = timer-srv, OFF = kernel-wheel equivalent
     {"srv_sync",              10,   0,       0      },  // sync-srv stubs
 
     // Structural/semantic aggregates. Values are filled from measured

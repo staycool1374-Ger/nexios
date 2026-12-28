@@ -86,3 +86,8 @@ class|sched_affinity|scope_cause|special-arch: affinity placement is verified on
 # re-add per-class rows ONLY from measured wall-clock SECONDS (boot +
 # suite, not guest TIME_ELAPSED), with the wall source cited per row.
 # Until then the tier defaults (120 / 250 heavy / 400 riscv64) apply.
+
+# (2026-12-28) #194: srv_timer acceptance class (ON exercises timer-srv,
+# OFF the kernel-wheel equivalent). Measured x86_64 debug wall-clock host
+# elapsed 5 s ON / 4 s OFF (boot + suite, QEMU TCG, QE local run); 1.5x = 8 s.
+class|srv_timer|expect_timeout|8
