@@ -1911,10 +1911,24 @@ JARVIS_TEST(debug_death_publish_poisoned_server_skips_budget,
     JARVIS_ASSERT_FMT(scratch_phys != 0, "scratch map failed");
     uint64_t h = DebugCall(SyscallNumber::TASK_DEBUG_ATTACH, 1, t->id);
     JARVIS_ASSERT_FMT(h != 0 && h != Neg(kEbusy), "attach failed: 0x%lx", h);
-    t->sporadic_server = reinterpret_cast<decltype(live_server)>(
-        0xDDDDDDDDDDDDDDDDULL);
-    debug::debug_publish_death(*t);
-    t->sporadic_server = live_server;
+    // The poison window must be IRQ-atomic: t is a LIVE sporadic-registered
+    // task, and the on_tick replenishment walk probes
+    // is_poisoned_block(t->get_sporadic_server()) every tick WITHOUT a
+    // range pre-check (scheduler_tick.cpp:1187) — its probe load faults on
+    // the raw non-canonical sentinel (observed: riscv64 KVM station,
+    // first-chance load fault addr=0xdddddddddddddddd, 2/2 runs). In
+    // production the field only ever holds a real pointer or a
+    // freed-but-still-mapped block, never a non-canonical value — the raw
+    // sentinel is a test-only construct, so the test owns closing the
+    // window. IrqGuard keeps the sentinel visible ONLY to the guarded
+    // publish call under test.
+    {
+        arch::IrqGuard irq_guard{};
+        t->sporadic_server = reinterpret_cast<decltype(live_server)>(
+            0xDDDDDDDDDDDDDDDDULL);
+        debug::debug_publish_death(*t);
+        t->sporadic_server = live_server;
+    }
     uint64_t kind = 0;
     uint64_t addr = 0;
     uint64_t got_id = 0;
@@ -1939,16 +1953,6 @@ JARVIS_TEST(debug_death_publish_poisoned_server_skips_budget,
     debug_reap_child(t);
     JARVIS_TEST_PASS();
 }
-
-// Deliberate dangling-TCB publish vehicle lives in test_isolate.cpp
-// (kernel::test::publish_death_to_poisoned_tcb): the dereference must sit
-// beyond this TU's boundary because GCC 13 -fanalyzer (release legs,
-// -Werror) cannot model the intentional-poisoned-access contract — asm
-// laundering, #pragma GCC diagnostic and the no_analyzer attribute all
-// fail to silence it. See the comment there for the full rationale.
-namespace kernel::test {
-void publish_death_to_poisoned_tcb(TaskControlBlock *dead);
-} // namespace kernel::test
 
 // Runmode: kernel
 // Testidea: death publish against an already-freed (poisoned) TCB skips
