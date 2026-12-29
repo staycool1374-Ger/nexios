@@ -214,9 +214,9 @@ uint64_t Syscall::sys_thread_exit(uint64_t arg0, uint64_t, uint64_t, uint64_t,
                 // wake_waiting_parent/sys_exit (certified mapped AND writable
                 // at waitpid entry, store stays armed; AC cleared on both
                 // paths, slot cleared inside the helper).  Issue #614: the
-                // helper also delivers the thread PID into the parent's
-                // saved return slot (shared frame proof), so the call is
-                // unconditional.
+                // helper also delivers the thread PID into a user-task
+                // parent's saved return slot (shared frame proof; #794
+                // refuses kernel-task parents), so unconditional.
                 (void)Scheduler::deliver_wait_status(*p, t->exit_code, t->id);
                 // Issue #590 INV-WAIT-5: the parent owns this corpse; no
                 // zombie path and no deferred kill may free it while the

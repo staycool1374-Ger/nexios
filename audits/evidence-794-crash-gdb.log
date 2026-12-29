@@ -1,0 +1,32 @@
+_start () at /work/nexios/src/kernel/arch/aarch64/boot.S:15
+15	    mrs     x9, mpidr_el1
+Hardware assisted breakpoint 1 at 0xffff8000402311d0: file /work/nexios/src/kernel/arch/aarch64/interrupt_controller.cpp, line 536.
+===== FAULT_HIT =====
+esr=0x96000004 far=0x533 elr=0xffff80004021c6f0 argsp=0xffff800044909ed8
+x19            0x0                 0
+x20            0x12                18
+x21            0x13                19
+x22            0x13                19
+x23            0xffff900000032920  -123145302103776
+x24            0x0                 0
+x25            0x13                19
+x26            0x0                 0
+x27            0x0                 0
+x28            0x0                 0
+x29            0xffff800044909ee0  -140736338026784
+x30            0xffff80004008c8e0  -140736414037792
+sp             0xffff800044909eb0  0xffff800044909eb0
+pc             0xffff8000402311d0  0xffff8000402311d0 <arch::aarch64_el1_unexpected_fault(uint64_t, uint64_t, uint64_t, uint64_t)>
+--- saved asm frame around argsp ---
+0xffff800044909eb0:	0xffff80004021c6e8	0x0000000000000013
+0xffff800044909ec0:	0x0000000000000000	0x0000000000000000
+0xffff800044909ed0:	0xffff80004101b000	0xffff80004101b000
+0xffff800044909ee0:	0xffff800044909f10
+#0  arch::aarch64_el1_unexpected_fault (esr=2516582404, far=1331, elr=18446603337297151728, sp=18446603337371524824) at /work/nexios/src/kernel/arch/aarch64/interrupt_controller.cpp:536
+#1  0xffff80004008c8e0 in el1_sync_unexpected () at /work/nexios/src/kernel/arch/aarch64/vectors.S:106
+#2  0xffff80004008c8e0 in el1_sync_unexpected () at /work/nexios/src/kernel/arch/aarch64/vectors.S:106
+#3  0xffff80004008c8e0 in el1_sync_unexpected () at /work/nexios/src/kernel/arch/aarch64/vectors.S:106
+#4  0xffff80004008c8e0 in el1_sync_unexpected () at /work/nexios/src/kernel/arch/aarch64/vectors.S:106
+idle=0xffff80004101b000 cur=0xffff800041117000
+===== END FAULT_HIT =====
+[Inferior 1 (process 1) detached]

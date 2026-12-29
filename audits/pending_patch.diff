@@ -1,223 +1,214 @@
-diff --git a/src/kernel/proc/proc_svc.cpp b/src/kernel/proc/proc_svc.cpp
-index 3af367b6d..2eec2e2a6 100644
---- a/src/kernel/proc/proc_svc.cpp
-+++ b/src/kernel/proc/proc_svc.cpp
-@@ -109,6 +109,13 @@ bool proc_verdict_denied(errors::ProcError err) noexcept {
-     return err != errors::PROC_ERR_OK;
+diff --git a/src/kernel/arch/aarch64/test_aarch64.cpp b/src/kernel/arch/aarch64/test_aarch64.cpp
+index c483aa261..6ac9a4c78 100644
+--- a/src/kernel/arch/aarch64/test_aarch64.cpp
++++ b/src/kernel/arch/aarch64/test_aarch64.cpp
+@@ -299,9 +299,10 @@ void fault_wait_parent_entry() {
+     while (self->state == kernel::TaskState::BLOCKED)
+         arch::hlt();
+     ctx->resumed_ = true;
+-    // Capture the saved-x0 PID return immediately: the wake wrote it into
+-    // this frame's slot 0, but any later switch-out would overlay slot 0
+-    // with live x0.  The harness cannot read it reliably post-mortem.
++    // Issue #794: a kernel-task parent's saved x0 is a live
++    // preemption-point register, so wait_pid_slot refuses kernel parents
++    // on every arch; the wake writes no PID into this frame.  Capture
++    // slot 0 to assert the refusal (PID reaches user EL0 frames only).
+     auto *sp = reinterpret_cast<uint64_t *>(self->context.sp_el0);
+     ctx->slot0_ = (sp != nullptr) ? sp[0] : 0;
+     // Self-terminate via the full path (task context — safe), then park:
+@@ -313,11 +314,13 @@ void fault_wait_parent_entry() {
  }
+ }  // namespace
  
-+/// @brief Drain parked proc-mgr hold reclaims after a child reap (#795).
-+void reclaim_proc_mgr_holds() noexcept {
-+    if (auto *holder = proc_mgr_proxy::proc_mgr_holder()) {
-+        proc_tcb_caps::reclaim_pending(*holder);
+-// Issue #217: fault kill must wake a parent blocked in waitpid with the
+-// child's PID (saved-x0 slot) + status -SIGSEGV.  Kernel parent (prio 20)
+-// blocks in real WAITPID on the poisoned-ELR loader child (prio 11);
+-// the EL0 fault → handler marks TERMINATED, wakes the parent, switches
+-// away.  No EL0/userspace changes: the child never executes userspace.
++// Issue #217: fault kill must wake a parent blocked in waitpid with
++// status -SIGSEGV.  Kernel parent (prio 20) blocks in real WAITPID on the
++// poisoned-ELR loader child (prio 11); the EL0 fault → handler marks
++// TERMINATED, wakes the parent, switches away.  Issue #794: kernel-task
++// parents get no saved-x0 PID write on any arch (live register), so the
++// test asserts the refusal (slot0 != child_id).  No EL0/userspace
++// changes: the child never executes userspace.
+ JARVIS_TEST(aarch64_el0_fault_wakes_waitpid_parent, "PRE: none | POST: none") {
+     using namespace kernel;
+     FaultWaitContext ctx{};
+@@ -378,7 +381,8 @@ JARVIS_TEST(aarch64_el0_fault_wakes_waitpid_parent, "PRE: none | POST: none") {
+     JARVIS_ASSERT_FMT(
+         status == static_cast<uint64_t>(-static_cast<int64_t>(Signal::SIGSEGV)),
+         "status is not -SIGSEGV");
+-    JARVIS_ASSERT_FMT(slot0 == child_id, "saved-x0 PID return missing");
++    JARVIS_ASSERT_FMT(slot0 != child_id,
++                      "kernel parent saved-x0 was overwritten with PID");
+     JARVIS_TEST_PASS();
+ }
+ #include <lib/string.hpp>
+diff --git a/src/kernel/syscall/syscall_handlers_misc.cpp b/src/kernel/syscall/syscall_handlers_misc.cpp
+index 847b06995..da85865c6 100644
+--- a/src/kernel/syscall/syscall_handlers_misc.cpp
++++ b/src/kernel/syscall/syscall_handlers_misc.cpp
+@@ -171,9 +171,9 @@ uint64_t Syscall::sys_exit(uint64_t arg0, uint64_t, uint64_t, uint64_t,
+                     // AND writable at waitpid entry but the store stays armed
+                     // against remap races and uncertified kernel-task slots).
+                     // Issue #614: the helper also delivers the child PID into
+-                    // the parent's saved return-value slot (shared frame
+-                    // proof, kernel-task parents included), so the call is
+-                    // unconditional.
++                    // a user-task parent's saved return-value slot (shared
++                    // frame proof; issue #794 refuses kernel-task parents on
++                    // every arch), so the call is unconditional.
+                     (void)Scheduler::deliver_wait_status(*p, t->exit_code,
+                                                          t->id);
+                     // Issue #590 INV-WAIT-5: the parent owns this corpse;
+diff --git a/src/kernel/syscall/syscall_handlers_thread.cpp b/src/kernel/syscall/syscall_handlers_thread.cpp
+index c631edb0d..42b9d7a92 100644
+--- a/src/kernel/syscall/syscall_handlers_thread.cpp
++++ b/src/kernel/syscall/syscall_handlers_thread.cpp
+@@ -214,9 +214,9 @@ uint64_t Syscall::sys_thread_exit(uint64_t arg0, uint64_t, uint64_t, uint64_t,
+                 // wake_waiting_parent/sys_exit (certified mapped AND writable
+                 // at waitpid entry, store stays armed; AC cleared on both
+                 // paths, slot cleared inside the helper).  Issue #614: the
+-                // helper also delivers the thread PID into the parent's
+-                // saved return slot (shared frame proof), so the call is
+-                // unconditional.
++                // helper also delivers the thread PID into a user-task
++                // parent's saved return slot (shared frame proof; #794
++                // refuses kernel-task parents), so unconditional.
+                 (void)Scheduler::deliver_wait_status(*p, t->exit_code, t->id);
+                 // Issue #590 INV-WAIT-5: the parent owns this corpse; no
+                 // zombie path and no deferred kill may free it while the
+diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
+index 30d51ccca..f4777b506 100644
+--- a/src/kernel/task/scheduler.hpp
++++ b/src/kernel/task/scheduler.hpp
+@@ -957,8 +957,9 @@ class Scheduler {
+     /// @param parent Waiting parent whose status slot is written and cleared.
+     /// @param code Child exit code to store.
+      /// @param pid Child PID for the parent's saved return-value slot
+-     ///        (issue #614: written via the shared wait_pid_slot proof;
+-     ///        skipped when the parent frame is not provably safe).
++     ///        (issue #614: user-task parents only — issue #794 refuses
++     ///        kernel-task parents on every arch; not provably safe ->
++     ///        skipped).
+     /// @return false when the store faulted (delivery skipped), true otherwise.
+     [[nodiscard]] static bool deliver_wait_status(TaskControlBlock &parent,
+                                                  uint64_t code,
+@@ -1001,12 +1002,11 @@ class Scheduler {
+     ///        wake), so a waitpid parent is readied via wake_waiting_parent
+     ///        and collects through the second residence.
+     ///        Issue #597 / INV-597-1: the a0/RAX override is written only
+-    ///        via the shared wait_pid_slot proof (issue #614), which
+-    ///        supersedes the is_user_ gate: the slot is written exactly
+-    ///        when the parent is provably switched-out with a valid save
+-    ///        frame — aarch64 kernel-task parents included (full save
+-    ///        area); x86_64/riscv64 kernel parents refused (no return
+-    ///        slot in their switch frame).
++    ///        via the shared wait_pid_slot proof (issue #614), gated on a
++    ///        provably switched-out user trap frame; kernel parents are
++    ///        refused on every arch (issue #794: aarch64 kernel saved x0
++    ///        is a live preemption-point register, the same class as the
++    ///        x86_64 #614 regression; riscv64 has no ABI return slot).
+     /// @param child The just-terminated child task.
+     /// @return WakeResult telling a KILL arm whether the corpse now has
+     ///         a collecting parent (PARENT_COLLECTS: keep parented, skip
+diff --git a/src/kernel/task/scheduler_integrity.cpp b/src/kernel/task/scheduler_integrity.cpp
+index a5148cb05..cfb16e340 100644
+--- a/src/kernel/task/scheduler_integrity.cpp
++++ b/src/kernel/task/scheduler_integrity.cpp
+@@ -577,14 +577,11 @@ uint64_t *wait_pid_slot(TaskControlBlock &parent) noexcept {
+     const volatile uint64_t *frame =
+         reinterpret_cast<const volatile uint64_t *>(saved_sp);
+ #if defined(CONFIG_ARCH_AARCH64)
+-    // vectors.S save area: x0-x30 (+0..240), sp_el0 (+248), ELR (+256),
+-    // SPSR (+264).  Unlike x86_64, EVERY aarch64 switch goes through this
+-    // full save area (el0_sync/el1_irq share the save_all macro), so
+-    // offset 0 is the saved x0 for user and kernel tasks alike — this is
+-    // the slot issue #614's EL0-fault waitpid contract (and its arch test
+-    // in test_aarch64.cpp) expects the PID in.  The ELR/SPSR proof
+-    // mirrors switch_to_task's dispatch guard: nonzero ELR plus a sane
+-    // exception-return mode (EL0t/EL1h).
++    // Kernel-task parent: saved x0 is live preemption-point register (#794).
++    if (!parent.is_user_) {
++        return nullptr;
 +    }
-+}
-+
- } // namespace
- #endif
++    // vectors.S EL0 save: slot 0 = saved x0 (#614); ELR/SPSR guard proof.
+     const uint64_t elr = frame[256 / 8];
+     const uint64_t spsr = frame[264 / 8];
+     const uint64_t mode = spsr & 0xFULL;
+diff --git a/src/kernel/task/scheduler_integrity.hpp b/src/kernel/task/scheduler_integrity.hpp
+index faae68020..d6bfb6c62 100644
+--- a/src/kernel/task/scheduler_integrity.hpp
++++ b/src/kernel/task/scheduler_integrity.hpp
+@@ -279,19 +279,17 @@ TrapOwnerDisposition trap_owner_trip(const SchedTrapOwner &o, uint64_t sepc,
+ ///        parent is provably switched-out and the frame is provably a
+ ///        trap/save frame; nullptr otherwise (fail closed, never a
+ ///        partially-validated write — INV-APPLY/#597 class).
+-///        Gates, in order: (a) the parent is not current on any CPU;
+-///        (b) its saved SP lies inside its own kernel-stack range
+-///        (harness boot-stack exemption mirrors switch_to_task); (c) the
+-///        arch frame proof holds (aarch64: ELR != 0 and SPSR mode in
+-///        {EL0t, EL1h}; riscv64: user parent + SEPC != 0; x86_64: user
+-///        parent + dual-ordering validate_iret_frame).  Never logs,
+-///        locks, or allocates (wake-path safe); callers own the store.
+-///        Arch reach (issue #614): aarch64 saves the full register file
+-///        on every switch, so a KERNEL-task parent has a defined saved-x0
+-///        slot and gets the PID; x86_64 (callee-saved-only switch frame)
+-///        and riscv64 (interrupted caller-saved a0, no ABI return slot)
+-///        refuse kernel parents — their kernel waitpid returns by direct
+-///        C++ return, and writing the slot would corrupt a live register.
++///        Gates, in order: (a) a user-task parent only (kernel-task parents
++///        refused on every arch — issue #794: aarch64/x86_64 saved x0/RAX
++///        and riscv64 saved a0 are live preemption-point registers, not
++///        return slots); (b) not current on any CPU; (c) saved SP in its
++///        own kernel-stack range (harness boot-stack exemption mirrors
++///        switch_to_task); (d) arch frame proof holds (aarch64: ELR != 0
++///        and SPSR mode in {EL0t, EL1h}; riscv64: SEPC != 0; x86_64:
++///        dual-ordering validate_iret_frame). Never logs, locks, or
++///        allocates (wake-path safe); callers own the store. Only user
++///        trap frames carry a defined return slot (#614); kernel waitpid
++///        returns directly, so a kernel switch frame must not be written.
+ [[nodiscard]] uint64_t *wait_pid_slot(TaskControlBlock &parent) noexcept;
  
-@@ -271,6 +278,9 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
-             uint64_t zcode = 0;
-             if (Scheduler::collect_zombie_child(*cur, target_pid, zid,
-                                                 zcode)) {
-+#if CONFIG_PROC_MGR
-+                reclaim_proc_mgr_holds();
-+#endif
-                 if (status_ptr) {
-                     // MP-4 (SMAP): user write via safe_copy_to_user
-                     // (stac-wrapped); kernel-task callers write directly.
-@@ -315,10 +325,19 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
-                 }
-             }
-             uint64_t cid = child->id;
-+            uint32_t child_gen = child->generation;
-             cur->remove_child(child);
-             child->cleanup();
-             Scheduler::remove_task(*child);
-             delete child;
-+#if CONFIG_PROC_MGR
-+            // release() drains all parked holds first (including this
-+            // child's parked entry), then clears a still-occupied hold.
-+            if (auto *holder = proc_mgr_proxy::proc_mgr_holder()) {
-+                (void)proc_tcb_caps::release(*holder, cid, child_gen);
-+            }
-+#endif
-+            (void)child_gen;
-             return cid;
-         }
-         if (arg2 & 1)
-@@ -430,6 +449,9 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
-             uint64_t zcode = 0;
-             if (Scheduler::collect_zombie_child(*cur, target_pid, zid,
-                                                 zcode)) {
-+#if CONFIG_PROC_MGR
-+                reclaim_proc_mgr_holds();
-+#endif
-                 if (status_ptr) {
-                     if (syscall_is_user_task()) {
-                         if (!safe_copy_to_user(status.unsafe_ptr(), &zcode,
-diff --git a/src/kernel/proc/proc_tcb_caps.cpp b/src/kernel/proc/proc_tcb_caps.cpp
-index 9e33d6b96..b368f047b 100644
---- a/src/kernel/proc/proc_tcb_caps.cpp
-+++ b/src/kernel/proc/proc_tcb_caps.cpp
-@@ -55,9 +55,8 @@ namespace {
- ///        under the table lock, mint window) → occupied (publish, only when
- ///        the slot is still reserved for this holder/target) → free
- ///        (release) or reclaim_pending (funnel: target died, holder alive;
--///        the live CNode slot is reaped lazily by drain_reclaim in the
--///        holder's own syscall context) → free. Holder death clears by
--///        index only (the holder's CNode teardown already released the
-+///        reaped later by drain_reclaim/reclaim_pending) → free. Holder
-+///        death clears by index only (CNode teardown already released the
- ///        wrappers and pruned the edges).
- struct HoldSlot {
-     bool occupied = false;
-@@ -157,16 +156,12 @@ bool rollback_claim(uint32_t idx, const TaskControlBlock &holder,
-     return true;
- }
- 
--/// @brief Reap this holder's reclaim_pending slots in the holder's own
--///        syscall context (holder is the caller: provably alive, so its
--///        CNode* cannot be torn down under us). Harvests the (slot, gen)
--///        pairs under the table lock, clears the entries, then issues the
--///        gen-checked remove_if calls after the lock is released (never
--///        nested — INV-DERIV-1). Called at the top of hold() and
--///        release(); lookup() stays read-only and never calls this.
--///        A null cspace with a matching entry is unreachable (a live
--///        holder generation never had its CNode disposed); the index is
--///        still cleared so the table cannot wedge.
-+/// @brief Reap this holder's reclaim_pending slots: harvest (slot, gen)
-+///        pairs under the table lock, clear entries, then run gen-checked
-+///        remove_if after unlock (INV-DERIV-1). Called by hold()/release()
-+///        and by reclaim_pending() after waitpid reap (accepted
-+///        proc_mgr_holder() liveness pin, same as fork paths). Null cspace
-+///        still clears the index so the table cannot wedge.
- void drain_reclaim(TaskControlBlock &holder) noexcept {
-     uint32_t pending_slots[CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS] = {};
-     uint32_t pending_gens[CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS] = {};
-@@ -524,21 +519,19 @@ errors::ProcError release(TaskControlBlock &holder, uint64_t target_pid,
-     return errors::PROC_ERR_OK;
- }
- 
-+void reclaim_pending(TaskControlBlock &holder) noexcept { drain_reclaim(holder); }
-+
- void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept {
-     if (__atomic_load_n(&g_live_holds, __ATOMIC_ACQUIRE) == 0) {
-         return;
+ } // namespace sched_verify
+diff --git a/src/kernel/task/scheduler_lifecycle.cpp b/src/kernel/task/scheduler_lifecycle.cpp
+index 52cbd1b74..66bd2ce76 100644
+--- a/src/kernel/task/scheduler_lifecycle.cpp
++++ b/src/kernel/task/scheduler_lifecycle.cpp
+@@ -654,18 +654,17 @@ bool Scheduler::deliver_wait_status(TaskControlBlock &parent,
+     // return-value slot (x0 on aarch64, RAX on x86_64, a0 on riscv64).
+     // The shared frame proof fails closed — it is the only gate that may
+     // write a saved context frame:
++    //   * the parent must be a user task — kernel-task switch frames are
++    //     refused on every arch: aarch64/x86_64 saved x0/RAX and riscv64
++    //     saved a0 are live registers, not return slots (issue #614/#794;
++    //     aarch64: child PID written into blocked parent's saved x0
++    //     faulted find_wait_child_by_id on parent reference 0x13),
+     //   * the parent must not be current on any CPU (INV-APPLY/#597: a
+     //     BLOCKED state does not imply switched-out; writing a live
+     //     kernel frame planted a return value on a live return address),
+     //   * its saved SP must lie in its own kernel stack (harness
+     //     boot-stack exemption mirrors switch_to_task),
+     //   * the frame must be a provable trap/save frame per arch.
+-    // Kernel-task parents are covered on aarch64 only (full-register save
+-    // area, x0 at slot 0); x86_64/riscv64 refuse them — their kernel
+-    // switch frame carries no return-value slot, and writing one corrupts
+-    // a live register (x86_64 core_sched regression, see wait_pid_slot).
+-    // On aarch64 the pre-#614 is_user_ gate skipped them, which is the
+-    // #614 defect itself.
+     // Single 8-byte store, no lock, no allocation, no logging (wake-path
+     // safe: runs under the scheduler lock, possibly IRQ-masked).
+     if (pid != 0) {
+@@ -806,8 +805,9 @@ Scheduler::WakeResult Scheduler::wake_waiting_parent(
+         // Issue #614: the saved-return-slot PID write lives in
+         // deliver_wait_status (shared wait_pid_slot proof, above).  The
+         // old inline store was gated on is_user_ and wrote an
+-        // unvalidated frame; the shared proof covers kernel-task parents
+-        // too and refuses a live or non-trap frame (INV-597-1 keeps the
++        // unvalidated frame; the shared proof now refuses kernel-task
++        // parents on every arch (issue #794) and accepts only a
++        // provably switched-out user trap frame (INV-597-1 keeps the
+         // riscv64 a0 slot, OFF_A0 == 72).
      }
--    // Index-only clear under the table lock; no CNode* is captured and no
--    // remove_if runs here. A dead target with a live holder parks the
--    // entry as reclaim_pending (the live CNode slot is reaped lazily by
--    // drain_reclaim in the holder's own syscall context, where the holder
--    // is the caller and provably alive). A dead holder clears by index
--    // only: the holder's CNode teardown already released the wrappers and
--    // pruned the edges (CNode::dispose forget_node + per-slot release).
--    // A reserved claim naming a dead target is cleared to free (the
--    // in-flight publish re-checks and fails closed with STALE_PID).
--    // Idempotent across double-publish: a cleared or parked entry is a
--    // generation-mismatch no-op on the second call.
-+    // Index-only clear under the table lock; no CNode* captured/remove_if
-+    // here. Dead target + live holder parks as reclaim_pending (reaped
-+    // later by drain_reclaim/reclaim_pending); dead holder clears by index
-+    // only (CNode teardown already released wrappers/edges). Reserved
-+    // claim naming dead target clears to free (publish re-checks, fails
-+    // closed STALE_PID). Idempotent across double-publish: cleared entry
-+    // no-op; already-parked entry left intact (slot still live).
-     SpinLockGuard<sync::SpinLock> table_guard(g_hold_lock);
-     for (uint32_t idx = 0; idx < kMaxHeldTcbCaps; ++idx) {
-         HoldSlot &slot_entry = g_hold_slots[idx];
-@@ -555,6 +548,9 @@ void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept {
-         if (!holder_dead && !target_dead) {
-             continue;
-         }
-+        // Parked entry: repeat publish keeps index and CNode slot intact.
-+        if (!holder_dead && target_dead && slot_entry.reclaim_pending)
-+            continue;
-         if (!holder_dead && target_dead && slot_entry.occupied) {
-             slot_entry.occupied = false;
-             slot_entry.reclaim_pending = true;
-diff --git a/src/kernel/proc/proc_tcb_caps.hpp b/src/kernel/proc/proc_tcb_caps.hpp
-index f41b0701b..35b45b7f5 100644
---- a/src/kernel/proc/proc_tcb_caps.hpp
-+++ b/src/kernel/proc/proc_tcb_caps.hpp
-@@ -60,10 +60,9 @@ static_assert(kMaxHeldTcbCaps <= CONFIG_CSLOT_COUNT,
- ///        a cleared claim fails closed with STALE_PID, never overwriting
- ///        another holder's re-claim of the freed slot).
- ///        A hold's CNode slot may be reclaimed lazily: when the target
--///        dies with a live holder, the funnel parks the entry and the
--///        holder reaps it with a gen-checked remove_if in its own syscall
--///        context (drain_reclaim at the top of hold()/release(); bounded
--///        and fail-closed, never a panic). A dead holder's slots are
-+///        dies with a live holder, the funnel parks the entry and it is
-+///        reaped by hold()/release() or reclaim_pending() (bounded,
-+///        fail-closed, never a panic). A dead holder's slots are
- ///        reclaimed by CNode::dispose — the funnel clears those entries by
- ///        index only and never dereferences a foreign CNode*.
- /// @param holder Task whose CSpace receives the cap (ensure_cspace'd here).
-@@ -109,18 +108,19 @@ TaskControlBlock *lookup(TaskControlBlock &holder, uint64_t target_pid,
- errors::ProcError release(TaskControlBlock &holder, uint64_t target_pid,
-                          uint32_t target_gen) noexcept;
- 
--/// @brief Funnel hook: drop every hold naming (dead_pid, dead_gen),
--///        whether as target (child died: the holder's CNode slot is
--///        parked for lazy reclaim by drain_reclaim in the holder's own
--///        syscall context) or as holder (holder died: its CNode teardown
--///        already released the wrappers and pruned the edges — clear the
--///        index only).
-+/// @brief Drain this holder's parked target-death reclaims (waitpid
-+///        post-reap hook; accepted proc_mgr_holder() liveness pin).
-+void reclaim_pending(TaskControlBlock &holder) noexcept;
-+
-+/// @brief Funnel hook: drop every hold naming (dead_pid, dead_gen):
-+///        target death parks the holder's CNode slot for drain_reclaim or
-+///        reclaim_pending(); holder death's CNode teardown already
-+///        released wrappers/edges — clear the index only.
- ///        Locking: caller holds IrqGuard with scheduler_lock_ NOT held
- ///        (publish_task_death contract); takes only the table leaf lock
- ///        (never nested — INV-DERIV-1: no CNode slot lock is ever held
- ///        across a derivation-table call, and no CNode* is captured here
--///        at all). Idempotent: a cleared or parked entry is a
--///        generation-mismatch no-op. No logging.
-+///        at all). Idempotent: cleared entry no-op; parked entry intact.
- /// @param dead_pid Terminated task id.
- /// @param dead_gen Terminated task generation at death.
- void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept;
-diff --git a/src/kernel/task/taskdefs.cpp b/src/kernel/task/taskdefs.cpp
-index aca1334ed..f8c66d641 100644
---- a/src/kernel/task/taskdefs.cpp
-+++ b/src/kernel/task/taskdefs.cpp
-@@ -390,7 +390,7 @@ uint64_t pd_pid_proc_mgr() {
-     return kernel::proc::proc_mgr_proxy::get_proc_mgr_pid();
- }
- void pd_set_proc_mgr(uint64_t pid) {
--    kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid);
-+    kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid); // boot CNode pre-created
- }
- #endif
- // ── Task definition table ────────────────────────────────────────────────
-@@ -533,13 +533,8 @@ constexpr TaskDef g_task_defs[] = {
-      ServerMode::SPORADIC, pd_restart_procfs_srv, 12},
- #endif
- #if CONFIG_PROC_MGR
--    // proc-mgr: process policy PD (issue #564 F11, strangler step b).
--    // §8.10 ordering (literal): this row lands BEFORE the dispatch MOVE
--    // takes effect (the knob-gated flip) — the SDF row + restart hook
--    // precede any verdict-routed syscall. Sporadic server SS(1,10,0);
--    // policy + verdicts only, no device caps. Appended (not inserted) so
--    // earlier PD PIDs are stable (vfsd 2, iocd 3, ...). Restart class:
--    // restartable (Q12 critical = supervisor + mem-mgr only).
-+    // proc-mgr: process policy PD (#564 F11); row precedes dispatch MOVE,
-+    // appended for stable earlier PIDs; SS(1,10,0), policy-only, restartable.
-     {"proc-mgr", TaskType::SPORADIC_SERVER, true, nullptr,
-      "bin/proc-mgr.c.elf", 4, 10, 0, 1, 10, 0, "proc-mgr",
-      pd_set_proc_mgr, pd_pid_proc_mgr, 1, 0, false,
-@@ -1029,6 +1024,9 @@ void reboot_from_table() {
-         }
-         if (def.type == TaskType::SPORADIC_SERVER) {
-             def.set_pid_fn(task->id);
-+#if CONFIG_PROC_MGR
-+            if (def.set_pid_fn == pd_set_proc_mgr) task->ensure_cspace();
-+#endif
-             if (def.on_restart_fn != nullptr) {
-                 daemon::register_daemon_ex(
-                     def.daemon_name, def.elf_path, def.set_pid_fn,
+     p->waiting_child_pid = 0;

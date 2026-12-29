@@ -279,19 +279,17 @@ TrapOwnerDisposition trap_owner_trip(const SchedTrapOwner &o, uint64_t sepc,
 ///        parent is provably switched-out and the frame is provably a
 ///        trap/save frame; nullptr otherwise (fail closed, never a
 ///        partially-validated write — INV-APPLY/#597 class).
-///        Gates, in order: (a) the parent is not current on any CPU;
-///        (b) its saved SP lies inside its own kernel-stack range
-///        (harness boot-stack exemption mirrors switch_to_task); (c) the
-///        arch frame proof holds (aarch64: ELR != 0 and SPSR mode in
-///        {EL0t, EL1h}; riscv64: user parent + SEPC != 0; x86_64: user
-///        parent + dual-ordering validate_iret_frame).  Never logs,
-///        locks, or allocates (wake-path safe); callers own the store.
-///        Arch reach (issue #614): aarch64 saves the full register file
-///        on every switch, so a KERNEL-task parent has a defined saved-x0
-///        slot and gets the PID; x86_64 (callee-saved-only switch frame)
-///        and riscv64 (interrupted caller-saved a0, no ABI return slot)
-///        refuse kernel parents — their kernel waitpid returns by direct
-///        C++ return, and writing the slot would corrupt a live register.
+///        Gates, in order: (a) a user-task parent only (kernel-task parents
+///        refused on every arch — issue #794: aarch64/x86_64 saved x0/RAX
+///        and riscv64 saved a0 are live preemption-point registers, not
+///        return slots); (b) not current on any CPU; (c) saved SP in its
+///        own kernel-stack range (harness boot-stack exemption mirrors
+///        switch_to_task); (d) arch frame proof holds (aarch64: ELR != 0
+///        and SPSR mode in {EL0t, EL1h}; riscv64: SEPC != 0; x86_64:
+///        dual-ordering validate_iret_frame). Never logs, locks, or
+///        allocates (wake-path safe); callers own the store. Only user
+///        trap frames carry a defined return slot (#614); kernel waitpid
+///        returns directly, so a kernel switch frame must not be written.
 [[nodiscard]] uint64_t *wait_pid_slot(TaskControlBlock &parent) noexcept;
 
 } // namespace sched_verify

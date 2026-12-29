@@ -299,9 +299,10 @@ void fault_wait_parent_entry() {
     while (self->state == kernel::TaskState::BLOCKED)
         arch::hlt();
     ctx->resumed_ = true;
-    // Capture the saved-x0 PID return immediately: the wake wrote it into
-    // this frame's slot 0, but any later switch-out would overlay slot 0
-    // with live x0.  The harness cannot read it reliably post-mortem.
+    // Issue #794: a kernel-task parent's saved x0 is a live
+    // preemption-point register, so wait_pid_slot refuses kernel parents
+    // on every arch; the wake writes no PID into this frame.  Capture
+    // slot 0 to assert the refusal (PID reaches user EL0 frames only).
     auto *sp = reinterpret_cast<uint64_t *>(self->context.sp_el0);
     ctx->slot0_ = (sp != nullptr) ? sp[0] : 0;
     // Self-terminate via the full path (task context — safe), then park:
@@ -313,11 +314,13 @@ void fault_wait_parent_entry() {
 }
 }  // namespace
 
-// Issue #217: fault kill must wake a parent blocked in waitpid with the
-// child's PID (saved-x0 slot) + status -SIGSEGV.  Kernel parent (prio 20)
-// blocks in real WAITPID on the poisoned-ELR loader child (prio 11);
-// the EL0 fault → handler marks TERMINATED, wakes the parent, switches
-// away.  No EL0/userspace changes: the child never executes userspace.
+// Issue #217: fault kill must wake a parent blocked in waitpid with
+// status -SIGSEGV.  Kernel parent (prio 20) blocks in real WAITPID on the
+// poisoned-ELR loader child (prio 11); the EL0 fault → handler marks
+// TERMINATED, wakes the parent, switches away.  Issue #794: kernel-task
+// parents get no saved-x0 PID write on any arch (live register), so the
+// test asserts the refusal (slot0 != child_id).  No EL0/userspace
+// changes: the child never executes userspace.
 JARVIS_TEST(aarch64_el0_fault_wakes_waitpid_parent, "PRE: none | POST: none") {
     using namespace kernel;
     FaultWaitContext ctx{};
@@ -378,7 +381,8 @@ JARVIS_TEST(aarch64_el0_fault_wakes_waitpid_parent, "PRE: none | POST: none") {
     JARVIS_ASSERT_FMT(
         status == static_cast<uint64_t>(-static_cast<int64_t>(Signal::SIGSEGV)),
         "status is not -SIGSEGV");
-    JARVIS_ASSERT_FMT(slot0 == child_id, "saved-x0 PID return missing");
+    JARVIS_ASSERT_FMT(slot0 != child_id,
+                      "kernel parent saved-x0 was overwritten with PID");
     JARVIS_TEST_PASS();
 }
 #include <lib/string.hpp>

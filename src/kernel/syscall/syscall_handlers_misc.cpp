@@ -171,9 +171,9 @@ uint64_t Syscall::sys_exit(uint64_t arg0, uint64_t, uint64_t, uint64_t,
                     // AND writable at waitpid entry but the store stays armed
                     // against remap races and uncertified kernel-task slots).
                     // Issue #614: the helper also delivers the child PID into
-                    // the parent's saved return-value slot (shared frame
-                    // proof, kernel-task parents included), so the call is
-                    // unconditional.
+                    // a user-task parent's saved return-value slot (shared
+                    // frame proof; issue #794 refuses kernel-task parents on
+                    // every arch), so the call is unconditional.
                     (void)Scheduler::deliver_wait_status(*p, t->exit_code,
                                                          t->id);
                     // Issue #590 INV-WAIT-5: the parent owns this corpse;

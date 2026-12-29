@@ -1,0 +1,6 @@
+ATTEMPT 1 rc=124 crash=0 last=[S: core_task          task_exit_frees_page_tables_correctly                              10/59: PASS]
+ATTEMPT 2 rc=124 crash=0 last=[S: core_task          task_exit_cleans_all_ipc_objects                                    8/59: PASS]
+ATTEMPT 3 rc=0 crash=0 last=[S: core_task          object_budget_walk_bound                                           59/59: PASS]
+ATTEMPT 4 rc=124 crash=0 last=[S: core_task          lifecycle_zombie_no_waker                                          15/59: PASS]
+ATTEMPT 5 rc=124 crash=0 last=[S: core_task          lifecycle_zombie_no_waker                                          15/59: PASS]
+ATTEMPT 6 rc=124 crash=0 last=[S: core_task          lifecycle_zombie_no_waker                                          15/59: PASS]

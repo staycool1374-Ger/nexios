@@ -1,0 +1,43 @@
+test_task_exit_wakes_blocked_senders () at /work/nexios/src/kernel/test/test_task_lifecycle.cpp:181
+181	    while (sender->state != TaskState::TERMINATED)
+===== HANG STATE =====
+pc             0xffff800040212dd4  0xffff800040212dd4 <test_task_exit_wakes_blocked_senders()+472>
+sp             0xffff900000032890  0xffff900000032890
+cpsr           0x20000345          536871749
+x0             0xdd                221
+x1             0xffff800040ba20b0  -140736402415440
+x2             0x0                 0
+x3             0x0                 0
+x19            0xffff800041113000  -140736396709888
+x20            0xffff800041117000  -140736396693504
+x21            0xffff800047fff000  -140736280399872
+x22            0x9                 9
+x29            0xffff900000032890  -123145302103920
+x30            0xffff800040212dcc  -140736412439092
+#0  test_task_exit_wakes_blocked_senders () at /work/nexios/src/kernel/test/test_task_lifecycle.cpp:181
+#1  0xffff800040090ef4 in kernel::test::run_one (tc=..., test_class=..., test_num=..., total_tests=..., snapshot_ok=...) at /work/nexios/src/lib/test.cpp:508
+#2  0xffff80004009182c in kernel::test::run_filtered (required_flags=..., use_isolation=...) at /work/nexios/src/lib/test.cpp:706
+#3  0xffff800040091a20 in kernel::test::run_registered (required_flags=...) at /work/nexios/src/lib/test.cpp:842
+#4  0xffff800040223274 in init_task_main () at /work/nexios/src/kernel/kernel.cpp:687
+#5  0xffff8000400d8280 in kernel::_task_trampoline (entry=...) at /work/nexios/src/kernel/task/task.cpp:218
+#0  test_task_exit_wakes_blocked_senders () at /work/nexios/src/kernel/test/test_task_lifecycle.cpp:181
+181	    while (sender->state != TaskState::TERMINATED)
+receiver = 0xffff800041117000
+r_id = <optimized out>
+send_result = 0
+sctx = {recv_ = 18, out_ = 18446620928407447848}
+sender = 0xffff800041113000
+$1 = 0xffff800041117000
+$2 = 0xffff800041113000
+$3 = 221
+$4 = 221
+$5 = 15987178197214944733
+$6 = 15987178197214944733
+$7 = 221
+$8 = 221
+$9 = 0xdddddddddddddddd
+$10 = 0xdddddddddddddddd
+ticks=30570 need_resched0=0 save_rsp0=0x0 lock_depth0=0 isr_nesting=0 gen0=10 loadtop0=0xffff900000099000 cur=0xffff80004101f000
+irqguard0=0 idle=0xffff80004101b000
+===== END HANG STATE =====
+[Inferior 1 (process 1) detached]

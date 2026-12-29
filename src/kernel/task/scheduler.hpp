@@ -957,8 +957,9 @@ class Scheduler {
     /// @param parent Waiting parent whose status slot is written and cleared.
     /// @param code Child exit code to store.
      /// @param pid Child PID for the parent's saved return-value slot
-     ///        (issue #614: written via the shared wait_pid_slot proof;
-     ///        skipped when the parent frame is not provably safe).
+     ///        (issue #614: user-task parents only — issue #794 refuses
+     ///        kernel-task parents on every arch; not provably safe ->
+     ///        skipped).
     /// @return false when the store faulted (delivery skipped), true otherwise.
     [[nodiscard]] static bool deliver_wait_status(TaskControlBlock &parent,
                                                  uint64_t code,
@@ -1001,12 +1002,11 @@ class Scheduler {
     ///        wake), so a waitpid parent is readied via wake_waiting_parent
     ///        and collects through the second residence.
     ///        Issue #597 / INV-597-1: the a0/RAX override is written only
-    ///        via the shared wait_pid_slot proof (issue #614), which
-    ///        supersedes the is_user_ gate: the slot is written exactly
-    ///        when the parent is provably switched-out with a valid save
-    ///        frame — aarch64 kernel-task parents included (full save
-    ///        area); x86_64/riscv64 kernel parents refused (no return
-    ///        slot in their switch frame).
+    ///        via the shared wait_pid_slot proof (issue #614), gated on a
+    ///        provably switched-out user trap frame; kernel parents are
+    ///        refused on every arch (issue #794: aarch64 kernel saved x0
+    ///        is a live preemption-point register, the same class as the
+    ///        x86_64 #614 regression; riscv64 has no ABI return slot).
     /// @param child The just-terminated child task.
     /// @return WakeResult telling a KILL arm whether the corpse now has
     ///         a collecting parent (PARENT_COLLECTS: keep parented, skip

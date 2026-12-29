@@ -577,14 +577,11 @@ uint64_t *wait_pid_slot(TaskControlBlock &parent) noexcept {
     const volatile uint64_t *frame =
         reinterpret_cast<const volatile uint64_t *>(saved_sp);
 #if defined(CONFIG_ARCH_AARCH64)
-    // vectors.S save area: x0-x30 (+0..240), sp_el0 (+248), ELR (+256),
-    // SPSR (+264).  Unlike x86_64, EVERY aarch64 switch goes through this
-    // full save area (el0_sync/el1_irq share the save_all macro), so
-    // offset 0 is the saved x0 for user and kernel tasks alike — this is
-    // the slot issue #614's EL0-fault waitpid contract (and its arch test
-    // in test_aarch64.cpp) expects the PID in.  The ELR/SPSR proof
-    // mirrors switch_to_task's dispatch guard: nonzero ELR plus a sane
-    // exception-return mode (EL0t/EL1h).
+    // Kernel-task parent: saved x0 is live preemption-point register (#794).
+    if (!parent.is_user_) {
+        return nullptr;
+    }
+    // vectors.S EL0 save: slot 0 = saved x0 (#614); ELR/SPSR guard proof.
     const uint64_t elr = frame[256 / 8];
     const uint64_t spsr = frame[264 / 8];
     const uint64_t mode = spsr & 0xFULL;

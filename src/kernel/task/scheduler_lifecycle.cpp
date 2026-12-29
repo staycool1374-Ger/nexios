@@ -654,18 +654,17 @@ bool Scheduler::deliver_wait_status(TaskControlBlock &parent,
     // return-value slot (x0 on aarch64, RAX on x86_64, a0 on riscv64).
     // The shared frame proof fails closed — it is the only gate that may
     // write a saved context frame:
+    //   * the parent must be a user task — kernel-task switch frames are
+    //     refused on every arch: aarch64/x86_64 saved x0/RAX and riscv64
+    //     saved a0 are live registers, not return slots (issue #614/#794;
+    //     aarch64: child PID written into blocked parent's saved x0
+    //     faulted find_wait_child_by_id on parent reference 0x13),
     //   * the parent must not be current on any CPU (INV-APPLY/#597: a
     //     BLOCKED state does not imply switched-out; writing a live
     //     kernel frame planted a return value on a live return address),
     //   * its saved SP must lie in its own kernel stack (harness
     //     boot-stack exemption mirrors switch_to_task),
     //   * the frame must be a provable trap/save frame per arch.
-    // Kernel-task parents are covered on aarch64 only (full-register save
-    // area, x0 at slot 0); x86_64/riscv64 refuse them — their kernel
-    // switch frame carries no return-value slot, and writing one corrupts
-    // a live register (x86_64 core_sched regression, see wait_pid_slot).
-    // On aarch64 the pre-#614 is_user_ gate skipped them, which is the
-    // #614 defect itself.
     // Single 8-byte store, no lock, no allocation, no logging (wake-path
     // safe: runs under the scheduler lock, possibly IRQ-masked).
     if (pid != 0) {
@@ -806,8 +805,9 @@ Scheduler::WakeResult Scheduler::wake_waiting_parent(
         // Issue #614: the saved-return-slot PID write lives in
         // deliver_wait_status (shared wait_pid_slot proof, above).  The
         // old inline store was gated on is_user_ and wrote an
-        // unvalidated frame; the shared proof covers kernel-task parents
-        // too and refuses a live or non-trap frame (INV-597-1 keeps the
+        // unvalidated frame; the shared proof now refuses kernel-task
+        // parents on every arch (issue #794) and accepts only a
+        // provably switched-out user trap frame (INV-597-1 keeps the
         // riscv64 a0 slot, OFF_A0 == 72).
     }
     p->waiting_child_pid = 0;
