@@ -565,7 +565,11 @@ JARVIS_TEST(harness_buffer_unmap_stale_safe,
     // runner — pre-EDF it never dispatched (harness prio 10 > 5).  Under
     // global EDF it would run, terminate, and invalidate the Phase 2/4
     // page-table surgery below.
-    Scheduler::set_sched_policy(*task, SchedPolicy::FIXED);
+    const bool pin_ok_dbg = Scheduler::set_sched_policy(
+        *task, SchedPolicy::FIXED);
+    Logger::info("[UNMAPDBG] pin_ok=%u policy=%d",
+                 static_cast<unsigned>(pin_ok_dbg),
+                 static_cast<int>(task->sched_policy));
     // v0.4.0 MP-1: create() already assigned a private kernel-half PML4 —
     // do NOT overwrite it (that would leak the create()-allocated page).
     if (!task->get_page_table()) { JARVIS_TEST_PASS(); return; }
@@ -597,6 +601,11 @@ JARVIS_TEST(harness_buffer_unmap_stale_safe,
     constexpr uint64_t PT_P = 1ULL << 0;
     constexpr uint64_t PT_W = 1ULL << 1;
     constexpr uint64_t PT_U = 1ULL << 2;
+    Logger::info(
+        "[UNMAPDBG] p2 task=%p state=%d policy=%d pt=%lx",
+        reinterpret_cast<void *>(task), static_cast<int>(task->state),
+        static_cast<int>(task->sched_policy),
+        static_cast<unsigned long>(task->get_page_table()));
     auto *pml4 = reinterpret_cast<uint64_t *>(
         arch::HHDM_OFFSET + (task->get_page_table() & ~0xFFFULL));
     size_t pml4_idx = (va >> 39) & 0x1FF;
