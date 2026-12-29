@@ -116,6 +116,14 @@ JARVIS_TEST(cross_page_table_unmapped_returns_zero, "PRE: none | POST: none") {
     uint64_t retrieved = VMM::virt_to_phys_in_pml4(UNMAPPED_VA, pml4);
     JARVIS_ASSERT_EQ(0ULL, retrieved);
 
+    // Teardown: on riscv64 clone_kernel_pml4 deep-copies the L0[0]
+    // kernel MMIO/identity subtree (#205/#221: up to two private table
+    // pages beyond the root), and free_user_pages is the sanctioned
+    // teardown that frees that private subtree (vmm_teardown #786);
+    // the root is then freed directly. Bare free_page(pml4) strands
+    // the subtree (PMM +2 leak, observed on riscv64; x86_64 shares
+    // lower levels so the root is the only allocation).
+    VMM::free_user_pages(pml4);
     PMM::free_page(pml4);
     JARVIS_TEST_PASS();
 }

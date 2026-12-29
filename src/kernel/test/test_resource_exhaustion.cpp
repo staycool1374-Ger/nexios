@@ -139,6 +139,18 @@ TEST_CLASS(TaskLimitReached) {
         CHECK_NONFATAL(extra == nullptr);
     }
     if (extra) {
+        // Register before teardown: terminate_and_drain's terminate_err is
+        // refused STALE_REF (kForeign — "not the registry occupant for
+        // its own id") for a never-registered TCB, and the helper treats
+        // that refusal as "already gone" — but an unregistered task was
+        // never reachable by the scheduler at all, so the block leaks
+        // (allocated TCB + stack + IPC objects, off every list; observed
+        // on station KVM as Tasks +1 / PMM +17 [LEAK: restore] when the
+        // fast tick reaper recycles TCB slots so all 64 creates succeed
+        // and extra is non-null). add_task_named makes it reachable, then
+        // the normal terminate+drain reclaims it. On TCG the create loop
+        // exhausts the pool first (extra == nullptr), so the bug hid.
+        kernel::test::add_task_named(*extra, "limit");
         kernel::test::terminate_and_drain(*extra);
     }
 
@@ -153,9 +165,22 @@ TEST_CLASS(TaskLimitReached) {
         if (!tasks[i])
             continue;
         kernel::test::terminate_if_live(tasks[i]);
-        tasks[i] = nullptr;
     }
     Scheduler::drain_zombie_list();
+    // #792 family self-exit race: empty-bodied fill tasks that RAN self-
+    // terminate via the entry trampoline WITHOUT joining the zombie list,
+    // so the drain above cannot reclaim them.  Reap the still-valid
+    // TERMINATED survivors explicitly (is_valid skips blocks the drain
+    // already freed) before dropping the pointers.
+    for (uint64_t i = 0; i < created; ++i) {
+        if (!tasks[i])
+            continue;
+        if (TaskControlBlock::is_valid(tasks[i]) &&
+            tasks[i]->state == TaskState::TERMINATED) {
+            delete tasks[i];
+        }
+        tasks[i] = nullptr;
+    }
 
     CHECK_NONFATAL(Scheduler::task_count() == baseline);
 #undef CHECK_NONFATAL

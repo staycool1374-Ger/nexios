@@ -54,6 +54,7 @@
 #include <kernel/arch/io.hpp>
 #include <kernel/arch/irq_guard.hpp>
 #include <kernel/arch/timer.hpp>
+#include <kernel/test/resource_tracker.hpp>
 #include "test_sched_helpers.hpp"
 
 using namespace kernel;
@@ -972,6 +973,11 @@ JARVIS_TEST(fpu_ctx_user_interleave_isolation, "PRE: none | POST: none") {
 // FP flush), SYS_WAITPID/wake_waiting_parent, SYS_EXIT, drain.
 JARVIS_TEST(fpu_ctx_user_fork_inherits, "PRE: none | POST: none") {
     const uint64_t free_before = PMM::free_pages_ref();
+    // Cap-object baseline: the forked child's cap release is serviced by
+    // proc-mgr (the lowest-priority daemon) asynchronously after the
+    // parent's waitpid collects it — bounded-settle below.
+    kernel::test::ResourceCounters caps_base{};
+    kernel::test::ResourceTracker::instance().capture(caps_base);
 
     FpuUserWorker w{};
     bool spawned = fpu_fork_spawn(w, 0);
@@ -1017,6 +1023,19 @@ JARVIS_TEST(fpu_ctx_user_fork_inherits, "PRE: none | POST: none") {
 
     bool teardown_ok = true;
     fpu_user_teardown(&w, 1, &reached_exit, free_before, teardown_ok);
+
+    // Bounded settle for the child's async cap release: proc-mgr (prio 4,
+    // lowest) services the reaped child's cap teardown after the parent's
+    // waitpid returns; without this window the snapshot-restore leak check
+    // races the in-flight release (observed deterministically on aarch64
+    // + riscv64, KVM and TCG: CapObjects +2, CapSlots +1, MemPool[3,7]
+    // +1 each). If the release never lands the wait times out and the
+    // leak assert still fails — correctly.
+    (void)wait_until([&] {
+        kernel::test::ResourceCounters now{};
+        kernel::test::ResourceTracker::instance().capture(now);
+        return now.cap_objects <= caps_base.cap_objects;
+    }, kJoinBudgetTicks);
 
     JARVIS_ASSERT(alive_ok);
     JARVIS_ASSERT(blocked_ok);

@@ -33,10 +33,13 @@
 ///    advancing monotonically and the tick source keeps counting while
 ///    the wall-clock PD is gone; respawning drv-rtc resyncs the anchor
 ///    forward (never backwards) and the server stays alive.
+/// 4. fire_not_eaten_as_rpc_reply (#194 D5, INV-D5) — an in-flight async
+///    TIMERFD fire event must never surface as a sync RPC reply; the
+///    expiry is delivered via the blocking read path instead.
 ///
 /// ON-leg tests exercise the real timer-srv (CONFIG_TIMER_SRV +
 /// timer_srv_alive()). The OFF build has no timer-srv PD (the kernel
-/// wheel serves 80-83); the same three tests then cover the kernel-wheel
+/// wheel serves 80-83); the same tests then cover the kernel-wheel
 /// equivalent so the class is meaningful and green on both legs.
 
 #include <test.hpp>
@@ -452,8 +455,90 @@ JARVIS_TEST(srv_timer_rtc_disconnect, "PRE: none | POST: none") {
     JARVIS_TEST_PASS();
 }
 
+// Runmode: kernel
+// Testidea: an async TIMERFD fire event in flight must never be consumed
+//           as the reply of a concurrent sync timer RPC (issue #194 D5,
+//           INV-D5). Pre-fix the fire event shared MSG_TYPE_REPLY's
+//           type/size/sender with sync replies and stamp_from_try stamped
+//           every queued message from the server with the caller's token,
+//           so a TIMERFD_CREATE mid-fire returned the fire token as the
+//           RPC result (dev evidence: 3rd CREATE read back 0x200000000
+//           gen 2/idx 0 instead of the new slot).
+// Input: one short-deadline one-shot timerfd, then back-to-back
+//        TIMERFD_CREATE + close RPCs while the fire is in flight.
+// Expect: every CREATE returns a valid fd (never a fire token), every
+//         close returns 0, and the fire itself is still delivered via
+//         the blocking read path (8-byte count >= 1).
+// Depends: timer-srv MSG_TYPE_EVENT typing + typed reply selectors
+//          (INV-D5); kernel wheel timerfd (OFF leg — no RPC channel
+//          exists, same shape runs as a plain regression).
+JARVIS_TEST(srv_timer_fire_not_eaten_as_rpc_reply, "PRE: none | POST: none") {
+    const uint64_t live_before = time::TimerWheel::live_count(0);
+#if CONFIG_TIMER_SRV
+    if (time::timer_srv::timer_srv_alive()) {
+        // Fire source: one blocking one-shot timerfd, 3 ms out — the
+        // deadline lands in the middle of the RPC burst below.
+        const uint64_t fd = sys_call(83, 0, 0, 0, 0);
+        JARVIS_ASSERT_FMT(fd <= 0x7FFFFFFFULL, "timerfd_create rc=0x%lx", fd);
+        AbiItimer spec{};
+        spec.it_value.tv_sec = 0;
+        spec.it_value.tv_nsec = 3000000;
+        JARVIS_ASSERT_FMT(0ULL == sys_call(82, 1, fd,
+                                           reinterpret_cast<uint64_t>(&spec),
+                                           1),
+                          "timerfd arm rc=0x%lx", fd);
+        // Back-to-back sync RPCs racing the in-flight fire event: with the
+        // pre-D5 bug a queued fire token came back as one of these CREATE
+        // results (a huge 0x2xxxxxxxx "fd") or as a close reply. INV-D5's
+        // typed events keep the fire out of the reply channel.
+        for (size_t i = 0; i < 24; ++i) {
+            const uint64_t probe_fd = sys_call(83, 1, 0x800ULL, 0, 0);
+            JARVIS_ASSERT_FMT(probe_fd <= 0x7FFFFFFFULL,
+                              "CREATE i=%zu ate a fire token: 0x%lx", i,
+                              probe_fd);
+            JARVIS_ASSERT_FMT(0ULL == sys_call(11, probe_fd, 0, 0, 0),
+                              "close i=%zu rc=0x%lx", i, probe_fd);
+        }
+        // The expiry is delivered through the READ path, exactly once.
+        uint64_t count = 0;
+        JARVIS_ASSERT_EQ(8ULL, sys_call(10, fd,
+                                        reinterpret_cast<uint64_t>(&count), 8,
+                                        0));
+        JARVIS_ASSERT(count >= 1);
+        JARVIS_ASSERT_EQ(0ULL, sys_call(11, fd, 0, 0, 0));
+        JARVIS_ASSERT_EQ(live_before, drain_wheel_to_baseline(live_before));
+        JARVIS_ASSERT(time::timer_srv::timer_srv_alive());
+        JARVIS_TEST_PASS();
+        return;
+    }
+#endif
+    // OFF leg: the kernel wheel serves timerfds in-process — there is no
+    // IPC reply channel to eat an event, so the same shape runs as a
+    // plain create/arm/read/close regression.
+    const uint64_t fd = sys_call(83, 0, 0, 0, 0);
+    JARVIS_ASSERT(fd <= 0x7FFFFFFFULL);
+    AbiItimer spec{};
+    spec.it_value.tv_sec = 0;
+    spec.it_value.tv_nsec = 3000000;
+    JARVIS_ASSERT_EQ(0ULL, sys_call(82, 1, fd,
+                                    reinterpret_cast<uint64_t>(&spec), 1));
+    for (size_t i = 0; i < 24; ++i) {
+        const uint64_t probe_fd = sys_call(83, 1, 0x800ULL, 0, 0);
+        JARVIS_ASSERT(probe_fd <= 0x7FFFFFFFULL);
+        JARVIS_ASSERT_EQ(0ULL, sys_call(11, probe_fd, 0, 0, 0));
+    }
+    uint64_t count = 0;
+    JARVIS_ASSERT_EQ(8ULL, sys_call(10, fd, reinterpret_cast<uint64_t>(&count),
+                                    8, 0));
+    JARVIS_ASSERT(count >= 1);
+    JARVIS_ASSERT_EQ(0ULL, sys_call(11, fd, 0, 0, 0));
+    JARVIS_ASSERT_EQ(live_before, drain_wheel_to_baseline(live_before));
+    JARVIS_TEST_PASS();
+}
+
 void register_srv_timer_tests() {
     JARVIS_REGISTER_TEST(srv_timer_nanosleep_no_kernel_block);
     JARVIS_REGISTER_TEST(srv_timer_timerfd_multiplex);
     JARVIS_REGISTER_TEST(srv_timer_rtc_disconnect);
+    JARVIS_REGISTER_TEST(srv_timer_fire_not_eaten_as_rpc_reply);
 }

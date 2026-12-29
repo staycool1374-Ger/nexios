@@ -514,6 +514,93 @@ JARVIS_TEST(kernel_half_runtime_map_nx, "PRE: none | POST: none") {
     if (boot_rv_l1 != nullptr) {
         JARVIS_ASSERT_EQ(boot_rv_l1e, boot_rv_l1[rv_l1_idx]);
     }
+#elif defined(CONFIG_ARCH_AARCH64)
+    // Manual L1/L2 save/restore (aarch64 mirror of the riscv64 branch):
+    // the boot HHDM at the scratch VA uses large block descriptors, and
+    // map_page_err splits them into fresh tables which neither the
+    // snapshot rewind nor free_user_pages reclaims (kernel-half
+    // L0[256+] is never walked) — observed on station aarch64 as
+    // [LEAK: PMM +1]. The test restores the boot entries itself and
+    // frees the split tables (zero PMM delta).
+    constexpr uint64_t kAaPhysMask = ((1ULL << 48) - 1) & ~0xFFFULL;
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *aa_l0 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                               (VMM::get_kernel_pml4() &
+                                                kAaPhysMask));
+    const size_t aa_l0_idx = arch::ArchPageTable::pml4_index(SCRATCH_VA);
+    const size_t aa_l1_idx = arch::ArchPageTable::pdpt_index(SCRATCH_VA);
+    const size_t aa_l2_idx = arch::ArchPageTable::pd_index(SCRATCH_VA);
+    const uint64_t boot_aa_l0e = aa_l0[aa_l0_idx];
+    JARVIS_ASSERT((boot_aa_l0e & 0x3ULL) == 0x3ULL); // table descriptor
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *aa_l1 = reinterpret_cast<uint64_t *>(arch::HHDM_OFFSET +
+                                                (boot_aa_l0e & kAaPhysMask));
+    const uint64_t boot_aa_l1e = aa_l1[aa_l1_idx];
+    const bool aa_l1_was_block = ((boot_aa_l1e & 0x3ULL) == 0x1ULL);
+    // Fail loud on an unmapped boot shape (would need a full L1-subtree
+    // restore): the kernel-half walk must reach at least an L1 block.
+    JARVIS_ASSERT((boot_aa_l1e & 0x3ULL) == 0x3ULL ||
+                  (boot_aa_l1e & 0x3ULL) == 0x1ULL);
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    auto *aa_l2 = ((boot_aa_l1e & 0x3ULL) == 0x3ULL)
+                      ? reinterpret_cast<uint64_t *>(
+                            arch::HHDM_OFFSET +
+                            (boot_aa_l1e & kAaPhysMask))
+                      : nullptr;
+    const uint64_t boot_aa_l2e = (aa_l2 != nullptr)
+                                     ? aa_l2[aa_l2_idx]
+                                     : 0;
+    {
+        arch::IrqGuard irq_guard;
+        JARVIS_ASSERT(VMM::map_page_err(SCRATCH_VA, phys, false) ==
+                      errors::VMM_ERR_OK);
+        JARVIS_ASSERT(!VMM::pte_is_executable_in_pml4(
+            SCRATCH_VA, VMM::get_kernel_pml4()));
+        VMM::unmap_page(SCRATCH_VA);
+        if (aa_l1_was_block) {
+            // Split at L1: the fresh L2 holds 2 MiB block entries plus
+            // one table child (the fresh L3). Free table children, then
+            // the L2, and restore the boot 1 GiB block.
+            JARVIS_ASSERT((aa_l1[aa_l1_idx] & 0x3ULL) == 0x3ULL);
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            auto *split_l2 = reinterpret_cast<uint64_t *>(
+                arch::HHDM_OFFSET + (aa_l1[aa_l1_idx] & kAaPhysMask));
+            for (size_t i = 0; i < 512; ++i) {
+                const uint64_t e = split_l2[i];
+                if ((e & 0x3ULL) == 0x3ULL) {
+                    const uint64_t l3 = e & kAaPhysMask;
+                    JARVIS_ASSERT(PMM::is_allocated(l3));
+                    PMM::free_page(l3);
+                }
+            }
+            const uint64_t l2phys = aa_l1[aa_l1_idx] & kAaPhysMask;
+            JARVIS_ASSERT(PMM::is_allocated(l2phys));
+            PMM::free_page(l2phys);
+            aa_l1[aa_l1_idx] = boot_aa_l1e;
+        } else if (aa_l2 != nullptr) {
+            // Observed aarch64 boot shape (instrumented): the L1 entry is
+            // already a table and the L2 slot holds an invalid/garbage
+            // entry — the scratch VA is NOT a boot huge entry on aarch64.
+            // map_page_err therefore allocates a fresh L3 table under the
+            // existing L2 (or splits a 2 MiB block, same restore). The 4
+            // KiB leaf is gone with unmap; free the fresh table and put
+            // the boot bytes back (whatever they were) — zero PMM delta.
+            const uint64_t cur = aa_l2[aa_l2_idx];
+            if (cur != boot_aa_l2e) {
+                JARVIS_ASSERT((cur & 0x3ULL) == 0x3ULL);
+                const uint64_t l3phys = cur & kAaPhysMask;
+                JARVIS_ASSERT(PMM::is_allocated(l3phys));
+                PMM::free_page(l3phys);
+                aa_l2[aa_l2_idx] = boot_aa_l2e;
+            }
+        }
+        arch::ArchPageTable::tlb_flush(SCRATCH_VA);
+    }
+    JARVIS_ASSERT_EQ(boot_aa_l0e, aa_l0[aa_l0_idx]);
+    JARVIS_ASSERT_EQ(boot_aa_l1e, aa_l1[aa_l1_idx]);
+    if (aa_l2 != nullptr) {
+        JARVIS_ASSERT_EQ(boot_aa_l2e, aa_l2[aa_l2_idx]);
+    }
 #else
     JARVIS_ASSERT(VMM::map_page_err(SCRATCH_VA, phys, false) ==
                   errors::VMM_ERR_OK);

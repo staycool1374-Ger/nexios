@@ -500,6 +500,14 @@ JARVIS_TEST(smp_sched_percpu_add_denies_overloaded_cpu,
     gate.post();
     kernel::test::terminate_and_drain(*a);
     Scheduler::drain_zombie_list();
+    // #792 family self-exit race: once the gate opens, A's entry returns
+    // and the trampoline self-terminates it WITHOUT the zombie list, so
+    // the drain above cannot reclaim a task that already exited — reap
+    // explicitly (is_valid skips blocks the drain already freed).
+    if (TaskControlBlock::is_valid(a) &&
+        a->state == TaskState::TERMINATED) {
+        delete a;
+    }
     JARVIS_TEST_PASS();
 }
 

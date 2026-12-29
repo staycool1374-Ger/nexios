@@ -124,6 +124,18 @@ JARVIS_TEST(spinlock_contention, "PRE: none | POST: none") {
 
     auto guard = ScopeGuard([&]() {
         kernel::test::terminate_and_drain2(a, b);
+        // #792/#775: a worker that finished its loop self-terminates
+        // (state=TERMINATED via the entry trampoline) WITHOUT joining the
+        // zombie list — drain cannot reclaim it, so the whole TCB bundle
+        // leaks (MemPool[8]+1, PMM+17..19, Tasks+1, MsgQueues+1, Notifies
+        // +1, EventGroups+1 on riscv64/aarch64 KVM). Reap explicitly:
+        // is_valid() skips blocks the drain already freed (0xDD-poisoned).
+        if (TaskControlBlock::is_valid(a) &&
+            a->state == TaskState::TERMINATED)
+            delete a;
+        if (TaskControlBlock::is_valid(b) &&
+            b->state == TaskState::TERMINATED)
+            delete b;
     });
 
     // Yield repeatedly so the scheduler picks workers over the boot-stack

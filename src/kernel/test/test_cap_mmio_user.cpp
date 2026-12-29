@@ -68,6 +68,10 @@ JARVIS_TEST(mmio_user_map_dispatch_returns_user_va, "PRE: none | POST: none") {
     g_dev_phys = PMM::alloc_user_page();
     JARVIS_ASSERT(g_dev_phys != 0);
 
+    // #790: boot-time driver PDs hold legitimate registry slots; all
+    // live_count assertions are baseline-relative.
+    size_t base = cap::MmioUserMap::live_count();
+
     SimpleTaskPtr t = make_user_fixture();
     JARVIS_ASSERT(t.get() != nullptr);
     JARVIS_ASSERT(t->get_page_table() != 0);
@@ -83,14 +87,14 @@ JARVIS_TEST(mmio_user_map_dispatch_returns_user_va, "PRE: none | POST: none") {
                           static_cast<uint64_t>(CONFIG_CAP_MAX_MMIO_MAPS) *
                               CONFIG_USER_MMIO_REGION_SIZE);
     JARVIS_ASSERT(cap::MmioUserMap::is_owner(*t, va));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(1), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(1 + base, cap::MmioUserMap::live_count());
 
     // The mapping resolves to the device phys in the task's user PML4.
     JARVIS_ASSERT_EQ(g_dev_phys, VMM::virt_to_phys_in_pml4(va, t->get_page_table()));
 
     JARVIS_ASSERT(cap::MmioUserMap::unmap(*t, va));
     JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(va, t->get_page_table()));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
 
     mmio->release();
     PMM::free_page(g_dev_phys);
@@ -110,6 +114,8 @@ JARVIS_TEST(mmio_user_syscall_dispatch, "PRE: none | POST: none") {
     g_unmap_ret = 0;
     g_dev_phys = PMM::alloc_user_page();
     JARVIS_ASSERT(g_dev_phys != 0);
+    // #790: baseline-relative (boot driver PDs hold registry slots).
+    size_t base = cap::MmioUserMap::live_count();
 
     auto *t = TaskControlBlock::create(
         []() {
@@ -160,7 +166,7 @@ JARVIS_TEST(mmio_user_syscall_dispatch, "PRE: none | POST: none") {
 
     JARVIS_ASSERT(g_map_ret != static_cast<uint64_t>(-1));
     JARVIS_ASSERT(g_unmap_ret == 0);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
     PMM::free_page(g_dev_phys);
     JARVIS_TEST_PASS();
 }
@@ -176,6 +182,8 @@ JARVIS_TEST(mmio_user_map_rejects_io_and_revoked, "PRE: none | POST: none") {
     JARVIS_ASSERT(g_dev_phys != 0);
     SimpleTaskPtr t = make_user_fixture();
     JARVIS_ASSERT(t.get() != nullptr);
+    // #790: baseline-relative (boot driver PDs hold registry slots).
+    size_t base = cap::MmioUserMap::live_count();
 
     auto *io = cap::MmioCap::create(0x3F8, 8, arch::PciBarType::IO);
     JARVIS_ASSERT(io != nullptr);
@@ -188,7 +196,7 @@ JARVIS_TEST(mmio_user_map_rejects_io_and_revoked, "PRE: none | POST: none") {
     mmio->revoke();
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1),
                      cap::MmioUserMap::map(*t, *mmio));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
 
     mmio->release();
     io->release();
@@ -199,7 +207,7 @@ JARVIS_TEST(mmio_user_map_rejects_io_and_revoked, "PRE: none | POST: none") {
 // Runmode: kernel
 // Testidea: The map registry is bounded; exhausting it fails closed and
 //           unmap restores capacity.
-// Input: fill every slot; one more map
+// Input: fill every free slot; one more map
 // Expect: the overflow map returns -1; after unmap the slot is reusable
 // Depends: kernel::cap::MmioUserMap, CONFIG_CAP_MAX_MMIO_MAPS
 JARVIS_TEST(mmio_user_map_pool_exhaustion, "PRE: none | POST: none") {
@@ -208,22 +216,28 @@ JARVIS_TEST(mmio_user_map_pool_exhaustion, "PRE: none | POST: none") {
     JARVIS_ASSERT(g_dev_phys != 0);
     SimpleTaskPtr t = make_user_fixture();
     JARVIS_ASSERT(t.get() != nullptr);
-    cap::MmioCap *caps[MAX];
-    uint64_t vas[MAX];
-    for (int i = 0; i < MAX; ++i) {
-        // All caps wrap the SAME user phys (the registry keys slots by VA,
-        // not by phys; re-mapping one frame at different VAs is valid).
-        caps[i] = cap::MmioCap::create(g_dev_phys, arch::PAGE_SIZE,
+    // #790: boot driver PDs occupy map slots AND hold MmioCap objects
+    // (CONFIG_CAP_MAX_MMIO=16 is mostly consumed at boot). Fill only the
+    // free map headroom, and reuse ONE cap for every fill slot — the
+    // registry keys slots by VA, not by cap, and each live slot takes its
+    // own reference on the backing cap.
+    size_t base = cap::MmioUserMap::live_count();
+    size_t headroom = static_cast<size_t>(MAX) - base;
+    JARVIS_ASSERT_FMT(headroom >= 1,
+                      "no MMIO map headroom (base=%zu MAX=%d)", base, MAX);
+    auto *fill = cap::MmioCap::create(g_dev_phys, arch::PAGE_SIZE,
+                                      arch::PciBarType::MEMORY_32);
+    JARVIS_ASSERT(fill != nullptr);
+    auto *extra = cap::MmioCap::create(g_dev_phys, arch::PAGE_SIZE,
                                        arch::PciBarType::MEMORY_32);
-        JARVIS_ASSERT(caps[i] != nullptr);
-        vas[i] = cap::MmioUserMap::map(*t, *caps[i]);
+    JARVIS_ASSERT(extra != nullptr);
+    uint64_t vas[MAX];
+    for (size_t i = 0; i < headroom; ++i) {
+        vas[i] = cap::MmioUserMap::map(*t, *fill);
         JARVIS_ASSERT(vas[i] != static_cast<uint64_t>(-1));
         JARVIS_ASSERT(vas[i] != 0);
     }
     // Registry full — the next map fails closed.
-    auto *extra = cap::MmioCap::create(g_dev_phys, arch::PAGE_SIZE,
-                                       arch::PciBarType::MEMORY_32);
-    JARVIS_ASSERT(extra != nullptr);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), cap::MmioUserMap::map(*t, *extra));
     JARVIS_ASSERT_EQ(static_cast<size_t>(MAX), cap::MmioUserMap::live_count());
 
@@ -232,17 +246,17 @@ JARVIS_TEST(mmio_user_map_pool_exhaustion, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(static_cast<size_t>(MAX - 1), cap::MmioUserMap::live_count());
     uint64_t re = cap::MmioUserMap::map(*t, *extra);
     JARVIS_ASSERT(re != static_cast<uint64_t>(-1));
-    JARVIS_ASSERT_EQ(re, vas[0]); // slot 0 VA reused after release
+    JARVIS_ASSERT_EQ(re, vas[0]); // freed slot VA reused after release
     JARVIS_ASSERT(cap::MmioUserMap::unmap(*t, re));
-    // Unmap every remaining mapping (slots 1..MAX-1 were still live).
-    for (int i = 1; i < MAX; ++i)
+    // Unmap every remaining mapping (the rest of headroom is still live).
+    for (size_t i = 1; i < headroom; ++i)
         JARVIS_ASSERT(cap::MmioUserMap::unmap(*t, vas[i]));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
 
+    // All slot pins were dropped by the unmaps; release the caller refs.
+    fill->release();
     extra->release();
-    for (int i = 0; i < MAX; ++i)
-        caps[i]->release();
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
     PMM::free_page(g_dev_phys);
     JARVIS_TEST_PASS();
 }
@@ -260,6 +274,8 @@ JARVIS_TEST(mmio_user_unmap_wrong_owner, "PRE: none | POST: none") {
     SimpleTaskPtr b = make_user_fixture();
     JARVIS_ASSERT(a.get() != nullptr);
     JARVIS_ASSERT(b.get() != nullptr);
+    // #790: baseline-relative (boot driver PDs hold registry slots).
+    size_t base = cap::MmioUserMap::live_count();
 
     auto *mmio = cap::MmioCap::create(g_dev_phys, arch::PAGE_SIZE,
                                       arch::PciBarType::MEMORY_32);
@@ -269,7 +285,7 @@ JARVIS_TEST(mmio_user_unmap_wrong_owner, "PRE: none | POST: none") {
 
     JARVIS_ASSERT(!cap::MmioUserMap::unmap(*b, va));
     JARVIS_ASSERT(cap::MmioUserMap::is_owner(*a, va));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(1), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(1 + base, cap::MmioUserMap::live_count());
 
     JARVIS_ASSERT(cap::MmioUserMap::unmap(*a, va));
     mmio->release();
@@ -288,6 +304,8 @@ JARVIS_TEST(mmio_user_revoke_invalidates_mapping, "PRE: none | POST: none") {
     JARVIS_ASSERT(g_dev_phys != 0);
     SimpleTaskPtr t = make_user_fixture();
     JARVIS_ASSERT(t.get() != nullptr);
+    // #790: baseline-relative (boot driver PDs hold registry slots).
+    size_t base = cap::MmioUserMap::live_count();
 
     auto *mmio = cap::MmioCap::create(g_dev_phys, arch::PAGE_SIZE,
                                       arch::PciBarType::MEMORY_32);
@@ -297,7 +315,7 @@ JARVIS_TEST(mmio_user_revoke_invalidates_mapping, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(g_dev_phys, VMM::virt_to_phys_in_pml4(va, t->get_page_table()));
 
     mmio->revoke(); // must unmap the PTE + free the slot
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
     JARVIS_ASSERT(!cap::MmioUserMap::is_owner(*t, va));
     JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(va, t->get_page_table()));
 
@@ -316,6 +334,8 @@ JARVIS_TEST(mmio_user_cleanup_drains_maps, "PRE: none | POST: none") {
     uint64_t va = 0;
     g_dev_phys = PMM::alloc_user_page();
     JARVIS_ASSERT(g_dev_phys != 0);
+    // #790: baseline-relative (boot driver PDs hold registry slots).
+    size_t base = cap::MmioUserMap::live_count();
     {
         SimpleTaskPtr t = make_user_fixture();
         JARVIS_ASSERT(t.get() != nullptr);
@@ -324,14 +344,14 @@ JARVIS_TEST(mmio_user_cleanup_drains_maps, "PRE: none | POST: none") {
         JARVIS_ASSERT(mmio != nullptr);
         va = cap::MmioUserMap::map(*t, *mmio);
         JARVIS_ASSERT(va != static_cast<uint64_t>(-1));
-        JARVIS_ASSERT_EQ(static_cast<size_t>(1), cap::MmioUserMap::live_count());
+        JARVIS_ASSERT_EQ(1 + base, cap::MmioUserMap::live_count());
         // SimpleTaskPtr dtor: remove_task + cleanup -> MmioUserMap::drain_task.
         // Drop the creator ref (install_frame convention, issues #360/#371):
         // the registry pin is released by the death drain, the creator's
         // here — otherwise the cap outlives the test (+1 Cap/MemPool[2]).
         mmio->release();
     }
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
     JARVIS_ASSERT(!cap::MmioUserMap::is_owner(*Scheduler::current_task(), va));
     PMM::free_page(g_dev_phys);
     JARVIS_TEST_PASS();
@@ -349,6 +369,8 @@ JARVIS_TEST(mmio_user_map_unmap_zero_delta, "PRE: none | POST: none") {
     rt.capture(before);
     g_dev_phys = PMM::alloc_user_page();
     JARVIS_ASSERT(g_dev_phys != 0);
+    // #790: baseline-relative (boot driver PDs hold registry slots).
+    size_t base = cap::MmioUserMap::live_count();
 
     {
         SimpleTaskPtr t = make_user_fixture();
@@ -367,7 +389,7 @@ JARVIS_TEST(mmio_user_map_unmap_zero_delta, "PRE: none | POST: none") {
     rt.capture(after);
     JARVIS_ASSERT_EQ(before.cap_objects, after.cap_objects);
     JARVIS_ASSERT_EQ(before.pmm_pages_used, after.pmm_pages_used);
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::MmioUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::MmioUserMap::live_count());
     JARVIS_TEST_PASS();
 }
 
@@ -429,16 +451,13 @@ void register_cap_mmio_user_tests() {
     JARVIS_REGISTER_TEST(mmio_user_map_dispatch_returns_user_va);
     JARVIS_REGISTER_TEST(mmio_user_syscall_dispatch);
     JARVIS_REGISTER_TEST(mmio_user_map_rejects_io_and_revoked);
-    // #763: driver-PD MMIO caps consume CONFIG_CAP_MAX_MMIO_MAPS (8) in
-    // ON builds; these 6 tests assume a free MMIO map pool and run in the
-    // default OFF configuration (driver-PD MMIO ownership is covered by
-    // drivers / capability's PD-owned tests).
-#if !(CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD || CONFIG_DRIVER_PD_FB)
+    // #790: all live_count assertions are baseline-relative now (boot
+    // driver PDs legitimately occupy registry slots), so these run in every
+    // configuration; pool exhaustion fills only the free headroom.
     JARVIS_REGISTER_TEST(mmio_user_map_pool_exhaustion);
     JARVIS_REGISTER_TEST(mmio_user_unmap_wrong_owner);
     JARVIS_REGISTER_TEST(mmio_user_revoke_invalidates_mapping);
     JARVIS_REGISTER_TEST(mmio_user_cleanup_drains_maps);
     JARVIS_REGISTER_TEST(mmio_user_map_unmap_zero_delta);
     JARVIS_REGISTER_TEST(mmio_user_fork_child_not_inherited);
-#endif
 }

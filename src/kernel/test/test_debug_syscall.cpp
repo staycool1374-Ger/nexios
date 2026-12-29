@@ -855,9 +855,15 @@ TaskControlBlock *debug_spawn_faulter(uint64_t &stub_phys_out) {
         return nullptr;
     }
     if (!Scheduler::set_sched_policy(*t, SchedPolicy::FIXED)) {
-        debug_reap_child(t);
+        // Unmap + free BEFORE the reap: debug_reap_child frees the TCB
+        // (and its vspace), so reading get_page_table() after it is a
+        // use-after-free that GCC 13's -Wuse-after-free (fatal under the
+        // release legs' -Werror) hard-fails. The stub phys is freed
+        // explicitly because the reap's cleanup does not free mapped
+        // stub pages — same contract as the map-failure path above.
         VMM::unmap_page_in_pml4(kSpinStubVa, t->get_page_table());
         PMM::free_page(phys);
+        debug_reap_child(t);
         return nullptr;
     }
     me->add_child(t);
@@ -1905,10 +1911,24 @@ JARVIS_TEST(debug_death_publish_poisoned_server_skips_budget,
     JARVIS_ASSERT_FMT(scratch_phys != 0, "scratch map failed");
     uint64_t h = DebugCall(SyscallNumber::TASK_DEBUG_ATTACH, 1, t->id);
     JARVIS_ASSERT_FMT(h != 0 && h != Neg(kEbusy), "attach failed: 0x%lx", h);
-    t->sporadic_server = reinterpret_cast<decltype(live_server)>(
-        0xDDDDDDDDDDDDDDDDULL);
-    debug::debug_publish_death(*t);
-    t->sporadic_server = live_server;
+    // The poison window must be IRQ-atomic: t is a LIVE sporadic-registered
+    // task, and the on_tick replenishment walk probes
+    // is_poisoned_block(t->get_sporadic_server()) every tick WITHOUT a
+    // range pre-check (scheduler_tick.cpp:1187) — its probe load faults on
+    // the raw non-canonical sentinel (observed: riscv64 KVM station,
+    // first-chance load fault addr=0xdddddddddddddddd, 2/2 runs). In
+    // production the field only ever holds a real pointer or a
+    // freed-but-still-mapped block, never a non-canonical value — the raw
+    // sentinel is a test-only construct, so the test owns closing the
+    // window. IrqGuard keeps the sentinel visible ONLY to the guarded
+    // publish call under test.
+    {
+        arch::IrqGuard irq_guard{};
+        t->sporadic_server = reinterpret_cast<decltype(live_server)>(
+            0xDDDDDDDDDDDDDDDDULL);
+        debug::debug_publish_death(*t);
+        t->sporadic_server = live_server;
+    }
     uint64_t kind = 0;
     uint64_t addr = 0;
     uint64_t got_id = 0;
@@ -1957,7 +1977,18 @@ JARVIS_TEST(debug_death_publish_poisoned_tcb_no_fault,
     TaskControlBlock *dead = t;
     debug_reap_child(t);
     t = nullptr; // freed + poisoned by the reap; no further TCB access
+    // The publish below is a DELIBERATE dangling-TCB access — the test's
+    // whole point is the is_valid poison guard. GCC 13's -Wuse-after-free
+    // (enabled by -Wall, fatal under the release legs' -Werror) cannot
+    // model that contract, whether the access is direct, laundered
+    // through asm, or moved into another TU (the warning flags passing
+    // the pointer, period). The middle-end warning DOES respect the
+    // pragma machinery, so silence it for exactly this call; runtime
+    // behavior (and the guard under test) is unchanged.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wuse-after-free"
     debug::debug_publish_death(*dead);
+#pragma GCC diagnostic pop
     uint64_t kind = 0;
     uint64_t addr = 0;
     uint64_t got_id = 0;

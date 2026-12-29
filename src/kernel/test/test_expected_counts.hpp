@@ -300,7 +300,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"aperiodic_servers",     7,    0,       0      },  // DS/BG server modes
     {"sched_policy_srv",     14,   14,      14      },  // #568 kernel proxy: wire/SDF/pid cell/reset/self/fallback/target-live x2/tombstone/owner-dead/epoch/live-place/forced x2 (ON bodies)
     {"log_srv",              13,   13,      13      },  // #569 kernel proxy: wire/SDF/pid cell/reset/self x2/fallback/tombstone/owner-dead/epoch/stats/live-read/forced-epoch (ON bodies)
-    {"srv_timer",             3,    0,       0      },  // #194 timer-srv acceptance: ON = timer-srv, OFF = kernel-wheel equivalent
+    {"srv_timer",             4,    0,       0      },  // #194 timer-srv acceptance: ON = timer-srv, OFF = kernel-wheel equivalent
     {"srv_sync",              10,   0,       0      },  // sync-srv stubs
 
     // Structural/semantic aggregates. Values are filled from measured
@@ -329,8 +329,8 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"drivers",              43,   31,      31     },  // drivers_* + virtio_blk_req + ahci_deep + net + #51 shm-tx ring x2 (+4 knob-gated: 3 serial-SHM + fb_bounded_render under CONFIG_DRIVER_PD_FB)
     {"hal",                 135,   84,      86     },  // hal_*, exc_table, acpi, arch_cross, serial/rtc/kb groups + F8 #561 storm gate
     {"smp",                 83,   0,       0      },  // single-CPU smp/lapic/ioapic/cache/pcid/tlb
-    {"smp_multicpu",        23,   4,       4      },  // smp_bringup + smp_sched (x86) + census + tlb_shootdown E2E (2-CPU)
-    {"tlb_shootdown",          3,   3,       3      },  // cross-CPU shootdown E2E (skips single-CPU)
+    {"smp_multicpu",        29,   4,       4      },  // smp_bringup + smp_sched (x86) + census + tlb_shootdown E2E (2-CPU, incl. #791 ack legs)
+    {"tlb_shootdown",          6,   6,       6      },  // cross-CPU shootdown E2E + #791 acknowledged-release legs
     {"deadline",            148,  0,       0      },  // wcet/deadline/timing/hrt/servers + posix_time
     {"ui",                  83,   83,      83     },  // shell_* + framebuffer + debug_dump + sampler
     {"logging_debug",       49,   49,      49      },  // dmesg + klog + debug + gcov + #569 log_srv x12 (measured dump-counts)

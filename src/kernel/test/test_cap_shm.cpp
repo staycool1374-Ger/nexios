@@ -78,6 +78,10 @@ JARVIS_TEST(frame_user_map_unmap_roundtrip, "PRE: none | POST: none") {
     __atomic_store_n(&g_map_ret, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_unmap_ret, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_done, 0, __ATOMIC_RELEASE);
+    // #790: boot-time daemon frame maps (block-srv SHM ring etc.) hold
+    // legitimate registry slots; the live_count assertion is
+    // baseline-relative, not absolute zero.
+    size_t base = cap::FrameUserMap::live_count();
 
     auto *t = TaskControlBlock::create(
         []() {
@@ -157,7 +161,7 @@ JARVIS_TEST(frame_user_map_unmap_roundtrip, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(0ULL, VMM::virt_to_phys_in_pml4(va, t->get_page_table()));
     JARVIS_ASSERT_EQ(
         0ULL, VMM::virt_to_phys_in_pml4(va + arch::PAGE_SIZE, t->get_page_table()));
-    JARVIS_ASSERT_EQ(static_cast<size_t>(0), cap::FrameUserMap::live_count());
+    JARVIS_ASSERT_EQ(base, cap::FrameUserMap::live_count());
     kernel::test::terminate_and_drain(*t);
     JARVIS_TEST_PASS();
 }

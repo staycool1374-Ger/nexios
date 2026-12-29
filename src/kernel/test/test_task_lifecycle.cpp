@@ -57,10 +57,20 @@ void lifecycle_wait_entry() {
                     ctx->child_id_,
                     reinterpret_cast<uint64_t>(&ctx->status_), 0, 0, nullptr);
     if (self->state == TaskState::BLOCKED) {
-        ctx->woke_ = 1;
+        // Async wake: WAITPID parked us and returned; the child's
+        // wake_waiting_parent fires while we spin here.
         while (self->state == TaskState::BLOCKED)
             arch::hlt();
     }
+    // The parent was resumed by the waitpid wake path. Both completion
+    // orders are valid: the child may die while WAITPID is still inside
+    // (observed on aarch64 KVM: child prio 12 runs and terminates inside
+    // the parent's first WAITPID dispatch — WAITPID returns with the
+    // zombie already collected, state RUNNING) or after it returns (the
+    // BLOCKED spin above). The contract the test asserts is "parent
+    // resumed with the child's exit status", not WHICH order — status
+    // and child_removed are checked by the test body.
+    ctx->woke_ = 1;
 }
 
 void lifecycle_child_exit_entry() {

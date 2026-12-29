@@ -120,13 +120,24 @@ JARVIS_TEST(harness_priority_ordered_wakeup,
     ipc_test_done_ = true;
     Scheduler::reschedule();
 
-    JARVIS_ASSERT_FMT(ipc_recv_count_ > IPC_MAX_QUEUE_MSG,
-                      "Receiver should have processed > %lu messages (got %lu)",
-                      (uint64_t)IPC_MAX_QUEUE_MSG, (uint64_t)ipc_recv_count_);
-
+    // Teardown BEFORE the assertion: an assert-fail early-return must not
+    // leak the receiver. #792 family: on fast boots the receiver observes
+    // ipc_test_done_, exits its loop and self-terminates via the trampoline
+    // WITHOUT joining the zombie list — the drain cannot reclaim it
+    // (station KVM: Tasks +1 [LEAK: restore], flaky). terminate_and_drain
+    // plus an explicit survivor reap covers both orders.
+    bool saw_all = ipc_recv_count_ > IPC_MAX_QUEUE_MSG;
     if (receiver && receiver->magic == TaskControlBlock::TCB_MAGIC) {
         kernel::test::terminate_and_drain(*receiver);
+        if (TaskControlBlock::is_valid(receiver) &&
+            receiver->state == TaskState::TERMINATED) {
+            delete receiver;
+        }
     }
+
+    JARVIS_ASSERT_FMT(saw_all,
+                      "Receiver should have processed > %lu messages (got %lu)",
+                      (uint64_t)IPC_MAX_QUEUE_MSG, (uint64_t)ipc_recv_count_);
 
     JARVIS_TEST_PASS();
 }
@@ -193,10 +204,11 @@ JARVIS_TEST(harness_blocked_sender_wakes,
             break;
     }
 
-    JARVIS_ASSERT_FMT(ipc_recv_count_ > IPC_MAX_QUEUE_MSG,
-                      "Receiver should have processed all messages (%lu/%lu)",
-                      (uint64_t)ipc_recv_count_,
-                      (uint64_t)(IPC_MAX_QUEUE_MSG + 1));
+    // Teardown BEFORE the assertion: an assert-fail early-return must not
+    // leak the receiver (station aarch64: the drain assert failed and
+    // stranded the TCB — [LEAK: Tasks +1, MessageQueues +1, PMM +19],
+    // receiver still READY in the live list).
+    bool saw_all = ipc_recv_count_ > IPC_MAX_QUEUE_MSG;
 
     // Forever-loop receiver (ipc_test_done_ never set): terminate()+drain can
     // strand it if the deferred switch is mid-flight (receiver calls
@@ -207,6 +219,11 @@ JARVIS_TEST(harness_blocked_sender_wakes,
         receiver->cleanup();
         delete receiver;
     }
+
+    JARVIS_ASSERT_FMT(saw_all,
+                      "Receiver should have processed all messages (%lu/%lu)",
+                      (uint64_t)ipc_recv_count_,
+                      (uint64_t)(IPC_MAX_QUEUE_MSG + 1));
 
     JARVIS_TEST_PASS();
 }
