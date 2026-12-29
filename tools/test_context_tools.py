@@ -156,6 +156,19 @@ class McpServerToolTests(unittest.TestCase):
             summary["net_saved_tokens"],
             summary["gross_saved_tokens"] - summary["restored_tokens"],
         )
+        # Totals must match the per-tool and per-agent breakdowns exactly.
+        self.assertEqual(
+            summary["original_tokens"],
+            sum(bucket["original_tokens"] for bucket in summary["by_tool"].values()),
+        )
+        self.assertEqual(
+            summary["gross_saved_tokens"],
+            sum(bucket["saved_tokens"] for bucket in summary["by_tool"].values()),
+        )
+        self.assertEqual(
+            summary["gross_saved_tokens"],
+            sum(bucket["saved_tokens"] for bucket in summary["by_agent"].values()),
+        )
 
         report = context_mcp_server.context_stats()
         self.assertIn("EVENTS:", report)

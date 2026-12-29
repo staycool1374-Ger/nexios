@@ -75,6 +75,9 @@
         "NEXIOS_CONTEXT_LEDGER": "/Users/arnold/.local/state/nexios/context-metrics.jsonl"
       }
     }
-  }
+  },
+  "plugins": [
+    "/Users/arnold/jarvis/tools/context_plugin"
+  ]
 }
 

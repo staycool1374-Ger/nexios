@@ -38,6 +38,17 @@ unreachable; planner/auditor use the MCP tools (bash-denied lanes).
   overrides). Report gross saved, restoration cost, and net saved tokens via
   `context_stats` or shell:
   `.venv/bin/python tools/context_tools.py stats [--days N] [--agent ROLE] [--json]`.
+- **Automatic pre-LLM compression (NexIOS-only plugin)**: the project OpenCode
+  plugin `tools/context_plugin/` (`nexios-context-economy`) runs on
+  `session.hook("context")` before every model request in NexIOS checkouts.
+  Old large tool-result texts (older than the last 6 messages, never the user
+  prompt/system/current/recent results) are replaced in the outgoing request
+  with a compact marker + content-addressed `.dense` sidecar (persisted
+  transcript unchanged); recover exact lines with `densely_expand` /
+  `densely_search`. Automatic savings log as `tool=auto_context_hook`; do not
+  re-compress markers (the plugin skips `[DENSELY-AUTO-COMPRESSED` content and
+  its own context tools). Plugin is registered only in project/rendered
+  dev/qe/auditor/planner configs and gated to NexIOS checkouts.
 - **Exactness guardrail**: densely is byte-exact; supercompress is lossy.
   Code edits, grep-backed claims, audit findings, and test evidence must rest
   on the current source via `Read`/`Grep` or `densely_expand`, never on a

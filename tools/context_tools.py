@@ -297,28 +297,32 @@ def summarize_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         summary["counts"][kind] += 1
         tool = str(record.get("tool", "unknown"))
         agent = str(record.get("agent", "unknown"))
-        for map_key, bucket_key in (("by_tool", tool), ("by_agent", agent)):
-            bucket = summary[map_key].setdefault(bucket_key, _empty_bucket())
+        buckets = [
+            summary[map_key].setdefault(bucket_key, _empty_bucket())
+            for map_key, bucket_key in (("by_tool", tool), ("by_agent", agent))
+        ]
+        for bucket in buckets:
             bucket["events"] += 1
-            if kind in ("compress", "trim"):
-                original = int(record.get("original_tokens") or 0)
-                output = int(record.get("output_tokens") or 0)
-                saved = int(
-                    record.get("saved_tokens")
-                    if record.get("saved_tokens") is not None
-                    else original - output
-                )
-                summary["original_tokens"] += original
-                summary["output_tokens"] += output
-                summary["gross_saved_tokens"] += saved
+        if kind in ("compress", "trim"):
+            original = int(record.get("original_tokens") or 0)
+            output = int(record.get("output_tokens") or 0)
+            saved = int(
+                record.get("saved_tokens")
+                if record.get("saved_tokens") is not None
+                else original - output
+            )
+            summary["original_tokens"] += original
+            summary["output_tokens"] += output
+            summary["gross_saved_tokens"] += saved
+            for bucket in buckets:
                 bucket["original_tokens"] += original
                 bucket["output_tokens"] += output
                 bucket["saved_tokens"] += saved
-            elif kind in ("expand", "search"):
-                restored = int(record.get("returned_tokens") or 0)
-                summary["restored_tokens"] += restored
+        elif kind in ("expand", "search"):
+            restored = int(record.get("returned_tokens") or 0)
+            summary["restored_tokens"] += restored
+            for bucket in buckets:
                 bucket["restored_tokens"] += restored
-        # Recompute net per bucket after all keys are accounted for below.
     summary["net_saved_tokens"] = (
         summary["gross_saved_tokens"] - summary["restored_tokens"]
     )
