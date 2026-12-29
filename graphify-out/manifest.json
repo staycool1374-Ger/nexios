@@ -290,8 +290,8 @@
     "semantic_hash": ""
   },
   "src/kernel/arch/riscv64/test_riscv64.cpp": {
-    "mtime": 1798143729.0472186,
-    "ast_hash": "628f7b3a9a64b778712d0707ad2a2da9",
+    "mtime": 1798555550.0035331,
+    "ast_hash": "a4ac84b9385ec4b883ec3548d593b8e6",
     "semantic_hash": ""
   },
   "src/kernel/arch/riscv64/test_stubs.cpp": {
@@ -10195,8 +10195,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/arch-testhistory.txt": {
-    "mtime": 1798197985.3085356,
-    "ast_hash": "9206921309e371abd46c794fcf719e11",
+    "mtime": 1798555614.4679368,
+    "ast_hash": "74d29f7326a00dc1d0a0836d113068dc",
     "semantic_hash": ""
   },
   "src/kernel/test/basic-testhistory.txt": {
@@ -12632,6 +12632,16 @@
   "audits/report-20261228T180607Z-code-791.md": {
     "mtime": 1798481191.287194,
     "ast_hash": "f063c4569a087896f67e1049fe77b158",
+    "semantic_hash": ""
+  },
+  "src/kernel/test/test_riscv64.cpp": {
+    "mtime": 1798555550.0087886,
+    "ast_hash": "07267cb183f220f1b56cbd713c696721",
+    "semantic_hash": ""
+  },
+  "audits/report-2026-12-29T14-51-05Z-code-797.md": {
+    "mtime": 1798555873.7858062,
+    "ast_hash": "bc5dd7c219908e41ed4cde935b67bd1e",
     "semantic_hash": ""
   }
 }
