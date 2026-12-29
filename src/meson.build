@@ -131,6 +131,10 @@ selftest_tests_rel = [
   'src/kernel/test/test_load_balancer.cpp',
   'src/kernel/test/test_cache_coloring.cpp',
   'src/kernel/test/test_smp_sync.cpp',
+  # Arch test suite moved from src/kernel/arch/riscv64/ (#797): the arch
+  # shim always compiles via arch_srcs, so keep its test-dir target linked
+  # in external-test mode too (arch-guarded empty TU off riscv64).
+  'src/kernel/test/test_riscv64.cpp',
 ]
 if get_option('external_test_dir') != ''
   foreach f : selftest_infra_rel + selftest_tests_rel
