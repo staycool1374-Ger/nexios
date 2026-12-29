@@ -48,7 +48,9 @@ unreachable; planner/auditor use the MCP tools (bash-denied lanes).
   `densely_search`. Automatic savings log as `tool=auto_context_hook`; do not
   re-compress markers (the plugin skips `[DENSELY-AUTO-COMPRESSED` content and
   its own context tools). Plugin is registered only in project/rendered
-  dev/qe/auditor/planner configs and gated to NexIOS checkouts.
+  dev/qe/auditor/planner configs and gated to NexIOS checkouts. The OpenCode
+  TUI right-sidebar panel (`sidebar.content`) renders live session/all-time
+  saved tokens and compression % from the same ledger (`tools/context_plugin/tui.tsx`).
 - **Exactness guardrail**: densely is byte-exact; supercompress is lossy.
   Code edits, grep-backed claims, audit findings, and test evidence must rest
   on the current source via `Read`/`Grep` or `densely_expand`, never on a

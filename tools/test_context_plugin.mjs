@@ -1,7 +1,7 @@
 // Node validation for the NexIOS pre-LLM context plugin (no OpenCode needed).
 // Run: node tools/test_context_plugin.mjs
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,10 @@ import plugin, {
   compressRequestMessages,
   isNexiosProject,
 } from "./context_plugin/index.js";
+import {
+  formatCompactTokens,
+  summarizeLedgerFile,
+} from "./context_plugin/ledger.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -206,3 +210,39 @@ assert.equal(otherCleanup, undefined, "gated out outside NexIOS");
 await cleanup();
 rmSync(tmp, { recursive: true, force: true });
 console.log("context plugin end-to-end hook tests passed");
+
+// TUI sidebar ledger aggregation + compact formatting.
+const ledgerTmp = mkdtempSync(path.join(os.tmpdir(), "nexios-ledger-test-"));
+const ledgerFile = path.join(ledgerTmp, "metrics.jsonl");
+writeFileSync(
+  ledgerFile,
+  [
+    JSON.stringify({
+      kind: "compress",
+      original_tokens: 1000,
+      output_tokens: 100,
+      saved_tokens: 900,
+      session: "s1",
+    }),
+    JSON.stringify({ kind: "expand", returned_tokens: 50, session: "s1" }),
+    JSON.stringify({
+      kind: "compress",
+      original_tokens: 500,
+      output_tokens: 50,
+      saved_tokens: 450,
+      session: "s2",
+    }),
+  ].join("\n")
+);
+const sidebar = summarizeLedgerFile(ledgerFile);
+assert.equal(sidebar.events, 3);
+assert.equal(sidebar.saved_tokens, 1350);
+assert.equal(sidebar.restored_tokens, 50);
+assert.equal(sidebar.net_saved_tokens, 1300);
+assert.equal(sidebar.savings_pct, 90);
+assert.equal(sidebar.sessions.s1.net_saved_tokens, 850);
+assert.equal(sidebar.sessions.s2.net_saved_tokens, 450);
+assert.equal(formatCompactTokens(644435), "644.4k");
+assert.equal(formatCompactTokens(1234567), "1.23M");
+rmSync(ledgerTmp, { recursive: true, force: true });
+console.log("context TUI ledger/sidebar tests passed");
