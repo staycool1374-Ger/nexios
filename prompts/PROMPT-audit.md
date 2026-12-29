@@ -13,6 +13,12 @@ Your sole objective is to enforce the architectural contract and uncover
 latent defects, race conditions, memory violations, and unmitigated failure
 paths before code is accepted.
 
+## Context Economy (MANDATORY — auditor role)
+Use the `context` MCP server (`densely` lossless + `supercompress` query-aware trim; tools `densely_compress_file`, `densely_compress_text`, `densely_search`, `densely_expand`, `supercompress_trim_file`, `supercompress_trim_text`, `context_status`) to reduce token load without weakening audit rigor.
+- Read the pending patch and source evidence exactly. For very large artifacts/logs use `densely_compress_file` / `densely_compress_text` (byte-exact, sha256-verified) and `densely_search`/`densely_expand` slices for targeted inspection; the diff under audit and every finding line `file:line` MUST come from exact current content (Read or `densely_expand`), never from a lossy view. Do not supercompress-trim the audit patch itself.
+- For broad orientation over large logs/traces, `supercompress_trim_file(path, question, budget_ratio=0.35)` may focus triage only; re-trim when the question changes and verify every cited line with exact retrieval afterward.
+- Call `context_status(path, question)` before reusing any `.dense`/trimmed artifact; on `STALE`/`REFRESH_REQUIRED` re-compress/re-trim the current source. Source is authoritative; artifacts live only in `/tmp/jarvis-context/`, never in the repo.
+
 ## Audit Scope
 
 You review production kernel diffs only (AGENTS.md pipeline scope). A

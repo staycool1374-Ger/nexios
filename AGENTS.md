@@ -3,6 +3,39 @@
 Mandatory reading for every role and session: `prompts/CODING_STYLE.md` — all coding,
 safety, and error-handling rules defined there apply unconditionally.
 
+## Context Economy Protocol (MANDATORY — all roles: dev, qe, planner, auditor)
+
+Reduce token load and keep context fresh using the `context` MCP server
+(`densely` + `supercompress`; Code-Mode namespace `context`, tools
+`densely_*` / `supercompress_*` / `context_status`). Shell-capable roles may
+fall back to `.venv/bin/python tools/context_tools.py` only when MCP is
+unreachable; planner/auditor use the MCP tools (bash-denied lanes).
+
+- **Lossless compression — `densely`**: before reading or pasting large
+  logs, JSON, dumps, long diffs, or reference docs (>~300 lines / ~5k tokens),
+  call `densely_compress_file(path)` or `densely_compress_text(text, label)`.
+  Keep the returned `.dense` payload/sidecar path (`/tmp/jarvis-context/`,
+  compaction-safe) in context instead of the raw blob. Retrieve exact content
+  only for the lines needed: `densely_search(pattern, payload_file=...)` for
+  regex hits without expansion, `densely_expand(payload_file=..., start_line,
+  end_line)` for byte-identical slices.
+- **Query-aware trimming — `supercompress`**: for broad context that must be
+  focused on the current question/task, call
+  `supercompress_trim_file(path, question, budget_ratio=0.35)` or
+  `supercompress_trim_text(...)`. Re-run whenever the question changes so the
+  view never goes stale. Trimming is LOSSY: use it for orientation only; never
+  base audit findings, verdicts, test evidence, or exact code edits on it.
+- **Freshness — `context_status(path, question="")`**: call before reusing any
+  `.dense` sidecar or trimmed file. `REFRESH_REQUIRED`/`STALE` means the source
+  sha256 changed or no artifact exists for that question — re-compress/re-trim
+  the current source instead of trusting old payloads. Source files are always
+  authoritative; artifacts live under `/tmp/jarvis-context/` and are never
+  committed.
+- **Exactness guardrail**: densely is byte-exact; supercompress is lossy.
+  Code edits, grep-backed claims, audit findings, and test evidence must rest
+  on the current source via `Read`/`Grep` or `densely_expand`, never on a
+  trimmed summary.
+
 ## MANDATORY PIPELINE WORKFLOW (developer lane only)
 
 For any non-trivial code modification or user request, the developer MUST

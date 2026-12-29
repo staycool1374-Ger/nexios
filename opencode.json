@@ -62,6 +62,17 @@
       "headers": {
         "Authorization": "Bearer {env:GITHUB_PERSONAL_ACCESS_TOKEN}"
       }
+    },
+    "context": {
+      "type": "local",
+      "enabled": true,
+      "command": [
+        "/Users/arnold/jarvis/.venv/bin/python",
+        "/Users/arnold/jarvis/tools/context_mcp_server.py"
+      ],
+      "environment": {
+        "NEXIOS_CONTEXT_DIR": "/tmp/jarvis-context"
+      }
     }
   }
 }

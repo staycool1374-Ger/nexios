@@ -18,6 +18,7 @@ pico.save
 .idea/
 __pycache__/
 venv/
+.venv/
 *.pyc
 .DS_Store
 initrd/tests/test-config.txt
