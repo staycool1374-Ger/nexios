@@ -1,66 +1,223 @@
-diff --git a/src/kernel/core/global_state.cpp b/src/kernel/core/global_state.cpp
-index 9ede56c31..9e2982f55 100644
---- a/src/kernel/core/global_state.cpp
-+++ b/src/kernel/core/global_state.cpp
-@@ -29,6 +29,7 @@
- #include <kernel/arch/hal/irq_guard.hpp>
- #include <kernel/arch/hal/io.hpp>
- #include <kernel/arch/gdt.hpp>
-+#include <kernel/arch/hal/iopb.hpp>
- #include <kernel/arch/cpu_context.hpp>
- #include <kernel/log/dmesg.hpp>
- #include <kernel/sync/spinlock_order.hpp>
-@@ -693,8 +694,14 @@ extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept {
-         // the next ring3->ring0 trap then pushed its frame onto a foreign
-         // stack (TRAP-OWNER / init-stack misattribution).  CPU0-gated (#723
-         // shared TSS: APs run kernel tasks only).
--        if (t->kernel_stack_top != 0 && arch::cpu_index() == 0)
--            arch::GDT::set_tss_rsp0(t->kernel_stack_top);
-+        // Issue #793: same commit-time rule for the shared TSS I/O-permission
-+        // bitmap — applying it at arm time left the continuing user task with
-+        // a foreign/default-deny bitmap on any deferred/aborted switch (#GP).
-+        if (arch::cpu_index() == 0) {
-+            if (t->kernel_stack_top != 0)
-+                arch::GDT::set_tss_rsp0(t->kernel_stack_top);
-+            arch::iopb_switch_to(*t);
-+        }
+diff --git a/src/kernel/proc/proc_svc.cpp b/src/kernel/proc/proc_svc.cpp
+index 3af367b6d..2eec2e2a6 100644
+--- a/src/kernel/proc/proc_svc.cpp
++++ b/src/kernel/proc/proc_svc.cpp
+@@ -109,6 +109,13 @@ bool proc_verdict_denied(errors::ProcError err) noexcept {
+     return err != errors::PROC_ERR_OK;
+ }
+ 
++/// @brief Drain parked proc-mgr hold reclaims after a child reap (#795).
++void reclaim_proc_mgr_holds() noexcept {
++    if (auto *holder = proc_mgr_proxy::proc_mgr_holder()) {
++        proc_tcb_caps::reclaim_pending(*holder);
++    }
++}
++
+ } // namespace
  #endif
-     }
  
-diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
-index 852fb5aca..3c6bcec8d 100644
---- a/src/kernel/task/scheduler_switch.cpp
-+++ b/src/kernel/task/scheduler_switch.cpp
-@@ -40,7 +40,6 @@
- #include <kernel/sync/spinlock_guard.hpp>
- #include <kernel/sync/spinlock_order.hpp> // M3: INV-C1 gate for try_direct_switch
- #include <kernel/test/park_seam.hpp> // Issue #556: direct-switch seam waiver
--#include <kernel/arch/hal/iopb.hpp>
- #include <lib/logger.hpp>
- #include <assert.hpp>
- #include <kernel/arch/hal/context_id.hpp>
-@@ -1002,9 +1001,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
+@@ -271,6 +278,9 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
+             uint64_t zcode = 0;
+             if (Scheduler::collect_zombie_child(*cur, target_pid, zid,
+                                                 zcode)) {
++#if CONFIG_PROC_MGR
++                reclaim_proc_mgr_holds();
++#endif
+                 if (status_ptr) {
+                     // MP-4 (SMAP): user write via safe_copy_to_user
+                     // (stac-wrapped); kernel-task callers write directly.
+@@ -315,10 +325,19 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
+                 }
+             }
+             uint64_t cid = child->id;
++            uint32_t child_gen = child->generation;
+             cur->remove_child(child);
+             child->cleanup();
+             Scheduler::remove_task(*child);
+             delete child;
++#if CONFIG_PROC_MGR
++            // release() drains all parked holds first (including this
++            // child's parked entry), then clears a still-occupied hold.
++            if (auto *holder = proc_mgr_proxy::proc_mgr_holder()) {
++                (void)proc_tcb_caps::release(*holder, cid, child_gen);
++            }
++#endif
++            (void)child_gen;
+             return cid;
+         }
+         if (arg2 & 1)
+@@ -430,6 +449,9 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
+             uint64_t zcode = 0;
+             if (Scheduler::collect_zombie_child(*cur, target_pid, zid,
+                                                 zcode)) {
++#if CONFIG_PROC_MGR
++                reclaim_proc_mgr_holds();
++#endif
+                 if (status_ptr) {
+                     if (syscall_is_user_task()) {
+                         if (!safe_copy_to_user(status.unsafe_ptr(), &zcode,
+diff --git a/src/kernel/proc/proc_tcb_caps.cpp b/src/kernel/proc/proc_tcb_caps.cpp
+index 9e33d6b96..b368f047b 100644
+--- a/src/kernel/proc/proc_tcb_caps.cpp
++++ b/src/kernel/proc/proc_tcb_caps.cpp
+@@ -55,9 +55,8 @@ namespace {
+ ///        under the table lock, mint window) → occupied (publish, only when
+ ///        the slot is still reserved for this holder/target) → free
+ ///        (release) or reclaim_pending (funnel: target died, holder alive;
+-///        the live CNode slot is reaped lazily by drain_reclaim in the
+-///        holder's own syscall context) → free. Holder death clears by
+-///        index only (the holder's CNode teardown already released the
++///        reaped later by drain_reclaim/reclaim_pending) → free. Holder
++///        death clears by index only (CNode teardown already released the
+ ///        wrappers and pruned the edges).
+ struct HoldSlot {
+     bool occupied = false;
+@@ -157,16 +156,12 @@ bool rollback_claim(uint32_t idx, const TaskControlBlock &holder,
+     return true;
+ }
+ 
+-/// @brief Reap this holder's reclaim_pending slots in the holder's own
+-///        syscall context (holder is the caller: provably alive, so its
+-///        CNode* cannot be torn down under us). Harvests the (slot, gen)
+-///        pairs under the table lock, clears the entries, then issues the
+-///        gen-checked remove_if calls after the lock is released (never
+-///        nested — INV-DERIV-1). Called at the top of hold() and
+-///        release(); lookup() stays read-only and never calls this.
+-///        A null cspace with a matching entry is unreachable (a live
+-///        holder generation never had its CNode disposed); the index is
+-///        still cleared so the table cannot wedge.
++/// @brief Reap this holder's reclaim_pending slots: harvest (slot, gen)
++///        pairs under the table lock, clear entries, then run gen-checked
++///        remove_if after unlock (INV-DERIV-1). Called by hold()/release()
++///        and by reclaim_pending() after waitpid reap (accepted
++///        proc_mgr_holder() liveness pin, same as fork paths). Null cspace
++///        still clears the index so the table cannot wedge.
+ void drain_reclaim(TaskControlBlock &holder) noexcept {
+     uint32_t pending_slots[CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS] = {};
+     uint32_t pending_gens[CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS] = {};
+@@ -524,21 +519,19 @@ errors::ProcError release(TaskControlBlock &holder, uint64_t target_pid,
+     return errors::PROC_ERR_OK;
+ }
+ 
++void reclaim_pending(TaskControlBlock &holder) noexcept { drain_reclaim(holder); }
++
+ void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept {
+     if (__atomic_load_n(&g_live_holds, __ATOMIC_ACQUIRE) == 0) {
+         return;
+     }
+-    // Index-only clear under the table lock; no CNode* is captured and no
+-    // remove_if runs here. A dead target with a live holder parks the
+-    // entry as reclaim_pending (the live CNode slot is reaped lazily by
+-    // drain_reclaim in the holder's own syscall context, where the holder
+-    // is the caller and provably alive). A dead holder clears by index
+-    // only: the holder's CNode teardown already released the wrappers and
+-    // pruned the edges (CNode::dispose forget_node + per-slot release).
+-    // A reserved claim naming a dead target is cleared to free (the
+-    // in-flight publish re-checks and fails closed with STALE_PID).
+-    // Idempotent across double-publish: a cleared or parked entry is a
+-    // generation-mismatch no-op on the second call.
++    // Index-only clear under the table lock; no CNode* captured/remove_if
++    // here. Dead target + live holder parks as reclaim_pending (reaped
++    // later by drain_reclaim/reclaim_pending); dead holder clears by index
++    // only (CNode teardown already released wrappers/edges). Reserved
++    // claim naming dead target clears to free (publish re-checks, fails
++    // closed STALE_PID). Idempotent across double-publish: cleared entry
++    // no-op; already-parked entry left intact (slot still live).
+     SpinLockGuard<sync::SpinLock> table_guard(g_hold_lock);
+     for (uint32_t idx = 0; idx < kMaxHeldTcbCaps; ++idx) {
+         HoldSlot &slot_entry = g_hold_slots[idx];
+@@ -555,6 +548,9 @@ void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept {
+         if (!holder_dead && !target_dead) {
+             continue;
+         }
++        // Parked entry: repeat publish keeps index and CNode slot intact.
++        if (!holder_dead && target_dead && slot_entry.reclaim_pending)
++            continue;
+         if (!holder_dead && target_dead && slot_entry.occupied) {
+             slot_entry.occupied = false;
+             slot_entry.reclaim_pending = true;
+diff --git a/src/kernel/proc/proc_tcb_caps.hpp b/src/kernel/proc/proc_tcb_caps.hpp
+index f41b0701b..35b45b7f5 100644
+--- a/src/kernel/proc/proc_tcb_caps.hpp
++++ b/src/kernel/proc/proc_tcb_caps.hpp
+@@ -60,10 +60,9 @@ static_assert(kMaxHeldTcbCaps <= CONFIG_CSLOT_COUNT,
+ ///        a cleared claim fails closed with STALE_PID, never overwriting
+ ///        another holder's re-claim of the freed slot).
+ ///        A hold's CNode slot may be reclaimed lazily: when the target
+-///        dies with a live holder, the funnel parks the entry and the
+-///        holder reaps it with a gen-checked remove_if in its own syscall
+-///        context (drain_reclaim at the top of hold()/release(); bounded
+-///        and fail-closed, never a panic). A dead holder's slots are
++///        dies with a live holder, the funnel parks the entry and it is
++///        reaped by hold()/release() or reclaim_pending() (bounded,
++///        fail-closed, never a panic). A dead holder's slots are
+ ///        reclaimed by CNode::dispose — the funnel clears those entries by
+ ///        index only and never dereferences a foreign CNode*.
+ /// @param holder Task whose CSpace receives the cap (ensure_cspace'd here).
+@@ -109,18 +108,19 @@ TaskControlBlock *lookup(TaskControlBlock &holder, uint64_t target_pid,
+ errors::ProcError release(TaskControlBlock &holder, uint64_t target_pid,
+                          uint32_t target_gen) noexcept;
+ 
+-/// @brief Funnel hook: drop every hold naming (dead_pid, dead_gen),
+-///        whether as target (child died: the holder's CNode slot is
+-///        parked for lazy reclaim by drain_reclaim in the holder's own
+-///        syscall context) or as holder (holder died: its CNode teardown
+-///        already released the wrappers and pruned the edges — clear the
+-///        index only).
++/// @brief Drain this holder's parked target-death reclaims (waitpid
++///        post-reap hook; accepted proc_mgr_holder() liveness pin).
++void reclaim_pending(TaskControlBlock &holder) noexcept;
++
++/// @brief Funnel hook: drop every hold naming (dead_pid, dead_gen):
++///        target death parks the holder's CNode slot for drain_reclaim or
++///        reclaim_pending(); holder death's CNode teardown already
++///        released wrappers/edges — clear the index only.
+ ///        Locking: caller holds IrqGuard with scheduler_lock_ NOT held
+ ///        (publish_task_death contract); takes only the table leaf lock
+ ///        (never nested — INV-DERIV-1: no CNode slot lock is ever held
+ ///        across a derivation-table call, and no CNode* is captured here
+-///        at all). Idempotent: a cleared or parked entry is a
+-///        generation-mismatch no-op. No logging.
++///        at all). Idempotent: cleared entry no-op; parked entry intact.
+ /// @param dead_pid Terminated task id.
+ /// @param dead_gen Terminated task generation at death.
+ void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept;
+diff --git a/src/kernel/task/taskdefs.cpp b/src/kernel/task/taskdefs.cpp
+index aca1334ed..f8c66d641 100644
+--- a/src/kernel/task/taskdefs.cpp
++++ b/src/kernel/task/taskdefs.cpp
+@@ -390,7 +390,7 @@ uint64_t pd_pid_proc_mgr() {
+     return kernel::proc::proc_mgr_proxy::get_proc_mgr_pid();
+ }
+ void pd_set_proc_mgr(uint64_t pid) {
+-    kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid);
++    kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid); // boot CNode pre-created
+ }
  #endif
-     }
- 
--    // Apply the target task's I/O permission bitmap (issue #3).  No-op for
--    // kernel tasks and when the owner is unchanged.
--    arch::iopb_switch_to(next);
-+    // Issue #793: the x86 I/O-permission bitmap is applied at switch COMMIT
-+    // (scheduler_on_context_switch), never here at arm time — an arm that is
-+    // deferred/skipped/aborted leaves the current task running, and changing
-+    // the shared TSS bitmap here would #GP its next port-I/O instruction.
- 
-     // Re-enqueue the current task if it must remain schedulable.  A task with
-     // state RUNNING is always re-queued (normal preemption).  The boot-stack
-@@ -1315,8 +1315,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
-         if (next->get_page_table() && sched_cpu() == 0)
-             arch::GDT::set_tss_rsp0(next->kernel_stack_top);
- 
--        // Apply the target task's I/O permission bitmap (issue #3).
--        arch::iopb_switch_to(*next);
-+        // Issue #793: IOPB is applied at commit
-+        // (scheduler_on_context_switch), not on this arm path.
- 
-         // Issue #722 Slice C: keep IRQs masked across the scheduler-lock
-         // release and the arm publication.  The IrqGuard is declared AFTER
+ // ── Task definition table ────────────────────────────────────────────────
+@@ -533,13 +533,8 @@ constexpr TaskDef g_task_defs[] = {
+      ServerMode::SPORADIC, pd_restart_procfs_srv, 12},
+ #endif
+ #if CONFIG_PROC_MGR
+-    // proc-mgr: process policy PD (issue #564 F11, strangler step b).
+-    // §8.10 ordering (literal): this row lands BEFORE the dispatch MOVE
+-    // takes effect (the knob-gated flip) — the SDF row + restart hook
+-    // precede any verdict-routed syscall. Sporadic server SS(1,10,0);
+-    // policy + verdicts only, no device caps. Appended (not inserted) so
+-    // earlier PD PIDs are stable (vfsd 2, iocd 3, ...). Restart class:
+-    // restartable (Q12 critical = supervisor + mem-mgr only).
++    // proc-mgr: process policy PD (#564 F11); row precedes dispatch MOVE,
++    // appended for stable earlier PIDs; SS(1,10,0), policy-only, restartable.
+     {"proc-mgr", TaskType::SPORADIC_SERVER, true, nullptr,
+      "bin/proc-mgr.c.elf", 4, 10, 0, 1, 10, 0, "proc-mgr",
+      pd_set_proc_mgr, pd_pid_proc_mgr, 1, 0, false,
+@@ -1029,6 +1024,9 @@ void reboot_from_table() {
+         }
+         if (def.type == TaskType::SPORADIC_SERVER) {
+             def.set_pid_fn(task->id);
++#if CONFIG_PROC_MGR
++            if (def.set_pid_fn == pd_set_proc_mgr) task->ensure_cspace();
++#endif
+             if (def.on_restart_fn != nullptr) {
+                 daemon::register_daemon_ex(
+                     def.daemon_name, def.elf_path, def.set_pid_fn,

@@ -55,9 +55,8 @@ namespace {
 ///        under the table lock, mint window) → occupied (publish, only when
 ///        the slot is still reserved for this holder/target) → free
 ///        (release) or reclaim_pending (funnel: target died, holder alive;
-///        the live CNode slot is reaped lazily by drain_reclaim in the
-///        holder's own syscall context) → free. Holder death clears by
-///        index only (the holder's CNode teardown already released the
+///        reaped later by drain_reclaim/reclaim_pending) → free. Holder
+///        death clears by index only (CNode teardown already released the
 ///        wrappers and pruned the edges).
 struct HoldSlot {
     bool occupied = false;
@@ -157,16 +156,12 @@ bool rollback_claim(uint32_t idx, const TaskControlBlock &holder,
     return true;
 }
 
-/// @brief Reap this holder's reclaim_pending slots in the holder's own
-///        syscall context (holder is the caller: provably alive, so its
-///        CNode* cannot be torn down under us). Harvests the (slot, gen)
-///        pairs under the table lock, clears the entries, then issues the
-///        gen-checked remove_if calls after the lock is released (never
-///        nested — INV-DERIV-1). Called at the top of hold() and
-///        release(); lookup() stays read-only and never calls this.
-///        A null cspace with a matching entry is unreachable (a live
-///        holder generation never had its CNode disposed); the index is
-///        still cleared so the table cannot wedge.
+/// @brief Reap this holder's reclaim_pending slots: harvest (slot, gen)
+///        pairs under the table lock, clear entries, then run gen-checked
+///        remove_if after unlock (INV-DERIV-1). Called by hold()/release()
+///        and by reclaim_pending() after waitpid reap (accepted
+///        proc_mgr_holder() liveness pin, same as fork paths). Null cspace
+///        still clears the index so the table cannot wedge.
 void drain_reclaim(TaskControlBlock &holder) noexcept {
     uint32_t pending_slots[CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS] = {};
     uint32_t pending_gens[CONFIG_PROC_MGR_MAX_HELD_TCB_CAPS] = {};
@@ -524,21 +519,19 @@ errors::ProcError release(TaskControlBlock &holder, uint64_t target_pid,
     return errors::PROC_ERR_OK;
 }
 
+void reclaim_pending(TaskControlBlock &holder) noexcept { drain_reclaim(holder); }
+
 void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept {
     if (__atomic_load_n(&g_live_holds, __ATOMIC_ACQUIRE) == 0) {
         return;
     }
-    // Index-only clear under the table lock; no CNode* is captured and no
-    // remove_if runs here. A dead target with a live holder parks the
-    // entry as reclaim_pending (the live CNode slot is reaped lazily by
-    // drain_reclaim in the holder's own syscall context, where the holder
-    // is the caller and provably alive). A dead holder clears by index
-    // only: the holder's CNode teardown already released the wrappers and
-    // pruned the edges (CNode::dispose forget_node + per-slot release).
-    // A reserved claim naming a dead target is cleared to free (the
-    // in-flight publish re-checks and fails closed with STALE_PID).
-    // Idempotent across double-publish: a cleared or parked entry is a
-    // generation-mismatch no-op on the second call.
+    // Index-only clear under the table lock; no CNode* captured/remove_if
+    // here. Dead target + live holder parks as reclaim_pending (reaped
+    // later by drain_reclaim/reclaim_pending); dead holder clears by index
+    // only (CNode teardown already released wrappers/edges). Reserved
+    // claim naming dead target clears to free (publish re-checks, fails
+    // closed STALE_PID). Idempotent across double-publish: cleared entry
+    // no-op; already-parked entry left intact (slot still live).
     SpinLockGuard<sync::SpinLock> table_guard(g_hold_lock);
     for (uint32_t idx = 0; idx < kMaxHeldTcbCaps; ++idx) {
         HoldSlot &slot_entry = g_hold_slots[idx];
@@ -555,6 +548,9 @@ void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept {
         if (!holder_dead && !target_dead) {
             continue;
         }
+        // Parked entry: repeat publish keeps index and CNode slot intact.
+        if (!holder_dead && target_dead && slot_entry.reclaim_pending)
+            continue;
         if (!holder_dead && target_dead && slot_entry.occupied) {
             slot_entry.occupied = false;
             slot_entry.reclaim_pending = true;

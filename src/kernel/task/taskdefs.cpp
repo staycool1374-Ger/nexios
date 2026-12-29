@@ -390,7 +390,7 @@ uint64_t pd_pid_proc_mgr() {
     return kernel::proc::proc_mgr_proxy::get_proc_mgr_pid();
 }
 void pd_set_proc_mgr(uint64_t pid) {
-    kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid);
+    kernel::proc::proc_mgr_proxy::set_proc_mgr_pid(pid); // boot CNode pre-created
 }
 #endif
 // ── Task definition table ────────────────────────────────────────────────
@@ -533,13 +533,8 @@ constexpr TaskDef g_task_defs[] = {
      ServerMode::SPORADIC, pd_restart_procfs_srv, 12},
 #endif
 #if CONFIG_PROC_MGR
-    // proc-mgr: process policy PD (issue #564 F11, strangler step b).
-    // §8.10 ordering (literal): this row lands BEFORE the dispatch MOVE
-    // takes effect (the knob-gated flip) — the SDF row + restart hook
-    // precede any verdict-routed syscall. Sporadic server SS(1,10,0);
-    // policy + verdicts only, no device caps. Appended (not inserted) so
-    // earlier PD PIDs are stable (vfsd 2, iocd 3, ...). Restart class:
-    // restartable (Q12 critical = supervisor + mem-mgr only).
+    // proc-mgr: process policy PD (#564 F11); row precedes dispatch MOVE,
+    // appended for stable earlier PIDs; SS(1,10,0), policy-only, restartable.
     {"proc-mgr", TaskType::SPORADIC_SERVER, true, nullptr,
      "bin/proc-mgr.c.elf", 4, 10, 0, 1, 10, 0, "proc-mgr",
      pd_set_proc_mgr, pd_pid_proc_mgr, 1, 0, false,
@@ -1029,6 +1024,9 @@ void reboot_from_table() {
         }
         if (def.type == TaskType::SPORADIC_SERVER) {
             def.set_pid_fn(task->id);
+#if CONFIG_PROC_MGR
+            if (def.set_pid_fn == pd_set_proc_mgr) task->ensure_cspace();
+#endif
             if (def.on_restart_fn != nullptr) {
                 daemon::register_daemon_ex(
                     def.daemon_name, def.elf_path, def.set_pid_fn,

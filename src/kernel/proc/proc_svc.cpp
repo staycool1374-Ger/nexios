@@ -109,6 +109,13 @@ bool proc_verdict_denied(errors::ProcError err) noexcept {
     return err != errors::PROC_ERR_OK;
 }
 
+/// @brief Drain parked proc-mgr hold reclaims after a child reap (#795).
+void reclaim_proc_mgr_holds() noexcept {
+    if (auto *holder = proc_mgr_proxy::proc_mgr_holder()) {
+        proc_tcb_caps::reclaim_pending(*holder);
+    }
+}
+
 } // namespace
 #endif
 
@@ -271,6 +278,9 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
             uint64_t zcode = 0;
             if (Scheduler::collect_zombie_child(*cur, target_pid, zid,
                                                 zcode)) {
+#if CONFIG_PROC_MGR
+                reclaim_proc_mgr_holds();
+#endif
                 if (status_ptr) {
                     // MP-4 (SMAP): user write via safe_copy_to_user
                     // (stac-wrapped); kernel-task callers write directly.
@@ -315,10 +325,19 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                 }
             }
             uint64_t cid = child->id;
+            uint32_t child_gen = child->generation;
             cur->remove_child(child);
             child->cleanup();
             Scheduler::remove_task(*child);
             delete child;
+#if CONFIG_PROC_MGR
+            // release() drains all parked holds first (including this
+            // child's parked entry), then clears a still-occupied hold.
+            if (auto *holder = proc_mgr_proxy::proc_mgr_holder()) {
+                (void)proc_tcb_caps::release(*holder, cid, child_gen);
+            }
+#endif
+            (void)child_gen;
             return cid;
         }
         if (arg2 & 1)
@@ -430,6 +449,9 @@ uint64_t ProcSvc::waitpid(uint64_t arg0, uint64_t arg1, uint64_t arg2,
             uint64_t zcode = 0;
             if (Scheduler::collect_zombie_child(*cur, target_pid, zid,
                                                 zcode)) {
+#if CONFIG_PROC_MGR
+                reclaim_proc_mgr_holds();
+#endif
                 if (status_ptr) {
                     if (syscall_is_user_task()) {
                         if (!safe_copy_to_user(status.unsafe_ptr(), &zcode,

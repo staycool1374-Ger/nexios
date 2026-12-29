@@ -60,10 +60,9 @@ static_assert(kMaxHeldTcbCaps <= CONFIG_CSLOT_COUNT,
 ///        a cleared claim fails closed with STALE_PID, never overwriting
 ///        another holder's re-claim of the freed slot).
 ///        A hold's CNode slot may be reclaimed lazily: when the target
-///        dies with a live holder, the funnel parks the entry and the
-///        holder reaps it with a gen-checked remove_if in its own syscall
-///        context (drain_reclaim at the top of hold()/release(); bounded
-///        and fail-closed, never a panic). A dead holder's slots are
+///        dies with a live holder, the funnel parks the entry and it is
+///        reaped by hold()/release() or reclaim_pending() (bounded,
+///        fail-closed, never a panic). A dead holder's slots are
 ///        reclaimed by CNode::dispose — the funnel clears those entries by
 ///        index only and never dereferences a foreign CNode*.
 /// @param holder Task whose CSpace receives the cap (ensure_cspace'd here).
@@ -109,18 +108,19 @@ TaskControlBlock *lookup(TaskControlBlock &holder, uint64_t target_pid,
 errors::ProcError release(TaskControlBlock &holder, uint64_t target_pid,
                          uint32_t target_gen) noexcept;
 
-/// @brief Funnel hook: drop every hold naming (dead_pid, dead_gen),
-///        whether as target (child died: the holder's CNode slot is
-///        parked for lazy reclaim by drain_reclaim in the holder's own
-///        syscall context) or as holder (holder died: its CNode teardown
-///        already released the wrappers and pruned the edges — clear the
-///        index only).
+/// @brief Drain this holder's parked target-death reclaims (waitpid
+///        post-reap hook; accepted proc_mgr_holder() liveness pin).
+void reclaim_pending(TaskControlBlock &holder) noexcept;
+
+/// @brief Funnel hook: drop every hold naming (dead_pid, dead_gen):
+///        target death parks the holder's CNode slot for drain_reclaim or
+///        reclaim_pending(); holder death's CNode teardown already
+///        released wrappers/edges — clear the index only.
 ///        Locking: caller holds IrqGuard with scheduler_lock_ NOT held
 ///        (publish_task_death contract); takes only the table leaf lock
 ///        (never nested — INV-DERIV-1: no CNode slot lock is ever held
 ///        across a derivation-table call, and no CNode* is captured here
-///        at all). Idempotent: a cleared or parked entry is a
-///        generation-mismatch no-op. No logging.
+///        at all). Idempotent: cleared entry no-op; parked entry intact.
 /// @param dead_pid Terminated task id.
 /// @param dead_gen Terminated task generation at death.
 void release_on_death(uint64_t dead_pid, uint32_t dead_gen) noexcept;
