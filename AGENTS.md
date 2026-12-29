@@ -31,6 +31,13 @@ unreachable; planner/auditor use the MCP tools (bash-denied lanes).
   the current source instead of trusting old payloads. Source files are always
   authoritative; artifacts live under `/tmp/jarvis-context/` and are never
   committed.
+- **Savings metrics — `context_stats(days=0, agent="")`**: every compress/
+  trim/expand/search call appends a metadata-only JSONL record (tokens, chars,
+  timing, role, tool; no payload/question content) to the ledger at
+  `~/.local/state/nexios/context-metrics.jsonl` (`NEXIOS_CONTEXT_LEDGER`
+  overrides). Report gross saved, restoration cost, and net saved tokens via
+  `context_stats` or shell:
+  `.venv/bin/python tools/context_tools.py stats [--days N] [--agent ROLE] [--json]`.
 - **Exactness guardrail**: densely is byte-exact; supercompress is lossy.
   Code edits, grep-backed claims, audit findings, and test evidence must rest
   on the current source via `Read`/`Grep` or `densely_expand`, never on a

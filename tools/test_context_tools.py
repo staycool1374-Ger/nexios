@@ -7,6 +7,7 @@ Run with the repo virtualenv:
 
 from __future__ import annotations
 
+import io
 import os
 import subprocess
 import sys
@@ -60,8 +61,13 @@ class McpServerToolTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.cache = Path(self.tmp.name) / "cache"
+        self.ledger = Path(self.tmp.name) / "metrics.jsonl"
         self.env = mock.patch.dict(
-            os.environ, {"NEXIOS_CONTEXT_DIR": str(self.cache)}
+            os.environ,
+            {
+                "NEXIOS_CONTEXT_DIR": str(self.cache),
+                "NEXIOS_CONTEXT_LEDGER": str(self.ledger),
+            },
         )
         self.env.start()
         self.source = Path(self.tmp.name) / "artifact.txt"
@@ -121,8 +127,62 @@ class McpServerToolTests(unittest.TestCase):
         other = context_mcp_server.context_status(str(self.source), "other question")
         self.assertIn("TRIM(question): MISSING", other)
 
+    def test_performance_ledger_and_stats(self) -> None:
+        compressed = context_mcp_server.densely_compress_file(str(self.source))
+        self.assertIn("TOKENS:", compressed)
+        sidecar = next(line.split("SIDECAR: ", 1)[1].split(" ", 1)[0]
+                       for line in compressed.splitlines() if line.startswith("SIDECAR:"))
+        context_mcp_server.densely_search("line 10:", payload_file=sidecar)
+        context_mcp_server.densely_expand(
+            payload_file=sidecar, start_line=1, end_line=2
+        )
+        context_mcp_server.supercompress_trim_file(
+            str(self.source), "What does line 120 contain?", budget_ratio=0.35
+        )
+
+        events = context_tools.load_events(ledger=self.ledger)
+        kinds = [event["kind"] for event in events]
+        self.assertIn("compress", kinds)
+        self.assertIn("search", kinds)
+        self.assertIn("expand", kinds)
+        self.assertIn("trim", kinds)
+        self.assertTrue(all(event.get("agent") for event in events))
+        self.assertTrue(all(event.get("duration_ms", 0) >= 0 for event in events))
+
+        summary = context_tools.summarize_events(events)
+        self.assertGreater(summary["gross_saved_tokens"], 0)
+        self.assertGreater(summary["restored_tokens"], 0)
+        self.assertEqual(
+            summary["net_saved_tokens"],
+            summary["gross_saved_tokens"] - summary["restored_tokens"],
+        )
+
+        report = context_mcp_server.context_stats()
+        self.assertIn("EVENTS:", report)
+        self.assertIn("gross saved", report)
+        self.assertIn("NET SAVED:", report)
+
+        captured = io.StringIO()
+        with mock.patch("sys.stdout", captured):
+            json_report = context_tools.main(
+                ["stats", "--json", "--ledger", str(self.ledger)]
+            )
+        self.assertEqual(json_report, 0)
+        self.assertIn('"net_saved_tokens"', captured.getvalue())
+
 
 class CliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ledger = Path(self.tmp.name) / "metrics.jsonl"
+        self.env = mock.patch.dict(
+            os.environ, {"NEXIOS_CONTEXT_LEDGER": str(self.ledger)}
+        )
+        self.env.start()
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.tmp.cleanup()
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         tool = Path(__file__).resolve().parent / "context_tools.py"
         return subprocess.run(
@@ -146,6 +206,11 @@ class CliTests(unittest.TestCase):
             dp = self._run("decompress", str(payload), "-o", str(restored))
             self.assertEqual(dp.returncode, 0, dp.stderr)
             self.assertEqual(restored.read_text(encoding="utf-8"), SAMPLE)
+
+            stats = self._run("stats", "--ledger", str(self.ledger))
+            self.assertEqual(stats.returncode, 0, stats.stderr)
+            self.assertIn("EVENTS:", stats.stdout)
+            self.assertIn("NET SAVED:", stats.stdout)
 
     def test_cli_trim_and_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

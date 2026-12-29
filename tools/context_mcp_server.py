@@ -7,11 +7,15 @@ Tools:
   supercompress_trim_file / supercompress_trim_text
                             -- query-aware lossy context trimming
   context_status            -- freshness check of cached artifacts vs source
+  context_stats             -- token-savings report from the performance ledger
 
 Artifacts (dense sidecars + trimmed outputs) are written under
 NEXIOS_CONTEXT_DIR (default /tmp/jarvis-context) keyed by source path and
 content sha256, so a changed source automatically makes stale artifacts
 detectable via context_status. Never writes next to source files.
+Every tool call records token/char/timing metrics to the JSONL ledger
+(NEXIOS_CONTEXT_LEDGER, default ~/.local/state/nexios/context-metrics.jsonl);
+payload contents and questions are never logged.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +128,8 @@ def _dense_result(
     *,
     label: str,
     source_path: Path | None,
+    tool: str,
+    started: float,
 ) -> str:
     payload = ct.lossless_compress(text)
     digest = _sha16(text)
@@ -137,6 +144,20 @@ def _dense_result(
         header = f"LABEL: {label}"
     sidecar = cache / f"{slug}-{digest}.dense"
     _write_atomic(sidecar, payload)
+    ct.record_event(
+        "compress",
+        tool,
+        original_tokens=orig_tokens,
+        output_tokens=dense_tokens,
+        saved_tokens=orig_tokens - dense_tokens,
+        original_chars=len(text),
+        output_chars=len(payload),
+        source=str(source_path) if source_path is not None else None,
+        label=None if source_path is not None else label,
+        artifact=str(sidecar),
+        sha256=digest,
+        duration_ms=(time.perf_counter() - started) * 1000.0,
+    )
 
     lines = len(text.splitlines())
     if dense_tokens >= orig_tokens:
@@ -187,8 +208,15 @@ def densely_compress_file(path: str) -> str:
     artifacts, and reference docs; do NOT compress files you are editing or
     need to reason over line-by-line. Recover exact content with densely_expand
     or search it with densely_search without expanding everything."""
+    started = time.perf_counter()
     source, text = _read_text(path)
-    return _dense_result(text, label=source.name, source_path=source)
+    return _dense_result(
+        text,
+        label=source.name,
+        source_path=source,
+        tool="densely_compress_file",
+        started=started,
+    )
 
 
 @mcp.tool()
@@ -197,7 +225,14 @@ def densely_compress_text(text: str, label: str = "text") -> str:
     log excerpt, document) into a dense payload plus sidecar. Use instead of
     pasting bulky output into your reasoning; recover exact slices with
     densely_expand."""
-    return _dense_result(text, label=label, source_path=None)
+    started = time.perf_counter()
+    return _dense_result(
+        text,
+        label=label,
+        source_path=None,
+        tool="densely_compress_text",
+        started=started,
+    )
 
 
 @mcp.tool()
@@ -211,6 +246,7 @@ def densely_expand(
     sha256-verified). Pass payload or payload_file (from compress_*). Pass
     1-based inclusive start_line/end_line to return only a slice and save
     tokens; omit or pass 0 for full text."""
+    started = time.perf_counter()
     if not payload and not payload_file:
         raise ValueError("pass payload or payload_file")
     if payload_file:
@@ -220,8 +256,17 @@ def densely_expand(
         rows = text.split("\n")
         lo = max(1, start_line or 1)
         hi = min(len(rows), end_line or len(rows))
-        return f"lines {lo}-{hi} of {len(rows)}:\n" + "\n".join(rows[lo - 1 : hi])
-    return text
+        result = f"lines {lo}-{hi} of {len(rows)}:\n" + "\n".join(rows[lo - 1 : hi])
+    else:
+        result = text
+    ct.record_event(
+        "expand",
+        "densely_expand",
+        returned_tokens=ct.token_count(result),
+        source=payload_file or "inline_payload",
+        duration_ms=(time.perf_counter() - started) * 1000.0,
+    )
+    return result
 
 
 @mcp.tool()
@@ -231,6 +276,7 @@ def densely_search(
     """Regex-search inside a densely payload WITHOUT expanding it into
     context: returns only matching line numbers and lines (max 200). Use to
     locate errors/ids/symbols in compressed artifacts cheaply."""
+    started = time.perf_counter()
     if not payload and not payload_file:
         raise ValueError("pass payload or payload_file")
     if payload_file:
@@ -242,10 +288,22 @@ def densely_search(
     except re.error as exc:
         raise ValueError(f"invalid regex: {exc}") from exc
     if not hits:
-        return f"0 of {len(rows)} lines match {pattern!r}"
-    body = "\n".join(f"{n}:{row}" for n, row in hits[:200])
-    more = f"\n... ({len(hits) - 200} more matches)" if len(hits) > 200 else ""
-    return f"{len(hits)} of {len(rows)} lines match {pattern!r}:\n{body}{more}"
+        result = f"0 of {len(rows)} lines match {pattern!r}"
+        match_count = 0
+    else:
+        body = "\n".join(f"{n}:{row}" for n, row in hits[:200])
+        more = f"\n... ({len(hits) - 200} more matches)" if len(hits) > 200 else ""
+        result = f"{len(hits)} of {len(rows)} lines match {pattern!r}:\n{body}{more}"
+        match_count = len(hits)
+    ct.record_event(
+        "search",
+        "densely_search",
+        returned_tokens=ct.token_count(result),
+        source=payload_file or "inline_payload",
+        duration_ms=(time.perf_counter() - started) * 1000.0,
+        extra={"match_count": match_count},
+    )
+    return result
 
 
 def _trim_result(
@@ -254,6 +312,8 @@ def _trim_result(
     question: str,
     label: str,
     source_path: Path | None,
+    tool: str,
+    started: float,
 ) -> str:
     digest = _sha16(result.original_text)
     qhash = hashlib.sha256(question.encode("utf-8")).hexdigest()[:8]
@@ -261,6 +321,25 @@ def _trim_result(
     slug = _path_slug(source_path) if source_path else _text_slug(label)
     out_path = cache / f"{slug}-{digest}-{qhash}.trimmed.txt"
     _write_atomic(out_path, result.compressed_text)
+    ct.record_event(
+        "trim",
+        tool,
+        original_tokens=result.original_tokens,
+        output_tokens=result.kept_tokens,
+        saved_tokens=result.original_tokens - result.kept_tokens,
+        original_chars=len(result.original_text),
+        output_chars=len(result.compressed_text),
+        source=str(source_path) if source_path is not None else None,
+        label=None if source_path is not None else label,
+        artifact=str(out_path),
+        sha256=digest,
+        duration_ms=(time.perf_counter() - started) * 1000.0,
+        extra={
+            "policy": result.policy_name,
+            "budget_ratio": result.budget_ratio,
+            "question_sha": qhash,
+        },
+    )
 
     orig_lines = len(result.original_text.splitlines())
     kept_lines = len(result.compressed_text.splitlines())
@@ -298,10 +377,16 @@ def supercompress_trim_file(
     re-run when the question changes; never use the trimmed view as audit or
     test evidence — retrieve exact content with densely_expand or Read.
     budget_ratio is the kept token fraction (0 < r <= 1, default 0.35)."""
+    started = time.perf_counter()
     source, text = _read_text(path)
     result = ct.trim_context(text, question, budget_ratio=budget_ratio)
     return _trim_result(
-        result, question=question, label=source.name, source_path=source
+        result,
+        question=question,
+        label=source.name,
+        source_path=source,
+        tool="supercompress_trim_file",
+        started=started,
     )
 
 
@@ -312,8 +397,16 @@ def supercompress_trim_text(
     """Trim a long in-hand text (logs, dumps, notes) to lines relevant to the
     current question with supercompress. LOSSY: use for fresh orientation,
     never as exact evidence; re-trim when the question changes."""
+    started = time.perf_counter()
     result = ct.trim_context(text, question, budget_ratio=budget_ratio)
-    return _trim_result(result, question=question, label=label, source_path=None)
+    return _trim_result(
+        result,
+        question=question,
+        label=label,
+        source_path=None,
+        tool="supercompress_trim_text",
+        started=started,
+    )
 
 
 @mcp.tool()
@@ -365,6 +458,18 @@ def context_status(path: str, question: str = "") -> str:
         "- re-run densely_compress_file/supercompress_trim_file when not FRESH"
     )
     return "\n".join(lines)
+
+
+@mcp.tool()
+def context_stats(days: float = 0.0, agent: str = "") -> str:
+    """Report token savings from the context-compression performance ledger:
+    events by kind/tool/agent, original -> compressed tokens, gross tokens
+    saved, restoration cost of expand/search, and net tokens saved. Optional
+    filters: days (last N days, 0 = all time) and agent role (dev/qe/main/...)."""
+    ledger = ct.ledger_path()
+    events = ct.load_events(days=days, agent=agent, ledger=ledger)
+    summary = ct.summarize_events(events)
+    return ct.format_summary(summary, ledger)
 
 
 def main() -> None:
