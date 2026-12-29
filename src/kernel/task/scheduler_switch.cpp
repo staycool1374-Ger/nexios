@@ -40,7 +40,6 @@
 #include <kernel/sync/spinlock_guard.hpp>
 #include <kernel/sync/spinlock_order.hpp> // M3: INV-C1 gate for try_direct_switch
 #include <kernel/test/park_seam.hpp> // Issue #556: direct-switch seam waiver
-#include <kernel/arch/hal/iopb.hpp>
 #include <lib/logger.hpp>
 #include <assert.hpp>
 #include <kernel/arch/hal/context_id.hpp>
@@ -1002,9 +1001,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
 #endif
     }
 
-    // Apply the target task's I/O permission bitmap (issue #3).  No-op for
-    // kernel tasks and when the owner is unchanged.
-    arch::iopb_switch_to(next);
+    // Issue #793: the x86 I/O-permission bitmap is applied at switch COMMIT
+    // (scheduler_on_context_switch), never here at arm time — an arm that is
+    // deferred/skipped/aborted leaves the current task running, and changing
+    // the shared TSS bitmap here would #GP its next port-I/O instruction.
 
     // Re-enqueue the current task if it must remain schedulable.  A task with
     // state RUNNING is always re-queued (normal preemption).  The boot-stack
@@ -1315,8 +1315,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
         if (next->get_page_table() && sched_cpu() == 0)
             arch::GDT::set_tss_rsp0(next->kernel_stack_top);
 
-        // Apply the target task's I/O permission bitmap (issue #3).
-        arch::iopb_switch_to(*next);
+        // Issue #793: IOPB is applied at commit
+        // (scheduler_on_context_switch), not on this arm path.
 
         // Issue #722 Slice C: keep IRQs masked across the scheduler-lock
         // release and the arm publication.  The IrqGuard is declared AFTER

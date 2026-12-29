@@ -1,0 +1,314 @@
+ninja: Entering directory `/work/nexios/build/meson-x86_64'
+ninja: no work to do.
+INFO: autodetecting backend as ninja
+INFO: calculating backend command to run: /usr/local/bin/ninja -C /work/nexios/build/meson-x86_64
+  TEST    Running debug class=smp_multicpu…
+  [qemu] KVM active (/dev/kvm) cpu=host
+spawn sh /work/nexios/tools/qemu-file-log.sh /tmp/jarvis-meson-nexios/serial.log /tmp/jarvis-meson-nexios/com1.log qemu-system-x86_64 -accel kvm -accel tcg -cdrom /work/nexios/build/meson-x86_64/src/nexios-rtos.iso -m 256M -chardev file,path=/tmp/jarvis-meson-nexios/serial.log,id=dbg -serial file:/tmp/jarvis-meson-nexios/com1.log -device isa-debugcon,chardev=dbg -monitor none -display none -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on -boot order=d -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd -cpu host -drive file=/work/nexios/build/meson-x86_64/packaging/fat32.img,format=raw,if=ide,index=1,media=disk -device virtio-rng-pci,disable-legacy=on -device isa-debug-exit,iobase=0xf4,iosize=0x04 -smp 2 -name jarvis-nexios
+[37m[INFO]  [MON] Re-spawning deadline-monitor task[0m
+[TCB] create [H2-RESTORE] harness READY->RUNNING armed=
+8
+pool8=46 tcnt=18 tsz=8192
+[37m[INFO]  [SNAP:SAVE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+[1;33m[WARN]  map_page: test modifying kernel-space VA 0x0xFFFF800002711000 (pml4_idx=256) â PD restore will clean up[0m
+[1;33m[WARN]  unmap_page: test unmapping kernel-space VA 0x0xFFFF800002711000 (pml4_idx=256)[0m
+[1;33m[WARN]  map_page: test modifying kernel-space VA 0x0xFFFF800004130000 (pml4_idx=256) â PD restore will clean up[0m
+[1;33m[WARN]  unmap_page: test unmapping kernel-space VA 0x0xFFFF800004130000 (pml4_idx=256)[0m
+[TEST_START] ns=105016387099
+   CLASS              TEST                                                                 N/M: RESULT
+   ------------------ -------------------------------------------------------------- ---------: ------
+
+--- smp_multicpu ---
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+[SMP-RESTORE] frozen A=1 B=2
+[SMP-RESTORE] frozen A ids=[2]
+[SMP-RESTORE] frozen B ids=[0,1]
+[SMP-RESTORE] quarantined n=0 ids=[] cpus=[]
+S: smp_multicpu       smp_bringup_blob_layout_sane                                        1/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_bringup_block_holds_blob                                        2/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+[H2-RESTORE] harness READY->RUNNING armed=
+5
+S: smp_multicpu       smp_bringup_ap_count_matches_madt                                   3/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_bringup_mb2_intact_after_staging                                4/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_bringup_mb2_ptr_outside_trampoline                              5/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=10) started[0m
+[1;33m[WARN]  Scheduler: task 20 (prio=10, period=10) exceeds Liu-Leyland bound (8910000 > 708378) â overrun possible[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_ap_runs_pinned                                            6/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=10) started[0m
+[1;33m[WARN]  Scheduler: task 20 (prio=10, period=10) exceeds Liu-Leyland bound (9210000 > 708378) â overrun possible[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_ipi_wake                                                  7/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=10) started[0m
+[1;33m[WARN]  Scheduler: task 20 (prio=10, period=10) exceeds Liu-Leyland bound (8910000 > 708378) â overrun possible[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_bsp_unaffected                                            8/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_cross_move                                                9/29:[H2-RESTORE] harness READY->RUNNING armed=
+5
+ PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_queue_placement_fanout                                   10/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=44 tcnt=19 tsz=8192
+[1;33m[WARN]  Scheduler: admission denied task 20 (err=12, util=1200000 > bound=828427)[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_percpu_add_denies_overloaded_cpu                         11/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=44 tcnt=19 tsz=8192
+[1;33m[WARN]  sched: set_affinity id=20 denied move to CPU1 (err=12, util=1600000 > bound=828427)[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_set_affinity_denied_keeps_source                         12/29: FAIL [LEAK: MemPool[8] +1, PMM +17, Tasks +1, MsgQueues +1, Notifies +1, EventGroups +1]
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=44 tcnt=19 tsz=8192
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_exempt_move_always_allowed                               13/29: [H2-RESTORE] harness READY->RUNNING armed=
+5
+FAIL [LEAK: MemPool[8] +1, PMM +17, Tasks +1, MsgQueues +1, Notifies +1, EventGroups +1]
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=44 tcnt=19 tsz=8192
+[TCB] create pool8=43 tcnt=19 tsz=8192
+[TCB] create pool8=42 tcnt=19 tsz=8192
+[TCB] create pool8=41 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=11) started[0m
+[1;33m[WARN]  Scheduler: task 20 (prio=11, period=10) exceeds Liu-Leyland bound (8610000 > 708378) â overrun possible[0m
+[37m[INFO]  Scheduler: task 'task_21' (ID=21, prio=11) started[0m
+[37m[INFO]  Scheduler: task 'task_22' (ID=22, prio=11) started[0m
+[37m[INFO]  Scheduler: task 'task_23' (ID=23, prio=11) started[0m
+[37m[INFO]  Scheduler: task 'task_24' (ID=24, prio=11) started[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_balancer_moves_nonrt_keeps_rt                            14/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[TCB] create pool8=44 tcnt=19 tsz=8192
+[TCB] create pool8=43 tcnt=19 tsz=8192
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_sched_percpu_partition_divergence                              15/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_drain_spares_ap_current                                        16/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=11) started[0m
+[1;33m[WARN]  sched: terminate id=20 refused (remote-current)[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_terminate_remote_current_refused                               17/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_quiesce_nesting_composes                                       18/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[H2-RESTORE] harness READY->RUNNING armed=
+5
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=11) started[0m
+[SMP-RESTORE] quarantined foreign task id=20 block=0x0xFFFF8000010C1000 stack=0x0x4131000 pages=16 pml4=0x0x6CF8000 tables=1 slot=0x0x0
+[1;33m[WARN]  [RESOURCE] live task list:[0m
+[1;33m[WARN]    id=19 state=2 prio=127 in_rq=0 rq_prio=0 name=monitor[0m
+[1;33m[WARN]    id=17 state=2 prio=30 in_rq=0 rq_prio=0 name=supervisor[0m
+[1;33m[WARN]    id=3 state=2 prio=20 in_rq=0 rq_prio=0 name=vfsd[0m
+[1;33m[WARN]    id=4 state=2 prio=20 in_rq=0 rq_prio=0 name=iocd[0m
+[1;33m[WARN]    id=5 state=2 prio=20 in_rq=0 rq_prio=0 name=watchdogd[0m
+[1;33m[WARN]    id=7 state=2 prio=20 in_rq=0 rq_prio=0 name=ramdiskd[0m
+[1;33m[WARN]    id=8 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-serial[0m
+[1;33m[WARN]    id=9 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-kbd[0m
+[1;33m[WARN]    id=10 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-rtc[0m
+[1;33m[WARN]    id=11 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-fb[0m
+[1;33m[WARN]    id=12 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-net[0m
+[1;33m[WARN]    id=13 state=2 prio=20 in_rq=0 rq_prio=0 name=timer-srv[0m
+[1;33m[WARN]    id=14 state=2 prio=20 in_rq=0 rq_prio=0 name=block-srv[0m
+[1;33m[WARN]    id=16 state=2 prio=20 in_rq=0 rq_prio=0 name=sync-srv[0m
+[1;33m[WARN]    id=18 state=2 prio=15 in_rq=0 rq_prio=0 name=elf-load[0m
+[1;33m[WARN]    id=20 state=1 prio=11 in_rq=0 rq_prio=0 name=task_20[0m
+[1;33m[WARN]    id=1 state=1 prio=10 in_rq=0 rq_prio=0 name=init/reaper[0m
+[1;33m[WARN]    id=15 state=2 prio=4 in_rq=0 rq_prio=0 name=proc-mgr[0m
+[1;33m[WARN]    id=0 state=0 prio=0 in_rq=1 rq_prio=0 name=idle[0m
+[1;33m[WARN]    id=2 state=0 prio=0 in_rq=0 rq_prio=0 name=apidle[0m
+[1;33m[WARN]  [RESOURCE] smp_restore_remote_current_survives#1 leaked resources:[0m
+[1;33m[WARN]  [RESOURCE] test=smp_restore_remote_current_survives#1 | MemPool[8]           | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_restore_remote_current_survives#1 | PMM pages            | before=13358  | after=13375  <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_restore_remote_current_survives#1 | Tasks                | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_restore_remote_current_survives#1 | MessageQueues        | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_restore_remote_current_survives#1 | Notify objects       | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_restore_remote_current_survives#1 | EventGroups          | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE]   Call stack:[0m
+[1;33m[WARN]  [RESOURCE]     #0  0xffff8000003bfc1b[0m
+[1;33m[WARN]  [RESOURCE]     #1  0xffff8000002b242e[0m
+[1;33m[WARN]  [RESOURCE]     #2  0xffff8000003a2ad6[0m
+[1;33m[WARN]  [RESOURCE]     #3  0xffff8000002137ab[0m
+[1;33m[WARN]  [RESOURCE]     #4  0xffff800000213bee[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+[SMP-RESTORE] reclaimed n=1
+[1;33m[WARN]  [RESOURCE] live task list:[0m
+[1;33m[WARN]    id=19 state=2 prio=127 in_rq=0 rq_prio=0 name=monitor[0m
+[1;33m[WARN]    id=17 state=2 prio=30 in_rq=0 rq_prio=0 name=supervisor[0m
+[1;33m[WARN]    id=3 state=2 prio=20 in_rq=0 rq_prio=0 name=vfsd[0m
+[1;33m[WARN]    id=4 state=2 prio=20 in_rq=0 rq_prio=0 name=iocd[0m
+[1;33m[WARN]    id=5 state=2 prio=20 in_rq=0 rq_prio=0 name=watchdogd[0m
+[1;33m[WARN]    id=7 state=2 prio=20 in_rq=0 rq_prio=0 name=ramdiskd[0m
+[1;33m[WARN]    id=8 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-serial[0m
+[1;33m[WARN]    id=9 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-kbd[0m
+[1;33m[WARN]    id=10 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-rtc[0m
+[1;33m[WARN]    id=11 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-fb[0m
+[1;33m[WARN]    id=12 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-net[0m
+[1;33m[WARN]    id=13 state=2 prio=20 in_rq=0 rq_prio=0 name=timer-srv[0m
+[1;33m[WARN]    id=14 state=2 prio=20 in_rq=0 rq_prio=0 name=block-srv[0m
+[1;33m[WARN]    id=16 state=2 prio=20 in_rq=0 rq_prio[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_restore_remote_current_survives                                19/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 i[H2-RESTORE] harness READY->RUNNING armed=
+5
+ocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=11) started[0m
+[1;33m[WARN]  [RESOURCE] live task list:[0m
+[1;33m[WARN]    id=19 state=2 prio=127 in_rq=0 rq_prio=0 name=monitor[0m
+[1;33m[WARN]    id=17 state=2 prio=30 in_rq=0 rq_prio=0 name=supervisor[0m
+[1;33m[WARN]    id=3 state=2 prio=20 in_rq=0 rq_prio=0 name=vfsd[0m
+[1;33m[WARN]    id=4 state=2 prio=20 in_rq=0 rq_prio=0 name=iocd[0m
+[1;33m[WARN]    id=5 state=2 prio=20 in_rq=0 rq_prio=0 name=watchdogd[0m
+[1;33m[WARN]    id=7 state=2 prio=20 in_rq=0 rq_prio=0 name=ramdiskd[0m
+[1;33m[WARN]    id=8 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-serial[0m
+[1;33m[WARN]    id=9 state=2 prio=20 i[H2-RESTORE] harness READY->RUNNING armed=
+5
+n_rq=0 rq_prio=0 name=drv-kbd[0m
+[1;33m[WARN]    id=10 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-rtc[0m
+[1;33m[WARN]    id=11 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-fb[0m
+[1;33m[WARN]    id=12 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-net[0m
+[1;33m[WARN]    id=13 state=2 prio=20 in_rq=0 rq_prio=0 name=timer-srv[0m
+[1;33m[WARN]    id=14 state=2 prio=20 in_rq=0 rq_prio=0 name=block-srv[0m
+[1;33m[WARN]    id=16 state=2 prio=20 in_rq=0 rq_prio=0 name=sync-srv[0m
+[1;33m[WARN]    id=18 state=2 prio=15 in_rq=0 rq_prio=0 name=elf-load[0m
+[1;33m[WARN]    id=20 state=2 prio=11 in_rq=0 rq_prio=0 name=task_20[0m
+[1;33m[WARN]    id=1 state=1 prio=10 in_rq=0 rq_prio=0 name=init/reaper[0m
+[1;33m[WARN]    id=15 state=2 prio=4 in_rq=0 rq_prio=0 name=proc-mgr[0m
+[1;33m[WARN]    id=0 state=0 prio=0 in_rq=1 rq_prio=0 name=idle[0m
+[1;33m[WARN]    id=2 state=0 prio=0 in_rq=0 rq_prio=0 name=apidle[0m
+[1;33m[WARN]  [RESOURCE] smp_quarantine_admit_preserves_blocked_state#1 leaked resources:[0m
+[1;33m[WARN]  [RESOURCE] test=smp_quarantine_admit_preserves_blocked_state#1 | MemPool[8]           | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_quaran[H2-RESTORE] harness READY->RUNNING armed=
+5
+tine_admit_preserves_blocked_state#1 | PMM pages            | before=13358  | after=13375  <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_quarantine_admit_preserves_blocked_state#1 | Tasks                | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_quarantine_admit_preserves_blocked_state#1 | MessageQueues        | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_quarantine_admit_preserves_blocked_state#1 | Notify objects       | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE] test=smp_quarantine_admit_preserves_blocked_state#1 | EventGroups          | before=19     | after=20     <---[0m
+[1;33m[WARN]  [RESOURCE]   Call stack:[0m
+[1;33m[WARN]  [RESOURCE]     #0  0xffff8000003bfc1b[0m
+[1;33m[WARN]  [RESOURCE]     #1  0xffff8000002b242e[0m
+[1;33m[WARN]  [RESOURCE]     #2  0xffff8000003a33cc[0m
+[1;33m[WARN]  [RESOURCE]     #3  0xffff8000002137ab[0m
+[1;33m[WARN]  [RESOURCE]     #4  0xffff800000213bee[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+[1;33m[WARN]  [RESOURCE] live task list:[0m
+[1;33m[WARN]    id=19 state=2 prio=127 in_rq=0 rq_prio=0 name=monitor[0m
+[1;33m[WARN]    id=17 state=2 prio=30 in_rq=0 rq_prio=0 name=supervisor[0m
+[1;33m[WARN]    id=3 state=2 prio=20 in_rq=0 rq_prio=0 name=vfsd[0m
+[1;33m[WARN]    id=4 state=2 prio=20 in_rq=0 rq_prio=0 name=iocd[0m
+[1;33m[WARN]    id=5 state=2 prio=20 in_rq=0 rq_prio=0 name=watchdogd[0m
+[1;33m[WARN]    id=7 state=2 prio=20 in_rq=0 rq_prio=0 name=ramdiskd[0m
+[1;33m[WARN]    id=8 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-serial[0m
+[1;33m[WARN]    id=9 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-kbd[0m
+[1;33m[WARN]    id=10 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-rtc[0m
+[1;33m[WARN]    id=11 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-fb[0m
+[1;33m[WARN]    id=12 state=2 prio=20 in_rq=0 rq_prio=0 name=drv-net[0m
+[1;33m[WARN]    id=13 state=2 prio=20 in_rq=0 rq_prio=0 name=timer-srv[0m
+[1;33m[WARN]    id=14 state=2 prio=20 in_rq=0 rq_prio=0 name=block-srv[0m
+[1;33m[WARN]    id=16 state=2 prio=20 in_rq=0 rq_prio=0 name=sync-srv[0m
+[1;33m[WARN]    id=18 state=2 prio=15 in_rq=0 rq_prio=0 name=elf-load[0m
+[1;3[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_quarantine_admit_preserves_blocked_state                       20/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_705_sweep_clears_taken_over_user_entry                         21/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_restore_foreign_rejected  [H2-RESTORE] harness READY->RUNNING armed=
+5
+                                     22/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_census_two_cpus_up                                             23/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=44 tcnt=19 tsz=8192
+[1;33m[WARN]  sched: user task id=20 forced to CPU0 (no per-CPU TSS)[0m
+[37m[INFO]  Scheduler: task 'task_21' (ID=21, prio=11) started[0m
+[1;33m[WARN]  Scheduler: task 21 (prio=11, period=11) exceeds Liu-Leyland bound (8710000 > 708378) â overrun possible[0m
+[37m[INFO]  Scheduler: task '' (ID=20, prio=11) started[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       shootdown_apply_lands                                              24/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pi[H2-RESTORE] harness READY->RUNNING armed=
+5
+d=4[0m
+[37m[INFO]  Scheduler: task '' (ID=20, prio=11) started[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       shootdown_apply_nohook_stale                                       25/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[H2-RESTORE] harness READY->RUNNING armed=
+5
+[37m[INFO]  Scheduler: task '' (ID=20, prio=11) started[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       shootdown_teardown_refault                                         26/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_table_release_reclaim_acked                                    27/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[TCB] create pool8=45 tcnt=19 tsz=8192
+[37m[INFO]  Scheduler: task 'task_20' (ID=20, prio=11) started[0m
+[1;33m[WARN]  Scheduler: task 20 (prio=11, period=11) exceeds Liu-Leyland bound (9210000 > 708378) â overrun possible[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_table_release_concurrent_walk_disjoint                         28/29: PASS
+[37m[INFO]  [RUN_PRE] vfsd_pid=3 iocd_pid=4[0m
+[37m[INFO]  [SNAP:RESTORE] vfsd_pid=3 iocd_pid=4 watchdogd_pid=5[0m
+S: smp_multicpu       smp_table_release_gate_contract                                    29/29: PASS
+[TEST_END] ns=116897341929 elapsed_ms=11880
+
+==============================
+ TEST SUMMARY
+======================[H2-RESTORE] harness READY->RUNNING armed=
+5
+========
+  PLANNED:         29
+  EXECUTED:        29
+  TIME_ELAPSED_MS: 11880
+  PASSED:          27
+  FAILED:          2
+==============================
+  TSC_CYCLES:      7735870826
+
+
+
+
+RESULT: QEMU_EXIT (no TEST SUMMARY -- kernel crashed/hung)
+[HOST] verdict recovered from serial summary (expect: RESULT: QEMU_EXIT (no TEST SUMMARY -- kernel crashed/hung))
+RESULT: FAIL (planned=29 executed=29 failed=2) [serial-recovered]
+[HOST] start=1798557824s end=1798557856s elapsed=32s
+[HOST] TESTS FAILED — see /tmp/jarvis-meson-nexios/serial.log
+VERDICT: RESULT: FAIL (planned=29 executed=29 failed=2) [serial-recovered]
+2026-12-29 15:24:16 smp_multicpu PASSED: 27 FAILED: 2 TIME: 11880ms

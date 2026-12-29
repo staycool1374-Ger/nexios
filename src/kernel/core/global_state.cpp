@@ -29,6 +29,7 @@
 #include <kernel/arch/hal/irq_guard.hpp>
 #include <kernel/arch/hal/io.hpp>
 #include <kernel/arch/gdt.hpp>
+#include <kernel/arch/hal/iopb.hpp>
 #include <kernel/arch/cpu_context.hpp>
 #include <kernel/log/dmesg.hpp>
 #include <kernel/sync/spinlock_order.hpp>
@@ -693,8 +694,14 @@ extern "C" void scheduler_on_context_switch(uint64_t apply_epilogue) noexcept {
         // the next ring3->ring0 trap then pushed its frame onto a foreign
         // stack (TRAP-OWNER / init-stack misattribution).  CPU0-gated (#723
         // shared TSS: APs run kernel tasks only).
-        if (t->kernel_stack_top != 0 && arch::cpu_index() == 0)
-            arch::GDT::set_tss_rsp0(t->kernel_stack_top);
+        // Issue #793: same commit-time rule for the shared TSS I/O-permission
+        // bitmap — applying it at arm time left the continuing user task with
+        // a foreign/default-deny bitmap on any deferred/aborted switch (#GP).
+        if (arch::cpu_index() == 0) {
+            if (t->kernel_stack_top != 0)
+                arch::GDT::set_tss_rsp0(t->kernel_stack_top);
+            arch::iopb_switch_to(*t);
+        }
 #endif
     }
 
