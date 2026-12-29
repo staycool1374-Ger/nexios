@@ -262,9 +262,14 @@ JARVIS_TEST(fpu_owner_percpu_reset, "PRE: none | POST: none") {
         }
         __atomic_store_n(&fpu_owner_own(),
                          (TaskControlBlock *)nullptr, __ATOMIC_RELEASE);
+        // #799 family: the all-CPU re-check must stay inside the guard —
+        // between the clear above and an unguarded check, a timer tick
+        // can dispatch an FPU-using task whose first FPU touch re-arms
+        // per_cpu[cpu].fpu_owner and flakes the assert (observed
+        // 1-in-4 locally, x86_64 core_task 26/65).
+        for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu)
+            JARVIS_ASSERT(arch::per_cpu[cpu].fpu_owner == nullptr);
     }
-    for (uint64_t cpu = 0; cpu < CONFIG_MAX_CPUS; ++cpu)
-        JARVIS_ASSERT(arch::per_cpu[cpu].fpu_owner == nullptr);
     JARVIS_TEST_PASS();
 }
 #endif  // CONFIG_ARCH_X86_64

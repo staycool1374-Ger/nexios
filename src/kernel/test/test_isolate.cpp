@@ -2325,6 +2325,11 @@ bool snapshot_restore(const char *test_name) {
     // (mirrors the x86 split-PT reclaim; the PMM bitmap restore below
     // then stays consistent), then the saved L1 is copied back whole
     // and the TLB flushed (Sv39 has no CR3-reload flush here).
+    // NOTE: run_one captures the after-test resource counters BEFORE
+    // this restore runs, so tests that leave an HHDM split in place
+    // must reclaim the split table in-test (see riscv64_hhdm_split_
+    // restored) — this block is the last-line defense for state, not
+    // for per-test accounting.
     if (VMM::take_hhdm_modified()) {
         constexpr size_t kHhdmL0 = kRiscvHhdmL0;
         uint64_t pml4_phys = VMM::get_kernel_pml4();
@@ -2365,9 +2370,7 @@ bool snapshot_restore(const char *test_name) {
             }
         }
     }
-#endif // CONFIG_ARCH_RISCV64 (Sv39 HHDM L1 restore)
-
-    // ---- Pin-holding capability registries (issue #320) ----
+#endif // CONFIG_ARCH_RISCV64 (Sv39 HHDM L1 restore)    // ---- Pin-holding capability registries (issue #320) ----
     // These registries hold acquire() pins on KernelObject capabilities whose
     // ref_count_ lives INSIDE the MemPool block.  Release the pins HERE, BEFORE
     // the PMM/MemPool restore below byte-rewinds block data: releasing a pin

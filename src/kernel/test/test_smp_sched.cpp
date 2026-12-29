@@ -563,6 +563,19 @@ JARVIS_TEST(smp_sched_set_affinity_denied_keeps_source,
     if (f != nullptr)
         kernel::test::terminate_and_drain(*f);
     Scheduler::drain_zombie_list();
+    // #792 family self-exit race (station KVM, #793 evidence): once the
+    // gate opens, the entries return and the trampoline self-terminates
+    // M/F WITHOUT the zombie list, so the drain above cannot reclaim a
+    // task that already exited — reap explicitly (is_valid skips blocks
+    // the drain already freed), same as the percpu_add test above.
+    if (TaskControlBlock::is_valid(m) &&
+        m->state == TaskState::TERMINATED) {
+        delete m;
+    }
+    if (f != nullptr && TaskControlBlock::is_valid(f) &&
+        f->state == TaskState::TERMINATED) {
+        delete f;
+    }
     JARVIS_TEST_PASS();
 }
 
@@ -600,6 +613,17 @@ JARVIS_TEST(smp_sched_exempt_move_always_allowed,
     kernel::test::terminate_and_drain(*fill);
     kernel::test::terminate_and_drain(*ap);
     Scheduler::drain_zombie_list();
+    // #792 family self-exit race (station KVM, #793 evidence — sometimes
+    // this test instead of the set_affinity one): reap explicitly after
+    // the drain, same as the percpu_add test above.
+    if (TaskControlBlock::is_valid(fill) &&
+        fill->state == TaskState::TERMINATED) {
+        delete fill;
+    }
+    if (TaskControlBlock::is_valid(ap) &&
+        ap->state == TaskState::TERMINATED) {
+        delete ap;
+    }
     JARVIS_TEST_PASS();
 }
 
@@ -638,6 +662,20 @@ JARVIS_TEST(smp_sched_balancer_moves_nonrt_keeps_rt,
                 smp_destroy_denied(workers[i]);
         }
         Scheduler::drain_zombie_list();
+        // #792 family self-exit race (see the percpu_add test): reap
+        // explicitly after the drain — is_valid skips drain-freed
+        // blocks; smp_destroy_denied cases are covered by their own
+        // destroy path.
+        if (added >= 1 && TaskControlBlock::is_valid(rt) &&
+            rt->state == TaskState::TERMINATED) {
+            delete rt;
+        }
+        for (uint64_t i = 0; i < 4; ++i) {
+            if (added >= i + 2 && TaskControlBlock::is_valid(workers[i]) &&
+                workers[i]->state == TaskState::TERMINATED) {
+                delete workers[i];
+            }
+        }
     });
     for (uint64_t i = 0; i < 4; ++i) {
         workers[i] = smp_make_task(0, 0, &gate);
@@ -714,6 +752,20 @@ JARVIS_TEST(smp_sched_percpu_partition_divergence,
         kernel::test::terminate_and_drain(*b);
     kernel::test::terminate_and_drain(*c);
     Scheduler::drain_zombie_list();
+    // #792 family self-exit race (see the percpu_add test above): reap
+    // explicitly after the drain — is_valid skips drain-freed blocks.
+    if (TaskControlBlock::is_valid(a) &&
+        a->state == TaskState::TERMINATED) {
+        delete a;
+    }
+    if (b != nullptr && TaskControlBlock::is_valid(b) &&
+        b->state == TaskState::TERMINATED) {
+        delete b;
+    }
+    if (TaskControlBlock::is_valid(c) &&
+        c->state == TaskState::TERMINATED) {
+        delete c;
+    }
     JARVIS_TEST_PASS();
 }
 

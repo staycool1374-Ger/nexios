@@ -222,6 +222,21 @@ JARVIS_TEST(proc_mgr_fault_drill, "PRE: proc-mgr | POST: proc-mgr live") {
                    echo == kPayload;
         },
         2000));
+    // #798: the probes above proved the restart contract. Now tear the
+    // replacement down before the check: it is a POST-snapshot daemon, so
+    // leaving it live counts a full +1 daemon footprint (PMM+46, Tasks+1,
+    // OpenFDs+3, the IPC set) against the per-test delta — the baseline
+    // original is snapshot-PINNED (its zombie is skipped by the drain by
+    // design, resources stay counted), so at the check live = baseline +
+    // replacement. Kill the replacement and drain its corpse (post-
+    // snapshot zombies ARE reaped normally) → zero delta. The boundary
+    // restore then resurrects the pinned original, keeping the POST
+    // "proc-mgr live" contract (the next test's entry gate also self-
+    // establishes, see the wedged-entry funnel above).
+    daemon::terminate("proc-mgr");
+    JARVIS_ASSERT(kernel::test::wait_until_yielding(
+        [] { return !proxy::proc_mgr_alive(); }, 2000));
+    Scheduler::drain_zombie_list();
 #else
     /* Pseudocode: PD absent (CONFIG_PROC_MGR=0) => terminate/ensure are
      * no-ops on "proc-mgr", probes unavailable, PASS by absence. */

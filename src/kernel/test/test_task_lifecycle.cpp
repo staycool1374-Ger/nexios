@@ -138,9 +138,11 @@ JARVIS_TEST(task_exit_wakes_blocked_senders, "PRE: none | POST: none") {
     struct SCtx {
         uint64_t recv_;
         uint64_t out_;
+        volatile uint64_t done_;
     } sctx;
     sctx.recv_ = r_id;
     sctx.out_ = reinterpret_cast<uint64_t>(&send_result);
+    sctx.done_ = 0;
     auto *sender = TaskControlBlock::create(
         []() {
             auto *self = Scheduler::current_task();
@@ -153,6 +155,7 @@ JARVIS_TEST(task_exit_wakes_blocked_senders, "PRE: none | POST: none") {
             bool ok = IPC::send(c->recv_, msg);
             __atomic_store_n(reinterpret_cast<uint64_t *>(c->out_),
                              ok ? 1 : 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->done_, 1ULL, __ATOMIC_RELEASE);
         },
         12, 10);
     JARVIS_ASSERT(sender != nullptr);
@@ -178,7 +181,15 @@ JARVIS_TEST(task_exit_wakes_blocked_senders, "PRE: none | POST: none") {
     while (receiver->state != TaskState::TERMINATED)
         arch::pause();
     Scheduler::drain_zombie_list();
-    while (sender->state != TaskState::TERMINATED)
+    // #799: the wake makes the sender (prio 12 > harness 10) READY; a timer
+    // tick can dispatch it right inside the drain above, it terminates, and
+    // the still-running drain reaps it — polling sender->state afterwards
+    // reads freed/0xDD-poisoned memory forever. Handshake on the sender's
+    // own done flag (harness-owned memory) instead: the sender stores done
+    // before its trampoline terminates it, and as the highest-priority
+    // READY task it runs to termination without losing the CPU, so done
+    // implies the sender is on (or past) the zombie list.
+    while (__atomic_load_n(&sctx.done_, __ATOMIC_ACQUIRE) == 0)
         arch::pause();
     Scheduler::drain_zombie_list();
 
@@ -246,10 +257,29 @@ JARVIS_TEST(task_reparent_preserves_resources, "PRE: none | POST: none") {
     // The self-terminated parent is a zombie; reclaim it with the real drain.
     Scheduler::drain_zombie_list();
 
-    // The child is still live (READY); release it normally.
-    Scheduler::remove_task(*child);
-    child->cleanup();
-    delete child;
+    // #799: the child (prio 5) is NOT guaranteed to still be live here — a
+    // deferred switch at the parent's termination edge can dispatch it, it
+    // self-terminates via the trampoline, and the drain above reclaims it;
+    // the raw remove_task then hits a freed/0xDD-poisoned TCB (observed:
+    // "remove_task: TCB magic=0xDD" + hang). Decide the child's fate under
+    // an IRQ guard (no dispatch can intervene mid-decision): live child →
+    // manual release; already-reaped or zombie child → drain ownership
+    // (a second drain reclaims the late-zombie case).
+    bool child_live;
+    {
+        arch::IrqGuard guard;
+        child_live = TaskControlBlock::is_valid(child) &&
+                     child->state != TaskState::TERMINATED;
+        if (child_live) {
+            Scheduler::remove_task(*child);
+            child->cleanup();
+        }
+    }
+    if (child_live) {
+        delete child;
+    } else {
+        Scheduler::drain_zombie_list();
+    }
     JARVIS_TEST_PASS();
 }
 
@@ -413,9 +443,11 @@ JARVIS_TEST(task_cleanup_frees_msg_queue_with_blocked_senders,
     struct SCtx {
         uint64_t recv_;
         uint64_t out_;
+        volatile uint64_t done_;
     } sctx;
     sctx.recv_ = r_id;
     sctx.out_ = reinterpret_cast<uint64_t>(&send_result);
+    sctx.done_ = 0;
     auto *sender = TaskControlBlock::create(
         []() {
             auto *self = Scheduler::current_task();
@@ -428,6 +460,7 @@ JARVIS_TEST(task_cleanup_frees_msg_queue_with_blocked_senders,
             bool ok = IPC::send(c->recv_, msg);
             __atomic_store_n(reinterpret_cast<uint64_t *>(c->out_),
                              ok ? 1 : 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&c->done_, 1ULL, __ATOMIC_RELEASE);
         },
         12, 10);
     JARVIS_ASSERT(sender != nullptr);
@@ -451,7 +484,11 @@ JARVIS_TEST(task_cleanup_frees_msg_queue_with_blocked_senders,
     while (receiver->state != TaskState::TERMINATED)
         arch::pause();
     Scheduler::drain_zombie_list();
-    while (sender->state != TaskState::TERMINATED)
+    // #799: same as task_exit_wakes_blocked_senders — after the wake, a
+    // tick can dispatch the sender inside the drain above and the drain
+    // reaps it; polling sender->state then reads freed/0xDD-poisoned
+    // memory forever. Handshake on the sender's done flag instead.
+    while (__atomic_load_n(&sctx.done_, __ATOMIC_ACQUIRE) == 0)
         arch::pause();
     Scheduler::drain_zombie_list();
 
