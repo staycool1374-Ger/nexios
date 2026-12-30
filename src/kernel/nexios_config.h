@@ -301,29 +301,43 @@
 /// task.hpp.
 
 // ---------------------------------------------------------------------------
-// Mem-Mgr Bootstrap Configuration (M4, #563)
+// Mem-Mgr Bootstrap (M4 #563) / userspace mem-mgr PD (WP2 Stage A)
 // ---------------------------------------------------------------------------
 /// Master switch for the mem-mgr bootstrap handover (root-task Untyped
-/// handover, frozen kernel pools). Default 0: composition runs unchanged;
-/// freeze still lands (correct STATIC_POOLS_ONLY point) with no handover.
+/// handover, frozen kernel pools). Default 0: composition unchanged;
+/// freeze still lands (STATIC_POOLS_ONLY point) with no handover.
 #ifndef CONFIG_MEM_MGR_BOOTSTRAP
 #define CONFIG_MEM_MGR_BOOTSTRAP 0
 #endif
-
-/// Maximum free runs the handover registry tracks (bounded table, no
-/// allocation). Surplus runs stay kernel-retained, never handed over.
+/// Master switch for the userspace mem-mgr PD (role/SDF/RPC/handover).
+#ifndef CONFIG_MEM_MGR_SRV
+#define CONFIG_MEM_MGR_SRV 0
+#endif
+/// Bounded static tables of the mem-mgr PD (zero heap, INV-MK-2).
+#ifndef CONFIG_MEM_MGR_MAX_CLIENTS
+#define CONFIG_MEM_MGR_MAX_CLIENTS 16
+#endif
+#ifndef CONFIG_MEM_MGR_MAX_CLIENT_CNODES
+#define CONFIG_MEM_MGR_MAX_CLIENT_CNODES 16
+#endif
+#ifndef CONFIG_MEM_MGR_MAX_RUNS
+#define CONFIG_MEM_MGR_MAX_RUNS 32
+#endif
+#ifndef CONFIG_MEM_MGR_MAX_REGIONS
+#define CONFIG_MEM_MGR_MAX_REGIONS 48
+#endif
+#ifndef CONFIG_MEM_MGR_MAX_GRANTS
+#define CONFIG_MEM_MGR_MAX_GRANTS 64
+#endif
+/// Max free runs the handover registry tracks; surplus stays retained.
 #ifndef CONFIG_MEM_HANDOVER_MAX_RUNS
 #define CONFIG_MEM_HANDOVER_MAX_RUNS 64
 #endif
-
-/// Kernel reserve withheld from handover (pages). Covers residual legacy
-/// kernel allocations after the freeze (owner decision Q-M4-3: 2 MiB).
+/// Kernel reserve withheld from handover (pages, Q-M4-3: 2 MiB).
 #ifndef CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES
 #define CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES 512
 #endif
-
 /// Pressure-latch threshold, percent of PMM window consumed (R-MEM #575).
-/// Cross it and mem_pressure::latch() emits the unstable-state warning.
 #ifndef CONFIG_MEM_PRESSURE_THRESHOLD_PCT
 #define CONFIG_MEM_PRESSURE_THRESHOLD_PCT 90
 #endif
@@ -1725,9 +1739,31 @@ extern "C" void panic(const char *msg);
 #error "CONFIG_PAGE_TABLE_POOL_SIZE must be >= 1 (default 4096)"
 #endif
 
-// --- Mem-mgr bootstrap M4 (no validator rule) ---
+// --- Mem-mgr bootstrap M4 / WP2 Stage A (no validator rule) ---
 #if CONFIG_MEM_MGR_BOOTSTRAP != 0 && CONFIG_MEM_MGR_BOOTSTRAP != 1
 #error "CONFIG_MEM_MGR_BOOTSTRAP must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_MEM_MGR_SRV != 0 && CONFIG_MEM_MGR_SRV != 1
+#error "CONFIG_MEM_MGR_SRV must be 0 or 1 (default 0)"
+#endif
+#if CONFIG_MEM_MGR_SRV != 0 && CONFIG_MEM_MGR_BOOTSTRAP == 0
+#error "CONFIG_MEM_MGR_SRV=1 requires CONFIG_MEM_MGR_BOOTSTRAP=1"
+#endif
+#if CONFIG_MEM_MGR_MAX_CLIENTS < 1
+#error "CONFIG_MEM_MGR_MAX_CLIENTS must be >= 1 (default 16)"
+#endif
+#if CONFIG_MEM_MGR_MAX_CLIENT_CNODES < 1 || CONFIG_MEM_MGR_MAX_CLIENT_CNODES > 16 || \
+    CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 45 > CONFIG_CSLOT_COUNT
+#error "CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 row budget 19+45<=CSLOT"
+#endif
+#if CONFIG_MEM_MGR_MAX_RUNS < 1 || CONFIG_MEM_MGR_MAX_RUNS > 32
+#error "CONFIG_MEM_MGR_MAX_RUNS must be in [1,32]; mem-mgr §6.1 run cap"
+#endif
+#if CONFIG_MEM_MGR_MAX_RUNS > CONFIG_CAP_MAX_UNTYPED
+#error "CONFIG_MEM_MGR_MAX_RUNS must be <= CONFIG_CAP_MAX_UNTYPED"
+#endif
+#if CONFIG_MEM_MGR_MAX_REGIONS < 1 || CONFIG_MEM_MGR_MAX_GRANTS < 1
+#error "CONFIG_MEM_MGR_MAX_REGIONS/GRANTS must be >= 1 (defaults 48/64)"
 #endif
 #if CONFIG_MEM_HANDOVER_MAX_RUNS < 1
 #error "CONFIG_MEM_HANDOVER_MAX_RUNS must be >= 1 (default 64)"
@@ -2188,7 +2224,7 @@ extern "C" void panic(const char *msg);
 /// 1 = wdog-mon PD serves supervision policy; kernel keeps tick-scan +
 /// death pulses + watchdogd mechanism. All wdog-mon kernel code is `#if
 /// CONFIG_WDOG_MON`-guarded (empty TU when 0); no runtime `if` on this
-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
+/// knob. Default: 0 in both builds (target 1 = WP5; stale comment fixed).
 #ifndef CONFIG_WDOG_MON
 #define CONFIG_WDOG_MON 0
 #endif
@@ -2198,7 +2234,7 @@ extern "C" void panic(const char *msg);
 /// 1 = procfs-srv PD serves node renders; kernel keeps fd-table +
 /// authorize + readdir_merged listing. All procfs-srv kernel code is `#if
 /// CONFIG_PROCFS_SRV`-guarded (empty TU when 0); no runtime `if` on this
-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
+/// knob. Default: 0 in both builds (target 1 = WP5; stale comment fixed).
 #ifndef CONFIG_PROCFS_SRV
 #define CONFIG_PROCFS_SRV 0
 #endif
@@ -2303,21 +2339,16 @@ extern "C" void panic(const char *msg);
 /// block-srv externalization master switch (issue #47, strangler step a).
 /// 0 = legacy in-kernel block probing (explicit override).
 /// 1 = block-srv PD serves block I/O via SDF MMIO/DMA; the kernel skips
-/// AHCI/ATA + virtio-blk probing.  Sole block owner (#476): the retired
-/// CONFIG_DRIVER_PD_BLOCK knob hard-errors below directing here.
-/// Default: 1 (#750 S5-C; explicit 0 keeps legacy probing).
 #ifndef CONFIG_BLOCK_SRV
 #define CONFIG_BLOCK_SRV 1
 #endif
 
 /// vfs-srv fault-injection surface (issue #47, strangler step c).
-/// 1 = compile the diagnostic `vfsfault` shell command. Debug-only.
 #ifndef CONFIG_VFS_SRV_FAULT_INJECT
 #define CONFIG_VFS_SRV_FAULT_INJECT 0
 #endif
 
 /// block-srv fault-injection surface (issue #47, strangler step c).
-/// 1 = compile the diagnostic `blockfault` shell command. Debug-only.
 #ifndef CONFIG_BLOCK_SRV_FAULT_INJECT
 #define CONFIG_BLOCK_SRV_FAULT_INJECT 0
 #endif
@@ -2337,10 +2368,6 @@ extern "C" void panic(const char *msg);
 #error "CONFIG_DRIVER_PD_MAX_CAPS must be >= 1 (default 8)"
 #endif
 // Issue #48/#476: the FB (#51/#476 S2) and NET (#476 S3) rows exist, so
-// CONFIG_DRIVER_PD_FB / CONFIG_DRIVER_PD_NET are supported configurations.
-// CONFIG_DRIVER_PD_BLOCK is retired: block-srv (CONFIG_BLOCK_SRV) is the
-// sole block owner (#476).  Direct callers to the supported knob instead
-// of letting a retired knob compose-fail at boot.
 #if CONFIG_DRIVER_PD_BLOCK
 #error "CONFIG_DRIVER_PD_BLOCK is retired (#476): use CONFIG_BLOCK_SRV=1 (block-srv is the sole block owner)"
 #endif
@@ -2555,16 +2582,5 @@ extern "C" void panic(const char *msg);
 #endif
 
 // --- Deliberately excluded (no guard) ---
-// CONFIG_CAP_MAX_MMIO_MAPS / CONFIG_CAP_MAX_FRAME_MAPS: already
-// static_assert(... > 0) at cap/mmio.cpp:67 and cap/frame_map.cpp:64, whose
-// window-fit asserts also need mem:: constants this header cannot reference.
-// CONFIG_STACK_SIZE_TABLE: brace/comma list, not a preprocessor
-// expression; the C++ compiler validates its use at task.cpp:452.
-// (CONFIG_MEMPOOL_BLOCK_SIZES/COUNTS were deleted as dead in F21;
-// the MemPool table lives in mempool.cpp, pinned by the TCB assert.)
-// CONFIG_VERSION_MAJOR/MINOR/PATCH/NUM: informational, no invariant.
-// CONFIG_SYSCALL_COUNT: derived aggregate.
-// CONFIG_INCLUDE_SYS_*: non-0/1 values would alter CONFIG_SYSCALL_COUNT;
-// residual follow-up, not fixed here.
 
 #endif // JARVIS_CONFIG_H

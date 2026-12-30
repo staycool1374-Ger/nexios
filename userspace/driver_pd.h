@@ -91,6 +91,10 @@ enum drv_cap_tag {
     DRV_CAP_TAG_NET_SHARED_WINDOW = 26,
     DRV_CAP_TAG_VFS_BLOCK_SHARED = 27, /* VFSD row: 1-page FRAME alias to
                                         * the block shared data page */
+    DRV_CAP_TAG_MEM_DOORBELL = 28,
+    DRV_CAP_TAG_MEM_PRESSURE_EP = 29,
+    DRV_CAP_TAG_MEM_MAP_PAGE = 30,
+    DRV_CAP_TAG_MEM_CLIENT_CNODE = 31,
 };
 
 /* #476 S1 tagged multi-cap BIND_CAP descriptor (mirrors kernel
@@ -122,6 +126,8 @@ struct DriverCapDesc {
 #define DRV_CAP_KIND_FRAME 4
 #define DRV_CAP_KIND_SHM 5
 #define DRV_CAP_KIND_DMA_REGION 6
+#define DRV_CAP_KIND_CNODE 7
+#define DRV_CAP_KIND_ENDPOINT 8
 
 static void drv_assert_shape(void) {
     char check[sizeof(struct DriverRpc) <= 48 ? 1 : -1];

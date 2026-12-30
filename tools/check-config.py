@@ -8,7 +8,9 @@ architecture constraints.  Exits with code 0 on success, 1 on
 errors, 2 on warnings.
 
 Usage:
-    python3 tools/check-config.py [--nexios-config path]
+    python3 tools/check-config.py [--nexios-config path] [--arch ARCH]
+                                  [--build release|debug]
+                                  [--release-profile PATH]
 """
 
 import argparse
@@ -17,9 +19,19 @@ import re
 import sys
 from pathlib import Path
 
+ARCHES = ("x86_64", "aarch64", "riscv64")
+
+# Debug-only kill-switches labelled "Master switch" in nexios_config.h; they
+# are not subsystem externalization/profile switches (issue #49 WP1).
+EXCLUDED_HEADER_MASTER_SWITCHES = {
+    "CONFIG_LOCK_PARK_ENABLE": "debug timed-park kill-switch",
+    "CONFIG_IDLE_MONITOR_ENABLED": "debug idle-monitor slice switch",
+}
+
 # ─── Preprocessor evaluator ────────────────────────────────────────────────
 
-def preprocess(filepath: str, arch: str | None = None) -> dict[str, int]:
+def preprocess(filepath: str, arch: str | None = None,
+               build: str = "release") -> dict[str, int]:
     """
     Crude preprocessor: reads #define lines and evaluates #if/#elif/#else/#endif.
     Returns a dict of macro -> integer value.
@@ -27,6 +39,9 @@ def preprocess(filepath: str, arch: str | None = None) -> dict[str, int]:
     !, &&, ||, ==, !=, >=, <=, >, <, numeric comparisons.
     """
     defines: dict[str, int] = {}
+    # Seed CONFIG_DEBUG for debug-profile evaluation (header defaults only).
+    if build == "debug":
+        defines["CONFIG_DEBUG"] = 1
     # Seed with architecture flags from the build environment.
     # Priority: 1) `arch` argument (from --arch CLI or ARCH env var),
     #           2) host platform detection.
@@ -321,9 +336,32 @@ def validate(cfg: dict[str, int]):
         if cfg.get(dead_name) is not None:
             E(f"{dead_name} is dead (F21); size the table in mempool.cpp")
 
-    # ── Mem-mgr bootstrap M4 (#563) ──
+    # ── Mem-mgr bootstrap M4 (#563) / WP2 Stage A ──
     check_bool("CONFIG_MEM_MGR_BOOTSTRAP",
                cfg.get("CONFIG_MEM_MGR_BOOTSTRAP", 0))
+    check_bool("CONFIG_MEM_MGR_SRV", cfg.get("CONFIG_MEM_MGR_SRV", 0))
+    if (cfg.get("CONFIG_MEM_MGR_SRV", 0) != 0 and
+            cfg.get("CONFIG_MEM_MGR_BOOTSTRAP", 0) == 0):
+        E("CONFIG_MEM_MGR_SRV=1 requires CONFIG_MEM_MGR_BOOTSTRAP=1")
+    check_ge("CONFIG_MEM_MGR_MAX_CLIENTS",
+             cfg.get("CONFIG_MEM_MGR_MAX_CLIENTS", 16), 1)
+    check_range("CONFIG_MEM_MGR_MAX_CLIENT_CNODES",
+                cfg.get("CONFIG_MEM_MGR_MAX_CLIENT_CNODES", 16), 1, 16,
+                "mem-mgr §6.1 row budget")
+    if (cfg.get("CONFIG_MEM_MGR_MAX_CLIENT_CNODES", 16) + 3 + 45 >
+            cfg.get("CONFIG_CSLOT_COUNT", 64)):
+        E("CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 45 must be <= "
+          "CONFIG_CSLOT_COUNT (mem-mgr §6.1 19+45 budget)")
+    check_range("CONFIG_MEM_MGR_MAX_RUNS",
+                cfg.get("CONFIG_MEM_MGR_MAX_RUNS", 32), 1, 32,
+                "mem-mgr §6.1 run cap")
+    if (cfg.get("CONFIG_MEM_MGR_MAX_RUNS", 32) >
+            cfg.get("CONFIG_CAP_MAX_UNTYPED", 64)):
+        E("CONFIG_MEM_MGR_MAX_RUNS must be <= CONFIG_CAP_MAX_UNTYPED")
+    check_ge("CONFIG_MEM_MGR_MAX_REGIONS",
+             cfg.get("CONFIG_MEM_MGR_MAX_REGIONS", 48), 1)
+    check_ge("CONFIG_MEM_MGR_MAX_GRANTS",
+             cfg.get("CONFIG_MEM_MGR_MAX_GRANTS", 64), 1)
     check_ge("CONFIG_MEM_HANDOVER_MAX_RUNS",
              cfg.get("CONFIG_MEM_HANDOVER_MAX_RUNS", 64), 1)
     check_ge("CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES",
@@ -429,6 +467,201 @@ def validate(cfg: dict[str, int]):
             E("CONFIG_ARCH_RISCV64 requires CONFIG_HAS_SBI=1")
 
 
+# ─── Release profile gate (issue #49 WP1) ──────────────────────────────────
+
+PROFILE_FIELDS = 12
+PROFILE_STATUSES = {"ENFORCED", "TEST_ONLY", "HARD_ERROR", "DELETED", "SPEC"}
+MASTER_LABEL_RE = re.compile(r"(?i)(master\s+switch|externalization\s+master)")
+CONFIG_TOKEN_RE = re.compile(r"\bCONFIG_[A-Z0-9_]+\b")
+CONFIG_DECL_RE = re.compile(
+    r"^\s*#\s*(?:ifndef|define)\s+(CONFIG_[A-Z0-9_]+)\b")
+
+
+def discover_master_switches(header_text: str) -> list[str]:
+    """Find CONFIG_* master switches labelled in nexios_config.h comments."""
+    lines = header_text.splitlines()
+    found: list[str] = []
+    for i, line in enumerate(lines):
+        if not MASTER_LABEL_RE.search(line):
+            continue
+        m = CONFIG_TOKEN_RE.search(line)
+        name = m.group(0) if m else None
+        if name is None:
+            for j in range(i + 1, min(i + 14, len(lines))):
+                dm = CONFIG_DECL_RE.match(lines[j])
+                if dm:
+                    name = dm.group(1)
+                    break
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def _non_comment_lines(header_text: str) -> list[str]:
+    out = []
+    for line in header_text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("/*") or \
+                stripped.startswith("*"):
+            continue
+        out.append(re.sub(r"//.*$", "", line))
+    return out
+
+
+def load_release_profile(path: str) -> list[dict]:
+    """Parse tools/meson/release-profile.tsv with strict schema checks."""
+    rows: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    by_knob: dict[str, dict[str, list[dict]]] = {}
+
+    def bad(line_no: int, msg: str):
+        errors.append(
+            f"ERROR: release profile manifest: line {line_no}: {msg}")
+
+    for line_no, raw in enumerate(Path(path).read_text().splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != PROFILE_FIELDS:
+            bad(line_no, f"expected {PROFILE_FIELDS} fields, got {len(parts)}")
+            continue
+        (subsystem, knob, arch, dbg, rel, target, status, owner,
+         role, elf, mechanism, fallback) = parts
+        if not subsystem or arch not in ("any",) + ARCHES:
+            bad(line_no, f"invalid arch '{arch}'")
+            continue
+        is_spec = (knob == "-")
+        if is_spec:
+            if status != "SPEC":
+                bad(line_no, f"knob '-' requires status SPEC, got '{status}'")
+                continue
+        else:
+            if not re.fullmatch(r"CONFIG_[A-Z0-9_]+", knob):
+                bad(line_no, f"invalid knob '{knob}'")
+                continue
+            valid_status = (status in PROFILE_STATUSES and status != "SPEC") or \
+                bool(re.fullmatch(r"PENDING:WP[0-9]+", status))
+            if not valid_status:
+                bad(line_no, f"invalid status '{status}'")
+                continue
+            for name, val in (("debug_default", dbg),
+                              ("release_default", rel),
+                              ("target", target)):
+                if not re.fullmatch(r"[01]", val):
+                    bad(line_no, f"invalid {name} '{val}'")
+                    continue
+            if status.startswith("PENDING:"):
+                wp = status.split(":", 1)[1]
+                if not re.fullmatch(r"WP[0-9]+", wp) or owner != wp:
+                    bad(line_no,
+                        f"PENDING owner_wp '{owner}' must equal '{wp}'")
+                    continue
+        row = dict(subsystem=subsystem, knob=knob, arch=arch,
+                   debug_default=dbg, release_default=rel, target=target,
+                   status=status, owner_wp=owner, pd_role=role, pd_elf=elf,
+                   kernel_mechanism=mechanism, fallback=fallback)
+        key = (knob, arch) if not is_spec else ("-", f"SPEC:{line_no}")
+        if key in seen:
+            bad(line_no, f"duplicate (knob, arch) {knob}[{arch}]")
+            continue
+        seen.add(key)
+        by_knob.setdefault(knob, {"any": [], "arch": []})
+        by_knob[knob]["any" if arch == "any" else "arch"].append(row)
+        rows.append(row)
+
+    for knob, groups in by_knob.items():
+        if groups["any"] and groups["arch"]:
+            errors.append(
+                f"ERROR: release profile manifest: knob {knob} mixes 'any' "
+                "and per-arch rows")
+        if groups["arch"]:
+            archs = {r["arch"] for r in groups["arch"]}
+            if archs != set(ARCHES):
+                errors.append(
+                    f"ERROR: release profile manifest: knob {knob} per-arch "
+                    "rows must cover x86_64,aarch64,riscv64")
+    return rows
+
+
+def validate_release_profile(header_path: str, manifest_path: str):
+    """Validate header defaults against the frozen release profile manifest."""
+    if not Path(manifest_path).exists():
+        errors.append(
+            f"ERROR: release profile manifest: {manifest_path} not found")
+        return
+    header_text = Path(header_path).read_text()
+    non_comment = _non_comment_lines(header_text)
+    header_tokens = "\n".join(non_comment)
+    rows = load_release_profile(manifest_path)
+
+    discovered = set(discover_master_switches(header_text))
+    exclusions = set(EXCLUDED_HEADER_MASTER_SWITCHES)
+    for knob in sorted(exclusions - discovered):
+        errors.append(
+            f"ERROR: release profile coverage: stale exclusion {knob} "
+            "not discovered")
+    covered = {r["knob"] for r in rows if r["knob"] != "-"}
+    for knob in sorted((discovered - exclusions) - covered):
+        errors.append(
+            f"ERROR: release profile coverage: {knob} missing from manifest "
+            "(master-switch label in header)")
+
+    cfgs = {(arch, build): preprocess(str(header_path), arch, build)
+            for arch in ARCHES for build in ("release", "debug")}
+
+    for row in rows:
+        knob = row["knob"]
+        if knob == "-":
+            continue
+        if not re.search(rf"\b{re.escape(knob)}\b", header_tokens):
+            errors.append(f"ERROR: release profile manifest: unknown knob {knob}")
+            continue
+        status = row["status"]
+        owner = row["owner_wp"]
+        expected_rel = int(row["release_default"])
+        expected_dbg = int(row["debug_default"])
+        target = int(row["target"])
+        archs = ARCHES if row["arch"] == "any" else (row["arch"],)
+        guard_re = re.compile(rf"^\s*#\s*error\b.*\b{re.escape(knob)}\b")
+        def_re = re.compile(rf"^\s*#\s*define\s+{re.escape(knob)}\b")
+        for arch in archs:
+            tag = f"{knob}[{arch}]"
+            rel_eff = cfgs[(arch, "release")].get(knob, 0)
+            dbg_eff = cfgs[(arch, "debug")].get(knob, 0)
+            mismatch = (
+                f"ERROR: release profile mismatch: {tag} release "
+                f"effective={rel_eff} expected={expected_rel} "
+                f"(status={status} owner_wp={owner})")
+            if status == "ENFORCED":
+                if rel_eff != expected_rel or expected_rel != target or \
+                        target not in (0, 1):
+                    errors.append(mismatch)
+            elif status.startswith("PENDING:"):
+                if rel_eff != expected_rel or expected_rel == target:
+                    errors.append(mismatch)
+            elif status == "TEST_ONLY":
+                if rel_eff != expected_rel or expected_rel != 0 or target != 0:
+                    errors.append(mismatch)
+            elif status == "HARD_ERROR":
+                if rel_eff != expected_rel or expected_rel != 0 or target != 0:
+                    errors.append(mismatch)
+                if not any(guard_re.match(line) for line in non_comment):
+                    errors.append(
+                        f"ERROR: release profile: HARD_ERROR row {knob} "
+                        "has no active #error guard in header")
+            elif status == "DELETED":
+                if any(def_re.match(line) for line in non_comment) or \
+                        rel_eff != 0:
+                    errors.append(
+                        f"ERROR: release profile: DELETED row {knob} "
+                        "is still defined")
+            if dbg_eff != expected_dbg:
+                errors.append(
+                    f"ERROR: release profile debug mismatch: {tag} debug "
+                    f"effective={dbg_eff} expected={expected_dbg}")
+
+
 # ─── Main ──────────────────────────────────────────────────────────────────
 
 def main():
@@ -439,6 +672,14 @@ def main():
     parser.add_argument("--arch", default=None,
                         help="Target architecture: x86_64, aarch64, or riscv64 "
                              "(default: detect from host)")
+    parser.add_argument("--build", choices=("release", "debug"),
+                        default="release",
+                        help="Header-default build profile (default: release)")
+    parser.add_argument("--release-profile",
+                        default=str(Path(__file__).resolve().parent /
+                                    "meson" / "release-profile.tsv"),
+                        help="Release profile manifest "
+                             "(default: tools/meson/release-profile.tsv)")
     args = parser.parse_args()
 
     path = Path(args.nexios_config)
@@ -452,8 +693,9 @@ def main():
     if args.arch is None:
         args.arch = os.environ.get("ARCH", None)
 
-    cfg = preprocess(str(path), args.arch)
+    cfg = preprocess(str(path), args.arch, args.build)
     validate(cfg)
+    validate_release_profile(str(path), args.release_profile)
 
     # Print results
     print(f"Checked {len(cfg)} configuration symbols from {path}")

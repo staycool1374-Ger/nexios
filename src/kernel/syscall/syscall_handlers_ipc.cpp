@@ -90,17 +90,21 @@ uint64_t Syscall::sys_send(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                : static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
 }
 
-uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
+uint64_t Syscall::sys_receive(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                               uint64_t arg3, uint64_t *) {
     uint64_t max_size = arg2;
-    // VULN-W3 (closed, issue #18): arg3 is the bounded-wait timeout in
-    // ticks, armed on the event-timer wheel. 0 = block forever (no arm,
-    // preserves current behaviour for non-real-time callers).
     uint64_t timeout_ticks = arg3;
     // NOLINTNEXTLINE(performance-no-int-to-ptr)
     auto buf = checked(reinterpret_cast<uint8_t *>(arg1), max_size);
     if (!buf.valid())
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    CheckedPtr<uint64_t> out;
+    if (arg0 != 0) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        out = checked(reinterpret_cast<uint64_t *>(arg0));
+        if (!out.valid())
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    }
     uint8_t *raw_buf = buf.unsafe_ptr();
     Message msg{};
     auto *cur = syscall_task();
@@ -292,6 +296,8 @@ uint64_t Syscall::sys_receive(uint64_t, uint64_t arg1, uint64_t arg2,
     // loop into user memory.
     if (copy_size > 0 &&
         !safe_copy_to_user(raw_buf, msg.data, copy_size))
+        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+    if (arg0 != 0 && !out.write(msg.sender_id))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     return msg.type;
 }
@@ -693,14 +699,10 @@ uint64_t Syscall::sys_send_sync_fast(uint64_t arg0, uint64_t arg1,
 }
 
 // ---------------------------------------------------------------------------
-// M3 — REPLY_RECV (syscall 97, F3/Q2, issue #556).
-// ---------------------------------------------------------------------------
 
 uint64_t Syscall::sys_reply_recv(uint64_t arg0, uint64_t arg1, uint64_t arg2,
                                  uint64_t arg3, uint64_t *regs) {
     // arg0 = reply buffer (reply_len bytes), arg1 = reply type,
-    // arg2 = reply len, arg3 = next-request buffer (IPC_MAX_MSG_SIZE),
-    // arg4 (regs) = next_cap, reserved, must be 0 (fail-closed).
     const uint64_t next_cap = syscall_arg4(regs);
     if (next_cap != 0)
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
@@ -768,7 +770,6 @@ uint64_t Syscall::sys_buf_alloc(uint64_t arg0, uint64_t, uint64_t, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     uint64_t va = arg0;
     // M4 (#563): typed path underneath (exhaustion latches pressure
-    // inside alloc_err); the syscall ABI stays handle-or-0.
     uint64_t handle = 0;
     return BufferPool::alloc_err(*cur, va, handle) == errors::BUF_ERR_OK
                ? handle

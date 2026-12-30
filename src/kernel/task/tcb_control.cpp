@@ -59,18 +59,17 @@ namespace kernel::tcb_control {
 // (zero-cap SDF row, no Untyped possession, no SUPERVISOR scope) and adds
 // no exclusion either — the gate stays property-based, never a role list.
 static_assert(
-    static_cast<uint64_t>(sdf::PdRole::SCHED_POLICY_SRV) + 1 ==
+    static_cast<uint64_t>(sdf::PdRole::MEM_MGR) + 1 ==
         sdf::kPdRoleCount,
     "INV-ADM-15(c): PdRole grew — revisit tcb_control_role_protected");
 
-// INV-ADM-15(c), second anchor: the count literal itself (20 today).
+// INV-ADM-15(c), second anchor: the count literal itself (21 today).
 // A row addition moves this number and breaks the build here too.
-static_assert(sdf::kPdRoleCount == 20,
+static_assert(sdf::kPdRoleCount == 21,
               "INV-ADM-15(c): kPdRoleCount moved — revisit the gate");
 
-// File-static mem-mgr pid cell (M4/F10 hook).  0 today: no user-space
-// mem-mgr exists (memory is kernel-internal until M4/F10 #563), and 0
-// matches no task id.  __atomic access, no lock, no config key.
+// File-static mem-mgr pid cell (M4/F10 hook; set from taskdefs when
+// CONFIG_MEM_MGR_SRV=1, else 0).  __atomic access, no lock.
 static uint64_t s_mem_mgr_pid = 0;
 
 uint64_t tcb_control_mem_mgr_pid() noexcept {

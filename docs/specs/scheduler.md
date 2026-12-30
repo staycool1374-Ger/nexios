@@ -104,6 +104,8 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
 | INV-2 | Single deferred-switch slot; exactly one writer (`switch_to_task`), exactly one applier (ISR epilogue) | binding |
 | INV-3 | ISR epilogue applies the switch gated on nesting depth ≤ 2 | binding |
 | INV-4 | Runnable set derived from `state`; ready queue is a **cache, not authority**. `next_task()` = `peek_highest()` + commit-dequeue | [IMPLEMENTED] |
+| INV-TICK-FLOOR-1 | On a timer tick, `next_task(floor_prio, yield_target)` dispatches a bitmap (FIXED) candidate only when `effective_priority(candidate) >= floor` or `candidate->id == yield_target`, where `floor = effective_priority(current)` for a READY/RUNNING current, `0` for a non-runnable current, and `0` only when a task-context explicit `request_yield_any()` token is honored by the tick. `Scheduler::reschedule()` never lifts the floor: a voluntary reschedule by a RUNNING task cannot be preempted by strictly-lower ready tasks (#801). Test-only carve-out (`is_test_active()`): a READY harness may resume over a higher-priority fixture worker (BUGS#021/#764; production `is_test_active() == false`). Equal-priority round-robin (`>=`), strictly-higher preemption, EDF preempt/release, the starvation-breaker `breaker_next` pick (which does not zero the floor for other picks), and non-runnable currents keep their semantics; a floor-rejected head is never dequeued (#801) | [IMPLEMENTED] |
+| INV-YIELD-LATCH-1 | `scheduler_need_resched[c]` is the per-CPU task-context reschedule marker; `scheduler_yield_target[c]` / `scheduler_yield_any[c]` are explicit lower-priority handoff tokens set atomically under IRQ-off by `SwSlots::request_yield_to(id)` / `request_yield_any()` (test helpers). `Scheduler::reschedule()` requests a reschedule without lifting the strict floor; IPI (`sched_ipi_handler`), `quiesce_exit`, on_tick-internal waker stores, and snapshot restore never set or restore these markers. Tick entry snapshots `yield_hint` and loads the explicit tokens without clearing them; a tick-body `reschedule()` (sporadic-server budget exhaustion) is a same-tick transient scrubbed on every RMS exit when entry `yield_hint == false`; tokens are cleared only by the timer tick (RMS tail) or snapshot restore, never by deferred-arm publishes or IPI `ap_tick(false,false)`. Cross-arch tick entry snapshot: `on_tick()` AP branch (aarch64/riscv64) and x86_64 APIC AP handler pass all four values (#801) | [IMPLEMENTED] |
 | INV-4a | `reschedule()` never returns to a still-BLOCKED caller: a BLOCKED caller hlt-waits (timer wakes every tick) until dispatched instead of running on while BLOCKED+dequeued (F1 #545) | [IMPLEMENTED] |
 | INV-4b | A task with `state == BLOCKED` takes **no spinlock**.  The dequeue + BLOCKED marking + (where needed) unlock happen as one atomic IF=0 step; loops gate lock-taking paths on `state != BLOCKED` (F1 #545) | [IMPLEMENTED] |
 | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
@@ -366,6 +368,29 @@ A pending switch superseded before the ISR applies it is **cleared** (all four
 atomics + `next_task_id`), then scheduling proceeds; `next_task()` re-selects
 immediately.  Dropped switch worst case = one tick of lag.  This removed the
 "frozen switch window" that blocked the old lazy-rebuild.
+
+**Tick bitmap floor & yield-latch discipline (#801, INV-TICK-FLOOR-1 /
+INV-YIELD-LATCH-1):** `on_tick()` snapshots `need_resched` plus the explicit
+`yield_target` / `yield_any` handoff tokens at ISR entry before any tick-body
+work (aarch64/riscv64 AP ticks via the `on_tick()` AP branch; x86_64 APIC AP
+handler snapshots the same values and calls `ap_tick(y, true, ya, yt)`). For a
+READY/RUNNING current, `next_task(next_floor, yield_target)` floors the bitmap
+pick at `effective_priority(current)`, denying strictly-lower FIXED preemption
+without dequeuing the rejected head; only `request_yield_any()` (floor 0) or a
+matching `yield_target` id exempts a lower candidate, and `reschedule()` never
+lifts the floor. Under `is_test_active()`, a READY harness bypasses the floor
+so it can resume over higher-priority fixture workers (BUGS#021/#764); this
+carve-out is absent in certified production builds. EDF preempt/release, the
+starvation-breaker `breaker_next` pick, and non-runnable currents keep their
+semantics; equal-priority round-robin is inclusive. IPI (`sched_ipi_handler` →
+`ap_tick(false,false)`), `quiesce_exit`, on_tick-internal waker stores, and
+snapshot restore no longer set/restore the markers; a tick-body `reschedule()`
+write is scrubbed at every RMS exit when entry `yield_hint` is false, and
+tokens are consumed only by the timer tick (RMS tail, `consume_need_resched`)
+or snapshot restore (BSP and AP slots).  The tick entry snapshot loads the
+explicit tokens without clearing them, and a pending token is honored
+independently of the cleared `yield_hint` marker, so a deferred-arm publish
+never loses it.
 
 ### 3.3 Starvation-breaker (issues #242, #598) [IMPLEMENTED]
 Strict RMS starves every lower level forever when the top READY level never

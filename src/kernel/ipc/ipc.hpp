@@ -32,11 +32,19 @@ namespace cap {
 class Endpoint;
 }
 
+/// @brief Bit 63 marks a kernel-originated sender (pid in bits 0-62).
+inline constexpr uint64_t kIpcKernelOriginBit = 1ULL << 63;
+inline constexpr uint64_t kIpcSenderIdMask = ~kIpcKernelOriginBit;
+static_assert(kIpcKernelOriginBit == (1ULL << 63) &&
+              (kIpcSenderIdMask == ~kIpcKernelOriginBit),
+              "origin bit is bit 63; pid in bits 0-62");
+
 /// @brief Flags for IPC::send().
 // NOLINTNEXTLINE(performance-enum-size)
 enum class IpcFlags : uint64_t {
     NONE = 0,          ///< blocking send (default).
     NONBLOCK = 1 << 0, ///< fail immediately when the queue is full.
+    KERNEL_ORIGIN = 1 << 1, ///< kernel-only origin stamp (never user).
 };
 
 /// @brief Bitwise-or for IPC flags.
@@ -54,6 +62,8 @@ enum class IpcFlags : uint64_t {
 
 static_assert(kernel::to_underlying(IpcFlags::NONBLOCK) == 1ULL,
               "flag bit positions are ABI");
+static_assert(kernel::to_underlying(IpcFlags::KERNEL_ORIGIN) == 2ULL,
+              "KERNEL_ORIGIN bit position is ABI");
 
 /// @brief regs[] indices of the 6 fastpath payload words (issue #11, paper
 ///        §3.2): rsi(4), rdi(5), r8(7), r9(8), r10(9), r11(10).
@@ -161,7 +171,9 @@ class IPC {
     ///        IPC_ERR_NO_REPLY when the arm cannot be established.
     [[nodiscard]] static errors::IpcError
     send_sync_bounded_err(uint64_t dest_id, const Message &msg,
-                          Message &reply, uint64_t timeout_ticks, uint64_t reply_type = 0) noexcept;
+                          Message &reply, uint64_t timeout_ticks,
+                          uint64_t reply_type = 0,
+                          IpcFlags flags = IpcFlags::NONE) noexcept;
 
     /// @brief Wake every reply waiter of a dying task (M1/F7, INV-MK-11).
     ///        READY-marks each live task with reply_wait set whose dest tag
@@ -259,28 +271,16 @@ class IPC {
     ///
     /// Caller must invoke Scheduler::reschedule() after this function to
     /// request a deferred context switch (INV-4).  Do NOT set task.state
-    /// to BLOCKED before calling dequeue_ready — the invariant requires
-    /// a strict order: set BLOCKED, then dequeue.
     static bool block_sender(MessageQueue &q, TaskControlBlock &task);
 
     /// @brief Wakes the oldest blocked sender and
-    /// restores owner priority.
     static void wake_sender(MessageQueue &q, TaskControlBlock &receiver);
 
     /// @brief M2 follow-up evidence (#545 SILENT): pushes that found the
-    ///        destination BLOCKED with none of the three wait flags set
-    ///        (reply_wait / blocked_on_queue / blocked_in_recv) — the
-    ///        lost-wakeup window probe.  CONFIG_DEBUG only; always 0 in a
-    ///        healthy run.
     static uint64_t ipc_wake_gate_missed_count() noexcept;
     /// @brief M2 follow-up evidence (#545 SILENT): send_sync wait
-    ///        publications that found a matching reply already queued — the
-    ///        publish-vs-arrival window probe.  CONFIG_DEBUG only.
     static uint64_t ipc_block_with_pending_inbox_count() noexcept;
     /// @brief F1 follow-up evidence (#545, INV-4b): in-guard try-once
-    ///        probe hits (consumed without blocking) and contended
-    ///        outcomes.  CONFIG_DEBUG only; hits must be > 0 in a healthy
-    ///        run (proves the Dekker path is live).
     static uint64_t ipc_probe_hit_count() noexcept;
     static uint64_t ipc_probe_contended_count() noexcept;
     static uint64_t ipc_reply_dropped_count() noexcept;

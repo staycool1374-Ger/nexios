@@ -1,7 +1,7 @@
 {
   "opencode.json": {
-    "mtime": 1791041709.2219791,
-    "ast_hash": "9b8326079398159cac7e38ec8a7a4b95",
+    "mtime": 1798585155.1906307,
+    "ast_hash": "33a80ca42e5766a1e23f77e70c5941a6",
     "semantic_hash": ""
   },
   "src/initrd/initrd.cpp": {
@@ -360,8 +360,8 @@
     "semantic_hash": ""
   },
   "src/kernel/arch/x86_64/hal/timer.cpp": {
-    "mtime": 1798302564.406029,
-    "ast_hash": "24212cfa5593149f7c6f6ca4e15a07a2",
+    "mtime": 1798601808.6485653,
+    "ast_hash": "9557582c7e1503eae6a782f78da3291c",
     "semantic_hash": ""
   },
   "src/kernel/arch/x86_64/keyboard.cpp": {
@@ -445,13 +445,13 @@
     "semantic_hash": ""
   },
   "src/kernel/ipc/ipc.cpp": {
-    "mtime": 1798465895.8264508,
-    "ast_hash": "54466bfe2b619d89ab4012c61baad5d0",
+    "mtime": 1798635945.3083236,
+    "ast_hash": "681d5a1023b9d0baa39f55facfaafd85",
     "semantic_hash": ""
   },
   "src/kernel/ipc/ipc.hpp": {
-    "mtime": 1798465865.1221726,
-    "ast_hash": "bc492824c50dc25cd91be01f92bd6562",
+    "mtime": 1798634284.0815551,
+    "ast_hash": "732dbfeaf0081c25130e4b53e6f646e1",
     "semantic_hash": ""
   },
   "src/kernel/ipc/ipc_errors.hpp": {
@@ -530,8 +530,8 @@
     "semantic_hash": ""
   },
   "src/kernel/memory/pmm.cpp": {
-    "mtime": 1798216837.7993717,
-    "ast_hash": "c87fcb0db328a9d02200dbb5df3c1b16",
+    "mtime": 1798635918.482285,
+    "ast_hash": "f7829c1654e4e1f08216ff77c9d09e87",
     "semantic_hash": ""
   },
   "src/kernel/memory/pmm.hpp": {
@@ -715,8 +715,8 @@
     "semantic_hash": ""
   },
   "src/kernel/syscall/syscall_handlers_ipc.cpp": {
-    "mtime": 1798205341.4607494,
-    "ast_hash": "b7ffcb9bdcd0bc3fbe24ff5b09b415ed",
+    "mtime": 1798634284.0806,
+    "ast_hash": "74b35b9ec112d55bf76fe5224210e2b7",
     "semantic_hash": ""
   },
   "src/kernel/syscall/syscall_handlers_misc.cpp": {
@@ -770,8 +770,8 @@
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler.hpp": {
-    "mtime": 1798562878.199274,
-    "ast_hash": "f273d702796b33993e3e175f06f6a9ad",
+    "mtime": 1798595489.8456519,
+    "ast_hash": "cb7e754d894d2b830ac744f417b490a0",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_errors.hpp": {
@@ -820,8 +820,8 @@
     "semantic_hash": ""
   },
   "src/kernel/task/taskdefs.cpp": {
-    "mtime": 1798558480.6580658,
-    "ast_hash": "f591eb1cbfbbbe5c45e727853120e68b",
+    "mtime": 1798634284.0787044,
+    "ast_hash": "f422efe55cae376ecc94f1a1f2c6303a",
     "semantic_hash": ""
   },
   "src/kernel/task/taskdefs.hpp": {
@@ -1460,13 +1460,13 @@
     "semantic_hash": ""
   },
   "src/libc/ipc.c": {
-    "mtime": 1793344178.583414,
-    "ast_hash": "23a7b551896e530d7c27193000a7854e",
+    "mtime": 1798634120.8750336,
+    "ast_hash": "7358b6ceb343f33402eff24bb1c0211b",
     "semantic_hash": ""
   },
   "src/libc/ipc.h": {
-    "mtime": 1793344178.583651,
-    "ast_hash": "b6908990d163eddc83eb314cd804a9cb",
+    "mtime": 1798634120.8750343,
+    "ast_hash": "31095f926ea598bd2e4d3cab71684e86",
     "semantic_hash": ""
   },
   "src/libc/signal.h": {
@@ -1580,8 +1580,8 @@
     "semantic_hash": ""
   },
   "tools/check-config.py": {
-    "mtime": 1795766243.286753,
-    "ast_hash": "1bfe5c1fc00402919dd4c00e460424bd",
+    "mtime": 1798635909.7481937,
+    "ast_hash": "726ea9f6907be2caf5a59252c09338cc",
     "semantic_hash": ""
   },
   "tools/debug-gpf.sh": {
@@ -1730,8 +1730,8 @@
     "semantic_hash": ""
   },
   "AGENTS.md": {
-    "mtime": 1797604941.6461492,
-    "ast_hash": "8eea89b587a9d61bdefb2116a1dbc41d",
+    "mtime": 1798585402.6601791,
+    "ast_hash": "4f5d9c063c8afccc0390fed9523754a0",
     "semantic_hash": ""
   },
   "README.md": {
@@ -1775,7 +1775,7 @@
     "semantic_hash": ""
   },
   "src/kernel/test/test_sched_helpers.hpp": {
-    "mtime": 1798337924.9808931,
+    "mtime": 1798638350.125875,
     "ast_hash": "661677eaffb12cf029baac328169a925",
     "semantic_hash": ""
   },
@@ -2080,7 +2080,7 @@
     "semantic_hash": ""
   },
   "src/kernel/test/test_testrunner.cpp": {
-    "mtime": 1798556140.5694683,
+    "mtime": 1798638350.1261067,
     "ast_hash": "c81deac98c887b510f542a15ae307517",
     "semantic_hash": ""
   },
@@ -2135,8 +2135,8 @@
     "semantic_hash": ""
   },
   "src/kernel/nexios_config.h": {
-    "mtime": 1798466714.6635683,
-    "ast_hash": "ac3a1167e619488e1b1bc988917a9650",
+    "mtime": 1798635918.522792,
+    "ast_hash": "325ece17759d401296ae03778e791c57",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_config.hpp": {
@@ -2290,8 +2290,8 @@
     "semantic_hash": ""
   },
   "docs/specs/configuration.md": {
-    "mtime": 1798466948.8172555,
-    "ast_hash": "85e9f322b17dc5d19b1a23cf3b9dff83",
+    "mtime": 1798634363.9315562,
+    "ast_hash": "d34d666988e71b91740cca581c312d1f",
     "semantic_hash": ""
   },
   "docs/specs/deadline.md": {
@@ -2320,8 +2320,8 @@
     "semantic_hash": ""
   },
   "docs/specs/scheduler.md": {
-    "mtime": 1798205991.53386,
-    "ast_hash": "457c6176bf60d2d7a791fcda5a7a4f13",
+    "mtime": 1798601808.6487317,
+    "ast_hash": "906ed59a0a9a2412ef1bf96fbe17067a",
     "semantic_hash": ""
   },
   "docs/specs/test-harness.md": {
@@ -2435,8 +2435,8 @@
     "semantic_hash": ""
   },
   "src/kernel/core/global_state.cpp": {
-    "mtime": 1798558341.0405133,
-    "ast_hash": "e275c019ce60c9433df0afdc5ff7e763",
+    "mtime": 1798592352.8808002,
+    "ast_hash": "343df4982b44aa924fc2f53b67c20f38",
     "semantic_hash": ""
   },
   "src/kernel/core/global_state.hpp": {
@@ -2630,23 +2630,23 @@
     "semantic_hash": ""
   },
   "prompts/PROMPT-audit.md": {
-    "mtime": 1795940137.0147598,
-    "ast_hash": "a9fc1868d9ce6acd6459e25ec69926cf",
+    "mtime": 1798585149.7188325,
+    "ast_hash": "4281d170f575a032dc9eb8fbb594865d",
     "semantic_hash": ""
   },
   "prompts/PROMPT-dev.md": {
-    "mtime": 1798144266.8052402,
-    "ast_hash": "47d626c043ad9631a445b85cec7b1de0",
+    "mtime": 1798585149.718837,
+    "ast_hash": "232f1d32aa890c1bac0cda648785b31a",
     "semantic_hash": ""
   },
   "prompts/PROMPT-planning.md": {
-    "mtime": 1798144266.8051429,
-    "ast_hash": "0812abe968ee9dc358cc3b95387ba7d0",
+    "mtime": 1798585149.7188132,
+    "ast_hash": "a16b3b3d60e6a6ed26f43e1dfd030611",
     "semantic_hash": ""
   },
   "prompts/PROMPT-testdev.md": {
-    "mtime": 1797604941.6466546,
-    "ast_hash": "078a896540a7dee0dd8118b7f3c742ed",
+    "mtime": 1798585149.7184803,
+    "ast_hash": "bc117396248eb2255c08d9a4dd1b7bda",
     "semantic_hash": ""
   },
   "prompts/README_done.md": {
@@ -4205,8 +4205,8 @@
     "semantic_hash": ""
   },
   "docs/specs/microkernel-transition.md": {
-    "mtime": 1798466948.8170223,
-    "ast_hash": "24295abf6114fcad33dc2d39f81c35d8",
+    "mtime": 1798634363.9316113,
+    "ast_hash": "b17c0b28a9e738164e691fcee7e4c427",
     "semantic_hash": ""
   },
   "docs/specs/syscall-abi-picolibc.md": {
@@ -5795,8 +5795,8 @@
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_dispatch.cpp": {
-    "mtime": 1798143728.8742025,
-    "ast_hash": "eb53dc85b3ad2bc319d8879b18c11547",
+    "mtime": 1798598433.2839253,
+    "ast_hash": "b2d12144c12e6c160bdc46464a8a8454",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_id_table.cpp": {
@@ -5855,13 +5855,13 @@
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_smp.cpp": {
-    "mtime": 1797891240.1815243,
-    "ast_hash": "e4aa799db8a5b6518f3ea76ea99baf44",
+    "mtime": 1798592524.422873,
+    "ast_hash": "f4185befdd4a6a766f56146fd979d130",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_snapshot.cpp": {
-    "mtime": 1797781145.0964913,
-    "ast_hash": "e3e2b2995fa6a6d2b0ab6bb91037e725",
+    "mtime": 1798601836.7262962,
+    "ast_hash": "367adf8d9097552554d39f9bfa54108d",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_snapshot_fields.cpp": {
@@ -5880,8 +5880,8 @@
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_switch.cpp": {
-    "mtime": 1798558381.6062772,
-    "ast_hash": "56726307bb7c28d9d337ffd8d82671c4",
+    "mtime": 1798598404.0273657,
+    "ast_hash": "bdc46df4ed2c7fd8d460dceb5249c0ee",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_switch_internal.hpp": {
@@ -5895,8 +5895,8 @@
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_tick.cpp": {
-    "mtime": 1798313446.8298368,
-    "ast_hash": "d99928c0a361106ac349e7c4209cf397",
+    "mtime": 1798601808.6484485,
+    "ast_hash": "31badc9891282b424384eebc190c5520",
     "semantic_hash": ""
   },
   "src/kernel/task/scheduler_tick_internal.hpp": {
@@ -7300,13 +7300,13 @@
     "semantic_hash": ""
   },
   "src/kernel/task/boot_sdf.cpp": {
-    "mtime": 1798303495.8579388,
-    "ast_hash": "152f79efb7dd593f2a89967ac5363e1a",
+    "mtime": 1798636656.0178978,
+    "ast_hash": "24a8b1e33c247dce8e85e8e122e4312d",
     "semantic_hash": ""
   },
   "src/kernel/task/boot_sdf.hpp": {
-    "mtime": 1798303495.8580287,
-    "ast_hash": "9e8735c67b316b086d8561d844b8e8db",
+    "mtime": 1798636656.018334,
+    "ast_hash": "dbb98c90692c3e1b0abaf5973c017675",
     "semantic_hash": ""
   },
   "src/kernel/task/kslot_backend.hpp": {
@@ -7385,8 +7385,8 @@
     "semantic_hash": ""
   },
   "src/kernel/time/timer_srv.hpp": {
-    "mtime": 1798465909.5592306,
-    "ast_hash": "4ad13eb1a12010862602aa7fe2adf176",
+    "mtime": 1798587622.9270484,
+    "ast_hash": "2562f05d0fe9805f0843ab021a79fb6f",
     "semantic_hash": ""
   },
   "src/kernel/watchdog/wdog_mon.cpp": {
@@ -7510,8 +7510,8 @@
     "semantic_hash": ""
   },
   "userspace/driver_pd.h": {
-    "mtime": 1798203468.2504714,
-    "ast_hash": "9195d369ae282258379b92f78f13d4e1",
+    "mtime": 1798634224.6639318,
+    "ast_hash": "816d102f3bea17bc834af6d8b21d0951",
     "semantic_hash": ""
   },
   "userspace/font8x16.h": {
@@ -8150,8 +8150,8 @@
     "semantic_hash": ""
   },
   "src/kernel/memory/mem_pressure.hpp": {
-    "mtime": 1795772314.659145,
-    "ast_hash": "3cc0ef3f154e1d64e4c6fcf2149b2a14",
+    "mtime": 1798634284.0819354,
+    "ast_hash": "f69dc5013b93b6070f4797fb6bd4d602",
     "semantic_hash": ""
   },
   "src/kernel/memory/mem_pressure_notify.cpp": {
@@ -8295,8 +8295,8 @@
     "semantic_hash": ""
   },
   "src/kernel/task/tcb_control.cpp": {
-    "mtime": 1796717028.1157737,
-    "ast_hash": "d4ae82f0de5431a7bac754a414027a55",
+    "mtime": 1798635945.3084538,
+    "ast_hash": "674fb7f3ac3fb1172c1152624ce74975",
     "semantic_hash": ""
   },
   "src/kernel/task/tcb_control.hpp": {
@@ -10180,8 +10180,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/all-testhistory.txt": {
-    "mtime": 1798337924.9491262,
-    "ast_hash": "f0daef2afde3644b0e456411143f9363",
+    "mtime": 1798636518.5154738,
+    "ast_hash": "54995b9f817df734e67fb4829ca8ef9e",
     "semantic_hash": ""
   },
   "src/kernel/test/aperiodic-testhistory.txt": {
@@ -10230,8 +10230,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/cap-testhistory.txt": {
-    "mtime": 1798337924.9527113,
-    "ast_hash": "13b4ebe9a0d98b04391034d8f26059ee",
+    "mtime": 1798636816.7500184,
+    "ast_hash": "938504caaab43442f41a8dd6b998fac7",
     "semantic_hash": ""
   },
   "src/kernel/test/capability-testhistory.txt": {
@@ -10240,13 +10240,13 @@
     "semantic_hash": ""
   },
   "src/kernel/test/configuration-testhistory.txt": {
-    "mtime": 1798337924.9532912,
-    "ast_hash": "39b14a30932dda505a4a5e564ab89e1f",
+    "mtime": 1798638408.2251785,
+    "ast_hash": "0d7e51da6cec07417f080f2ad7889f17",
     "semantic_hash": ""
   },
   "src/kernel/test/core-testhistory.txt": {
-    "mtime": 1798562091.4907749,
-    "ast_hash": "93d02bd1d045b6bd0c63d5cdcd05a3f2",
+    "mtime": 1798638886.699942,
+    "ast_hash": "e94903f61cd9fc0c58229066aaaca9c8",
     "semantic_hash": ""
   },
   "src/kernel/test/cross-testhistory.txt": {
@@ -10260,8 +10260,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/deadline-testhistory.txt": {
-    "mtime": 1798337924.9539135,
-    "ast_hash": "94b8b27286beeb361981b62bf9485d81",
+    "mtime": 1798600588.0340743,
+    "ast_hash": "952ac76bbe6681632dfa8e63f457aa40",
     "semantic_hash": ""
   },
   "src/kernel/test/debug-testhistory.txt": {
@@ -10335,8 +10335,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/ipc-testhistory.txt": {
-    "mtime": 1798391524.7850156,
-    "ast_hash": "bee1ca03173ee5cf37171083bae383ab",
+    "mtime": 1798638898.7370727,
+    "ast_hash": "8352045685fce15bde973bf7c31a867c",
     "semantic_hash": ""
   },
   "src/kernel/test/ipi-testhistory.txt": {
@@ -10380,8 +10380,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/mem-testhistory.txt": {
-    "mtime": 1796669546.4675584,
-    "ast_hash": "fbbc09d7ce69f636d3eeffbbf5d99dfb",
+    "mtime": 1798636835.2555618,
+    "ast_hash": "c2bc19ec03d402f38cbcb295c4012ab5",
     "semantic_hash": ""
   },
   "src/kernel/test/memory-testhistory.txt": {
@@ -10445,8 +10445,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/proc-testhistory.txt": {
-    "mtime": 1798558620.049896,
-    "ast_hash": "0d5af6f9ffc8a28f6705eaa9cf90e0a0",
+    "mtime": 1798600115.364165,
+    "ast_hash": "1bdad9cf00e7158ad02287c9647e5d2f",
     "semantic_hash": ""
   },
   "src/kernel/test/process-testhistory.txt": {
@@ -10485,13 +10485,13 @@
     "semantic_hash": ""
   },
   "src/kernel/test/scheduler-testhistory.txt": {
-    "mtime": 1798337924.9578428,
-    "ast_hash": "40d2a0bab4224a7cdeef9c2ca81280ca",
+    "mtime": 1798601940.1178625,
+    "ast_hash": "46a8950f02453824f6a226d315ecfbd1",
     "semantic_hash": ""
   },
   "src/kernel/test/selftest-testhistory.txt": {
-    "mtime": 1798310033.0151381,
-    "ast_hash": "d5bcdc6d86c395b412065cf4817b1de2",
+    "mtime": 1798636804.8406916,
+    "ast_hash": "d7b9129f834e263d6708602110c40588",
     "semantic_hash": ""
   },
   "src/kernel/test/servers-testhistory.txt": {
@@ -10510,8 +10510,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/smp-testhistory.txt": {
-    "mtime": 1798337924.9586358,
-    "ast_hash": "3c76aad49e26b8cfb80179b4f795d4ee",
+    "mtime": 1798601977.506843,
+    "ast_hash": "68300ed99f663dd00622931f79181fad",
     "semantic_hash": ""
   },
   "src/kernel/test/srv-testhistory.txt": {
@@ -10560,8 +10560,8 @@
     "semantic_hash": ""
   },
   "src/kernel/test/testrunner-testhistory.txt": {
-    "mtime": 1798337924.9832103,
-    "ast_hash": "689c0491ae3e84aca65bff0fb59f1f0f",
+    "mtime": 1798586272.5053363,
+    "ast_hash": "2800ad869c546489445ccbb7c018ed43",
     "semantic_hash": ""
   },
   "src/kernel/test/timer-testhistory.txt": {
@@ -11765,13 +11765,13 @@
     "semantic_hash": ""
   },
   "src/kernel/ipc/pd_registry.cpp": {
-    "mtime": 1798146138.094151,
-    "ast_hash": "b88b5372e066af300f910b770866232c",
+    "mtime": 1798634080.9135578,
+    "ast_hash": "aa791c18b718abdc6ddb75212a8aed44",
     "semantic_hash": ""
   },
   "src/kernel/ipc/pd_registry.hpp": {
-    "mtime": 1797873019.1851058,
-    "ast_hash": "3307f4d3a2f0bff74335041d246c10d2",
+    "mtime": 1798634080.9032776,
+    "ast_hash": "17f7c0abcecc5ad354dfc2da23c71419",
     "semantic_hash": ""
   },
   "src/kernel/ipc/procfs_client.hpp": {
@@ -12155,8 +12155,8 @@
     "semantic_hash": ""
   },
   "statemachine/tools/agents/fence/roles/auditor.json": {
-    "mtime": 1794090796.4563696,
-    "ast_hash": "9ab0ab2e495d1184665e83a1c053326c",
+    "mtime": 1798585155.1849284,
+    "ast_hash": "2dd67b205e1b1fd452e5eb73db6d2485",
     "semantic_hash": ""
   },
   "statemachine/tools/agents/fence/roles/consultant.json": {
@@ -12165,18 +12165,18 @@
     "semantic_hash": ""
   },
   "statemachine/tools/agents/fence/roles/dev.json": {
-    "mtime": 1794090796.4565225,
-    "ast_hash": "a9f881c3e2286dea6b47992149ceea5b",
+    "mtime": 1798585155.1869805,
+    "ast_hash": "14afe4d42696a77a482a5680cfeff3a6",
     "semantic_hash": ""
   },
   "statemachine/tools/agents/fence/roles/qe.json": {
-    "mtime": 1794090796.4565814,
-    "ast_hash": "eb49acbdc9723179607ef476e57c830f",
+    "mtime": 1798585155.1892395,
+    "ast_hash": "dcf65e4f090679357f7650c058b14c34",
     "semantic_hash": ""
   },
   "statemachine/tools/agents/render_fence.py": {
-    "mtime": 1794090796.456673,
-    "ast_hash": "dbd6b00e865b7f29dfbd67d350fb0070",
+    "mtime": 1798585055.964573,
+    "ast_hash": "a2bdc0b397f52c26eb015ad75fc3e79b",
     "semantic_hash": ""
   },
   "statemachine/tools/agents/verify_fence.py": {
@@ -12677,6 +12677,161 @@
   "audits/report-2026-12-29T16-49-30Z-code-794.md": {
     "mtime": 1798562983.2705605,
     "ast_hash": "0daa191a64b4e739f5747b87036dac1b",
+    "semantic_hash": ""
+  },
+  "tools/context_auto_worker.py": {
+    "mtime": 1798585112.0787723,
+    "ast_hash": "8ba07dc8c83a6869459414f85febb4cf",
+    "semantic_hash": ""
+  },
+  "tools/context_mcp_server.py": {
+    "mtime": 1798584549.0808952,
+    "ast_hash": "92b9d2c8f4a2ab9fc36e6c58cd79b1f5",
+    "semantic_hash": ""
+  },
+  "tools/context_plugin/index.js": {
+    "mtime": 1798585126.3529246,
+    "ast_hash": "75e4aa30510558b8a7be5b71074ce017",
+    "semantic_hash": ""
+  },
+  "tools/context_plugin/ledger.js": {
+    "mtime": 1798585316.0453932,
+    "ast_hash": "bec2f11714156e025365cf8d1f9d71a0",
+    "semantic_hash": ""
+  },
+  "tools/context_plugin/package.json": {
+    "mtime": 1798585316.054321,
+    "ast_hash": "ee8beb5b75f58c4a633abee3327ae5bb",
+    "semantic_hash": ""
+  },
+  "tools/context_plugin/tui.tsx": {
+    "mtime": 1798585316.051083,
+    "ast_hash": "704fd45f63533ac3fca32cf7419bebcf",
+    "semantic_hash": ""
+  },
+  "tools/context_tools.py": {
+    "mtime": 1798585104.0869124,
+    "ast_hash": "5fa8db41d76e0905f52aa6bd83b304b2",
+    "semantic_hash": ""
+  },
+  "tools/meson/tests/test_release_profile_gate.py": {
+    "mtime": 1798587535.1144567,
+    "ast_hash": "cd66b0cae678617eb76d210fc6ad829d",
+    "semantic_hash": ""
+  },
+  "tools/test_context_plugin.mjs": {
+    "mtime": 1798585402.6653314,
+    "ast_hash": "8abf3e3b077b6a12f8c3b60fe26f94ae",
+    "semantic_hash": ""
+  },
+  "tools/test_context_tools.py": {
+    "mtime": 1798585112.0787761,
+    "ast_hash": "55dc9f475a45e44cd9a28cb1ac4beede",
+    "semantic_hash": ""
+  },
+  "audits/plan-49-wp1.md": {
+    "mtime": 1798587215.6273072,
+    "ast_hash": "e6974807d8673b41ff7efd6829de669b",
+    "semantic_hash": ""
+  },
+  "audits/plan-801.md": {
+    "mtime": 1798601119.6574996,
+    "ast_hash": "6ad8df07dabf6bbd4bf7d4c736b37352",
+    "semantic_hash": ""
+  },
+  "audits/report-20261229T232824Z-plan-801.md": {
+    "mtime": 1798586918.15659,
+    "ast_hash": "f4ee7cf98c2def9aec561916a86e7fbd",
+    "semantic_hash": ""
+  },
+  "audits/report-20261229T233142Z-plan-49-wp1.md": {
+    "mtime": 1798587127.629299,
+    "ast_hash": "54011ce1ce7f19724e4654dd16ccccf9",
+    "semantic_hash": ""
+  },
+  "audits/report-20261229T233502Z-plan-801-r2.md": {
+    "mtime": 1798587314.1054683,
+    "ast_hash": "2d9f13bee957d17ecd7b75c400f3b595",
+    "semantic_hash": ""
+  },
+  "audits/report-20261229T233515Z-plan-49-wp1-r2.md": {
+    "mtime": 1798587327.3512151,
+    "ast_hash": "ae553c5cc7dcc3795623e4cd7fec4666",
+    "semantic_hash": ""
+  },
+  "audits/report-20261229T233747Z-plan-801-r3.md": {
+    "mtime": 1798587475.9974344,
+    "ast_hash": "f6d9278deb0824224daf0daabec73322",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230T002943Z-code-49-wp1.md": {
+    "mtime": 1798590596.953113,
+    "ast_hash": "e92eced2193ae98ea7dbeeeae5e9cef1",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230T033334Z-code-801.md": {
+    "mtime": 1798601775.0797026,
+    "ast_hash": "eb4ba989b0a3e346a8273bf1e58320f3",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230T034821Z-code-801-r2.md": {
+    "mtime": 1798602515.668036,
+    "ast_hash": "b3a684385110d47e082e22bbd82cfd26",
+    "semantic_hash": ""
+  },
+  "requirements.txt": {
+    "mtime": 1798583970.037156,
+    "ast_hash": "23630b90a131f8e59f64e27f703c9d87",
+    "semantic_hash": ""
+  },
+  "tools/meson/tests/test_mem_mgr_wire_parity.py": {
+    "mtime": 1798634271.3497634,
+    "ast_hash": "d5016a23f2550e0831c0b82799d2e860",
+    "semantic_hash": ""
+  },
+  "userspace/mem-mgr-pd.c": {
+    "mtime": 1798634329.1947508,
+    "ast_hash": "41c734479d135b2ff9c0dfba59f76ce0",
+    "semantic_hash": ""
+  },
+  "audits/plan-49-wp2a.md": {
+    "mtime": 1798633041.7799351,
+    "ast_hash": "32fb6a9c1a14163d475a3e802edd2591",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230-115420-plan-49-wp2a.md": {
+    "mtime": 1798631732.9806716,
+    "ast_hash": "800228b6e3af8daf625bfe9aaa39d975",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230-120847-plan-49-wp2a-r2.md": {
+    "mtime": 1798632585.2725854,
+    "ast_hash": "84686b915911b8ca5f2ef45e9c01fcad",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230-121451-plan-49-wp2a-r3.md": {
+    "mtime": 1798632931.314793,
+    "ast_hash": "00097c32775c2cf215fc8cae2e27892c",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230-121834-plan-49-wp2a-r4.md": {
+    "mtime": 1798633138.0006623,
+    "ast_hash": "26a606ffd38745ea1e4036f13fc469e0",
+    "semantic_hash": ""
+  },
+  "audits/report-20261230-135613-code-49-wp2a.md": {
+    "mtime": 1798638997.6506429,
+    "ast_hash": "0e82a5a7090670a25d70ed1cbf53505c",
+    "semantic_hash": ""
+  },
+  "docs/specs/mem-mgr.md": {
+    "mtime": 1798634363.927152,
+    "ast_hash": "a2b80d533408a03d6027ab3489f43fda",
+    "semantic_hash": ""
+  },
+  "src/kernel/test/sdf-testhistory.txt": {
+    "mtime": 1798634521.4653792,
+    "ast_hash": "a346f3d68f8bb1c7d8a53c016d31cbd8",
     "semantic_hash": ""
   }
 }

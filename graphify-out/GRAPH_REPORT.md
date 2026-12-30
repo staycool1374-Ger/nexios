@@ -1,21 +1,22 @@
-# Graph Report - jarvis  (2026-12-29)
+# Graph Report - jarvis  (2026-12-30)
 
 ## Corpus Check
-- 2405 files · ~3,226,793 words
+- 2434 files · ~3,271,382 words
 - Verdict: corpus is large enough that graph structure adds value.
 
 ## Summary
-- 23624 nodes · 37153 edges · 2041 communities (1627 shown, 414 thin omitted)
-- Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 2747 edges (avg confidence: 0.8)
+- 24035 nodes · 38591 edges · 2071 communities (1648 shown, 423 thin omitted)
+- Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 2766 edges (avg confidence: 0.8)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `ef4124bc`
+- Built from commit: `1967abee`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
 - [[_COMMUNITY_Hardware Abstraction Layer|Hardware Abstraction Layer]]
+- [[_COMMUNITY_Test Infrastructure  Address Space|Test Infrastructure / Address Space]]
 - [[_COMMUNITY_Scheduler  Daemon Management|Scheduler / Daemon Management]]
 - [[_COMMUNITY_Boot Integrity  Daemon Mgr|Boot Integrity / Daemon Mgr]]
 - [[_COMMUNITY_Device  VFS Core|Device / VFS Core]]
@@ -132,7 +133,6 @@
 - [[_COMMUNITY_Syscall Tests|Syscall Tests]]
 - [[_COMMUNITY_Readdir  VFS Directory|Readdir / VFS Directory]]
 - [[_COMMUNITY_Fstat  VFS Status|Fstat / VFS Status]]
-- [[_COMMUNITY_FAT32 Raw Directory Entry|FAT32 Raw Directory Entry]]
 - [[_COMMUNITY_Stdio  Va Args|Stdio / Va Args]]
 - [[_COMMUNITY_Fix Line Length Tool|Fix Line Length Tool]]
 - [[_COMMUNITY_Boot Info  Memory Regions|Boot Info / Memory Regions]]
@@ -184,6 +184,7 @@
 - [[_COMMUNITY_x86_64 Timer  TSC|x86_64 Timer / TSC]]
 - [[_COMMUNITY_AHCI Received FIS|AHCI Received FIS]]
 - [[_COMMUNITY_DMA Channel|DMA Channel]]
+- [[_COMMUNITY_FPU SSE Tests|FPU SSE Tests]]
 - [[_COMMUNITY_FAT32 VFS Tests|FAT32 VFS Tests]]
 - [[_COMMUNITY_Watchdog  PIT Tests|Watchdog / PIT Tests]]
 - [[_COMMUNITY_Syscall Init  Handle|Syscall Init / Handle]]
@@ -1351,30 +1352,30 @@
 - [[_COMMUNITY_register_cap_vspace_tests|register_cap_vspace_tests]]
 - [[_COMMUNITY_register_checked_ptr_api_tests|register_checked_ptr_api_tests]]
 - [[_COMMUNITY_register_checked_ptr_tests|register_checked_ptr_tests]]
-- [[_COMMUNITY_register_cross_boundary_tests|register_cross_boundary_tests]]
+- [[_COMMUNITY_SIL 3 PLAN AUDIT (r4) — issue 49 WP2 Stage A (mem-mgr PD) — `plan-49-wp2a.md` Revision 4|SIL 3 PLAN AUDIT (r4) — issue #49 WP2 Stage A (mem-mgr PD) — `plan-49-wp2a.md` Revision 4]]
 - [[_COMMUNITY_register_debug_dump_tests|register_debug_dump_tests]]
 - [[_COMMUNITY_register_debug_syscall_tests|register_debug_syscall_tests]]
-- [[_COMMUNITY_register_elf_shared_tests|register_elf_shared_tests]]
+- [[_COMMUNITY_.atomic_mods|.atomic_mods]]
 - [[_COMMUNITY_register_fpu_inv_tests|register_fpu_inv_tests]]
 - [[_COMMUNITY_register_gdt_layout_tests|register_gdt_layout_tests]]
 - [[_COMMUNITY_Jarvis RTOS — Technical Documentation|Jarvis RTOS — Technical Documentation]]
 - [[_COMMUNITY_Syscall  VFS  ELF Boundary Specification|Syscall / VFS / ELF Boundary Specification]]
 - [[_COMMUNITY_v0.3.10 — Test-Discipline Rework Trigger-Driven Testing (Completed 2026-08-04)|v0.3.10 — Test-Discipline Rework: Trigger-Driven Testing (Completed 2026-08-04)]]
-- [[_COMMUNITY_register_invpcid_tests|register_invpcid_tests]]
+- [[_COMMUNITY_get_tpr_class|get_tpr_class]]
 - [[_COMMUNITY_IcmpHeader|IcmpHeader]]
-- [[_COMMUNITY_register_ioapic_tests|register_ioapic_tests]]
-- [[_COMMUNITY_SharedPathGuard|SharedPathGuard]]
+- [[_COMMUNITY_BlockIrqStats|BlockIrqStats]]
+- [[_COMMUNITY_DeathRecord|DeathRecord]]
 - [[_COMMUNITY_register_pointer_isolation_tests|register_pointer_isolation_tests]]
 - [[_COMMUNITY_register_static_pools_tests|register_static_pools_tests]]
-- [[_COMMUNITY_register_release_build_tests|register_release_build_tests]]
+- [[_COMMUNITY_pd_preallocate_shm_window|pd_preallocate_shm_window]]
 - [[_COMMUNITY_register_smp_census_tests|register_smp_census_tests]]
-- [[_COMMUNITY_register_acpi_parse_tests|register_acpi_parse_tests]]
+- [[_COMMUNITY_test_locking_stress.cpp|test_locking_stress.cpp]]
 - [[_COMMUNITY_register_apic_timer_tests|register_apic_timer_tests]]
 - [[_COMMUNITY_Asynchronous Task-Death Notification — Crash Supervisor (issue 105 Part B)|Asynchronous Task-Death Notification — Crash Supervisor (issue #105 Part B)]]
 - [[_COMMUNITY_register_cap_broker_live_tests|register_cap_broker_live_tests]]
-- [[_COMMUNITY_QemuDebugcon|QemuDebugcon]]
+- [[_COMMUNITY_DisjointWalkerState|DisjointWalkerState]]
 - [[_COMMUNITY_walk4|walk4]]
-- [[_COMMUNITY_register_cap_pager_tests|register_cap_pager_tests]]
+- [[_COMMUNITY_test_watchdog.cpp|test_watchdog.cpp]]
 - [[_COMMUNITY_peer_ready_offers|peer_ready_offers]]
 - [[_COMMUNITY_SIL 3 Audit Report — Iteration 3 (Issue 100 aarch64 boot-path fixes)|SIL 3 Audit Report — Iteration 3 (Issue #100 aarch64 boot-path fixes)]]
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
@@ -1382,9 +1383,9 @@
 - [[_COMMUNITY_Capability Shared-Memory Granules — Zero-Copy Ring (issue 106 Part B)|Capability Shared-Memory Granules — Zero-Copy Ring (issue #106 Part B)]]
 - [[_COMMUNITY_h2_wp2.py|h2_wp2.py]]
 - [[_COMMUNITY_v0.3.11 — BufferPool +1 PMM Leak (Completed 2026-08-06)|v0.3.11 — BufferPool +1 PMM Leak (Completed 2026-08-06)]]
-- [[_COMMUNITY_register_cap_syscall_tests|register_cap_syscall_tests]]
+- [[_COMMUNITY_build_summary|build_summary]]
 - [[_COMMUNITY_.outb|.outb]]
-- [[_COMMUNITY_initarray-probe.c|initarray-probe.c]]
+- [[_COMMUNITY_test_wcet_overrun.cpp|test_wcet_overrun.cpp]]
 - [[_COMMUNITY_CpioBuilder|CpioBuilder]]
 - [[_COMMUNITY_register_cap_tcb_tests|register_cap_tcb_tests]]
 - [[_COMMUNITY_OCtx|OCtx]]
@@ -1394,14 +1395,14 @@
 - [[_COMMUNITY_h2_replay_lldb.py|h2_replay_lldb.py]]
 - [[_COMMUNITY_h2_watchpoint.py|h2_watchpoint.py]]
 - [[_COMMUNITY_task_errors.hpp|task_errors.hpp]]
-- [[_COMMUNITY_apply_gate_force_denied_count|apply_gate_force_denied_count]]
+- [[_COMMUNITY_Mem-mgr PD (issue 193) — Stage A contract (WP2, 49)|Mem-mgr PD (issue #193) — Stage A contract (WP2, #49)]]
 - [[_COMMUNITY_PROMPT-planning|PROMPT-planning.md]]
-- [[_COMMUNITY_register_wcet_memory_tests|register_wcet_memory_tests]]
-- [[_COMMUNITY_apply_gate_term_hold_count|apply_gate_term_hold_count]]
-- [[_COMMUNITY_lockpark_escalated_count|lockpark_escalated_count]]
-- [[_COMMUNITY_VirtqDesc|VirtqDesc]]
-- [[_COMMUNITY_TaskControlBlock|TaskControlBlock]]
-- [[_COMMUNITY_test_serial_logic.cpp|test_serial_logic.cpp]]
+- [[_COMMUNITY_VirtqUsed|VirtqUsed]]
+- [[_COMMUNITY_PolicyWord|PolicyWord]]
+- [[_COMMUNITY_ObjectSizing|ObjectSizing]]
+- [[_COMMUNITY_VfsBackendStatus|VfsBackendStatus]]
+- [[_COMMUNITY_VfsOpenMeta|VfsOpenMeta]]
+- [[_COMMUNITY_VfsResolveResult|VfsResolveResult]]
 - [[_COMMUNITY_test_syscall_affinity.cpp|test_syscall_affinity.cpp]]
 - [[_COMMUNITY_DmarInfo|DmarInfo]]
 - [[_COMMUNITY_atomic_load|atomic_load]]
@@ -1413,56 +1414,68 @@
 - [[_COMMUNITY_run_all_classes.sh|run_all_classes.sh]]
 - [[_COMMUNITY_register_ioapic_tests|register_ioapic_tests]]
 - [[_COMMUNITY_tag_task_name|tag_task_name]]
-- [[_COMMUNITY_TSSBlock|TSSBlock]]
+- [[_COMMUNITY_IcmpEchoReply|IcmpEchoReply]]
 - [[_COMMUNITY_MsixCacheEntry|MsixCacheEntry]]
-- [[_COMMUNITY_apply_shootdowns|apply_shootdowns]]
-- [[_COMMUNITY_Caps|Caps]]
+- [[_COMMUNITY_Nic|Nic]]
+- [[_COMMUNITY_TableLocal|TableLocal]]
 - [[_COMMUNITY_MapOut|MapOut]]
-- [[_COMMUNITY_ProbeLatch|ProbeLatch]]
+- [[_COMMUNITY_H2Event|H2Event]]
 - [[_COMMUNITY_register_apply_gate_vectors_tests|register_apply_gate_vectors_tests]]
-- [[_COMMUNITY_PeerCrossing|PeerCrossing]]
+- [[_COMMUNITY_validate_all|validate_all]]
 - [[_COMMUNITY_register_mem_handover_tests|register_mem_handover_tests]]
 - [[_COMMUNITY_register_s5a_devfs_tests|register_s5a_devfs_tests]]
 - [[_COMMUNITY_register_o1_scheduler_tests|register_o1_scheduler_tests]]
-- [[_COMMUNITY_register_memory_determinism_tests|register_memory_determinism_tests]]
-- [[_COMMUNITY_OwnerCtx|OwnerCtx]]
-- [[_COMMUNITY_LifecycleWaitContext|LifecycleWaitContext]]
-- [[_COMMUNITY_qe_baseline_due|qe_baseline_due]]
-- [[_COMMUNITY_net_virtq_used|net_virtq_used]]
+- [[_COMMUNITY_test_task_metering.cpp|test_task_metering.cpp]]
+- [[_COMMUNITY_test_mem_mgr_wire_parity.py|test_mem_mgr_wire_parity.py]]
+- [[_COMMUNITY_log_srv_bind_op|log_srv_bind_op]]
+- [[_COMMUNITY_PagerFaultMsg|PagerFaultMsg]]
+- [[_COMMUNITY_Msg|Msg]]
 - [[_COMMUNITY_AUDIT REPORT 2026-12-29T14-51-05Z|AUDIT REPORT 2026-12-29T14-51-05Z]]
-- [[_COMMUNITY_SbiRet|SbiRet]]
-- [[_COMMUNITY_register_riscv64_test_suite|register_riscv64_test_suite]]
-- [[_COMMUNITY_Tombstone|Tombstone]]
-- [[_COMMUNITY_DirectSeamScope|DirectSeamScope]]
-- [[_COMMUNITY_check|check]]
-- [[_COMMUNITY_ExecContext|ExecContext]]
+- [[_COMMUNITY_Reply|Reply]]
+- [[_COMMUNITY_VfsStatMeta|VfsStatMeta]]
 - [[_COMMUNITY_register_config_checks_tests|register_config_checks_tests]]
-- [[_COMMUNITY_IpcRctx|IpcRctx]]
-- [[_COMMUNITY_Rlimit|Rlimit]]
+- [[_COMMUNITY_test_sched_admission.cpp|test_sched_admission.cpp]]
+- [[_COMMUNITY_check|check]]
+- [[_COMMUNITY_PinnedWpCtx|PinnedWpCtx]]
+- [[_COMMUNITY_SequentialWaitContext|SequentialWaitContext]]
+- [[_COMMUNITY_ScopeGuard|ScopeGuard]]
+- [[_COMMUNITY_TaskControlBlock|TaskControlBlock]]
+- [[_COMMUNITY_PingPong|PingPong]]
+- [[_COMMUNITY_IrqOutcome|IrqOutcome]]
+- [[_COMMUNITY_test_load_balancer.cpp|test_load_balancer.cpp]]
+- [[_COMMUNITY_test_serial_logic.cpp|test_serial_logic.cpp]]
+- [[_COMMUNITY_WaitpidTestContext|WaitpidTestContext]]
+- [[_COMMUNITY_net_virtq_desc|net_virtq_desc]]
+- [[_COMMUNITY_QemuDebugcon|QemuDebugcon]]
+- [[_COMMUNITY_CloseEntry|CloseEntry]]
+- [[_COMMUNITY_Schedulerdebugger_resume|Scheduler::debugger_resume]]
+- [[_COMMUNITY_register_mem_handover_tests|register_mem_handover_tests]]
 - [[_COMMUNITY_SETUP-GRAPHIFY.md — graphify + Obsidian + MCP Setup|SETUP-GRAPHIFY.md — graphify + Obsidian + MCP Setup]]
 - [[_COMMUNITY_WriteContext|WriteContext]]
 - [[_COMMUNITY_LogEntry|LogEntry]]
 - [[_COMMUNITY_FramebufferTag|FramebufferTag]]
+- [[_COMMUNITY_register_memory_determinism_tests|register_memory_determinism_tests]]
+- [[_COMMUNITY_OwnerCtx|OwnerCtx]]
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
 - [[_COMMUNITY_3.4 Phase C1 design (AP runs pinned kernel tasks — approved scope)|3.4 Phase C1 design (AP runs pinned kernel tasks — approved scope)]]
 - [[_COMMUNITY_MCP-CONFIG.md — MCP Server Specification (graphify + Obsidian)|MCP-CONFIG.md — MCP Server Specification (graphify + Obsidian)]]
 - [[_COMMUNITY_RsdpLayout|RsdpLayout]]
-- [[_COMMUNITY_OCtx|OCtx]]
+- [[_COMMUNITY_LifecycleWaitContext|LifecycleWaitContext]]
 - [[_COMMUNITY_TaskQueue|TaskQueue]]
 - [[_COMMUNITY_PLAN Fine-Grained Hardware IO Delegation — user MMIO mapunmap syscalls + IOPB revocation closure (issue 8)|PLAN: Fine-Grained Hardware I/O Delegation — user MMIO map/unmap syscalls + IOPB revocation closure (issue #8)]]
 - [[_COMMUNITY_PLAN IOMMU DMA Protection Layer — Live VT-d Enablement (DMAR discovery, real probe, register programming)|PLAN: IOMMU DMA Protection Layer — Live VT-d Enablement (DMAR discovery, real probe, register programming)]]
 - [[_COMMUNITY_AUDIT REPORT 2026-08-31T175512Z|AUDIT REPORT 2026-08-31T175512Z]]
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
 - [[_COMMUNITY_Dynamic Test Coverage|Dynamic Test Coverage]]
-- [[_COMMUNITY_IPC, Synchronisation & Deferred-Switch Contracts|IPC, Synchronisation & Deferred-Switch Contracts]]
+- [[_COMMUNITY_qe_baseline_due|qe_baseline_due]]
 - [[_COMMUNITY_Contributor License Agreement (CLA) for NexIOS RTOS|Contributor License Agreement (CLA) for NexIOS RTOS]]
 - [[_COMMUNITY_idt.cpp|idt.cpp]]
 - [[_COMMUNITY_VirtualAddress|VirtualAddress]]
 - [[_COMMUNITY_ReadyQueuePOD|ReadyQueuePOD]]
 - [[_COMMUNITY_.is_valid|.is_valid]]
-- [[_COMMUNITY_SCtx|SCtx]]
+- [[_COMMUNITY_net_packet_desc|net_packet_desc]]
 - [[_COMMUNITY_shell_task_main|shell_task_main]]
 - [[_COMMUNITY_main|main]]
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
@@ -1472,29 +1485,42 @@
 - [[_COMMUNITY_FINDINGS|FINDINGS]]
 - [[_COMMUNITY_graphify|graphify]]
 - [[_COMMUNITY_SpinLockGuard|SpinLockGuard]]
+- [[_COMMUNITY_net_virtq_avail|net_virtq_avail]]
+- [[_COMMUNITY_net_virtq_used|net_virtq_used]]
 - [[_COMMUNITY_test_keyboard_decode.cpp|test_keyboard_decode.cpp]]
-- [[_COMMUNITY_TestElfSym|TestElfSym]]
-- [[_COMMUNITY_handle_irq|handle_irq]]
+- [[_COMMUNITY_Tombstone|Tombstone]]
+- [[_COMMUNITY_EdfReadyList|EdfReadyList]]
+- [[_COMMUNITY_ExecContext|ExecContext]]
 - [[_COMMUNITY_main|main]]
 - [[_COMMUNITY_AUDIT REPORT 20260903-170414|AUDIT REPORT 20260903-170414]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-01T16-24-40Z|AUDIT REPORT 2026-09-01T16-24-40Z]]
+- [[_COMMUNITY_install_frame|install_frame]]
+- [[_COMMUNITY_register_dmesg_tests|register_dmesg_tests]]
+- [[_COMMUNITY_register_hal_bits_tests|register_hal_bits_tests]]
 - [[_COMMUNITY_demo.cpp|demo.cpp]]
+- [[_COMMUNITY_IpcRctx|IpcRctx]]
 - [[_COMMUNITY_AUDIT REPORT 20260903-165844|AUDIT REPORT 20260903-165844]]
 - [[_COMMUNITY_AUDIT REPORT 20260906T133007Z|AUDIT REPORT 20260906T133007Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-08-30T20-03-11Z|AUDIT REPORT 2026-08-30T20-03-11Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-08-30T20-40-06Z|AUDIT REPORT 2026-08-30T20-40-06Z]]
 - [[_COMMUNITY_SIL 3 Audit Report — Issue 11 In-Register IPC Fastpath|SIL 3 Audit Report — Issue #11 In-Register IPC Fastpath]]
 - [[_COMMUNITY_.push|.push]]
-- [[_COMMUNITY_.operator()|.operator()]]
+- [[_COMMUNITY_register_libc_thread_tests|register_libc_thread_tests]]
+- [[_COMMUNITY_register_memory_integrity_tests|register_memory_integrity_tests]]
 - [[_COMMUNITY_RegsCommand|RegsCommand]]
+- [[_COMMUNITY_register_mempool_tests|register_mempool_tests]]
 - [[_COMMUNITY_endpoint.cpp|endpoint.cpp]]
 - [[_COMMUNITY_test_vfs_errors.cpp|test_vfs_errors.cpp]]
+- [[_COMMUNITY_register_pointer_isolation_tests|register_pointer_isolation_tests]]
 - [[_COMMUNITY_cmd_tasks|cmd_tasks]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-03T162210Z|AUDIT REPORT 2026-09-03T162210Z]]
 - [[_COMMUNITY_AUDIT REPORT 20260906T135246Z|AUDIT REPORT 20260906T135246Z]]
 - [[_COMMUNITY_AUDIT REPORT Usersarnoldjarvisauditsreport-2026-08-31T16-58-22Z|AUDIT REPORT: /Users/arnold/jarvis/audits/report-2026-08-31T16-58-22Z.md]]
 - [[_COMMUNITY_AUDIT REPORT 2026-08-31T174921Z|AUDIT REPORT 2026-08-31T174921Z]]
-- [[_COMMUNITY_register_cap_tcb_tests|register_cap_tcb_tests]]
+- [[_COMMUNITY_register_static_pools_tests|register_static_pools_tests]]
+- [[_COMMUNITY_register_release_build_tests|register_release_build_tests]]
+- [[_COMMUNITY_register_smp_census_tests|register_smp_census_tests]]
+- [[_COMMUNITY_Rlimit|Rlimit]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-01T15-23-23Z|AUDIT REPORT 2026-09-01T15-23-23Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-01T15-33-23Z|AUDIT REPORT 2026-09-01T15-33-23Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-01T163155Z|AUDIT REPORT 2026-09-01T163155Z]]
@@ -1509,8 +1535,13 @@
 - [[_COMMUNITY_AUDIT REPORT 2026-09-14T06-54-59Z|AUDIT REPORT 2026-09-14T06-54-59Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-14T06-59-02Z|AUDIT REPORT 2026-09-14T06-59-02Z]]
 - [[_COMMUNITY_test_pci.cpp|test_pci.cpp]]
+- [[_COMMUNITY_SleepReq|SleepReq]]
+- [[_COMMUNITY_OCtx|OCtx]]
 - [[_COMMUNITY_install_dest_cspace|install_dest_cspace]]
+- [[_COMMUNITY_SCtx|SCtx]]
+- [[_COMMUNITY_tls_yield|tls_yield]]
 - [[_COMMUNITY_LifecycleWaitContext|LifecycleWaitContext]]
+- [[_COMMUNITY_apply_gate_defer_count|apply_gate_defer_count]]
 - [[_COMMUNITY_AUDIT REPORT 20260915-173624|AUDIT REPORT 20260915-173624]]
 - [[_COMMUNITY_ACtx|ACtx]]
 - [[_COMMUNITY_AUDIT REPORT 20260914-211525|AUDIT REPORT 20260914-211525]]
@@ -1528,12 +1559,14 @@
 - [[_COMMUNITY_AUDIT REPORT 2026-09-14T18-56-16Z|AUDIT REPORT 2026-09-14T18-56-16Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-14T19-36-04Z|AUDIT REPORT 2026-09-14T19-36-04Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-14T20-50-50Z|AUDIT REPORT 2026-09-14T20-50-50Z]]
+- [[_COMMUNITY_lockpark_class_of|lockpark_class_of]]
 - [[_COMMUNITY_AUDIT REPORT 20260915-161640|AUDIT REPORT 20260915-161640]]
-- [[_COMMUNITY_ExecContext|ExecContext]]
+- [[_COMMUNITY_syscall_trap_exit|syscall_trap_exit]]
+- [[_COMMUNITY_register_path_tracer_tests|register_path_tracer_tests]]
 - [[_COMMUNITY_AUDIT REPORT 20260916T185611Z|AUDIT REPORT 20260916T185611Z]]
+- [[_COMMUNITY_run_task_path_group|run_task_path_group]]
 - [[_COMMUNITY_Timeval|Timeval]]
 - [[_COMMUNITY_refresh_vault.sh|refresh_vault.sh]]
-- [[_COMMUNITY_register_smp_sync_tests|register_smp_sync_tests]]
 - [[_COMMUNITY_SCtx|SCtx]]
 - [[_COMMUNITY_TSSBlock|TSSBlock]]
 - [[_COMMUNITY_QemuDebugcon|QemuDebugcon]]
@@ -1631,7 +1664,6 @@
 - [[_COMMUNITY_AUDIT REPORT 2026-09-19T131523Z|AUDIT REPORT 2026-09-19T131523Z]]
 - [[_COMMUNITY_AUDIT REPORT 2026-09-19T230449Z|AUDIT REPORT 2026-09-19T23:04:49Z]]
 - [[_COMMUNITY_v0.3.11 — BufferPool +1 PMM Leak (Completed 2026-08-06)|v0.3.11 — BufferPool +1 PMM Leak (Completed 2026-08-06)]]
-- [[_COMMUNITY_TaskControlBlockinit_sporadic_server|TaskControlBlock::init_sporadic_server]]
 - [[_COMMUNITY_register_block_device_tests|register_block_device_tests]]
 - [[_COMMUNITY_IpcCtx|IpcCtx]]
 - [[_COMMUNITY_LCtx|LCtx]]
@@ -1743,7 +1775,6 @@
 - [[_COMMUNITY_register_pipe_blocking_tests|register_pipe_blocking_tests]]
 - [[_COMMUNITY_debug_write|debug_write]]
 - [[_COMMUNITY_GDTEntry|GDTEntry]]
-- [[_COMMUNITY_TEST_CLASS|TEST_CLASS]]
 - [[_COMMUNITY_AUDIT REPORT 2026-10-03T15-25-29Z|AUDIT REPORT 2026-10-03T15-25-29Z]]
 - [[_COMMUNITY_SIL 3 Audit Report — NexIOS RTOS issue 232 (test-only follow-up)|SIL 3 Audit Report — NexIOS RTOS issue #232 (test-only follow-up)]]
 - [[_COMMUNITY_SIL 3 Audit — Issue 45 (Deterministic Boot), final increment (testbed)|SIL 3 Audit — Issue #45 (Deterministic Boot), final increment (testbed)]]
@@ -2021,41 +2052,45 @@
 - [[_COMMUNITY_build.sh|build.sh]]
 
 ## God Nodes (most connected - your core abstractions)
-1. `Entries` - 309 edges
-2. `Scheduler` - 284 edges
-3. `info` - 280 edges
-4. `mode_self_test()` - 194 edges
-5. `tick_room()` - 142 edges
-6. `VMM` - 132 edges
-7. `Syscall` - 123 edges
-8. `PMM` - 112 edges
-9. `__syscall5()` - 107 edges
-10. `__syscall5r()` - 106 edges
+1. `Logger` - 373 edges
+2. `Entries` - 309 edges
+3. `Scheduler` - 284 edges
+4. `info` - 280 edges
+5. `VMM` - 241 edges
+6. `PMM` - 211 edges
+7. `mode_self_test()` - 194 edges
+8. `Syscall` - 157 edges
+9. `tick_room()` - 142 edges
+10. `IPC` - 125 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `drv_send()` --calls--> `ipc_send()`  [INFERRED]
+  userspace/driver_pd.h → src/libc/ipc.c
 - `open()` --calls--> `_open()`  [INFERRED]
   userspace/picolibc/nexios_glue.c → src/libc/picolib_stubs.c
-- `drvlib_unmap_mmio()` --calls--> `__syscall5()`  [INFERRED]
-  userspace/driver_lib.h → src/libc/syscall.h
 - `blk_arm_irq_for()` --calls--> `nexios_cap_irq_register()`  [INFERRED]
   userspace/block-srv.c → src/libc/cap/nexios_cap.c
 - `bind_transport_cap()` --calls--> `nexios_cap_irq_register()`  [INFERRED]
   userspace/console.c → src/libc/cap/nexios_cap.c
-- `kbd_arm_irq()` --calls--> `nexios_cap_irq_register()`  [INFERRED]
-  userspace/kbd-pd.c → src/libc/cap/nexios_cap.c
+- `drvlib_irq_arm()` --calls--> `nexios_cap_irq_register()`  [INFERRED]
+  userspace/driver_lib.h → src/libc/cap/nexios_cap.c
 
 ## Import Cycles
 - None detected.
 
-## Communities (2041 total, 414 thin omitted)
+## Communities (2071 total, 423 thin omitted)
 
 ### Community 0 - "Hardware Abstraction Layer"
 Cohesion: 0.03
 Nodes (76): ArchContext, cs, elr_el1, error_code, gp, r10, r11, r12 (+68 more)
 
+### Community 1 - "Test Infrastructure / Address Space"
+Cohesion: 0.02
+Nodes (56): Msg, args, type, Reply, data, result, TaskControlBlock, TaskControlBlock (+48 more)
+
 ### Community 2 - "Scheduler / Daemon Management"
 Cohesion: 0.01
-Nodes (201): MailboxEntry, SpinLock, Scheduler, add_task, adm_deadline_paused_count, adm_resumed_count, adm_stop_deferred_count, adm_wake_absorbed_count (+193 more)
+Nodes (200): MailboxEntry, Syscall::sys_reboot(), is_poisoned_block(), SpinLock, Scheduler, add_task, add_task_err, adm_deadline_paused_count (+192 more)
 
 ### Community 3 - "Boot Integrity / Daemon Mgr"
 Cohesion: 0.06
@@ -2070,31 +2105,31 @@ Cohesion: 0.07
 Nodes (33): AdmissionPathChecker, AssertionsChecker, Checker, collect_source_files(), config_path(), ConstCorrectnessChecker, CtorInitListChecker, DescriptiveNamesChecker (+25 more)
 
 ### Community 6 - "Shell / Terminal Services"
-Cohesion: 0.06
-Nodes (51): DebugdEnsure, build_canonical_path(), VfsError, debug_ensure_debugd(), debug_errno_name(), debugd_task_live(), parse_ip(), print_ip() (+43 more)
+Cohesion: 0.14
+Nodes (25): build_canonical_path(), shell_close_fd(), cmd_cat, cmd_cd, cmd_less, cmd_loadelf, cmd_ls, cmd_mkdir (+17 more)
 
 ### Community 7 - "Syscall Dispatch"
 Cohesion: 0.02
 Nodes (119): Syscall, handle_fast, init, k_syscall_fast, s_fastpath_enabled_, sys_abi_version, sys_alarm, sys_brk (+111 more)
 
 ### Community 8 - "VFS File Operations"
-Cohesion: 0.11
-Nodes (67): Callable, MessageQueue, pin_acquire_sc(), sched_context_birth_get(), sched_context_inbox_empty_trylock(), valid_phys(), scheduler_lock_depth_own(), abort_call_locked() (+59 more)
+Cohesion: 0.07
+Nodes (84): Callable, MessageQueue, find_slot_by_id_gen(), MessageQueue, PostUnlockResult, clear_slot, kMaxSenderWakes, kMaxWakes (+76 more)
 
 ### Community 9 - "Ready Queue / Task Priority Map"
 Cohesion: 0.12
-Nodes (42): IommuLifecycleSteps, alloc_zeroed_table_page(), bdf_valid(), cascade_free_empty(), clear_leaf(), FrameCap, ctx_cache_invalidate(), ctx_index() (+34 more)
+Nodes (45): alloc_zeroed_table_page(), bdf_valid(), cascade_free_empty(), clear_leaf(), FrameCap, ctx_cache_invalidate(), ctx_index(), IoMmuManager (+37 more)
 
 ### Community 10 - "x86_64 Architecture"
 Cohesion: 0.08
 Nodes (5): io_wait(), post_code(), qemu_debug_exit(), switch_address_space(), write_cr3()
 
 ### Community 12 - "Terminal / Framebuffer"
-Cohesion: 0.12
-Nodes (19): FdKind, fd_fork_copy(), fd_install_special(), fd_local_dup(), fd_local_dup2(), fd_local_fstat(), fd_open_std_tty(), fd_pipe_create() (+11 more)
+Cohesion: 0.08
+Nodes (36): FdKind, VfsError, fd_fork_copy(), fd_install_special(), fd_local_dup(), fd_local_dup2(), fd_local_fcntl(), fd_local_lseek() (+28 more)
 
 ### Community 13 - "AArch64 HAL / MMIO"
-Cohesion: 0.11
+Cohesion: 0.14
 Nodes (7): PageAddress, phys_to_virt(), PhysicalAddress, addr_, virt_to_phys(), VirtualAddress, addr_
 
 ### Community 14 - "Task Context / TCB"
@@ -2102,8 +2137,8 @@ Cohesion: 0.04
 Nodes (46): TaskContext, cs, elr_el1, error_code, gp, r10, r11, r12 (+38 more)
 
 ### Community 15 - "ProcFS / PMM Stats"
-Cohesion: 0.12
-Nodes (22): DeadlineActionDemote, DeadlineActionKill, DeadlineActionKillCleansUp, DeadlineActionLogOnly, DeadlineActionNotifyMonitor, DeadlineActionNotifyProbe, DeadlineActionPanics, DeadlineDetectionMagicCheck (+14 more)
+Cohesion: 0.23
+Nodes (11): DeadlineActionDemote, DeadlineActionKill, DeadlineActionLogOnly, DeadlineActionNotifyProbe, DeadlineActionPanics, Semaphore, TaskControlBlock, release_overrun_blocked() (+3 more)
 
 ### Community 16 - "IPC Tests / Buffer Handle"
 Cohesion: 0.05
@@ -2111,11 +2146,11 @@ Nodes (60): QueueProbe, MessageQueue::has_from(), MessageQueue::has_reply_from()
 
 ### Community 17 - "Boot Params / Multiboot"
 Cohesion: 0.07
-Nodes (48): ipc_send_sync(), printf(), main(), main(), main(), main(), main(), main() (+40 more)
+Nodes (49): ipc_send_sync(), printf(), bind_one(), main(), main(), main(), main(), main() (+41 more)
 
 ### Community 18 - "AArch64 HAL / Timer"
-Cohesion: 0.06
-Nodes (56): bind_remote(), chan_hdr_of(), chan_header_ok(), cpl_hdr_of(), CNode, FrameCap, finish_reclaim(), frame_base() (+48 more)
+Cohesion: 0.07
+Nodes (47): bind_remote(), chan_hdr_of(), chan_header_ok(), cpl_hdr_of(), CNode, FrameCap, finish_reclaim(), frame_base() (+39 more)
 
 ### Community 19 - "GDB Debug Scripts"
 Cohesion: 0.09
@@ -2123,15 +2158,15 @@ Nodes (13): _iter_all_tasks(), PanicInfoCommand, Pml4Command, Yield (bucket_prio
 
 ### Community 20 - "GDT / Segment Registers"
 Cohesion: 0.05
-Nodes (61): SchedOracles, SchedulerConfig, preempt_enabled, sporadic_task_count, suppress_terminated_log, Scheduler::needs_switch(), Scheduler::cleanup_test_tasks(), Scheduler::reap_orphans() (+53 more)
+Nodes (57): SchedOracles, idle_note_progress(), SchedulerConfig, preempt_enabled, sporadic_task_count, suppress_terminated_log, Scheduler::cleanup_test_tasks(), Scheduler::reap_orphans() (+49 more)
 
 ### Community 21 - "RISC-V 64 HAL"
 Cohesion: 0.07
 Nodes (8): kernel_page_table_base(), read_cr3(), read_satp(), sfence_vma(), switch_address_space(), user_page_table_base(), write_cr3(), write_satp()
 
 ### Community 22 - "Test Registry / Report"
-Cohesion: 0.08
-Nodes (60): bench_bounds_are_telemetry(), bench_numeric_gate(), kernel::test::register_class(), warn, add_task_named(), append_dec(), append_str(), TaskControlBlock (+52 more)
+Cohesion: 0.05
+Nodes (74): bench_bounds_are_telemetry(), bench_numeric_gate(), DirectSeamScope, kernel::test::dump_class_counts(), kernel::test::register_class(), add_task_named(), append_dec(), append_leak_detail() (+66 more)
 
 ### Community 23 - "Shell Command Parser"
 Cohesion: 0.04
@@ -2143,39 +2178,39 @@ Nodes (30): SporadicServer, Replenishment, ServerMode, Replenishment, ServerMode
 
 ### Community 25 - "RISC-V / AArch64 Rand"
 Cohesion: 0.01
-Nodes (92): PciError, CpuContext, current, last_switch_tick, ticks, TaskControlBlock, cache_clean(), cache_clean_invalidate() (+84 more)
+Nodes (67): From, CpuContext, current, last_switch_tick, ticks, TaskControlBlock, cache_clean(), cache_clean_invalidate() (+59 more)
 
 ### Community 26 - "RISC-V Page Table"
-Cohesion: 0.09
-Nodes (33): sfence_vma_va_asid(), arch_page_table_activate(), arch_page_table_current(), arch_page_table_tlb_flush(), ArchPageTable, attr_from_flags, DESC_A, DESC_AF (+25 more)
+Cohesion: 0.08
+Nodes (36): sfence_vma_asid(), sfence_vma_va_asid(), arch_page_table_activate(), arch_page_table_current(), arch_page_table_tlb_flush(), arch_page_table_tlb_flush_all(), ArchPageTable, attr_from_flags (+28 more)
 
 ### Community 27 - "Memory Diagnostics / PMM"
-Cohesion: 0.09
-Nodes (53): capture_state, restore_state, POOL_COUNT, sched_context_snapshot_drain(), current_sp(), off_bufpool(), off_canary_after(), off_canary_before() (+45 more)
+Cohesion: 0.08
+Nodes (58): PtPoolSnapshot, capture_state, restore_state, POOL_COUNT, capture_pool_snapshot, restore_pool_snapshot, quarantine_private_tables, sched_context_snapshot_drain() (+50 more)
 
 ### Community 29 - "VirtIO Transport"
-Cohesion: 0.06
-Nodes (46): virtio_is_virtio_device(), virtio_mmio_read_offset(), virtio_mmio_write_offset(), virtio_notify(), virtio_read_common(), virtio_read_common16(), virtio_read_common8(), virtio_read_status() (+38 more)
+Cohesion: 0.09
+Nodes (33): virtio_mmio_read_offset(), virtio_mmio_write_offset(), virtio_notify(), virtio_read_common(), virtio_read_common16(), virtio_read_common8(), virtio_read_status(), virtio_write_common() (+25 more)
 
 ### Community 30 - "Sync Queue / Message Queue"
-Cohesion: 0.09
-Nodes (46): release, SyncError, TaskControlBlock, SpinLock, TaskControlBlock, Queue, add_recv_waiter, add_send_waiter (+38 more)
+Cohesion: 0.10
+Nodes (44): SyncError, TaskControlBlock, SpinLock, TaskControlBlock, Queue, add_recv_waiter, add_send_waiter, boost_receiver (+36 more)
 
 ### Community 31 - "Mutex / Deadlock Detection"
-Cohesion: 0.11
-Nodes (29): SyncError, TaskControlBlock, SpinLock, TaskControlBlock, Mutex, add_waiter, holder_priority_, inherit_priority (+21 more)
+Cohesion: 0.10
+Nodes (31): SyncError, TaskControlBlock, SpinLock, TaskControlBlock, Mutex, add_waiter, holder_priority_, inherit_priority (+23 more)
 
 ### Community 32 - "AArch64 Page Table"
 Cohesion: 0.07
-Nodes (44): dsb_sy(), isb(), tlbi_aside1(), tlbi_vae1(), arch_page_table_activate(), arch_page_table_current(), arch_page_table_tlb_flush(), arch_page_table_tlb_flush_all() (+36 more)
+Nodes (42): dsb_sy(), tlbi_aside1(), tlbi_vae1(), arch_page_table_activate(), arch_page_table_tlb_flush(), arch_page_table_tlb_flush_all(), ArchPageTable, AP_RO (+34 more)
 
 ### Community 33 - "Physical Memory Manager"
-Cohesion: 0.05
-Nodes (99): OomOutcome, PtPoolSnapshot, init, PmmError, TaskControlBlock, first_congruent_from(), handover_owns(), note_budget_deny() (+91 more)
+Cohesion: 0.04
+Nodes (103): OomOutcome, init, PmmError, TaskControlBlock, first_congruent_from(), handover_owns(), note_budget_deny(), note_frozen_deny() (+95 more)
 
 ### Community 34 - "Libc Syscall / IPC Wrappers"
 Cohesion: 0.04
-Nodes (68): off_t, _close(), _fstat(), _getpid(), _kill(), _lseek(), map_err(), _open() (+60 more)
+Nodes (68): ipc_event_set(), ipc_event_wait(), ipc_notify(), ipc_notify_wait(), off_t, _close(), _fstat(), _getpid() (+60 more)
 
 ### Community 35 - "ELF Loader"
 Cohesion: 0.06
@@ -2191,11 +2226,11 @@ Nodes (56): CarvedObjectCap, Endpoint, TaskBirthKind, MessageQueue, sched_contex
 
 ### Community 38 - "VMM / DMA Scatter-Gather"
 Cohesion: 0.01
-Nodes (263): pci_enumeration_bounded_time, register_riscv64_tests(), ISRHandler, create, register_bench_irq_latency_tests(), register_bench_path_tracer_tests(), register_acpi_parse_tests(), register_apply_gate_vectors_tests() (+255 more)
+Nodes (247): pci_enumeration_bounded_time, register_aarch64_tests(), register_riscv64_tests(), IrqLatencyHistogram::dump(), register_bench_irq_latency_tests(), register_bench_syscall_latency_tests(), register_acpi_parse_tests(), register_ahci_live_tests() (+239 more)
 
 ### Community 39 - "Semaphore / Locking Tests"
-Cohesion: 0.11
-Nodes (26): SyncError, TaskControlBlock, SpinLock, TaskControlBlock, Semaphore, add_waiter, count_, holder_priority_ (+18 more)
+Cohesion: 0.10
+Nodes (27): wait_bits, release, SyncError, TaskControlBlock, SpinLock, TaskControlBlock, Semaphore, add_waiter (+19 more)
 
 ### Community 40 - "AArch64 I/O HAL"
 Cohesion: 0.07
@@ -2203,19 +2238,19 @@ Nodes (14): pan_init(), clac(), kernel_page_table_base(), read_cr3(), read_ttbr0
 
 ### Community 41 - "DMA / Tmpfs Tests"
 Cohesion: 0.03
-Nodes (116): prealloc_window_hit(), VMM::reclaim_empty_user_tables(), is_managed_page, is_user_page, arm_test_touch_flags(), VMM::assert_kernel_half_converged(), VMM::is_table_entry(), VMM::kernel_half_equal() (+108 more)
+Nodes (137): apply_shootdowns(), handle_sswi_ipi(), prealloc_window_hit(), VMM::reclaim_empty_user_tables(), create, is_user_string(), alloc_contiguous, is_allocated (+129 more)
 
 ### Community 42 - "Spinlock / Sync Tests"
-Cohesion: 0.24
-Nodes (19): bp_insn_len(), bp_read_at(), bp_write_at(), TaskControlBlock, debug_bp_clear(), debug_bp_consume_temp(), debug_bp_insert(), debug_bp_match() (+11 more)
+Cohesion: 0.07
+Nodes (51): TaskControlBlock, debug_frame_is_user(), debug_frame_slot(), debug_read_regs(), debug_step_arm(), debug_step_disarm(), debug_write_regs(), bp_insn_len() (+43 more)
 
 ### Community 43 - "Scheduler Validation / Logger"
-Cohesion: 0.10
-Nodes (47): pci_dump_tree(), TaskControlBlock, h2_dump_ring(), h2_dump_tail(), sched_runq_trace_dump(), Scheduler::diag_ready_probe(), rsp_in_stack_range(), validate_switch() (+39 more)
+Cohesion: 0.11
+Nodes (40): pci_dump_tree(), pci_scan_all(), h2_dump_ring(), h2_dump_tail(), sched_runq_trace_dump(), Scheduler::diag_ready_probe(), rsp_in_stack_range(), validate_switch() (+32 more)
 
 ### Community 44 - "Agent / Documentation Rules"
 Cohesion: 0.06
-Nodes (34): Active, Active Summary, Blocked, Branch Safeguard, Build & Test Target Usage (MANDATORY — re-read this before every test invocation), Communication, Completed, Cross-Arch Parity (MANDATORY — effective immediately) (+26 more)
+Nodes (35): Active, Active Summary, Blocked, Branch Safeguard, Build & Test Target Usage (MANDATORY — re-read this before every test invocation), Communication, Completed, Context Economy Protocol (MANDATORY — all roles: dev, qe, planner, auditor) (+27 more)
 
 ### Community 45 - "Error Types / Gcov"
 Cohesion: 0.06
@@ -2223,23 +2258,23 @@ Nodes (89): nexios_stub_map_err(), nexios_sys_alarm(), nexios_sys_brk(), nexios_
 
 ### Community 46 - "Block Device Abstraction"
 Cohesion: 0.07
-Nodes (21): ApRendezvous, done, ran_on, task_id, BlockedJoinGuard, armed, task, Semaphore (+13 more)
+Nodes (22): ap_parked_on_idle(), ApRendezvous, done, ran_on, task_id, BlockedJoinGuard, armed, task (+14 more)
 
 ### Community 47 - "Dmesg Buffer"
 Cohesion: 0.07
-Nodes (20): DMESG_CAPACITY, dmesg_push(), dmesg_push_base(), DmesgBuffer, buffer, head, MASK, tail (+12 more)
+Nodes (18): DMESG_CAPACITY, DmesgBuffer, buffer, head, MASK, tail, DmesgService, buffer_ (+10 more)
 
 ### Community 48 - "Ring Buffer Logger"
-Cohesion: 0.05
-Nodes (51): PlaceVerdict, SchedPolicyClass, alive(), check_reply(), class_of(), TaskControlBlock, drain_tombstones(), epoch() (+43 more)
+Cohesion: 0.07
+Nodes (38): PlaceVerdict, SchedPolicyClass, alive(), check_reply(), class_of(), TaskControlBlock, drain_tombstones(), epoch() (+30 more)
 
 ### Community 49 - "PRNG / Random"
 Cohesion: 0.09
-Nodes (40): full_seq_begin, full_seq_done, ack_wait_done(), append_str(), ask_proc_verdict(), ProcError, ProcMgrOp, TaskControlBlock (+32 more)
+Nodes (41): full_seq_begin, full_seq_done, user_write_window_writable, ack_wait_done(), append_str(), ask_proc_verdict(), ProcError, ProcMgrOp (+33 more)
 
 ### Community 50 - "Driver Framework"
-Cohesion: 0.11
-Nodes (55): ipc_send_internal(), clear_slot_locked(), TaskBirthKind, TaskControlBlock, ensure_sc_payload_init(), ensure_slot_locked(), find_birth_slot(), find_slot_by_id_gen() (+47 more)
+Cohesion: 0.10
+Nodes (63): block_sender, ipc_send_internal(), clear_slot_locked(), TaskBirthKind, TaskControlBlock, ensure_sc_payload_init(), ensure_slot_locked(), find_birth_slot() (+55 more)
 
 ### Community 51 - "Buffer Pool"
 Cohesion: 0.10
@@ -2258,24 +2293,24 @@ Cohesion: 0.07
 Nodes (80): strchr(), alloc_handle(), backend_prefix(), chan_header_ok(), channel_service(), clear_all_frame_caps(), clear_channels(), copy_cstr() (+72 more)
 
 ### Community 56 - "FAT32 Directory Operations"
-Cohesion: 0.07
-Nodes (44): BlockRpc, arg, aux, epoch, flags, handle, lba, op (+36 more)
+Cohesion: 0.05
+Nodes (60): BlkBackend, BlockRpc, arg, aux, epoch, flags, handle, lba (+52 more)
 
 ### Community 57 - "Bit Manipulation HAL"
 Cohesion: 0.03
-Nodes (59): Mode, APIC, APIC_BASE_ENABLE, APIC_BASE_X2APIC, APIC_TIMER_VECTOR, bus_freq_hz_, enabled_, IOAPIC_DATA (+51 more)
+Nodes (66): Mode, tpr_reassert_accept_all(), APIC, APIC_BASE_ENABLE, APIC_BASE_X2APIC, APIC_TIMER_VECTOR, bus_freq_hz_, enabled_ (+58 more)
 
 ### Community 58 - "VirtIO Network Driver"
-Cohesion: 0.14
-Nodes (50): claim_acquire(), claim_release(), VfsBackend, enqueue_close_entry(), fetch_bytes_out(), fetch_name_out(), get_vfs_srv_pid(), mutate_meta() (+42 more)
+Cohesion: 0.26
+Nodes (33): claim_acquire(), claim_release(), VfsBackend, fetch_bytes_out(), fetch_name_out(), mutate_meta(), rpc_once(), stage_bytes_in() (+25 more)
 
 ### Community 59 - "Syscall Pipe/Readdir / Checked Ptr"
 Cohesion: 0.04
-Nodes (73): IpcLatencyJitter, KernelApiPureFunctions, MinimalPrivilegedSurface, recv, reply_recv_err, send, send_sync_bounded, drain_own_inbox() (+65 more)
+Nodes (87): IpcLatencyJitter, KernelApiPureFunctions, MinimalPrivilegedSurface, Reply, Endpoint, fast_msg_to_regs(), fast_regs_to_msg(), IpcFlags (+79 more)
 
 ### Community 60 - "VirtIO Block Driver"
-Cohesion: 0.13
-Nodes (36): drvlib_barrier(), drvlib_cpu_relax(), drvlib_map_frame(), drvlib_map_mmio(), drvlib_mmio_read16(), drvlib_mmio_read32(), drvlib_mmio_read8(), drvlib_mmio_write16() (+28 more)
+Cohesion: 0.12
+Nodes (38): drvlib_barrier(), drvlib_cpu_relax(), drvlib_irq_arm(), drvlib_map_frame(), drvlib_map_mmio(), drvlib_mmio_read16(), drvlib_mmio_read32(), drvlib_mmio_read8() (+30 more)
 
 ### Community 61 - "Initrd Filesystem"
 Cohesion: 0.11
@@ -2287,11 +2322,11 @@ Nodes (20): OpenDescription, backend, chan_gen, chan_slot, file_size, flags, io_
 
 ### Community 63 - "AArch64 Barrier / TLB"
 Cohesion: 0.03
-Nodes (107): GoldenRange, LoadResult, PostKind, Retention, RunOutcome, collect_ro_ranges(), TaskControlBlock, crc_user_range() (+99 more)
+Nodes (129): GoldenRange, LoadResult, PostKind, Retention, RunOutcome, alloc_user_stack_and_heap(), collect_ro_ranges(), TaskControlBlock (+121 more)
 
 ### Community 64 - "Timer / Interrupt HAL"
-Cohesion: 0.09
-Nodes (50): IpiMode, send_resched_ipi(), send_shootdown_ipi(), tpr_reassert_accept_all(), TprGuard, saved_, arm_deadline, calibrate_bus_hz (+42 more)
+Cohesion: 0.15
+Nodes (36): IpiMode, gic_send_sgi(), send_resched_ipi(), send_shootdown_ipi(), sched_apply_trigger(), arm_deadline, calibrate_bus_hz, enable_local (+28 more)
 
 ### Community 65 - "ARP / ICMP / Networking"
 Cohesion: 0.05
@@ -2302,8 +2337,8 @@ Cohesion: 0.02
 Nodes (158): ack_nudge_due(), ack_scan_posts(), audit_ring_action(), audit_state(), backlog_brief_text(), checkpoint_brief(), clean_refused_repeat(), closeout_branch_order_text() (+150 more)
 
 ### Community 67 - "PCI Enumeration / BAR"
-Cohesion: 0.06
-Nodes (48): DirectSwitchOracles, TaskControlBlock, is_irq_thread_task, sched_context_mark_ready_guarded(), get_monitor_task(), TaskControlBlock, cancel_pending_switch_cpu, direct_switch_isr_context_denied (+40 more)
+Cohesion: 0.07
+Nodes (30): AuthStepResult, set_direct_test_ctx(), set_park_test_ctx(), TaskControlBlock, is_irq_thread_task, Scheduler::auth_verify_step(), get_monitor_task(), TaskControlBlock (+22 more)
 
 ### Community 68 - "RISC-V Boot / Context"
 Cohesion: 0.07
@@ -2315,35 +2350,35 @@ Nodes (25): build_nolto(), cmd_debug_shell(), cmd_debug_test(), cmd_rr(), ensure
 
 ### Community 71 - "AArch64 Boot / Exception"
 Cohesion: 0.10
-Nodes (27): gic_ap_init(), gic_enable_sgi(), gic_send_sgi(), gic_v3_read_iar(), gic_v3_set_igrpen1(), gic_v3_set_pmr(), gic_v3_set_sre(), gic_v3_write_eoir() (+19 more)
+Nodes (28): gic_ap_init(), gic_enable_sgi(), gic_v3_read_iar(), gic_v3_set_igrpen1(), gic_v3_set_pmr(), gic_v3_set_sre(), gic_v3_write_eoir(), gic_version() (+20 more)
 
 ### Community 72 - "Memory Pool Allocator"
-Cohesion: 0.13
-Nodes (31): Pool, PoolMeta, SnapshotSkipList, MemPoolError, has_pool(), MemPool, alloc_err, capture_pool_data (+23 more)
+Cohesion: 0.08
+Nodes (47): Pool, PoolMeta, SnapshotSkipList, Endpoint, create, FrameCap, create, create_pinned (+39 more)
 
 ### Community 73 - "Task Signals / EventGroup"
-Cohesion: 0.13
-Nodes (24): EntropyVerdict, alive(), check_reply(), drain_tombstones(), draw(), EntropyKey, key, nonce (+16 more)
+Cohesion: 0.24
+Nodes (16): EntropyVerdict, alive(), check_reply(), drain_tombstones(), draw(), epoch(), fill_owner(), get_generation() (+8 more)
 
 ### Community 74 - "PS/2 Keyboard HAL"
 Cohesion: 0.11
-Nodes (18): Keyboard, DATA_PORT, getchar, inject_serial, MOD_ALT, MOD_CAPS, MOD_CTRL, MOD_SHIFT (+10 more)
+Nodes (20): Keyboard, DATA_PORT, flush, getchar, handle_irq, init, inject_serial, MOD_ALT (+12 more)
 
 ### Community 75 - "PCI Config Access"
-Cohesion: 0.07
-Nodes (54): vt_parse_cap(), pci_config_readb(), pci_config_readl(), pci_config_readw(), pci_config_writeb(), pci_config_writel(), pci_config_writew(), pci_make_addr() (+46 more)
+Cohesion: 0.09
+Nodes (29): fmt_dec(), fmt_hex(), init_vector_alloc(), msix_cache_lookup(), msix_cache_store(), msix_page_align_down(), msix_page_align_up(), MsixCacheEntry (+21 more)
 
 ### Community 76 - "AHCI Driver Core"
 Cohesion: 0.06
 Nodes (36): SlotState, Slot, backend, bind_pin, cap_gen, cap_idx, cap_installed, chan_gen (+28 more)
 
 ### Community 77 - "AHCI Protocol / FIS"
-Cohesion: 0.07
-Nodes (43): fd_is_channel(), fd_is_kernel_kind(), fd_is_kind(), fd_is_special_kind(), fd_kind_of(), fd_object_id(), fd_set_kind(), FileDescription (+35 more)
+Cohesion: 0.05
+Nodes (45): fd_local_fstat(), fd_special_read(), FdTable::get(), pipe_read_end(), fd_is_channel(), fd_is_kernel_kind(), fd_is_kind(), fd_is_special_kind() (+37 more)
 
 ### Community 78 - "Tmpfs Filesystem"
-Cohesion: 0.06
-Nodes (36): ScTaskState, abort_code, deferred_pin_count, deferred_pins, fault_attempts, fault_budget, fault_consumed, fault_ep_pin (+28 more)
+Cohesion: 0.05
+Nodes (42): KernelObject, PinRelease, gen, kind, phys, ptr, PinReleaseBatch, count (+34 more)
 
 ### Community 79 - "C++ ABI / Stack Check"
 Cohesion: 0.14
@@ -2358,28 +2393,28 @@ Cohesion: 0.04
 Nodes (58): append_box_note(), approved_verdict_tip(), _asess_keep(), audit_brief_tip(), audit_demand(), audit_demand_answered(), audit_demand_key(), audit_fresh_need() (+50 more)
 
 ### Community 82 - "AArch64 Test / Context"
-Cohesion: 0.34
-Nodes (13): chdir(), execute_pipeline(), main(), parse_line(), print_prompt(), read_line(), resolve_path(), run_command() (+5 more)
+Cohesion: 0.14
+Nodes (37): ArgumentParser, Namespace, PathLike, RuntimeError, _build_parser(), _cmd_compress(), _cmd_decompress(), _cmd_roundtrip() (+29 more)
 
 ### Community 84 - "IDT / ISR Handlers"
 Cohesion: 0.03
-Nodes (125): cancel_pending, cleanup_and_idle, apply_rela_table(), apply_relocations(), apply_view(), chain_append(), close_shared_path(), count_needed() (+117 more)
+Nodes (124): cancel_pending, apply_rela_table(), apply_relocations(), apply_view(), chain_append(), close_shared_path(), count_needed(), ELF64Header (+116 more)
 
 ### Community 85 - "PCI Enumeration"
-Cohesion: 0.15
-Nodes (28): AffinitySteps, DmaCapSteps, PmmOwnerSteps, dma_cap_step(), path_expected(), pmm_owner_step(), affinity_step(), checkpoint() (+20 more)
+Cohesion: 0.24
+Nodes (9): DmaCapSteps, dma_cap_step(), IoMmuDmaCap, create, create_for_task, dispose, domain_idx_, owner_task_id_ (+1 more)
 
 ### Community 86 - "AHCI Init / Slot Alloc"
 Cohesion: 0.03
-Nodes (45): apply_gate_arm_under_lock_count(), apply_gate_defer_count(), apply_gate_failclosed_count(), apply_gate_force_denied_count(), apply_gate_rearm_count(), apply_gate_term_hold_count(), apply_gate_warn_count(), is_foreign_singleton() (+37 more)
+Nodes (39): apply_gate_arm_under_lock_count(), apply_gate_failclosed_count(), apply_gate_force_denied_count(), apply_gate_rearm_count(), apply_gate_term_hold_count(), apply_gate_warn_count(), is_foreign_singleton(), lockpark_arm_count() (+31 more)
 
 ### Community 87 - "ATA PIO Driver"
-Cohesion: 0.14
-Nodes (14): rpc(), VfsRpc, epoch, flags, ino, offset, op, owner_gen (+6 more)
+Cohesion: 0.08
+Nodes (32): alive(), bind(), get_pid(), get_vfs_srv_pid(), note_rpc(), publish_control_header(), rpc(), send_noreply_close_locked() (+24 more)
 
 ### Community 88 - "Checked Pointer"
-Cohesion: 0.08
-Nodes (20): IpcError, SchedContextError, ipc_clear_reply_wait_fields(), send_sync_bounded_err, send_sync_err, map_sc_error(), mint_reply_token(), WaitIrqRestore (+12 more)
+Cohesion: 0.06
+Nodes (19): KernelObject, dispose, FrameCap, count, is_user, owns_frames, phys, TestTarget (+11 more)
 
 ### Community 89 - "Pipe / FAT32 Close"
 Cohesion: 0.05
@@ -2387,7 +2422,7 @@ Nodes (37): 10.1 Const Correctness, 10.2 Prefer References Over Pointers, 10.3 A
 
 ### Community 90 - "Notify Synchronization"
 Cohesion: 0.02
-Nodes (75): SimpleTaskPtr, in_syscall_trap_level(), isr_context_park_denied(), TickSource, Timer::active_source(), error_string(), VspaceError, error_string() (+67 more)
+Nodes (84): iocd_crash_restarts, PciError, Signal, SimpleTaskPtr, error_string(), error_string(), IpcError, DmesgRecord (+76 more)
 
 ### Community 91 - "Task Definitions"
 Cohesion: 0.05
@@ -2403,7 +2438,7 @@ Nodes (30): _sbrk(), va_list, print_dec(), print_hex(), puts(), snprintf(), spri
 
 ### Community 94 - "OOM / Resource Exhaustion"
 Cohesion: 0.05
-Nodes (36): 1. Pre-Flight Health Check, 2. Context Collection (Targeted Parsing), 3. Test-Driven Implementation (TDI) & Stub Templates for QE, 4. Verification, Build/Test Entry Points & QEMU Validation, 5. Bug Tracking & Documentation Updates, 6. Release Workflow (`-dev` -> release), Auditor Output Files & Handling, Blocking Syscall Handling (+28 more)
+Nodes (37): 1. Pre-Flight Health Check, 2. Context Collection (Targeted Parsing), 3. Test-Driven Implementation (TDI) & Stub Templates for QE, 4. Verification, Build/Test Entry Points & QEMU Validation, 5. Bug Tracking & Documentation Updates, 6. Release Workflow (`-dev` -> release), Auditor Output Files & Handling, Blocking Syscall Handling (+29 more)
 
 ### Community 95 - "Signal Handler API"
 Cohesion: 0.13
@@ -2411,7 +2446,7 @@ Nodes (21): Held, Request, Error, TlbShootdown, coalesce_and_apply, DEFAULT_TIME
 
 ### Community 96 - "AArch64 PCI ECAM"
 Cohesion: 0.13
-Nodes (30): carve_note_activated(), carve_note_deactivated(), CarveBinding, abandon, activate, activate_err, begin, bind_frame (+22 more)
+Nodes (30): _cache_dir(), context_stats(), context_status(), _decompress_cached(), _dense_result(), densely_compress_file(), densely_compress_text(), densely_expand() (+22 more)
 
 ### Community 97 - "Test Expected Counts"
 Cohesion: 0.09
@@ -2423,7 +2458,7 @@ Nodes (20): TaskControlBlock, idle_find_exit_record(), idle_find_exit_record_for
 
 ### Community 99 - "I/O Control Daemon (IOCD)"
 Cohesion: 0.08
-Nodes (11): KernelObject, TestTarget, g_dispose_count, g_revoke_count, TestTarget, g_dispose_count, TestTarget, g_dispose_count (+3 more)
+Nodes (38): a64_movk16(), a64_movz(), auth_probe_join(), AuthProbe, data_phys, tcb, AuthProbeResult, done_magic (+30 more)
 
 ### Community 100 - "ELF Execution / Loading"
 Cohesion: 0.06
@@ -2442,8 +2477,8 @@ Cohesion: 0.07
 Nodes (28): #190 M13 SchedContext pins and endpoint binding, 1.1 Already exists (integration points), 1.2 Genuinely missing for CSpace, 1. Current State Assessment, 2.1 Scope of this iteration (minimal first slice), 2.2 Structures, 2.3 Capability address translation, 2.4 Ownership / refcount model (+20 more)
 
 ### Community 104 - "Test Library / Error Or"
-Cohesion: 0.06
-Nodes (34): aarch64_boot_dtb_pointer, aarch64_context_init_stack, aarch64_context_save_restore, aarch64_deep_copy_user_descriptors_valid, aarch64_el1_failstop_raw_frame, aarch64_el1_sync_unexpected_failstop_routing, aarch64_exception_vector_installed, aarch64_fpu_neon_detection (+26 more)
+Cohesion: 0.04
+Nodes (46): aarch64_boot_dtb_pointer, aarch64_context_init_stack, aarch64_context_save_restore, aarch64_deep_copy_user_descriptors_valid, aarch64_el1_failstop_raw_frame, aarch64_el1_sync_unexpected_failstop_routing, aarch64_exception_vector_installed, aarch64_fpu_neon_detection (+38 more)
 
 ### Community 105 - "IPC / MemPool Errors"
 Cohesion: 0.07
@@ -2454,8 +2489,8 @@ Cohesion: 0.07
 Nodes (29): chan_stats(), vfs_chan_stats(), VfsChanStats, bind_failures, binds, closes, deferred_reclaims, forged_pulses_dropped (+21 more)
 
 ### Community 107 - "Daemon Manager Entry"
-Cohesion: 0.09
-Nodes (27): KernelObject, MessageQueue, PinRelease, gen, kind, phys, ptr, PinReleaseBatch (+19 more)
+Cohesion: 0.10
+Nodes (33): Scheduler::note_debug_tick_pc(), validate_iret_frame(), wait_pid_slot(), Scheduler::edf_deny_ticks(), Scheduler::edf_yield_release_armed(), direct_switch_isr_context_denied, enqueue_ready_inner, next_task (+25 more)
 
 ### Community 108 - "AHCI Protocol Tables"
 Cohesion: 0.05
@@ -2466,16 +2501,16 @@ Cohesion: 0.09
 Nodes (12): bump_epoch(), get_iocd_pid(), iocd_pid(), is_iocd_task(), is_keyboard_owned(), keyboard_owned(), note_dead_owner(), pd_bind() (+4 more)
 
 ### Community 110 - "FAT32 Directory Entry"
-Cohesion: 0.13
-Nodes (23): EventWaiter, SyncError, TaskControlBlock, EventGroup, add_waiter, bits_, clear_bits, clear_bits_err (+15 more)
+Cohesion: 0.14
+Nodes (22): EventWaiter, SyncError, TaskControlBlock, EventGroup, add_waiter, bits_, clear_bits, clear_bits_err (+14 more)
 
 ### Community 111 - "VFS Daemon Protocol"
-Cohesion: 0.14
-Nodes (22): SyncError, TaskControlBlock, SpinLock, Notify, init, init_err, initialized_, lock_ (+14 more)
+Cohesion: 0.12
+Nodes (19): SyncError, TaskControlBlock, SpinLock, Notify, init, init_err, initialized_, lock_ (+11 more)
 
 ### Community 112 - "Program Registry"
-Cohesion: 0.22
-Nodes (10): Program, Program, ProgramRegistry, find, init, MAX_PROGRAMS, programs_, register_program (+2 more)
+Cohesion: 0.23
+Nodes (9): Program, ProgramRegistry, find, init, MAX_PROGRAMS, programs_, register_program, cmd_listprog (+1 more)
 
 ### Community 113 - "Unique Ptr / Delete"
 Cohesion: 0.27
@@ -2490,8 +2525,8 @@ Cohesion: 0.24
 Nodes (13): answer_session(), crc16(), do_dump(), do_rx(), frame(), main(), Drop stale output; return after quiet_ms silence or cap_s., # NOTE: pid 99991 never reaches the daemon — the client addresses (+5 more)
 
 ### Community 116 - "Ping Pong DMA"
-Cohesion: 0.11
-Nodes (28): SchedDispatchSteps, E, path_checkpoint(), path_mix(), path_reset(), path_resume_validate(), path_step(), path_validate() (+20 more)
+Cohesion: 0.09
+Nodes (52): AffinitySteps, IommuLifecycleSteps, PmmOwnerSteps, SchedDispatchSteps, E, path_checkpoint(), path_expected(), path_mix() (+44 more)
 
 ### Community 117 - "Scheduler / IPC Tests"
 Cohesion: 0.07
@@ -2509,10 +2544,6 @@ Nodes (7): ErrorOr, error, value, ErrorOr<void>, error, Error, T
 Cohesion: 0.08
 Nodes (25): AFFECTED FILES, DELETE — production legacy trees + stale legacy tooling (genuine removal; no .inl/.inc, no re-home), Disposition of the 62-entry scan (all compile in S5-A; retired entries carry named replacement), EXACT VERIFICATION COMMANDS (fresh builddirs; none exist today), Existing classes to run (fixed required runtime classes), INVARIANTS & CONCURRENCY BOUNDARIES, MODIFY / ADD — retained homes and callers, New/replacement tests (stub-first per PROMPT-dev.md) (+17 more)
 
-### Community 121 - "FAT32 Raw Directory Entry"
-Cohesion: 0.05
-Nodes (20): PdRole, TaskControlBlock, pd_preallocate_shm_window(), pd_rebind_role(), pd_restart_block_srv(), pd_restart_entropy_srv(), pd_restart_fb(), pd_restart_kbd() (+12 more)
-
 ### Community 122 - "Stdio / Va Args"
 Cohesion: 0.12
 Nodes (16): append_decimal(), append_line(), append_text(), TaskControlBlock, format_text(), HealthMetrics, deadlock_count, recovered_count (+8 more)
@@ -2526,28 +2557,28 @@ Cohesion: 0.11
 Nodes (18): 1. Retrieval / scope check — PASS, 2.1 Off-x86 `dma_allowed()` gate / missing scanout caps / bind refusal — CONFIRMED, 2.2 Off-x86 virtio-gpu topology `0x0` — NOT A DEFECT (plan disposition correct), 2.3 Latent aarch64 `g_virtio_va` intra-page offset — CONFIRMED, 2.4 `VIRTIO_IRQ` / `cap_irq` off-x86 exhaustion — CONFIRMED, 2.5 MMIO page-size over-grant — CONFIRMED (with constant caveat, see F3), 2.6 Row/budget/context checks — PASS, 2. Claimed root causes — verification against source (+10 more)
 
 ### Community 126 - "IRQ Guard"
-Cohesion: 0.25
-Nodes (8): tlb_flush_stats(), TlbFlushStats, all_fallback, all_invpcid, ctx_fallback, ctx_invpcid, single_va, tag_restored
+Cohesion: 0.12
+Nodes (23): InvpcidType, has_invpcid(), interrupts_enabled(), invpcid_build_desc(), invpcid_emit(), InvpcidDesc, addr, pcid (+15 more)
 
 ### Community 127 - "x86_64 CPUID"
-Cohesion: 0.17
-Nodes (20): cpuid(), cpuid_brand(), cpuid_family_model_stepping(), cpuid_vendor(), CpuIdResult, eax, ebx, ecx (+12 more)
+Cohesion: 0.13
+Nodes (24): Caps, apic, tsc_deadline, x2apic, cpuid(), cpuid_brand(), cpuid_family_model_stepping(), cpuid_vendor() (+16 more)
 
 ### Community 128 - "Debug Dump"
-Cohesion: 0.07
-Nodes (28): gcda_relpath(), _leaf_gcda_dirs(), log(), main(), merge_dirs(), parse_capture(), Map relative dir -> sorted .gcda basenames for one class tree., Fold per-class gcda directories together with gcov-tool merge.      gcov-tool me (+20 more)
+Cohesion: 0.10
+Nodes (14): BranchParseTest, counter_values(), MergeDirsTest, needs_capture(), ParseCaptureTest, A leaf present on one side only is copied through (union)., _leaf_gcda_dirs maps relative dirs holding .gcda files., ABORT sentinel invalidates the whole capture. (+6 more)
 
 ### Community 129 - "Syscall Error Codes"
-Cohesion: 0.16
-Nodes (19): boot_discover(), boot_seconds(), cache_only_context(), close_tag(), read_seconds(), read_time(), resolve_tag(), retain_tag() (+11 more)
+Cohesion: 0.10
+Nodes (36): boot_discover(), boot_seconds(), cache_only_context(), close_tag(), TaskControlBlock, PosixTime, drain_owner, ns_to_timespec (+28 more)
 
 ### Community 130 - "Uname / Version"
 Cohesion: 0.11
 Nodes (18): 1. CHECKLIST VERDICT, 2. FINDINGS (severity-classified), 3. LIMITATIONS, 4. DECISION, Check 10 — No CONFIG_DEBUG divergence: PASS, Check 11 — Cross-arch safety: PASS, Check 1 — ABI struct layout/pins: PASS, Check 2 — Syscall check order + privilege gate (single predicate): PASS (+10 more)
 
 ### Community 131 - "Test Runner / Base"
-Cohesion: 0.12
-Nodes (26): discovery_ramfb_present(), fg_be32(), fg_byte(), fg_data(), fg_read(), fg_sel(), fg_select(), fw_cfg_find_file() (+18 more)
+Cohesion: 0.23
+Nodes (16): discovery_ramfb_present(), fg_be32(), fg_byte(), fg_data(), fg_read(), fg_sel(), fg_select(), fw_cfg_find_file() (+8 more)
 
 ### Community 132 - "Test Registry Generator"
 Cohesion: 0.13
@@ -2570,12 +2601,12 @@ Cohesion: 0.14
 Nodes (19): Predicate, TaskControlBlock, is_live(), model_assert_invariants(), model_reset_isolation(), model_step(), ModelState, counts (+11 more)
 
 ### Community 137 - "Shell Readline / Source"
-Cohesion: 0.04
-Nodes (82): is_user_string(), FrameCap, MmioCap, VmmError, VMM::map_frame_from_cap(), VMM::map_frame_from_cap_err(), VMM::map_mmio_from_cap(), VMM::map_mmio_from_cap_err() (+74 more)
+Cohesion: 0.06
+Nodes (61): TaskControlBlock, copy_user_range(), alloc_user_page, FrameCap, MmioCap, VmmError, VMM::map_frame_from_cap(), VMM::map_frame_from_cap_err() (+53 more)
 
 ### Community 138 - "OpenCode Configuration"
-Cohesion: 0.06
-Nodes (34): OBSIDIAN_VAULT_PATH, enabled, headers, oauth, type, url, command, enabled (+26 more)
+Cohesion: 0.05
+Nodes (42): command, enabled, environment, type, NEXIOS_CONTEXT_DIR, NEXIOS_CONTEXT_LEDGER, OBSIDIAN_VAULT_PATH, enabled (+34 more)
 
 ### Community 139 - "Signal / Checked Ptr Tests"
 Cohesion: 0.18
@@ -2583,7 +2614,7 @@ Nodes (26): copy(), CapError, CapRights, CNode, do_copy_pinned(), grant(), looku
 
 ### Community 140 - "AArch64 CPUID"
 Cohesion: 0.04
-Nodes (71): alloc, assert_kernel_half_converged, deep_copy_user_pages, merge_kernel_half, pte_is_executable_in_pml4, canary_check_on_full_path(), Syscall::sys_vspace_activate(), alloc_kslot() (+63 more)
+Nodes (59): alloc_kslot(), canary_expected(), canary_install_kernel_stack(), canary_install_user_segments(), canary_verify_user_segments(), canary_write_at(), KernelObject, TaskBirthKind (+51 more)
 
 ### Community 141 - "RISC-V CPUID"
 Cohesion: 0.11
@@ -2594,8 +2625,8 @@ Cohesion: 0.08
 Nodes (34): API surface (`userspace/pthread/pthread.h`), Contracts, Phasing (audit-bound), pthread Userspace Library (issue #53), Tests, pthread_cond_t, pthread_key_t, pthread_mutex_t (+26 more)
 
 ### Community 143 - "x86_64 IDT"
-Cohesion: 0.12
-Nodes (18): irq_guard_owner_token(), IrqGuard, irq_was_, create_forever_task(), TaskControlBlock, ScopedCurrentTask, guard_, saved_ (+10 more)
+Cohesion: 0.27
+Nodes (18): vt_parse_cap(), pci_config_readb(), pci_config_readl(), pci_config_readw(), pci_config_writeb(), pci_config_writel(), pci_config_writew(), pci_make_addr() (+10 more)
 
 ### Community 144 - "DMA Buffer / Callback"
 Cohesion: 0.14
@@ -2610,20 +2641,20 @@ Cohesion: 0.06
 Nodes (34): 1.1 Symptom (observed, `all` run 1), 1.2 Root cause, 1.3 Fix (implemented), 1.4 Expected effect, 1. H2 residual — stale deferred-switch arm to a terminated task, 2.1 Symptom (observed, `ss_deadline` standalone + `all` run 2 test 469), 2.2 Root cause, 2.3 Fix (implemented, test-side) (+26 more)
 
 ### Community 147 - "SPSC Ring Buffer"
-Cohesion: 0.17
-Nodes (12): TaskControlBlock, PipeCtx, harness, rdesc, reader2_buf, reader2_result, reader_buf, reader_result (+4 more)
+Cohesion: 0.08
+Nodes (25): TickSource, Timer, active_source, calibrate_ok_, calibrated_, counter_freq_hz_, deadline_tsc_, handle_irq (+17 more)
 
 ### Community 148 - "Task Ptr / Test Helpers"
-Cohesion: 0.08
-Nodes (24): IrqSlotKind, IrqDeliveryMode, KernelObject, SpinLock, IrqRegistration, armed, delivery_mode, gic_saved_trigger (+16 more)
+Cohesion: 0.13
+Nodes (20): sys_alarm(), sys_clock_gettime(), sys_gettod(), sys_nanosleep(), alarm(), clock_gettime(), gettimeofday(), map_err() (+12 more)
 
 ### Community 149 - "FAT32 BPB"
 Cohesion: 0.10
 Nodes (19): 1.1 Entry gate (macros → isr_common, lines 31–121), 1.2 Deferred-switch apply (lines 123–231), 1.3 `.abort_switch` (lines 233–241), 1.4 `.restore` (lines 243–266), 1.5 Frame alignment (SIL 3 concern: "unaligned stack"), 1. Interrupt entry/exit path analysis — `isr_stubs.asm`, 2. `syscall_entry.asm` — the ONLY swapgs sites, 3.1 IF state (+11 more)
 
 ### Community 150 - "Atomic Primitives"
-Cohesion: 0.18
-Nodes (11): bring_up(), flush_shootdowns(), request_full_fence(), rv64_ap_entry_pa(), sbi_call(), sbi_legacy(), sbi_probe_extension(), sbi_send_ipi_mask() (+3 more)
+Cohesion: 0.05
+Nodes (42): VMM::smp_tlb_shootdown_hook(), ap_count(), ApParam, ap_main_hh, hart, logical, percpu_hh, satp (+34 more)
 
 ### Community 151 - "Ctype / Character"
 Cohesion: 0.11
@@ -2638,28 +2669,28 @@ Cohesion: 0.06
 Nodes (30): (a) Minimal containment — window-bound freeze + two repairs *(CHOSEN, Phase 1)*, AFFECTED FILES, ANALYSIS — how a task can be executing on CPU c without being `cpu_ctx(c).current`, (b) Full quiesce — APs park at a known barrier *REJECTED as primary mechanism*, (c) Hybrid *(CHOSEN)*, CROSS-ARCH IMPACT, (d) Freeze *everything alive* — *REJECTED*, DESIGN OPTIONS, EVALUATION, DECISION (+22 more)
 
 ### Community 154 - "RISC-V Timer"
-Cohesion: 0.16
-Nodes (23): SchedTeardownSteps, free, is_block_pinned, TaskControlBlock, fire_wait_publish(), format_terminated_line(), kill_declined(), Scheduler::cleanup_step() (+15 more)
+Cohesion: 0.06
+Nodes (69): SchedPolicy, SchedTeardownSteps, free, is_block_pinned, TaskControlBlock, Scheduler::needs_switch(), Scheduler::next_task(), Scheduler::next_task_below() (+61 more)
 
 ### Community 155 - "VirtIO PCI Capability"
 Cohesion: 0.21
 Nodes (16): format_progress(), main(), parse_ramdisk_pid(), Stream blob with the byte-filter discipline.      Returns (ok, naks, spill, sent, Host-side checks without a target (pure functions + filter sim)., auto rule: 0x0A/0x09 bytes force base64 (shared serial expands     LF->CRLF and, Extract the ramdiskd pid from `tasks` output (`<pid> ramdiskd`)., Single updating host progress line (no newline; caller adds \\r). (+8 more)
 
 ### Community 156 - "AHCI Command Header"
-Cohesion: 0.16
-Nodes (18): append_four_digit(), append_size(), append_two_digit(), draw_prompt(), flush_urcs(), readline(), redraw_after_async(), cmd_read (+10 more)
+Cohesion: 0.06
+Nodes (28): DebugdEnsure, debug_ensure_debugd(), debug_errno_name(), debugd_task_live(), cmd_cpuinfo, cmd_dirs, cmd_disown, cmd_history (+20 more)
 
 ### Community 157 - "DMA Engine"
 Cohesion: 0.10
 Nodes (19): Assessment, Findings — HIGH, Findings — LOW / Design Notes, Findings — MEDIUM, H-1. `syscall_entry.asm:43–48` — argument shuffling destroys arg2 and `regs`, H-2. BufferPool `map()` breaks ownership — buffer_pool.cpp:367–384, H-3. Endpoint lifecycle / UAF: endpoint.cpp:46–50 vs. ipc.cpp:40–54, H-4. No TLB flush after PTE teardown (+11 more)
 
 ### Community 158 - "VirtIO Net Header"
-Cohesion: 0.17
-Nodes (9): Lock, adopt_lock_t, SpinLockGuard, owns_, SpinLock, SchedulerLockGuard, hooks_deferred_, owns_ (+1 more)
+Cohesion: 0.18
+Nodes (8): Lock, adopt_lock_t, SpinLockGuard, owns_, SpinLock, SchedulerLockGuard, hooks_deferred_, owns_
 
 ### Community 159 - "ARP Cache"
-Cohesion: 0.07
-Nodes (35): ArpCache, ArpCache::ArpCache(), clear, find, find_empty, lookup, remove, update (+27 more)
+Cohesion: 0.14
+Nodes (10): ArpCacheEntry, ip, mac, valid, EtherHeader, dst, src, type (+2 more)
 
 ### Community 160 - "Syscall Process (Exec/Fork)"
 Cohesion: 0.18
@@ -2670,8 +2701,8 @@ Cohesion: 0.10
 Nodes (19): Audit Limitation, C-1 · Spinlock held across context switch in `Semaphore::wait()` / `wait_err()`, C-2 · Blocking semaphore wait never removes the task from the ready queue, C-3 · Sporadic Server permanently loses budget when the replenishment ring is full, CRITICAL, Executive Summary, H-1 · Spinlock held across context switch in `EventGroup::wait_bits()` / `wait_bits_err()`, H-2 · `Notify` wakes REAPED tasks (UAF) — inconsistent dead-state filter (+11 more)
 
 ### Community 162 - "Preemption Under Syscall Tests"
-Cohesion: 0.12
-Nodes (16): debug_poll_event(), StopEvent, fault_addr, fault_num, kind, snap_budget, snap_prio, snap_state (+8 more)
+Cohesion: 0.16
+Nodes (12): alloc_object(), UntypedMem, claim_once, create_subrange, dispose, is_user, live_count, owns_region (+4 more)
 
 ### Community 163 - "Pipe Buffer"
 Cohesion: 0.09
@@ -2687,11 +2718,11 @@ Nodes (47): 10. Consolidated deny matrix ("fail-closed everywhere"), 11. SIL 3 r
 
 ### Community 166 - "AArch64 IDT"
 Cohesion: 0.06
-Nodes (34): 1. Pre-Flight Health Check, 1. Pre-Implementation & Test Sanctity, 1a. Context & Specification Collection (Targeted Parsing), 2. Workflow & Branching, 2b. Remote Test-Station (default — Linux host nexios-qe via ssh + docker), 2c. Remote usability gate (mandatory before the first remote exec of a session), 2d. Project Board (Status column — QE owns the board hygiene), 2e. Failure Reporting Standard (mandatory - no sloppy handoffs) (+26 more)
+Nodes (35): 1. Pre-Flight Health Check, 1. Pre-Implementation & Test Sanctity, 1a. Context & Specification Collection (Targeted Parsing), 2. Workflow & Branching, 2b. Remote Test-Station (default — Linux host nexios-qe via ssh + docker), 2c. Remote usability gate (mandatory before the first remote exec of a session), 2d. Project Board (Status column — QE owns the board hygiene), 2e. Failure Reporting Standard (mandatory - no sloppy handoffs) (+27 more)
 
 ### Community 167 - "Page Flags HAL"
-Cohesion: 0.08
-Nodes (26): ServerMode, name_empty(), name_eq(), name_len(), server_params_valid(), TaskDef, daemon_name, elf_path (+18 more)
+Cohesion: 0.09
+Nodes (21): ServerMode, TaskDef, daemon_name, elf_path, enabled, is_shell, name, period_ticks (+13 more)
 
 ### Community 168 - "x86_64 Keyboard"
 Cohesion: 0.12
@@ -2707,11 +2738,15 @@ Nodes (14): Automated Panic Capture, Common Workflows, Custom GDB Commands, Debu
 
 ### Community 171 - "AHCI Received FIS"
 Cohesion: 0.07
-Nodes (28): 1.10 Deadline / WCET Feature Set (the matrix dimensions), 1.11 Capabilities (CSpace) — v0.4.1, 1.12.1 Serial TX via SHM ring (issue #51, step-c-prime), 1.12 Server PD externalization (issues #47, #48, #241, strangler step a), 1.13 Server PD externalization — term/log (issue #51, step a), 1.13a #476 S2 config gate (FB flipped; MAX_CAPS pending), 1.13b #476 S3 NET row / DMA-owner config policy, 1.14 #476 full-microkernel closure plan (S0 changes no defaults) (+20 more)
+Nodes (29): 1.10 Deadline / WCET Feature Set (the matrix dimensions), 1.11 Capabilities (CSpace) — v0.4.1, 1.12.1 Serial TX via SHM ring (issue #51, step-c-prime), 1.12 Server PD externalization (issues #47, #48, #241, strangler step a), 1.12c Release profile matrix (WP1), 1.13 Server PD externalization — term/log (issue #51, step a), 1.13a #476 S2 config gate (FB flipped; MAX_CAPS pending), 1.13b #476 S3 NET row / DMA-owner config policy (+21 more)
 
 ### Community 172 - "DMA Channel"
 Cohesion: 0.15
 Nodes (26): FeedResult, FeedResult, FeedAll(), main(), TestAckNack(), TestBadChecksum(), TestBreakInsn(), TestBreakpoints() (+18 more)
+
+### Community 173 - "FPU SSE Tests"
+Cohesion: 0.05
+Nodes (50): DeadlockNestedMutexLoad, PriorityInversionChain5, SchedulerStarvation, available, pci_ecam_discover(), read_ns_goldfish(), read_seconds_mtime(), RTC::init() (+42 more)
 
 ### Community 174 - "FAT32 VFS Tests"
 Cohesion: 0.14
@@ -2726,11 +2761,11 @@ Cohesion: 0.18
 Nodes (17): apply_t11(), ensure_helper_include(), find_test_body_ranges(), is_blank(), is_comment(), is_relocatable_assert(), main(), process_file() (+9 more)
 
 ### Community 177 - "VirtIO Used Ring"
-Cohesion: 0.14
-Nodes (13): disarm_target(), release_claim(), WdogCap, create, dispose, revoke, snapshot_reset, target_gen (+5 more)
+Cohesion: 0.21
+Nodes (11): disarm_target(), release_claim(), WdogCap, dispose, revoke, snapshot_reset, target_gen, target_pid (+3 more)
 
 ### Community 178 - "IOCD Protocol"
-Cohesion: 0.11
+Cohesion: 0.12
 Nodes (17): Backend, Topology, backend, bpp, fwcfg_mmio_phys, fwcfg_mmio_size, height, name (+9 more)
 
 ### Community 179 - "ICMP Echo Reply"
@@ -2742,16 +2777,12 @@ Cohesion: 0.06
 Nodes (53): audit_session_live(), backlog_idle_due(), _block_names_branch_tip(), fast_probe(), kill_audit_session(), modal_guard(), modal_present(), newest_audit_done_post() (+45 more)
 
 ### Community 181 - "Scheduler Errors"
-Cohesion: 0.11
+Cohesion: 0.12
 Nodes (14): for_each(), Fn, RwLock, k_pending, k_writer, state_, atomic_compare_exchange(), atomic_fetch_add() (+6 more)
 
 ### Community 182 - "Test Class Section"
 Cohesion: 0.12
 Nodes (15): 1. Executive summary, 2.1 GOAL 1 — SPECIFICATION MATCH, 2.2 GOAL 2 — HELPER API USAGE, 2.3 GOAL 3 — COOKBOOK COMPLIANCE, 2.4 GOAL 4 — REAL KERNEL DRIVEN, 2.5 GOAL 5 — TRIVIAL TEST PURGE, 2. Goal-by-goal findings, 3. Priority-ranked remediation (+7 more)
-
-### Community 183 - "Framebuffer Info"
-Cohesion: 0.10
-Nodes (17): register_libc_malloc_tests(), register_libc_stdio_tests(), register_libc_string_tests(), register_libc_thread_tests(), run_libc_malloc_group(), run_libc_stdio_group(), run_libc_string_group(), run_libc_thread_group() (+9 more)
 
 ### Community 184 - "Fix Comments Tool"
 Cohesion: 0.43
@@ -2766,8 +2797,8 @@ Cohesion: 0.11
 Nodes (18): OpenChannelDesc, backend, chan_gen, chan_slot, epoch, file_size, kind, live (+10 more)
 
 ### Community 187 - "MSR HAL"
-Cohesion: 0.15
-Nodes (26): CapBrokerOp, cap_broker_alive(), cap_broker_bind_op(), cap_broker_bump_epoch(), cap_broker_epoch(), cap_broker_on_restart(), cap_broker_probe_bind(), cap_broker_probe_clear_policy() (+18 more)
+Cohesion: 0.17
+Nodes (23): CapBrokerOp, cap_broker_alive(), cap_broker_bind_op(), cap_broker_bump_epoch(), cap_broker_epoch(), cap_broker_on_restart(), cap_broker_probe_bind(), cap_broker_probe_clear_policy() (+15 more)
 
 ### Community 188 - "IPv4 Address"
 Cohesion: 0.23
@@ -2782,8 +2813,8 @@ Cohesion: 0.04
 Nodes (46): 10.1 RTC sources + `available()`/`source_name()` contract, 10.2 riscv boot mapping note, 10.3 Serial testability + loopback contract, 10.4 Decoder contract + ordering rule, 10. Console, input and RTC parity (issue #355), 11. Driver PD externalization (issue #48, strangler step a), 1. Block-Device Abstraction, 2.1 Buffer & scatter-gather (+38 more)
 
 ### Community 191 - "Scope Guard"
-Cohesion: 0.08
-Nodes (28): get_wdog_mon_pid(), set_wdog_mon_pid(), Tombstone, owner_gen, owner_id, wdog_mon_alive(), wdog_mon_bind_op(), wdog_mon_bump_epoch() (+20 more)
+Cohesion: 0.18
+Nodes (14): get_wdog_mon_pid(), set_wdog_mon_pid(), Tombstone, owner_gen, owner_id, wdog_mon_alive(), wdog_mon_bind_op(), wdog_mon_bump_epoch() (+6 more)
 
 ### Community 192 - "Demo Program (Mandelbrot)"
 Cohesion: 0.10
@@ -2794,8 +2825,8 @@ Cohesion: 0.47
 Nodes (5): extract_members(), generate_init_list(), main(), Extract member variables from a class definition., Generate constructor initializer list.
 
 ### Community 195 - "VirtIO Queue Descriptor"
-Cohesion: 0.17
-Nodes (23): TaskControlBlock, idle_aggregate_util(), idle_escalate_stall(), idle_monitor_slice(), idle_note_exec_sample(), idle_note_period_reload(), idle_note_progress(), idle_publish_stack_low_water() (+15 more)
+Cohesion: 0.19
+Nodes (21): TaskControlBlock, idle_aggregate_util(), idle_escalate_stall(), idle_monitor_slice(), idle_note_exec_sample(), idle_note_period_reload(), idle_publish_stack_low_water(), idle_scan_mem() (+13 more)
 
 ### Community 196 - "VirtIO Block Request"
 Cohesion: 0.15
@@ -2807,15 +2838,15 @@ Nodes (21): 1. The Driven-Test Discipline (INV-4 / trigger-driven cookbook), 2.1
 
 ### Community 198 - "Task Definition Validation"
 Cohesion: 0.03
-Nodes (108): BlkBackend, ProcfsSrvOp, alive(), backend_available(), backend_mask(), bind(), block_srv_backend(), block_srv_sector_count() (+100 more)
+Nodes (81): backend_available(), backend_mask(), bound_clear(), bound_mask(), bound_or_rebind(), bound_phys(), bump_epoch(), capture_identity() (+73 more)
 
 ### Community 199 - "Test Config Parser"
-Cohesion: 0.14
-Nodes (30): FrameCap, TaskControlBlock, SpinLock, PagerFaultMsg, client_id, fault_flags, fault_id, fault_va (+22 more)
+Cohesion: 0.20
+Nodes (24): FrameCap, TaskControlBlock, SpinLock, PagerRegistry, abort, delegate_fault, drain_task, invalidate_cap (+16 more)
 
 ### Community 200 - "FPU Multi-Task Tests"
-Cohesion: 0.06
-Nodes (36): Timer::init(), register_handler, register_handler_raw, TickSource, Timer, active_source, calibrate_ok_, calibrate_tsc (+28 more)
+Cohesion: 0.10
+Nodes (30): Timer::init(), ISRHandler, IDT, desc_, entries_, handlers_, has_handler, init (+22 more)
 
 ### Community 201 - "RLimit Tests"
 Cohesion: 0.05
@@ -2826,16 +2857,16 @@ Cohesion: 0.10
 Nodes (19): 10. SINK_PUSH consumed without a reply, 11. 3-arch parity, no RT allocation, style, 12. Known scope (commits 4-5), 1. OFF-leg identity (S1), 2. S8 sink recursion, 3. S5/S6 reply identity + generation-tagged PID cell / triple-conjunct liveness, 4. S9/S1-3 clamp + deny, 5. S12 teardown latch + accepted-prefix drain (+11 more)
 
 ### Community 203 - "Config Check Tool"
-Cohesion: 0.31
-Nodes (13): check_bool(), check_eq(), check_ge(), check_le(), check_onehot(), check_range(), E(), main() (+5 more)
+Cohesion: 0.19
+Nodes (20): check_bool(), check_eq(), check_ge(), check_le(), check_onehot(), check_range(), discover_master_switches(), E() (+12 more)
 
 ### Community 204 - "PCI Tests"
-Cohesion: 0.12
-Nodes (9): remaining, TickSource, sbi_set_timer(), Timer::active_source(), Timer::handle_irq(), Timer::oneshot(), Timer::periodic(), Timer::remaining_ns() (+1 more)
+Cohesion: 0.10
+Nodes (13): Timer::ns_monotonic(), ns, remaining, TickSource, sbi_set_timer(), Timer::active_source(), Timer::handle_irq(), Timer::ns_monotonic() (+5 more)
 
 ### Community 205 - "ProcFS Meminfo"
-Cohesion: 0.17
-Nodes (14): cleanup_image_file(), cleanup_stdin_file(), register_libc_verify_tests(), run_verify_impl(), run_verify_program(), run_verify_wired(), VerifyOutcome, capture (+6 more)
+Cohesion: 0.20
+Nodes (12): cleanup_image_file(), cleanup_stdin_file(), run_verify_impl(), run_verify_program(), run_verify_wired(), VerifyOutcome, capture, clean_exit (+4 more)
 
 ### Community 206 - "ProcFS PCI Info"
 Cohesion: 0.10
@@ -2846,8 +2877,8 @@ Cohesion: 0.83
 Nodes (3): main(), read_file(), run_agent()
 
 ### Community 208 - "AArch64 Early Init"
-Cohesion: 0.11
-Nodes (18): PosixTime::posix_time_diag_sleep_get(), PosixTime::posix_time_diag_snapshot(), SleepDiagSnapshot, arm_ns, arm_tick, arm_total, budget_ns, drop_generation (+10 more)
+Cohesion: 0.12
+Nodes (5): CompletedProcess, CliTests, DenselyTests, McpServerToolTests, SuperCompressTests
 
 ### Community 209 - "Keyboard IRQ / Ring"
 Cohesion: 0.14
@@ -2866,24 +2897,24 @@ Cohesion: 0.12
 Nodes (16): 10. Gaps, 11. vfs-srv Externalization (issue #47, strangler step a), 1.1 `struct Vnode` (vfs.hpp), 1.2 `VnodeOps` dispatch table, 1.3 Vnode storage & `close` ownership, 1.4 Lookup ownership (issue #268), 1. Vnode Model, 2. Mount Model (+8 more)
 
 ### Community 214 - "Test Case Docs (APIC/SMP)"
-Cohesion: 0.15
-Nodes (16): LogSrvOp, fill_owner(), get_log_srv_generation(), log_srv_bind_op(), log_srv_bump_epoch(), log_srv_epoch(), log_srv_fault_drop(), log_srv_on_restart() (+8 more)
+Cohesion: 0.18
+Nodes (20): LogVerdict, admit_read(), check_reply(), LogEntry, drain_tombstones(), fill_owner(), get_log_srv_generation(), get_log_srv_pid() (+12 more)
 
 ### Community 219 - "Coding Style / Ensure Assert"
-Cohesion: 0.13
-Nodes (26): RunqEnqueueResult, TaskControlBlock, endpoint_live(), ReadyQueueManager, bitmap_, capture_pod, clear_all, depth (+18 more)
+Cohesion: 0.10
+Nodes (34): recv_timeout_fire, RunqEnqueueResult, TaskControlBlock, endpoint_live(), ReadyQueueManager, bitmap_, capture_pod, clear_all (+26 more)
 
 ### Community 220 - "Healthcheck Script"
 Cohesion: 0.09
 Nodes (20): ResourceCounters, bufpool_entries, cap_objects, cap_slots, death_watches, drivers, event_groups, mempool_used (+12 more)
 
 ### Community 222 - "Init Tests"
-Cohesion: 0.13
-Nodes (20): desc_capture(), desc_zero(), fd_release(), FdTable::free(), open_desc_alloc(), open_desc_fd_unref(), open_desc_op_exit(), open_desc_task_died() (+12 more)
+Cohesion: 0.15
+Nodes (11): ap_aff0(), ap_entry_pa(), ap_main(), bring_up(), clean_to_ram(), cpu_aff0(), method_is(), psci_call() (+3 more)
 
 ### Community 223 - "Text Utils Tests"
-Cohesion: 0.13
-Nodes (15): build_exec(), build_so(), emit_dynamic(), ExecSpec, base, needs, nneeds, want_jump (+7 more)
+Cohesion: 0.15
+Nodes (13): 10. Future `runelf` Hook (design-only, not implemented), 11. Test Plan, 12. Read-Only Authenticity Baseline (issue #46), 1. Overview & Goals, 2. Architecture Decision, 3. State Machine, 4. Chunking Design, 5. Preemption / Cancel Policy (+5 more)
 
 ### Community 224 - "Tmpfs Corrupted Metadata"
 Cohesion: 0.06
@@ -2891,19 +2922,19 @@ Nodes (34): all_done(), canon_issue(), cmd_tick(), code_changed(), code_mtime(),
 
 ### Community 225 - "Tmpfs I/O Timeout"
 Cohesion: 0.05
-Nodes (36): SchedulerError, TaskControlBlock, Scheduler::alloc_id(), Scheduler::alloc_id_err(), Scheduler::find_task(), Scheduler::id_table_find(), Scheduler::id_table_insert(), Scheduler::id_table_remove() (+28 more)
+Nodes (43): ReadyQueuePOD, bitmap_hi, bitmap_lo, queue_counts, queue_heads, queue_tails, SchedulerError, TaskControlBlock (+35 more)
 
 ### Community 226 - "Tmpfs Mount Failure Tests"
-Cohesion: 0.12
-Nodes (27): TaskControlBlock, debug_apply_disposition(), debug_data_begin(), debug_drain_debugger(), debug_launch_handoff(), debug_launch_handoff_tc(), debug_launch_teardown(), debug_launch_undo() (+19 more)
+Cohesion: 0.11
+Nodes (30): is_user_range(), safe_copy_from_user(), TaskControlBlock, debug_apply_disposition(), debug_data_begin(), debug_drain_debugger(), debug_launch_handoff(), debug_launch_handoff_tc() (+22 more)
 
 ### Community 227 - "Watchdog Test Docs"
-Cohesion: 0.02
-Nodes (67): iocd_crash_restarts, Reply, Msg, args, type, Reply, data, result (+59 more)
+Cohesion: 0.08
+Nodes (23): 0. What was verified as correct (credit where due), 1. FINDINGS, 2. Open decisions OQ-1 / OQ-2 / OQ-3 — auditor disposition, 3. Mandatory-check summary, 4. Required remediation checklist for the planner (re-plan before implementation), 5. Audit limitations, DECISION: **REJECTED**, F10 — [S2] Stale syscall number: plan repeats `UNTYPED_RETURN` (107), which is live `HEALTH_STATUS` (+15 more)
 
 ### Community 238 - "Reschedule Briefing"
 Cohesion: 0.10
-Nodes (20): PciBarType, pci_devices(), pci_find_device(), PciBar, address, prefetchable, size, type (+12 more)
+Nodes (21): PciBarType, pci_devices(), pci_find_device(), PciBar, address, prefetchable, size, type (+13 more)
 
 ### Community 239 - "Switch To Task Briefing"
 Cohesion: 0.06
@@ -2914,8 +2945,8 @@ Cohesion: 0.13
 Nodes (14): Findings — HIGH, Findings — LOW (maintainability / hardening), Findings — MEDIUM, H-1. Header/implementation contract mismatch: `alloc_id()` behavior, H-2. `next_task_id_` non-atomic mutation / visibility, H-3. Format-string mismatches in logging, H-4. `alloc_id_err` documentation inconsistency and missing table-full handling, M-1. `ID_TABLE_SIZE` power-of-two assumption unchecked (+6 more)
 
 ### Community 242 - "Test Framework Prompt"
-Cohesion: 0.08
-Nodes (31): icmp_checksum(), ipv4_checksum(), Ipv4Addr, addr, Ipv4Header, checksum, dscp_ecn, dst (+23 more)
+Cohesion: 0.19
+Nodes (12): ipv4_checksum(), Ipv4Addr, addr, Nic, net_arp_resolve(), net_client_attach(), net_handle_frame(), net_icmp_set_reply() (+4 more)
 
 ### Community 243 - "Test Framework Readme"
 Cohesion: 0.30
@@ -2938,8 +2969,8 @@ Cohesion: 0.09
 Nodes (7): l3_for(), map_window_page(), unmap_window_page(), warn_wire_failed_once(), wire_window_tables(), warn_wire_failed_once(), wire_window_tables()
 
 ### Community 251 - "ProcFS Header"
-Cohesion: 0.23
-Nodes (13): TaskControlBlock, TaskControlBlock, TaskQueue, contains, detach_out_of_band, pop_front, push_back, remove (+5 more)
+Cohesion: 0.12
+Nodes (20): current_pml4, drop_mb2_mapping(), ensure_mb2_readable(), identity_pd_entry(), Mb2AllocTable, after, before, slot (+12 more)
 
 ### Community 252 - "Tmpfs Header"
 Cohesion: 0.15
@@ -2966,7 +2997,7 @@ Cohesion: 0.13
 Nodes (15): Asynchronous Task-Death Notification — Crash Supervisor (issue #105 Part B), `DeathRecord` layout, Edge Cases & Failure Policy, Invariants, Kill-Site Coverage Matrix (issue #516), Lock ordering, Motivation & Non-Goals, Pairing with the #106 Shared-Memory Ring (+7 more)
 
 ### Community 261 - "Userspace Libc Docs"
-Cohesion: 0.13
+Cohesion: 0.12
 Nodes (15): Bounds, entropy-srv — Entropy Externalization PD (issue #566, F13), Failure and the tri-state contract (FALLBACK), Fault drill, Knobs, Ops, Owner death / restart / epoch, Parity table (OFF leg = comparator) (+7 more)
 
 ### Community 262 - "Deadlock Detection Docs"
@@ -2986,36 +3017,36 @@ Cohesion: 0.10
 Nodes (34): check_reply(), clear_wait_state(), TaskControlBlock, drain_tombstones(), ensure_bound(), fill_owner(), get_sync_srv_pid(), is_sync_wake() (+26 more)
 
 ### Community 266 - "check"
-Cohesion: 0.13
+Cohesion: 0.12
 Nodes (22): HeldLockIrqSave, irq_was_, lock_last_release(), lock_last_take(), owner_reset(), owner_slot(), OwnerHold, count (+14 more)
 
 ### Community 267 - "Branch: testbed only"
-Cohesion: 0.48
-Nodes (14): acpi_map(), find_acpi_table(), locate_rsdp(), parse_dmar(), parse_madt(), phys_read16(), phys_read32(), phys_read64() (+6 more)
+Cohesion: 0.10
+Nodes (37): acpi_map(), find_acpi_table(), locate_rsdp(), parse_dmar(), parse_madt(), phys_read16(), phys_read32(), phys_read64() (+29 more)
 
 ### Community 268 - "Branch: testbed only"
 Cohesion: 0.06
 Nodes (35): 10. Operations cookbook, 11. Verification, 1. What the engine is, 2.1 Machine layout, 2.2 Prerequisites, 2.3 Sessions, 2.4 Room runtime (`/tmp/nexios-<issue>/`), 2.5 GitHub surface (+27 more)
 
 ### Community 269 - "Branch: testbed only"
-Cohesion: 0.22
-Nodes (11): Syscall::sys_uname(), Version, build_date, build_time, full_string, major, minor, patch (+3 more)
+Cohesion: 0.10
+Nodes (20): 0. r1 finding closure (verified against current source), 1. FINDINGS (r2), 2. Mandatory-check summary (r2), 3. Required remediation checklist for planner (r3), 4. Audit limitations, DECISION: **REJECTED**, R2-F10 — [S3] Over-subscription >20 refused by the storage guard (silent), not `SDF_ERR_ROW_TOO_WIDE`, R2-F11 — [S3] Identity comparison width and residual (+12 more)
 
 ### Community 270 - "searchResults"
-Cohesion: 0.17
-Nodes (25): a64_add(), a64_cbnz(), a64_ldr_uoff(), a64_movz(), a64_str_uoff(), Pred, TaskControlBlock, emit_fork_stub() (+17 more)
+Cohesion: 0.18
+Nodes (24): a64_add(), a64_cbnz(), a64_ldr_uoff(), a64_movz(), a64_str_uoff(), Pred, TaskControlBlock, emit_fork_stub() (+16 more)
 
 ### Community 271 - "ipc_blocking — Root-Cause Analysis (C): deferred-switch single-slot buffer corruption"
-Cohesion: 0.19
-Nodes (21): SideClass, DeathPokes, TaskControlBlock, DeathNotify, active_watch_on, classify_side, deliver_death, drain_task (+13 more)
+Cohesion: 0.20
+Nodes (20): SideClass, DeathPokes, TaskControlBlock, DeathNotify, active_watch_on, classify_side, deliver_death, drain_task (+12 more)
 
 ### Community 272 - "Contributor License Agreement (CLA) for Jarvis RTOS"
 Cohesion: 0.29
 Nodes (9): string_view, main(), TestBadChecksumNack(), TestCtrlCDuringContinue(), TestIdleCtrlCNoop(), TestSequencing(), TestStopDrainOrder(), TestTimeoutDetach() (+1 more)
 
 ### Community 273 - "Disabled / Stub / Broken Test Remediation (v0.3.x)"
-Cohesion: 0.13
-Nodes (14): 10. Reclaim and leak rules on death or restart, 11. Cross-architecture parity matrix, 12. Configuration and build modes, 14. Migration sequence, 15. Follow-up issues, 16. Owner decisions (Q1–Q12 DECIDED per #512), 1. Normative invariants, 2. Kernel mechanism boundary (current vs end state) (+6 more)
+Cohesion: 0.12
+Nodes (15): 10. Reclaim and leak rules on death or restart, 11. Cross-architecture parity matrix, 12. Configuration and build modes, 14. Migration sequence, 15. Follow-up issues, 16. Owner decisions (Q1–Q12 DECIDED per #512), 1. Normative invariants, 2.1 Authoritative release profile (WP1) (+7 more)
 
 ### Community 274 - "arch_page_table_tlb_flush_all"
 Cohesion: 0.08
@@ -3026,44 +3057,44 @@ Cohesion: 0.09
 Nodes (22): Acceptance mapping, AFFECTED FILES, Existing test classes to run (record rows automatically via `qemu_test.py`; never hand-edit), Instrumentation conviction run (Increment 1, station KVM), INV-FRAME-1 (dispatch-time frame must be plausible for the task on all three arches), INV-FRAME-2 (fail-closed, named dump, no iret; runner self-switch recovery preserved), INV-INSTR-1 (DEBUG-only context/frame-writer ring; non-perturbing), INV-RESTORE-MATCH-1 (proven identity only; no positional fallback; fail-closed before any write) (+14 more)
 
 ### Community 276 - "x86_64 — Complete APIC + TSC-Deadline"
-Cohesion: 0.13
-Nodes (15): Mutex, Semaphore, PipeSlot, count, data, data_avail, read_closed, read_nonblock (+7 more)
+Cohesion: 0.20
+Nodes (11): VfsError, parse_ip(), print_ip(), print_mac(), cmd_alias, cmd_cancel_load, cmd_export, cmd_ifconfig (+3 more)
 
 ### Community 277 - "LogEntry"
-Cohesion: 0.16
-Nodes (16): TaskControlBlock, register_ipc_timeout_tests(), to_assert_recv_arm_reclaimed(), to_fast_call(), to_receiver_entry(), to_sender_entry(), to_spawn_receiver(), to_spawn_sender() (+8 more)
+Cohesion: 0.17
+Nodes (15): TaskControlBlock, to_assert_recv_arm_reclaimed(), to_fast_call(), to_receiver_entry(), to_sender_entry(), to_spawn_receiver(), to_spawn_sender(), ToFastFrame (+7 more)
 
 ### Community 278 - ".is_valid"
 Cohesion: 0.11
-Nodes (21): cpu_id(), cpu_index(), cpu_mpidr(), mpidr_aff0(), per_cpu_current(), PerCpu, cpu_id, current_task (+13 more)
+Nodes (20): cpu_id(), cpu_index(), cpu_mpidr(), per_cpu_current(), PerCpu, cpu_id, current_task, fpu_owner (+12 more)
 
 ### Community 279 - "chacha20_block"
-Cohesion: 0.06
-Nodes (60): DeliverRule, append_component(), authorize(), backend_for(), canonicalize(), chan_task_died(), copy_in(), copy_out() (+52 more)
+Cohesion: 0.07
+Nodes (57): append_component(), authorize(), backend_for(), canonicalize(), chan_task_died(), copy_in(), copy_out(), TaskControlBlock (+49 more)
 
 ### Community 280 - "Branch: testbed only"
-Cohesion: 0.07
-Nodes (33): classify_task_ref(), SchedulerError, TaskControlBlock, TaskRefClass, frame_in_stack(), TaskControlBlock, TaskRefClass, is_boot_stack_rsp() (+25 more)
+Cohesion: 0.08
+Nodes (31): classify_task_ref(), SchedulerError, TaskControlBlock, TaskRefClass, frame_in_stack(), TaskControlBlock, TaskRefClass, is_boot_stack_rsp() (+23 more)
 
 ### Community 282 - "SlotWatch"
-Cohesion: 0.12
-Nodes (42): bswap32_u(), bswap64_u(), clear_row(), clear_text_area(), console_drain(), console_mode(), cpu_relax(), draw_cursor() (+34 more)
+Cohesion: 0.10
+Nodes (50): bind_cap(), bind_ring_cap(), bind_scanout_cap(), bind_status_cap(), bind_transport_cap(), bswap32_u(), bswap64_u(), clear_row() (+42 more)
 
 ### Community 283 - "0.3.5.x — RT-Scheduler Hardening & VMM Cleanup"
 Cohesion: 0.22
 Nodes (8): 1. Deadline Model (TCB fields), 2. `scan_deadlines()` (scheduler.cpp), 3. `deadline_miss_handler()` — configurable action, 4. The Deadline-Monitor Task, 5. WCET Overrun Detection, 6. Invariants (binding), 7. Gaps / Non-Goals, Deadline Detection & Deadline-Monitor Specification
 
 ### Community 284 - "Branch: testbed only"
-Cohesion: 0.15
-Nodes (13): 10. Future `runelf` Hook (design-only, not implemented), 11. Test Plan, 12. Read-Only Authenticity Baseline (issue #46), 1. Overview & Goals, 2. Architecture Decision, 3. State Machine, 4. Chunking Design, 5. Preemption / Cancel Policy (+5 more)
+Cohesion: 0.17
+Nodes (16): broker_allows_self(), CNode, current_cspace(), Syscall::sys_cap_copy(), Syscall::sys_cap_delete(), Syscall::sys_cap_grant(), Syscall::sys_cap_mint(), Syscall::sys_cap_retype() (+8 more)
 
 ### Community 285 - "Branch: testbed only"
 Cohesion: 0.17
 Nodes (11): array, size_t, span, string_view, uint8_t, MockTransport, fail_after_, max_chunk_ (+3 more)
 
 ### Community 286 - "Open Issues"
-Cohesion: 0.12
-Nodes (11): ArchInterruptController, IrqState, gic_enable_hi, gic_mask, pic1_mask, pic2_mask, plic_enable_first, plic_enable_hi (+3 more)
+Cohesion: 0.13
+Nodes (19): desc_capture(), desc_zero(), open_desc_alloc(), open_desc_fd_unref(), open_desc_op_exit(), open_desc_task_died(), finish_close(), OpenDescRelease (+11 more)
 
 ### Community 287 - "Phase 8: Microkernel Transition (0.7.x–0.8.x)"
 Cohesion: 0.17
@@ -3078,8 +3109,8 @@ Cohesion: 0.07
 Nodes (32): closeout_branch(), detect_decision_request(), explicit_tip_in_text(), gate_impl_ready(), latest_gated_ready(), newest_done_tip(), newest_impl_ready_post(), parse_qe_evidence() (+24 more)
 
 ### Community 290 - "Branch: testbed only"
-Cohesion: 0.10
-Nodes (15): drain_kbd_pd_ring(), ensure_kbd_bound(), flush(), inject(), kbd_pd_pop(), kbd_pop(), Keyboard::flush(), Keyboard::getchar() (+7 more)
+Cohesion: 0.06
+Nodes (24): drain_kbd_pd_ring(), ensure_kbd_bound(), flush(), inject(), kbd_pd_pop(), kbd_pop(), Keyboard::flush(), Keyboard::getchar() (+16 more)
 
 ### Community 291 - "Branch: testbed only"
 Cohesion: 0.18
@@ -3098,11 +3129,11 @@ Cohesion: 0.29
 Nodes (7): TcbWriteLog, caller, field_offset, new_value, old_value, seq, tcb_addr
 
 ### Community 295 - "Phase 9: Hardware Drivers & Protocols (0.9.x)"
-Cohesion: 0.10
-Nodes (32): carve_root_is_activated(), CarvedObjectCap, bytes, create, dispose, is_user, kCarvedObjectTag, kind (+24 more)
+Cohesion: 0.08
+Nodes (51): carve_note_activated(), carve_note_deactivated(), carve_root_is_activated(), CarveBinding, abandon, activate, activate_err, begin (+43 more)
 
 ### Community 296 - "test_dma.cpp"
-Cohesion: 0.13
+Cohesion: 0.12
 Nodes (15): Bounds, Failure and the tri-state contract (FALLBACK), Fault drill, Knobs, log-srv — Log Sink & Mirror PD (issue #569, F16), Ops, Owner death / restart / epoch, Parity table (+7 more)
 
 ### Community 297 - "libfdt.h"
@@ -3114,20 +3145,20 @@ Cohesion: 0.12
 Nodes (15): 1. Prior-finding closure check — all blocking items resolved, 2. New / residual S3 notes (non-blocking), 3. Source verification spot-checks (r2), 4. Safety / parity / test-boundary check, 5. Verdict, F1 [was S1] footprint baseline / pass criterion / corrected counts — RESOLVED, F2 [was S2] policy reversal prerequisite + page-granular MMIO claim — RESOLVED, F3 [was S2] MMIO size constant — RESOLVED (+7 more)
 
 ### Community 299 - "dependencies"
-Cohesion: 0.14
-Nodes (14): CapBrokerRpc, arg0, epoch, flags, mask, op, owner_gen, owner_id (+6 more)
+Cohesion: 0.11
+Nodes (18): PosixTime::posix_time_diag_sleep_get(), PosixTime::posix_time_diag_snapshot(), SleepDiagSnapshot, arm_ns, arm_tick, arm_total, budget_ns, drop_generation (+10 more)
 
 ### Community 300 - ".outb"
-Cohesion: 0.12
-Nodes (18): mb2_mmap_validated_count(), MemoryMapEntry, base_addr, length, reserved, type, MemoryMapTag, entries (+10 more)
+Cohesion: 0.17
+Nodes (12): mb2_mmap_validated_count(), MemoryMapEntry, base_addr, length, reserved, type, MemoryMapTag, entries (+4 more)
 
 ### Community 303 - "main.cpp"
 Cohesion: 0.09
 Nodes (22): 0. Scope reality check (what was actually compared), 1. Mandatory retrieval (check 7), 2. Verification commands and results, 3. Findings, 4. Process deviations (explicit, not softened), 5. Rejected patch, 6. Verdict rationale, AUDIT REPORT 2026-10-25T11-14-24Z — Phase 2 in-repo agent workflow (#410) (+14 more)
 
 ### Community 304 - "codefolding.js"
-Cohesion: 0.11
-Nodes (10): ClassSection, count, name, start, TaskControlBlock, TestBase, failed_, run (+2 more)
+Cohesion: 0.28
+Nodes (3): init(), note_tick(), try_enable()
 
 ### Community 305 - "menu.js"
 Cohesion: 0.15
@@ -3138,16 +3169,16 @@ Cohesion: 0.15
 Nodes (12): Assessment of remaining scope items (no finding), Corrective patch (`audits/rejected_patch.diff`), DECISION: REJECTED, FINDINGS, [S1] 1 — `sys_irq_register` re-arms a stale slot index without ownership revalidation (cross-vector hijack), [S1] 2 — `sys_irq_wait` post-wake block re-locks a possibly-reused slot (lost wakeup / cross-vector delivery), [S2] 3 — `isr_entry` consumes a claimed-but-unarmed slot, contradicting the documented fall-through contract, [S2] 4 — `arm()` mutates slot state without the per-slot SpinLock (+4 more)
 
 ### Community 307 - "graphify.js"
-Cohesion: 0.09
-Nodes (20): MemPressureReason, latch(), latch_notable(), latch_ordinal(), TaskControlBlock, MemPressureReason, PressureRecord, count (+12 more)
+Cohesion: 0.20
+Nodes (8): MemPressureReason, latch(), latch_notable(), latch_ordinal(), service_pending(), reason(), take_pending(), threshold_pct()
 
 ### Community 308 - "run_all_classes.sh"
 Cohesion: 0.18
 Nodes (11): Active Development — v0.4.0, Background ELF Loader (2026-08-14, commits `b7e66aa9`..`8e0482bb`) — DONE, Memory Protection (Phase 4.5) — prerequisite for safe SMP, MP-1 — Private kernel-half page tables per kernel task, MP-2 — MMU red-zone guard pages between kernel + user segments, MP-3 — Software sentinel canaries at segment boundaries, MP-4 — Optional HW enforcement: SMAP/SMEP (x86_64) / PAN/PXN (aarch64), MP-5 — Verification suite (cross-task #PF, canary-tamper, HHDM, SMAP/PAN negatives) (+3 more)
 
 ### Community 309 - "handle"
-Cohesion: 0.30
-Nodes (7): CheckedPtr, addr_, count_, T, is_user_range(), safe_copy_from_user(), Syscall::sys_setrlimit()
+Cohesion: 0.42
+Nodes (4): CheckedPtr, addr_, count_, T
 
 ### Community 311 - "Kernel Boot Sequence"
 Cohesion: 0.17
@@ -3174,8 +3205,8 @@ Cohesion: 0.13
 Nodes (15): 0.2.13 — Shell UX & Utilities, 0.2.16 — CPU Features & RNG, 0.2.17 — Kernel Synchronization & Real-Time Guarantees, 0.2.18 — Observability & Portability, 0.2.19 — Kernel Memory Safety, Additional 0.2.13 items, Built-in commands, C++20 concept constraints (+7 more)
 
 ### Community 317 - "Liu-Leyland Bound"
-Cohesion: 0.29
-Nodes (7): IoMmuDmaCap, create, create_for_task, dispose, domain_idx_, owner_task_id_, revoke
+Cohesion: 0.16
+Nodes (18): append_four_digit(), append_size(), append_two_digit(), draw_prompt(), flush_urcs(), readline(), redraw_after_async(), cmd_read (+10 more)
 
 ### Community 318 - "MessageQueue"
 Cohesion: 0.29
@@ -3198,8 +3229,8 @@ Cohesion: 0.20
 Nodes (10): 0.2.15 — Hardware Enablement, 0.2.20 — System Calls & Storage, 0.2.21 — Kernel Configuration & Portability, 0.2.22 — aarch64 Port (ARM Cortex-A), 0.2.23 — riscv64 Port (RV64), 0.2.24 — Cross-Architecture Hardening, 0.2.25 — Test Safety & RAII Hardening, Phase 3: System Services & Hardware (v0.12.14–v0.2.25) (+2 more)
 
 ### Community 323 - "Shell Task (ksh)"
-Cohesion: 0.10
-Nodes (25): ParkDenyReason, ParkWindowResult, SpinContendAction, SpinLock, TaskControlBlock, denied_spin_block(), deny_reason(), lock_park_allowed() (+17 more)
+Cohesion: 0.12
+Nodes (21): ParkDenyReason, ParkWindowResult, SpinContendAction, SpinLock, TaskControlBlock, denied_spin_block(), deny_reason(), lock_park_allowed() (+13 more)
 
 ### Community 324 - "Sporadic Server"
 Cohesion: 0.09
@@ -3214,8 +3245,8 @@ Cohesion: 0.26
 Nodes (9): iopb_claim(), iopb_grant_count(), iopb_grant_range(), iopb_ledger_add(), iopb_ledger_drop_task(), iopb_port_allowed(), iopb_release(), iopb_switch_to() (+1 more)
 
 ### Community 327 - "vfsd (VFS Daemon)"
-Cohesion: 0.09
-Nodes (13): counter_remaining(), TickSource, Timer::active_source(), Timer::handle_irq(), Timer::ns_monotonic(), Timer::oneshot(), Timer::periodic(), Timer::remaining() (+5 more)
+Cohesion: 0.12
+Nodes (11): isb(), write_tpidr_el0(), counter_remaining(), TickSource, Timer::active_source(), Timer::handle_irq(), Timer::oneshot(), Timer::periodic() (+3 more)
 
 ### Community 329 - "Bug #013: MempoolFragmentation test hangs at test 438"
 Cohesion: 0.12
@@ -3230,12 +3261,12 @@ Cohesion: 0.24
 Nodes (16): _fire_fast_tick(), main(), _post_is_demand_shaped(), Durable WAKE + detached one-shot tick for a demand-shaped post.      Best-effort, Lane addressed by an order id, or None. fullmatch is mandatory ($ matches     be, True when a post should wake the engine on arrival. Pure.      Mirror of the age, _ref_lane(), respond() (+8 more)
 
 ### Community 332 - "apple-sdk.cpp"
-Cohesion: 0.08
-Nodes (29): ISRHandler, IDT, desc_, entries_, handlers_, has_handler, init, load (+21 more)
+Cohesion: 0.15
+Nodes (13): PlaceStats, admitted, deny, fallback, narrowed, owner_dead_refused, owner_dead_sent, place_rpc (+5 more)
 
 ### Community 333 - "CODE-REVIEW-HARD-RTOS.md"
-Cohesion: 0.50
-Nodes (3): SyscallTrapScope, scope_token_, tag_
+Cohesion: 0.19
+Nodes (12): await_blocked(), TaskControlBlock, fill_receiver_queue(), hold_receiver(), SCtx, out_, recv_, SendCtx (+4 more)
 
 ### Community 334 - "ErrorOr T"
 Cohesion: 0.25
@@ -3259,35 +3290,35 @@ Nodes (21): 1. Purpose and scope, 2. Evidence and retrieval disposition, 3. Conc
 
 ### Community 339 - "aarch64_2hal_2pci__impl_8hpp.js"
 Cohesion: 0.09
-Nodes (33): nexios_cap_t, nexios_cap_copy(), nexios_cap_delete(), nexios_cap_frame_create(), nexios_cap_frame_map(), nexios_cap_frame_unmap(), nexios_cap_grant(), nexios_cap_iommu_map() (+25 more)
+Nodes (32): nexios_cap_t, nexios_cap_copy(), nexios_cap_delete(), nexios_cap_frame_create(), nexios_cap_frame_map(), nexios_cap_frame_unmap(), nexios_cap_grant(), nexios_cap_iommu_map() (+24 more)
 
 ### Community 340 - "aarch64_2hal_2rand__impl_8hpp.js"
 Cohesion: 0.12
 Nodes (16): DriverCapDesc, epoch, handle, index, kind, msix_entry, op, owner_gen (+8 more)
 
 ### Community 341 - "aarch64_2idt_8cpp.js"
-Cohesion: 0.13
-Nodes (28): ChannelKind, RestartClass, ChannelSpec, kind, reserved, PdRole, SdfError, TaskControlBlock (+20 more)
+Cohesion: 0.03
+Nodes (73): CapKind, ChannelKind, RestartClass, error_string(), MemHandoverError, alive(), call(), CapSpec (+65 more)
 
 ### Community 342 - "aarch64_2interrupt__controller_8cpp.js"
-Cohesion: 0.40
-Nodes (15): append, capture, first, first_ptr, next, next_ptr, rebuild, remove (+7 more)
+Cohesion: 0.06
+Nodes (38): AllTasksRegistry, append, bitmap_, capture, clear, first, first_ptr, heads_ (+30 more)
 
 ### Community 343 - "aarch64_2serial_8cpp.js"
 Cohesion: 0.12
 Nodes (15): Finding close-outs (r1 → r2), New findings (r2 scope — none blocking), PLAN AUDIT — #706 Repair the published AP `current` after a quiesce-cancelled switch (r2), References read, [S1] K1 — Latch ownership/lifetime/snapshot-exclusion → CLOSED (§M1), [S1] K2 — AP-side-only reconcile + atomicity → CLOSED (§M2 + §M3 + INV-1a), [S1] K3 — admit-state downstream table → CLOSED (§M4 + §M4.1), [S1] P0 — Plan artifact absent → CLOSED (+7 more)
 
 ### Community 344 - "aarch64_2test__stubs_8cpp.js"
-Cohesion: 0.15
-Nodes (8): AllTasksRegistry, bitmap_, clear, heads_, NUM_PRIORITIES, tails_, total_, TaskControlBlock
+Cohesion: 0.20
+Nodes (14): gcda_relpath(), _leaf_gcda_dirs(), log(), main(), merge_dirs(), parse_capture(), Map relative dir -> sorted .gcda basenames for one class tree., Fold per-class gcda directories together with gcov-tool merge.      gcov-tool me (+6 more)
 
 ### Community 345 - "address_8hpp.js"
-Cohesion: 0.07
-Nodes (60): ns_to_timespec, timespec_to_ns, TimespecU, nsec, sec, AbiTimespec, tv_nsec, tv_sec (+52 more)
+Cohesion: 0.11
+Nodes (39): AbiTimespec, tv_nsec, tv_sec, anchor_valid(), check_reply(), drain_fire_once(), drain_tombstones(), ensure_bound() (+31 more)
 
 ### Community 346 - "ahci_8hpp.js"
-Cohesion: 0.19
-Nodes (20): main(), drv_assert_shape(), drv_recv(), drv_ring_pop(), drv_ring_push(), drv_ring_wake_clear(), main(), main() (+12 more)
+Cohesion: 0.21
+Nodes (14): drv_assert_shape(), drv_ring_push(), drv_ring_wake_clear(), drv_send(), kbd_arm_irq(), kbd_decode_and_emit(), kbd_drain_controller(), kbd_map_port() (+6 more)
 
 ### Community 347 - "ahci__protocol_8hpp.js"
 Cohesion: 0.12
@@ -3298,24 +3329,24 @@ Cohesion: 0.13
 Nodes (14): 10. Drivers (driver/), 11. Libraries (lib/), 1. Architecture (arch/), 2. Memory Management (memory/), 3. Task Management & Scheduling (task/), 4. IPC (ipc/), 5. Synchronization (sync/), 6. Virtual File System (vfs/) (+6 more)
 
 ### Community 349 - "all__tasks__registry_8hpp.js"
-Cohesion: 0.09
-Nodes (24): mmio_read32(), mmio_write32(), Serial::getchar(), Serial::init(), Serial::pl011_snapshot(), Serial::poll_getchar(), Serial::putchar(), Serial::puts() (+16 more)
+Cohesion: 0.04
+Nodes (36): mmio_read32(), mmio_write32(), Serial::getchar(), Serial::init(), Serial::pl011_snapshot(), Serial::poll_getchar(), Serial::putchar(), Serial::puts() (+28 more)
 
 ### Community 350 - "annotated_dup.js"
 Cohesion: 0.25
 Nodes (9): build_argv(), ensure_none_iso(), gdb_backtrace(), Guest, main(), monitor_info(), one_run(), Interrupt the wedged guest via the GDB stub and capture backtraces. (+1 more)
 
 ### Community 351 - "apic_8cpp.js"
-Cohesion: 0.17
-Nodes (13): RTC::read_time(), read_seconds, tm, tm_hour, tm_isdst, tm_mday, tm_min, tm_mon (+5 more)
+Cohesion: 0.01
+Nodes (114): register_bench_path_tracer_tests(), register_apic_tpr_tests(), register_cap_broker_live_tests(), register_cap_broker_tests(), register_cap_death_tests(), register_cap_ipc_tests(), register_cap_irq_notify_tests(), register_cap_irq_tests() (+106 more)
 
 ### Community 352 - "arp_8hpp.js"
-Cohesion: 0.25
-Nodes (8): BootStage, boot_mark(), boot_raw_delta_to_ns(), boot_stage_delta(), boot_stage_mark(), BootDelta, ns, valid
+Cohesion: 0.18
+Nodes (14): DeadlineActionKillCleansUp, DeadlineActionNotifyMonitor, DeadlineDetectionMagicCheck, DeadlineDetectionMcdcCoverage, TestContext, deadline_monitor_pid, dummy_save_rsp, test_active (+6 more)
 
 ### Community 353 - "assert_8hpp.js"
 Cohesion: 0.15
-Nodes (16): TaskControlBlock, fast_call(), FastFrame, regs, FastIpcCtx, out_, payload_, peer_id_ (+8 more)
+Nodes (14): TaskControlBlock, fast_call(), FastFrame, regs, FastIpcCtx, out_, payload_, peer_id_ (+6 more)
 
 ### Community 354 - "ata__pio_8hpp.js"
 Cohesion: 0.21
@@ -3334,7 +3365,7 @@ Cohesion: 0.15
 Nodes (12): 1. What the fix does (3 src hunks, riscv64-only), 2. Root-cause plausibility (static, no re-execution), 3. Safety checks (requested (a)–(e)), 4. Rule compliance (CODING_STYLE + scheduler spec), 5. Test evidence (developer-claimed; NOT re-executed — read-only audit), 6. Findings, (a) The increment cannot mask a REAL delivery failure — PASS, (b) No locks / alloc / IRQs — PASS (+4 more)
 
 ### Community 358 - "block__device_8hpp.js"
-Cohesion: 0.19
+Cohesion: 0.17
 Nodes (4): LockRank, SpinLock, locked_, atomic_exchange()
 
 ### Community 359 - "bootinfo_8hpp.js"
@@ -3354,12 +3385,12 @@ Cohesion: 0.12
 Nodes (16): DriverCapDesc, epoch, handle, index, kind, msix_entry, op, owner_gen (+8 more)
 
 ### Community 363 - "chacha_8cpp.js"
-Cohesion: 0.17
-Nodes (12): WheelDiagSnapshot, expire_cap_count, fire_total, live_count, lock_busy, scan_skip_count, slots, WheelSlotPeek (+4 more)
+Cohesion: 0.24
+Nodes (8): F, FrameCap, TaskControlBlock, drive_until(), frame_handle(), install_frame(), load_pager_probe(), make_parked()
 
 ### Community 364 - "chacha_8hpp.js"
-Cohesion: 0.30
-Nodes (13): main(), rtc_assert_shape(), rtc_bcd_bin(), rtc_days_month(), rtc_inb(), rtc_map(), rtc_mono_ns(), rtc_outb() (+5 more)
+Cohesion: 0.18
+Nodes (10): F1 — BLOCKING (S2): `ENFORCED` validation rule contradicts the KBD off-x86 manifest rows, F2 — BLOCKING (S2): `HARD_ERROR` effective/header-existence semantics are undefined for `CONFIG_TERM_SRV`, F3 — BLOCKING (S2): `core_footprint` pseudocode asserts release defaults unconditionally while `TF_RELEASE` runs in debug too, F4 — BLOCKING (S2): "coverage tuple closes silent new-knob addition" is overclaimed; header master switches can drift silently, F5 — BLOCKING (S2): OPEN QUESTION must be resolved in-plan; `-D` override legs bypass the gate and need explicit non-certified labeling, F6 — S3: stale-doc fixes are incomplete/contradictory as specified, F7 — S3: fixture/handoff precision notes, FINDINGS (+2 more)
 
 ### Community 365 - "checked__ptr_8hpp.js"
 Cohesion: 0.17
@@ -3370,12 +3401,12 @@ Cohesion: 0.13
 Nodes (15): Bounds, Class derivation, Failure and the tri-state contract (FALLBACK), Fault drill, Knobs, Ops, Owner death / restart / epoch, Parity table (OFF leg = comparator) (+7 more)
 
 ### Community 367 - "class_scope_guard.js"
-Cohesion: 0.24
-Nodes (9): a64_ldr_literal(), a64_movz(), a64_str_x0_x1(), build_guard_probe_elf(), ELF64Header, TaskControlBlock, emit_probe_code(), patch_loaded_u64() (+1 more)
+Cohesion: 0.12
+Nodes (11): ArchInterruptController, IrqState, gic_enable_hi, gic_mask, pic1_mask, pic2_mask, plic_enable_first, plic_enable_hi (+3 more)
 
 ### Community 368 - "class_spin_lock_guard.js"
-Cohesion: 0.30
-Nodes (14): CNode, KernelObject, SchedContextError, TaskControlBlock, TcbCtlError, resolve_authorized_target(), resolve_sc_object(), sc_current_cspace() (+6 more)
+Cohesion: 0.05
+Nodes (58): DeliverRule, Endpoint, IpcError, IpcFlags, MessageQueue, SchedContextError, deliver_with_reply_rule(), note_delivered_request (+50 more)
 
 ### Community 369 - "class_unique_ptr.js"
 Cohesion: 0.27
@@ -3406,20 +3437,20 @@ Cohesion: 0.27
 Nodes (5): chk(), classify(), cpu_total(), worker-state.sh script, tosec()
 
 ### Community 376 - "classarch_1_1kernel_1_1_virtual_address.js"
-Cohesion: 0.20
-Nodes (11): ap_count(), cpu_hart(), note_shootdown_applied(), note_shootdown_send_failure(), rfence_tlb_shootdown_full(), rfence_usable(), sbi_call3(), sbi_call4() (+3 more)
+Cohesion: 0.29
+Nodes (17): clear_role_caps(), CapTag, PdRole, find_role_cap_by_tag(), get_role_cap(), get_role_frame(), get_role_shm(), get_role_shm_by_tag() (+9 more)
 
 ### Community 377 - "classkernel_1_1_all_tasks_registry.js"
-Cohesion: 0.36
-Nodes (12): dtb_find_compatible_nodes(), dtb_from_boot_info(), dtb_node_cells(), dtb_node_reg(), dtb_psci_method(), dtb_region_usable(), dtb_span_inside(), dtb_walk_cpus() (+4 more)
+Cohesion: 0.12
+Nodes (17): MemMapEntry, gen, handle, pages, phys, slot, MemMapPage, entries (+9 more)
 
 ### Community 378 - "classkernel_1_1_buffer_pool.js"
-Cohesion: 0.06
-Nodes (48): alloc_user_stack_and_heap(), copy_strings(), count_strings(), ELF64Header, TaskControlBlock, ELF64Header, ehsize, entry (+40 more)
+Cohesion: 0.12
+Nodes (15): ELF64Header, ehsize, entry, flags, ident, machine, phentsize, phnum (+7 more)
 
 ### Community 379 - "classkernel_1_1_checked_ptr.js"
-Cohesion: 0.29
-Nodes (9): arch_count(), expected_for_class(), ExpectedCounts, aarch64, name, riscv64, x86_64, validate_all_consistency() (+1 more)
+Cohesion: 0.15
+Nodes (15): create_forever_task(), TaskControlBlock, ScopedCurrentTask, guard_, saved_, ScopedTaskCleanup, task_, terminate_and_drain2() (+7 more)
 
 ### Community 380 - "classkernel_1_1_deadline_list.js"
 Cohesion: 0.08
@@ -3450,12 +3481,12 @@ Cohesion: 0.08
 Nodes (24): ADDENDUM 2 — `scheduler_tick.cpp` tick-gate delta (else-branch poke, reviewed 2026-11-29), ADDENDUM — `test_isolate.cpp` delta (+7, reviewed 2026-11-29), CHECKLIST, D2-S3-1 — Q4 observability preserved (HOLD), D2-S3-2 — no lost-wakeup regression (HOLD), D2-S3-3 — else-branch exclusivity tightens INV-S1 (HOLD, improvement), D2-S3-4 — S3-2 `restarted_before` semantics unchanged (HOLD), D-S3-1 — plan-scope / test-sanctity deviation (S3 process note) (+16 more)
 
 ### Community 387 - "classkernel_1_1_scheduler.js"
-Cohesion: 0.34
-Nodes (13): CNode, derivation_snapshot_reset(), DerivationTable, child_depth, forget_node, forget_slot, has_child, node_serial (+5 more)
+Cohesion: 0.25
+Nodes (16): remove, remove_if, serial_, CNode, derivation_snapshot_reset(), DerivationTable, child_depth, forget_node (+8 more)
 
 ### Community 388 - "classkernel_1_1_task_queue.js"
-Cohesion: 0.09
-Nodes (18): RestartOutcome, clear_restart_failure(), daemon_alive(), daemon_task_live(), note_restart_failure(), notify_death(), register_daemon(), register_daemon_ex() (+10 more)
+Cohesion: 0.07
+Nodes (27): RestartOutcome, capture_state(), clear_restart_failure(), daemon_alive(), daemon_task_live(), DaemonEntry, initrd_path, name (+19 more)
 
 ### Community 389 - "classkernel_1_1_virtual_address.js"
 Cohesion: 0.11
@@ -3474,8 +3505,8 @@ Cohesion: 0.10
 Nodes (23): CarveFailure, enumerate_user_regions, carve_fork(), carve_object(), carve_ok(), CarvedLocal, obj, phys (+15 more)
 
 ### Community 393 - "classkernel_1_1block_1_1_mock_block_device.js"
-Cohesion: 0.13
-Nodes (30): alive(), PdRole, TaskControlBlock, epoch(), main(), note_dead_owner_cb(), owns_restart(), reconcile_once() (+22 more)
+Cohesion: 0.24
+Nodes (19): alive(), PdRole, TaskControlBlock, epoch(), main(), note_dead_owner_cb(), owns_restart(), reconcile_once() (+11 more)
 
 ### Community 394 - "classkernel_1_1block_1_1_virtio_blk_driver.js"
 Cohesion: 0.25
@@ -3486,8 +3517,8 @@ Cohesion: 0.17
 Nodes (12): PagerFault, client_gen, client_id, client_pml4, deadline_tick, fault_flags, fault_id, fault_va (+4 more)
 
 ### Community 396 - "classkernel_1_1dma_1_1_bm_dma_channel.js"
-Cohesion: 0.21
-Nodes (17): alive(), bump_epoch(), enforce_available(), epoch(), gate(), gate_allows(), get_pid(), note_dead_owner() (+9 more)
+Cohesion: 0.16
+Nodes (21): alive(), bump_epoch(), enforce_available(), epoch(), gate(), gate_allows(), get_pid(), note_dead_owner() (+13 more)
 
 ### Community 397 - "classkernel_1_1dma_1_1_dma_channel.js"
 Cohesion: 0.19
@@ -3498,8 +3529,8 @@ Cohesion: 0.36
 Nodes (11): Queue, TaskControlBlock, QueueCtx, out_, queue_, recv_blocks_body(), recv_body(), send_blocks_body() (+3 more)
 
 ### Community 399 - "classkernel_1_1dma_1_1_ping_pong_dma.js"
-Cohesion: 0.09
-Nodes (41): IrqCap, MsixCap, IrqCap, create, dispose, reg_idx_, revoke, vector (+33 more)
+Cohesion: 0.04
+Nodes (81): IrqCap, IrqSlotKind, MsixCap, IrqCap, create, dispose, reg_idx_, revoke (+73 more)
 
 ### Community 400 - "classkernel_1_1fat32_1_1_fat32_partition.js"
 Cohesion: 0.29
@@ -3546,8 +3577,8 @@ Cohesion: 0.11
 Nodes (18): AFFECTED FILES, Close criteria (C1-C5) and ownership, INVARIANTS & CONCURRENCY BOUNDARIES, Non-goals (explicit), OPEN QUESTIONS, PLAN: #564 F11 proc-mgr — tail closure (verify-and-close, two evidence-gated blockers), RETRIEVAL (audit check-7 — queries + dispositions, inherited + executed this session), SIL 3 / SAFETY RISKS (+10 more)
 
 ### Community 411 - "classkernel_1_1sync_1_1EventGroup.js"
-Cohesion: 0.29
-Nodes (17): clear_role_caps(), CapTag, PdRole, find_role_cap_by_tag(), get_role_cap(), get_role_frame(), get_role_shm(), get_role_shm_by_tag() (+9 more)
+Cohesion: 0.20
+Nodes (9): MemPressureReason, PressureRecord, count, latch_tick, observed_tick, reason, pulse_for(), record() (+1 more)
 
 ### Community 412 - "classkernel_1_1sync_1_1Mutex.js"
 Cohesion: 0.38
@@ -3614,12 +3645,12 @@ Cohesion: 0.33
 Nodes (6): 3.1 Rule, 3.2 Table T-1 — disposition of every number 0–104, 3.3 New entries (numbers `TBD at API freeze`), 3.4 Derived counts (informative; the set in T-1 is normative), 3.5 Affinity and accounting split, 3. Target kernel API
 
 ### Community 428 - "constants_8hpp.js"
-Cohesion: 0.15
-Nodes (13): VfsControlHeader, block_backend, block_sectors, block_shared_pages, block_shared_phys, block_srv_epoch, block_srv_gen, block_srv_pid (+5 more)
+Cohesion: 0.40
+Nodes (5): cap_retype_happy_entry(), CapType, CNode, KernelObject, find_slot_of()
 
 ### Community 429 - "cpuid_8hpp.js"
 Cohesion: 0.12
-Nodes (17): check_reply(), LogRpc, arg0, chunk_index, epoch, err_code, flags, op (+9 more)
+Nodes (17): log_srv_rpc(), LogRpc, arg0, chunk_index, epoch, err_code, flags, op (+9 more)
 
 ### Community 430 - "cpuid__impl_8hpp.js"
 Cohesion: 0.14
@@ -3646,8 +3677,8 @@ Cohesion: 0.10
 Nodes (20): AFFECTED FILES, Existing classes (record rows automatically; never hand-edit), INV-APPLY-1/2/3 preservation, INV-APPLY-4 (apply-time identity/generation/arm/target re-validation; non-destructive skip; exact precedence; x86 abort symmetry), INV-CLR-1 (single clear path, IRQ-masked on owning CPU, save-first fail-closed, generation-last), INV-CLR-2 (normalized arm publication; target always RUNNING + unqueued; harness bounds published), INV-XARCH / INV-CLEAN, INVARIANTS & CONCURRENCY BOUNDARIES (+12 more)
 
 ### Community 436 - "daemon__mgr_8hpp.js"
-Cohesion: 0.22
-Nodes (11): DeadlineMissWhileBlocked, DeadlineMissWhileTerminatedSkipped, DeadlineMonitorDetectsMiss, DeadlineMonitorTaskSpawned, DeadlineRearmOnPeriodRollover, Semaphore, TaskControlBlock, register_deadline_miss_tests() (+3 more)
+Cohesion: 0.24
+Nodes (10): DeadlineMissWhileBlocked, DeadlineMissWhileTerminatedSkipped, DeadlineMonitorDetectsMiss, DeadlineMonitorTaskSpawned, DeadlineRearmOnPeriodRollover, Semaphore, TaskControlBlock, release_overrun_blocked() (+2 more)
 
 ### Community 437 - "deadline__list_8hpp.js"
 Cohesion: 0.33
@@ -3718,8 +3749,8 @@ Cohesion: 0.11
 Nodes (17): AFFECTED FILES, INV-PUB-IRQ-1 (atomic publication — the property this change buys), INV-PUB-IRQ-2 (lock inventory — every lock reachable inside the window; completeness is the audit point), INV-PUB-IRQ-3 (nesting safety / guard topology — the answer to "does #590 stay?"), INV-PUB-IRQ-4 (boundedness of the extended window), INV-PUB-IRQ-5 (release identity, added instructions, masked-window quantification), INV-PUB-IRQ-6 (wake gate preserved — INV-WAIT-4 order and fence discipline unchanged), INV-PUB-IRQ-7 (scope fence — the S1 shape to avoid) (+9 more)
 
 ### Community 454 - "dir_7156828c8d148b9c7ab68f09210221be.js"
-Cohesion: 0.14
-Nodes (14): run_srv_timer_group(), AbiItimer, it_interval, it_value, AbiTs, tv_nsec, tv_sec, register_srv_timer_tests() (+6 more)
+Cohesion: 0.08
+Nodes (20): AbiItimer, it_interval, it_value, AbiTs, tv_nsec, tv_sec, SleepCtx, budget_ns (+12 more)
 
 ### Community 455 - "dir_72ec2b1d9856b1a620fc5007f3fa17ec.js"
 Cohesion: 0.11
@@ -3806,7 +3837,7 @@ Cohesion: 0.10
 Nodes (19): Acceptance mapping, AFFECTED FILES, Existing test classes to run (x86_64 debug unless noted), INV-719-1 (restored world is claim-free; mutual exclusion preserved after the boundary), INV-719-2 (restore_state stays allocation-free, lock-free, log-free, idempotent), INV-719-3 (capture_state does NOT clear the claim word; policy masks unchanged), INV-719-4 (single word, no new state; release parity), INV-719-5 (cross-arch parity) (+11 more)
 
 ### Community 476 - "dma_8cpp.js"
-Cohesion: 0.16
+Cohesion: 0.17
 Nodes (16): TaskControlBlock, tcb_cap_alloc(), tcb_cap_alloc_checked(), TcbCap, create, create_supervised, create_unpublished, dispose (+8 more)
 
 ### Community 477 - "dma_8hpp.js"
@@ -3830,8 +3861,8 @@ Cohesion: 0.67
 Nodes (3): 6.1 Facts, 6.2 Contract, 6. Preemption, IRQ and lock discipline (#545, #546)
 
 ### Community 507 - "globals_defs.js"
-Cohesion: 0.17
-Nodes (12): CapRecord, addr, gen, kind, msix_entry, pages, pci_bdf, rsvd (+4 more)
+Cohesion: 0.29
+Nodes (16): ipc_recv_timeout(), main(), tmr_assert_shape(), tmr_bump_gen(), tmr_calibrate(), tmr_fire_due(), tmr_id_gen(), tmr_id_index() (+8 more)
 
 ### Community 508 - "globals_dup.js"
 Cohesion: 0.27
@@ -3842,12 +3873,12 @@ Cohesion: 0.12
 Nodes (16): AFFECTED FILES, EVIDENCE (mechanism verdict, file:line on this tree), INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, OPTIONS, PLAN: #573 F21 residuals — Branch-B atomic-summary hand-off, release 19/23 triage, x86 bench family attribution (host-tooling cycle, zero production delta), PROBLEM, R1 — Branch-B verdict splits (+8 more)
 
 ### Community 510 - "hal_2context_8hpp.js"
-Cohesion: 0.07
-Nodes (41): FrameCap, FrameCap, VmmError, ForeignFrameMap, drain_vspace, invalidate_cap, is_mapped, kMaxMaps (+33 more)
+Cohesion: 0.08
+Nodes (39): FrameCap, VmmError, ForeignFrameMap, drain_vspace, invalidate_cap, is_mapped, kMaxMaps, live_count (+31 more)
 
 ### Community 511 - "hal_2gdt_8hpp.js"
-Cohesion: 0.13
-Nodes (19): Register, RTC, CMOS_DATA, CMOS_INDEX, init, make_timestamp, read_register, read_time (+11 more)
+Cohesion: 0.07
+Nodes (34): Register, RTC::read_time(), RTC, CMOS_DATA, CMOS_INDEX, init, make_timestamp, read_register (+26 more)
 
 ### Community 512 - "hal_2idt_8hpp.js"
 Cohesion: 0.17
@@ -3858,8 +3889,8 @@ Cohesion: 0.11
 Nodes (9): GDTEntry, access, base_high, base_low, base_mid, granularity, limit_low, GDT::init() (+1 more)
 
 ### Community 514 - "hal_2io_8hpp.js"
-Cohesion: 0.14
-Nodes (17): entry_claim(), entry_release(), MsixCap, bdf, dispose, entry_index, entry_masked, reg_idx_ (+9 more)
+Cohesion: 0.50
+Nodes (4): MsixEntryClaim, bdf, entry_index, occupied
 
 ### Community 515 - "hal_2irq__guard_8hpp.js"
 Cohesion: 0.17
@@ -3878,28 +3909,28 @@ Cohesion: 0.12
 Nodes (15): 0. Retrieval / evidence base, 10. Open questions, 1. Objective, 2.1 Lifetime is unbounded and can outlive the task, 2.2 Nesting equality is not an identity key — per-arch window, 2.3 Consumer impact (direction of the false positive), 2. Mechanism verdict (confirmed in-tree), 3. Candidate shapes (+7 more)
 
 ### Community 519 - "hal_2serial_8hpp.js"
-Cohesion: 0.25
-Nodes (15): ProcError, ProcMgrOp, TaskControlBlock, get_proc_mgr_pid(), probe_op(), proc_mgr_alive(), proc_mgr_bump_epoch(), proc_mgr_call() (+7 more)
+Cohesion: 0.11
+Nodes (28): ProcError, ProcMgrOp, TaskControlBlock, get_proc_mgr_pid(), probe_op(), proc_mgr_alive(), proc_mgr_bump_epoch(), proc_mgr_call() (+20 more)
 
 ### Community 520 - "hal_2timer_8hpp.js"
 Cohesion: 0.17
 Nodes (11): AFFECTED FILES, [EVIDENCE] (station-first, deterministic, branch-selector pre-registered), [HYPOTHESIS], INVARIANTS & CONCURRENCY BOUNDARIES, NOT VIABLE / RULED OUT (again), OPEN QUESTIONS, PLAN: #667 — station-KVM bench rendezvous starvation under AUTO (peer_crossing, pingpong_p99): EDF-dispatch release + bounded EDF denial relief, RETRIEVAL (audit check-7) (+3 more)
 
 ### Community 521 - "hierarchy.js"
-Cohesion: 0.31
-Nodes (15): main(), tmr_assert_shape(), tmr_bump_gen(), tmr_calibrate(), tmr_fire_due(), tmr_id_gen(), tmr_id_index(), tmr_next_deadline() (+7 more)
+Cohesion: 0.22
+Nodes (8): AFFECTED FILES, IMPLEMENTATION REFINEMENT (validation-driven, evidence-backed), INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: Tick bitmap dispatch must not preempt a higher-priority current task (FIXED policy floor) — issue #801, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 525 - "initrd_8cpp.js"
-Cohesion: 0.15
-Nodes (13): ProcfsSrvRpc, arg0, epoch, flags, offset, op, owner_gen, owner_id (+5 more)
+Cohesion: 0.10
+Nodes (21): ProcfsSrvOp, get_procfs_srv_pid(), procfs_srv_alive(), procfs_srv_bind_op(), procfs_srv_epoch(), procfs_srv_probe_bind(), procfs_srv_probe_loopback(), procfs_srv_rpc() (+13 more)
 
 ### Community 526 - "initrd_8hpp.js"
 Cohesion: 0.25
 Nodes (6): cpuid(), CpuIdResult, eax, ebx, ecx, edx
 
 ### Community 529 - "integrity_8hpp.js"
-Cohesion: 0.14
-Nodes (15): BootParams, debug_ipc, debug_memory, debug_scheduling, max_tasks, oom_killer_enabled, parse_cstr, parse_multiboot_cmdline (+7 more)
+Cohesion: 0.16
+Nodes (13): BootParams, debug_ipc, debug_memory, debug_scheduling, max_tasks, oom_killer_enabled, parse_cstr, parse_multiboot_cmdline (+5 more)
 
 ### Community 532 - "VERIFIED RESOLVED (r1 findings, per-fix verification)"
 Cohesion: 0.13
@@ -3938,16 +3969,16 @@ Cohesion: 0.07
 Nodes (29): ParkTraceKind, TaskControlBlock, park_trace_note_resume_acquired(), park_trace_record(), park_trace_snapshot(), ParkTraceEvent, arg0, flags (+21 more)
 
 ### Community 541 - "register_task"
-Cohesion: 0.30
-Nodes (11): SchedContextError, TaskControlBlock, TcbCtlError, sc_error_return(), Syscall::sys_tcb_configure(), Syscall::sys_tcb_resume(), Syscall::sys_tcb_suspend(), tcb_ctl_return() (+3 more)
+Cohesion: 0.22
+Nodes (8): FINDINGS, PATCH, S3-1: header comment replacement text at `nexios_config.h:2191/2201` is 82 columns, violating the plan's own ≤80-column constraint, S3-2: `CONFIG_TERM_SRV_FAULT_INJECT` doc wording overstates `#error` coverage, S3-3: guard-strip fixture probe should target `CONFIG_TERM_SRV` and preserve its header token, S3-4: KBD fallback classification differs between x86_64 and off-x86, S3-5: minor fixture/pseudocode notes, SIL 3 PLAN RE-AUDIT — issue #49 WP1 (r2)
 
 ### Community 542 - "CapBrokerRpc"
 Cohesion: 0.17
 Nodes (11): Audit limitations, Findings, PLAN AUDIT — #568 [F15] scheduler-policy server (placement verdict PD), [S2]-F1 (blocking): S5 re-resolve omits the TERMINATED/REAPED predicate — one reachable liveness state passes the S1 mitigation unhandled and unpinned, [S3]-F2: `target_generation` widens `uint32_t` → `uint64_t`; `note_dead_owner` id cast unnamed, [S3]-F3: OWNER_DEAD drain-send failure has no disposition; unconditional count reset loses notices silently, [S3]-F4: reply-identity mismatch verdict unstated (fail-open vs fail-closed under ENFORCE=1), [S3]-F5: `sps_off_leg_parity`'s "no symbol exists" assertion is unimplementable as sketched (+3 more)
 
 ### Community 543 - "SgList"
-Cohesion: 0.07
-Nodes (30): CNode, clear_grant, create, cspace_id, depth_, free_slot_count, cnode_holds_type(), install (+22 more)
+Cohesion: 0.10
+Nodes (20): CNode, clear_grant, create, cspace_id, depth_, free_slot_count, cnode_holds_type(), install (+12 more)
 
 ### Community 544 - "LockLastEvent"
 Cohesion: 0.14
@@ -4010,16 +4041,16 @@ Cohesion: 0.22
 Nodes (8): Build/tooling dependency (also required by #750 default flip), Footprint arithmetic (applied), Footprint/manifest update (explicit), PLAN: #770 — SIL 3 path-tracer securement for v0.6.5 Hardware Isolation, Retrieval artifacts, Scope (observe-only, never gates production), Tests (QE lane; dev read-only on `src/kernel/test/**`), Verification (dev)
 
 ### Community 559 - "ProcMgrRpc"
-Cohesion: 0.05
-Nodes (43): sighandler_t, Signal, CNode, EventGroup, get_cspace(), get_signal_handler(), get_sporadic_server(), Queue (+35 more)
+Cohesion: 0.13
+Nodes (14): sighandler_t, CNode, EventGroup, get_cspace(), get_page_table(), get_signal_handler(), get_sporadic_server(), Queue (+6 more)
 
 ### Community 560 - "park_lock.cpp"
 Cohesion: 0.18
 Nodes (10): AFFECTED FILES, CROSS-ARCH, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, OPTIONS, PLAN: F12 sync-srv PD flip-gate (#565 commit 4) — `CONFIG_SYNC_SRV` debug 1 / release 0, RETRIEVAL (check-7), SIL 3 / SAFETY RISKS (+2 more)
 
 ### Community 561 - "test_park_seam.cpp"
-Cohesion: 0.17
-Nodes (13): set_direct_test_ctx(), set_park_test_ctx(), TaskControlBlock::create_carved(), TaskControlBlock, direct_seam_active(), direct_seam_supported(), direct_switch_ctx_waivable(), DirectSeamScope::DirectSeamScope() (+5 more)
+Cohesion: 0.14
+Nodes (10): in_syscall_trap_level(), irq_guard_owner_token(), IrqGuard, irq_was_, isr_context_park_denied(), SyscallTrapScope, scope_token_, tag_ (+2 more)
 
 ### Community 562 - "tick_watchdog.cpp"
 Cohesion: 0.18
@@ -4090,8 +4121,8 @@ Cohesion: 0.17
 Nodes (12): CpuHeldLocks, depth, entries, overflow, unpaired, HeldLock, addr, cpu (+4 more)
 
 ### Community 579 - "WheelDiagSnapshot"
-Cohesion: 0.38
-Nodes (10): main(), ramdiskd_check_range(), ramdiskd_chunk_ptr(), ramdiskd_dispatch(), ramdiskd_handle_grant(), ramdiskd_handle_read(), ramdiskd_handle_stat(), ramdiskd_handle_write() (+2 more)
+Cohesion: 0.03
+Nodes (38): a64_ldr_literal(), a64_movz(), a64_str_x0_x1(), build_guard_probe_elf(), ELF64Header, emit_probe_code(), PidCellRestore, saved (+30 more)
 
 ### Community 580 - "TestBase"
 Cohesion: 0.11
@@ -4150,24 +4181,24 @@ Cohesion: 0.25
 Nodes (10): kernel_enum(), kernel_value(), main(), pd_defines(), Parse one kernel `enum class <name> : uint8_t { A = 0, ... };`., Parse `#define <prefix>NAME N` into {NAME: N}., Read one `inline constexpr uint32_t <name> = N;` from the header., Field names of `struct <name> { ... };` in declaration order. (+2 more)
 
 ### Community 594 - "s582_cover_instant"
-Cohesion: 0.22
-Nodes (10): LockParkAction, lockpark_reset_for_test(), lockpark_service_hook(), lockpark_service_tick_miss(), lockpark_service_tick_post(), lockpark_service_tick_pre(), s582_cover_instant(), s582_failclosed() (+2 more)
+Cohesion: 0.25
+Nodes (9): LockParkAction, lockpark_reset_for_test(), lockpark_service_hook(), lockpark_service_tick_miss(), lockpark_service_tick_post(), lockpark_service_tick_pre(), s582_cover_instant(), s582_latch_clear() (+1 more)
 
 ### Community 595 - "WriteContext"
 Cohesion: 0.22
 Nodes (11): audit_write(), T, try_set_boot_epoch(), try_set_isr_nesting_boot_baseline(), try_set_multiboot(), verify_and_write(), WriteContext, phase (+3 more)
 
 ### Community 596 - "DmaEngine"
-Cohesion: 0.15
-Nodes (13): ProcMgrRpc, arg0, arg1, arg2, epoch, flags, op, owner_gen (+5 more)
+Cohesion: 0.33
+Nodes (6): ProcfsNode, ino, is_dir, mode, pid, size
 
 ### Community 597 - "ShmStats"
 Cohesion: 0.36
 Nodes (4): SpinLock, IrqSpinLockGuard, held_, irq_was_
 
 ### Community 598 - "RunqTraceEntry"
-Cohesion: 0.07
-Nodes (26): RunqTraceTag, TaskControlBlock, H2Event, a, b, c, depth, ev (+18 more)
+Cohesion: 0.18
+Nodes (11): RunqTraceEntry, flag_after, flag_before, level, next, prev, ra, rq_prio (+3 more)
 
 ### Community 599 - "add_dir_entry"
 Cohesion: 0.17
@@ -4242,8 +4273,8 @@ Cohesion: 0.20
 Nodes (9): Checklist disposition, Findings, Limitations, PLAN AUDIT — F13 entropy-srv PD (#566), plan `audits/plan-566.md`, [S3-1] `is_self()` is id-only while E7 promises a generation-tagged cell, [S3-2] Tombstone latch uses load-then-store; concurrent cleanups can lose an entry, [S3-3] Wire `arg0` semantics unpinned: saturated echo vs budget width vs grant, [S3-4] E1 identity gate over-claims: SDF role-table accessors legitimately gain arms at knob 0 (+1 more)
 
 ### Community 617 - "HoldSlot"
-Cohesion: 0.20
-Nodes (10): 1. Goal & Threat Model, 2. Components (verified current state), 3. Domain Model, 4. Authority & Validation Chain (binding), 5. Memory Discipline (binding), 6. Concurrency Boundaries, 7. SIL 3 Analysis, 8. Phase-2 — Live VT-d enablement (IMPLEMENTED, issue #9) (+2 more)
+Cohesion: 0.10
+Nodes (14): 1. Goal & Threat Model, 2. Components (verified current state), 3. Domain Model, 4. Authority & Validation Chain (binding), 5. Memory Discipline (binding), 6. Concurrency Boundaries, 7. SIL 3 Analysis, 8. Phase-2 — Live VT-d enablement (IMPLEMENTED, issue #9) (+6 more)
 
 ### Community 618 - "liveness_ledger.cpp"
 Cohesion: 0.10
@@ -4254,8 +4285,8 @@ Cohesion: 0.18
 Nodes (10): read_tick_watchdog(), TickWatchdogRecord, enabled, fire_count, fired, grace_cycles, grace_source, overrun_cycles (+2 more)
 
 ### Community 620 - "test_ss_deadline.cpp"
-Cohesion: 0.03
-Nodes (44): Syscall::sys_get_affinity(), admission_boot_selftest(), TaskControlBlock, make_probe_candidate(), LogPidCellRestore, saved, register_log_srv_tests(), build_arp_reply() (+36 more)
+Cohesion: 0.14
+Nodes (10): UdpHeader, checksum, dst_port, length, src_port, build_arp_reply(), build_arp_request(), Nic (+2 more)
 
 ### Community 621 - "Fat32Bpb"
 Cohesion: 0.12
@@ -4366,8 +4397,8 @@ Cohesion: 0.18
 Nodes (10): DECISION: APPROVED, Findings, PLAN AUDIT — NexIOS issue #716 (audits/plan-716.md), Rollback / SIL 3 process, S1 — none blocking, S2 — must-fix-at-implementation (do not widen scope; none invalidates the plan), S3 — notes / follow-ups, Sources read for this audit (+2 more)
 
 ### Community 648 - "RowBounds"
-Cohesion: 0.12
-Nodes (8): run_tlb_shootdown_group(), TaskControlBlock, disjoint_walker_entry(), load_sweep_probe(), register_tlb_shootdown_tests(), ShootdownWitness, ran_on, witnessed
+Cohesion: 0.14
+Nodes (6): TaskControlBlock, load_sweep_probe(), poll_ap_idle(), ShootdownWitness, ran_on, witnessed
 
 ### Community 649 - "LivenessReadout"
 Cohesion: 0.22
@@ -4522,8 +4553,8 @@ Cohesion: 0.25
 Nodes (7): 1. What is bounded, by what constant, 2. Covered waits (closed list), 3. Failure policy (contract §9 home), 4. Reset discipline (two families), 5. Readout, 6. Non-goals, Liveness Guarantee (issue #546-D)
 
 ### Community 687 - "ReceivedFis"
-Cohesion: 0.20
-Nodes (15): InvpcidType, has_invpcid(), interrupts_enabled(), invpcid_build_desc(), invpcid_emit(), InvpcidDesc, addr, pcid (+7 more)
+Cohesion: 0.50
+Nodes (3): register_apply_gate_vectors_tests(), register_preemption_tests(), run_scheduler_preemption_group()
 
 ### Community 688 - "BlockIrqStats"
 Cohesion: 0.20
@@ -4538,8 +4569,8 @@ Cohesion: 0.18
 Nodes (10): 1. Bounded idle wait (all four PD loops), 2. Ring wake latch + task-context wake message, 3. Verification (bounded, executable class names from test_registry.cpp), Design, Invariants, PLAN: #476 S5-B/C — Driver-PD idle backoff + message wake (#750) — r6, Retrieval artifacts (check 7), Risks/caveats (+2 more)
 
 ### Community 691 - "test_watchdog.cpp"
-Cohesion: 0.17
-Nodes (17): MutexChainPropagates, MutexNestedDrop, MutexPriorityDonates, MutexPriStepDown, SemaphoreInherits, Mutex, Semaphore, TaskControlBlock (+9 more)
+Cohesion: 0.18
+Nodes (16): MutexChainPropagates, MutexNestedDrop, MutexPriorityDonates, MutexPriStepDown, SemaphoreInherits, Mutex, Semaphore, TaskControlBlock (+8 more)
 
 ### Community 692 - "shm-mgr.c"
 Cohesion: 0.18
@@ -4622,16 +4653,20 @@ Cohesion: 0.29
 Nodes (6): Completeness checks passed (no finding), F1 — pmm.cpp:1061-1062,1491-1493 — S3 — void/error twin asymmetry is pre-existing style, F2 — pmm.cpp:1621-1623 — S3 — `recount_free_pages_in_window()` noexcept wraps non-noexcept body, F3 — working tree — S3 — out-of-patch modified files are not part of this verdict, FINDINGS, SIL 3 CODE AUDIT — Issue #639 (PMM window-scoped census, INV-PMM-1)
 
 ### Community 712 - "bit.hpp"
-Cohesion: 0.22
-Nodes (9): Inner, x, Outer, inner, y, TestStruct, a, b (+1 more)
+Cohesion: 0.18
+Nodes (11): Inner, x, Outer, inner, y, register_no_op_new_tests(), TestStruct, a (+3 more)
 
 ### Community 713 - "GDTEntry"
-Cohesion: 0.03
-Nodes (36): SN, pl031_read32(), RTC::init(), auth_verify_poll(), check_section_markers(), idle_task_main(), reset_crc_state(), idle_checkpoint() (+28 more)
+Cohesion: 0.06
+Nodes (22): SN, TaskControlBlock, release_recovery_task(), run_recovery_task(), TypeIsConst, TypeIsConst<const T>, value, value (+14 more)
 
 ### Community 714 - "PolicyWord"
-Cohesion: 0.08
-Nodes (58): fast_regs_to_msg(), checked(), safe_copy_to_user(), strncpy_from_user(), TaskControlBlock, Syscall::sys_death_recv(), authorize(), broker_allows_vfs() (+50 more)
+Cohesion: 0.07
+Nodes (65): checked(), safe_copy_to_user(), strncpy_from_user(), TaskControlBlock, Syscall::sys_death_recv(), authorize(), broker_allows_vfs(), copy_stat_out() (+57 more)
+
+### Community 715 - "CmdHeader"
+Cohesion: 0.22
+Nodes (9): ELF64ProgramHeader, align, filesz, flags, memsz, offset, paddr, type (+1 more)
 
 ### Community 716 - "TableLocal"
 Cohesion: 0.10
@@ -4762,12 +4797,12 @@ Cohesion: 0.20
 Nodes (9): 1. Static verification of the plan's claims (source is authoritative), 2. Findings, 3. Verification checklist (non-blocking confirmations), 4. Audit limitations, 5. Verdict, PLAN AUDIT — issue #773 (round 1), Proposed fixes (verified sound), RC1 — BLOCK_SRV SDF row never conveys virtio-blk caps off-x86 (verified) (+1 more)
 
 ### Community 748 - "carve_pt_from_live_untyped"
-Cohesion: 0.04
-Nodes (27): register_buildsystem_tests(), register_fpu_context_tests(), register_fpu_tests(), register_fpu_sse_tests(), Sse128, d, register_fpu_xmm_all_tests(), Sse128 (+19 more)
+Cohesion: 0.02
+Nodes (39): arch::early_irq_init(), EarlyIrqResult, irq_cap_vector_max(), irq_cap_vector_min(), irq_cap_vector_valid(), InterruptVector, ISRHandler, IDT::register_handler() (+31 more)
 
 ### Community 749 - "test_sched_admission.cpp"
-Cohesion: 0.47
-Nodes (6): tsc_freq_hz, hrt_ns_to_tsc(), ticks_to_ns(), Timer::oneshot(), Timer::periodic(), Timer::remaining_ns()
+Cohesion: 0.11
+Nodes (16): calibrate_tsc, resolve_source, tsc_freq_hz, rdtsc(), TickSource, hrt_ns_to_tsc(), ticks_to_ns(), Timer::active_source() (+8 more)
 
 ### Community 750 - "ATTRIBUTION-573-POOLS1: evidence log (plan audits/plan-573-pools1-attribution.md, APPROVED audits/report-20261128-573-plan.md)"
 Cohesion: 0.40
@@ -5038,8 +5073,8 @@ Cohesion: 0.20
 Nodes (10): EntropyStats, deny, draw_rpc, fallback, keyed, owner_dead_sent, rpc_timeout, self_leg (+2 more)
 
 ### Community 817 - "TaskTimes"
-Cohesion: 0.31
-Nodes (13): DriverCapDesc, DriverRpc, epoch(), get_pd_pid(), pd_alive(), pd_bind_caps(), pd_bind_rtc(), pd_bind_shm() (+5 more)
+Cohesion: 0.22
+Nodes (9): PrngState, blocks_generated, buffer, counter, have_rdrand, have_rdseed, key, nonce (+1 more)
 
 ### Community 818 - "CpioIndexEntry"
 Cohesion: 0.18
@@ -5478,8 +5513,8 @@ Cohesion: 0.25
 Nodes (7): AFFECTED FILES, INVARIANTS, OPEN QUESTIONS, PLAN: #678 - AP (CPU1) `.restore` frame-integrity snapshot (TEMP-DIAG, `isr_common.restore`, x86_64), SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 927 - "SendCtx"
-Cohesion: 0.18
-Nodes (7): Slice, T, SPSCRing, data_, head_, MASK, tail_
+Cohesion: 0.28
+Nodes (15): drv_ring_pop(), drv_ring_valid(), main(), map_rx_ring(), map_tx_ring(), rx_hdr(), rx_poll(), serial_pd_uart_putc() (+7 more)
 
 ### Community 928 - "qe_baseline_due"
 Cohesion: 0.12
@@ -5490,20 +5525,20 @@ Cohesion: 0.21
 Nodes (13): T, expect_rejected(), sweep(), SweepResult, const_type, copy_from, copy_to, default_ctor_noop (+5 more)
 
 ### Community 957 - "Fat32Partition"
-Cohesion: 0.19
-Nodes (10): dispose, carve_pt_from_live_untyped(), carved_phys(), CapType, CNode, KernelObject, find_slot_not(), slot_handle() (+2 more)
+Cohesion: 0.29
+Nodes (9): carve_pt_from_live_untyped(), carved_phys(), CapType, CNode, KernelObject, TaskControlBlock, find_slot_not(), run_vspace_task() (+1 more)
 
 ### Community 958 - "Nic"
 Cohesion: 0.67
 Nodes (3): Nic, get_nic(), try_set_nic()
 
 ### Community 959 - "Tombstone"
-Cohesion: 0.12
-Nodes (5): PriorityMap, bitmap_hi_, bitmap_lo_, IDLE_BAND, STARVABLE_NONE
+Cohesion: 0.13
+Nodes (15): Mutex, Semaphore, PipeSlot, count, data, data_avail, read_closed, read_nonblock (+7 more)
 
 ### Community 960 - "Tombstone"
-Cohesion: 0.08
-Nodes (30): ForeignRow, classify_foreign_row(), TaskControlBlock, ExemptEntry, block, cpu, pml4, slot_size (+22 more)
+Cohesion: 0.09
+Nodes (28): ForeignRow, classify_foreign_row(), TaskControlBlock, ExemptEntry, block, cpu, pml4, slot_size (+20 more)
 
 ### Community 961 - "SiteLatch"
 Cohesion: 0.13
@@ -5534,12 +5569,12 @@ Cohesion: 0.25
 Nodes (7): Checks, Evidence disposition (dev-reported, not re-executed per brief), Recommendation, S3 nits (non-blocking, may be ignored or folded into a later touch), Scope and method, SIL 3 CODE AUDIT — NexIOS issue #716 (branch main, tip 1dd37487e), What the patch does (verified)
 
 ### Community 968 - "Tombstone"
-Cohesion: 0.07
-Nodes (47): ipc_event_set(), ipc_event_wait(), ipc_notify(), ipc_notify_wait(), ipc_recv(), ipc_recv_timeout(), ipc_send(), bind_one() (+39 more)
+Cohesion: 0.11
+Nodes (31): ipc_send(), entropy_assert_shape(), entropy_owner_acquire(), entropy_owner_index(), entropy_purge_all(), entropy_purge_owner(), entropy_refill_pool(), entropy_reply() (+23 more)
 
 ### Community 969 - "Tombstone"
-Cohesion: 0.15
-Nodes (13): ThreadCap, create, dispose, kThreadCapTag, revoke, tag, target_gen, target_id (+5 more)
+Cohesion: 0.28
+Nodes (14): drv_recv(), main(), rtc_assert_shape(), rtc_bcd_bin(), rtc_days_month(), rtc_inb(), rtc_map(), rtc_mono_ns() (+6 more)
 
 ### Community 973 - "apply_gate_force_denied_count"
 Cohesion: 0.44
@@ -5562,20 +5597,20 @@ Cohesion: 0.29
 Nodes (6): Dimension dispositions, FILES (touched by the plan, from its AFFECTED FILES §), FINDINGS, PLAN AUDIT REPORT 20261206-110500 — issue #659 (v2 plan audit, no code exists), Requested corrections (non-blocking, before/with implementation), Scope verified (spot-checks, read-only)
 
 ### Community 978 - "lockpark_arm_count"
-Cohesion: 0.15
-Nodes (16): prng_next_block(), PrngState, blocks_generated, buffer, counter, have_rdrand, have_rdseed, key (+8 more)
+Cohesion: 0.39
+Nodes (7): prng_next_block(), random_fill(), random_init(), random_u32(), random_u64(), seed_from_hwrng(), seed_from_jitter()
 
 ### Community 979 - "lockpark_covered_ticks_max"
-Cohesion: 0.27
-Nodes (10): arm_console_wake(), capture_append(), push_text(), putc(), putchar(), puts(), ring_write(), track_text() (+2 more)
+Cohesion: 0.14
+Nodes (13): 0. r2 finding closure (verified against current source at `5f3919e65`), 1. FINDINGS (r3), 2. Mandatory-check summary (r3), 3. Required remediation checklist (r4 — minimal), 4. Audit limitations, DECISION: **REJECTED**, R3-F1 — [S2, BLOCKING] `pd_registry.cpp:165` (`publish_role_caps` count guard) missing from the "exact sites only" list, R3-F2 — [S2, BLOCKING compile] `sys_receive` `CheckedPtr` snippet is block-scoped and does not compile as written (+5 more)
 
 ### Community 980 - "lockpark_escalated_count"
 Cohesion: 0.14
 Nodes (13): Capture vs restore asymmetry, Checklist, Cross-arch parity, FINDINGS, INV coverage, PLAN AUDIT — issue #719 (daemon `g_restart_busy_mask` leak across snapshot restore), S1 — wrongful clear breaks INV-S2 mutual exclusion, S2 — baseline-capture-mid-restart residual (+5 more)
 
 ### Community 981 - "lockpark_pending_count"
-Cohesion: 0.33
-Nodes (11): dbg_dump_pml4(), dbg_dump_tables(), entry_has_user_flag(), entry_is_meaningful(), entry_is_table(), entry_is_user_owned(), entry_leaf_frame(), entry_present() (+3 more)
+Cohesion: 0.25
+Nodes (7): AFFECTED FILES, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: WP1 — freeze shipped release profile + kernel allowlist, header-defaults release-profile gate, `core_footprint`/`no_kernel_fs` specs, footprint ceiling verification, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 982 - "lockpark_rearm_count"
 Cohesion: 0.29
@@ -5602,8 +5637,8 @@ Cohesion: 0.22
 Nodes (8): AFFECTED FILES, CONTEXT / EVIDENCE, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #736 — AP witness dispatch: remote-enqueue reschedule IPI + immediate AP IPI dispatch, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 988 - "test_block_srv.cpp"
-Cohesion: 0.27
-Nodes (12): fd_local_fcntl(), fd_release_noref(), fd_special_read(), fd_special_write(), pipe_add_end_ref(), pipe_close_end(), pipe_is_write_end(), pipe_read_end() (+4 more)
+Cohesion: 0.25
+Nodes (7): DECISION: REJECTED, F1 — BLOCKING (S1): `need_resched`-as-yield discriminator is still defeated by the remote-IPI writers; exact #801 preemption path remains open, F2 — BLOCKING (S2): New unit stubs do not exercise the entry-snapshot seam or the remote-IPI writer, F3 — MINOR (docs/invariant precision), FINDINGS, SIL 3 PLAN AUDIT — issue #801, Verified-correct parts of the plan
 
 ### Community 989 - "nexios_sys_frame_unmap"
 Cohesion: 0.33
@@ -5814,36 +5849,36 @@ Cohesion: 0.40
 Nodes (4): AUDIT REPORT 20261214-103633-plan-smp-restore-r6, FINDINGS, PATCH, VERIFICATION (r5 findings disposition + r6 new machinery)
 
 ### Community 1047 - "MsixTableEntry"
-Cohesion: 0.09
-Nodes (33): alloc_object(), UntypedMem, claim_once, create, create_subrange, dispose, is_user, live_count (+25 more)
+Cohesion: 0.03
+Nodes (23): FaultWaitContext, child_id_, resumed_, slot0_, status_, fm_cleanup(), fm_write_file(), error_string() (+15 more)
 
 ### Community 1048 - "tlb_purge_context"
-Cohesion: 0.20
-Nodes (9): capture_state(), DaemonEntry, initrd_path, name, pid, priority, restart_count, sdf_role (+1 more)
+Cohesion: 0.14
+Nodes (14): CapBrokerRpc, arg0, epoch, flags, mask, op, owner_gen, owner_id (+6 more)
 
 ### Community 1049 - "EntropyKey"
 Cohesion: 0.25
 Nodes (7): AFFECTED FILES, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #781 — FD-slot accounting: one track_fd_add per newly occupied slot (dup2/fork_copy/dup share path), SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 1050 - "LivenessSlot"
-Cohesion: 0.22
-Nodes (9): VfsChanReq, flags, len, offset, op, rsvd, rsvd2, rsvd3 (+1 more)
+Cohesion: 0.25
+Nodes (7): DECISION: APPROVED, F1/F2/F3/F6 — remain closed, F4 — CLOSED (tick-body `reschedule()` at `scheduler_tick.cpp:1234` and scrub discipline), F5 — CLOSED (x86_64 APIC AP timer seam and `ap_tick` signature), FINDINGS, SIL 3 PLAN RE-AUDIT r3 — issue #801, Test/verification advisories (non-blocking)
 
 ### Community 1051 - "ThreadAddrGroup"
 Cohesion: 0.21
 Nodes (12): PcpCeilingDisabled, PcpNestedCeilings, PcpPipFallback, Mutex, Semaphore, TaskControlBlock, PcpCtx, gate_ (+4 more)
 
 ### Community 1052 - "test_fpu_inv.cpp"
-Cohesion: 0.25
-Nodes (5): private_table_frame_ok(), VMM::quarantine_private_tables_validate(), FrameCap, MmioCap, sv39_pte_phys()
+Cohesion: 0.14
+Nodes (14): WdogMonRpc, arg0, epoch, flags, klass, op, owner_gen, owner_id (+6 more)
 
 ### Community 1053 - "cache.hpp"
-Cohesion: 0.33
-Nodes (6): PinnedWpCtx, child_id_, child_on_, child_spin_, result_, status_
+Cohesion: 0.29
+Nodes (12): ipc_recv_from(), bind_map_page(), client_add(), client_find(), handle_bind_cap(), handle_mem_rpc(), main(), map_header_ok() (+4 more)
 
 ### Community 1054 - "endpoint.cpp"
-Cohesion: 0.42
-Nodes (10): LogVerdict, admit_read(), LogEntry, drain_tombstones(), get_log_srv_pid(), is_self(), log_srv_alive(), push_record() (+2 more)
+Cohesion: 0.34
+Nodes (13): chdir(), execute_pipeline(), main(), parse_line(), print_prompt(), read_line(), resolve_path(), run_command() (+5 more)
 
 ### Community 1055 - "MapOut"
 Cohesion: 0.40
@@ -5866,20 +5901,20 @@ Cohesion: 0.40
 Nodes (4): AUDIT REPORT 20261214-134840-plan-704-r4, FINDINGS, PATCH, VERIFICATION (r4 deltas against r3 findings)
 
 ### Community 1061 - "Tombstone"
-Cohesion: 0.21
-Nodes (12): cmd_cpuinfo, top_affin_str(), top_capture_frame(), top_exec_delta(), top_field(), top_loadavg(), top_name_width(), top_num() (+4 more)
+Cohesion: 0.31
+Nodes (13): DriverCapDesc, DriverRpc, epoch(), get_pd_pid(), pd_alive(), pd_bind_caps(), pd_bind_rtc(), pd_bind_shm() (+5 more)
 
 ### Community 1062 - "Tombstone"
 Cohesion: 0.18
-Nodes (11): CapKind, CapSpec, addr, io_port, kind, msix_entry, pci_bdf, size (+3 more)
+Nodes (7): Slice, T, SPSCRing, data_, head_, MASK, tail_
 
 ### Community 1063 - "apply_gate_rearm_count"
 Cohesion: 0.29
-Nodes (9): Semaphore, TaskControlBlock, register_ss_deadline_tests(), release_task(), spawn_ss_exhausted(), TEST_CLASS(), SsDeadlineMissDuringReplenish, SsExhaustionTriggersDeadline (+1 more)
+Nodes (7): TaskControlBlock, release_task(), TEST_CLASS(), SyscallFuzzBounds, SyscallFuzzFlags, SyscallFuzzPrivilege, SyscallFuzzStates
 
 ### Community 1064 - "lockpark_class_of"
-Cohesion: 0.25
-Nodes (8): BlockIrqStats, irq_completions, irq_timeouts, irq_waits, magic, poll_fallbacks, version, block_srv_irq_stats()
+Cohesion: 0.46
+Nodes (7): _cache_dir(), _compress(), main(), _marker(), Any, Path, _write_atomic()
 
 ### Community 1065 - "lockpark_warn_count"
 Cohesion: 0.15
@@ -5890,8 +5925,8 @@ Cohesion: 0.22
 Nodes (8): AFFECTED FILES, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #778 — off-x86 release boot zero-S-line console/wire STALL (aarch64 release `capability`, riscv64 release `core_task`, ~804–816 s) — r3 (F1–F7 + N1–N3 folded in), Retrieval artifacts, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 1067 - "ParkLockGuard"
-Cohesion: 0.20
-Nodes (10): ParkLockGuard, entry_if_, SpinLock, contender_entry(), holder_entry(), holder_entry_short_sleep(), inv_holder_entry(), inv_waiter_entry() (+2 more)
+Cohesion: 0.36
+Nodes (12): dtb_find_compatible_nodes(), dtb_from_boot_info(), dtb_node_cells(), dtb_node_reg(), dtb_psci_method(), dtb_region_usable(), dtb_span_inside(), dtb_walk_cpus() (+4 more)
 
 ### Community 1068 - "RelayCtx"
 Cohesion: 0.17
@@ -5926,24 +5961,24 @@ Cohesion: 0.50
 Nodes (3): CODE AUDIT — #768/#769/#767 fixes (nexios-audit), Findings, Verified statically
 
 ### Community 1076 - "RdExtent"
-Cohesion: 0.40
-Nodes (9): kbd_arm_irq(), kbd_decode_and_emit(), kbd_drain_controller(), kbd_map_port(), kbd_map_ring(), main(), port_inb(), port_outb() (+1 more)
+Cohesion: 0.29
+Nodes (6): DECISION: REJECTED, F4 — BLOCKING (S1): `on_tick()` itself still produces `need_resched` via `Scheduler::reschedule()` at `scheduler_tick.cpp:1234` (sporadic-server exhaustion), F5 — BLOCKING (S2/cross-arch build): `ap_tick(bool, bool)` signature breaks x86_64 and leaves the x86 AP timer tick without an entry snapshot/consume, F6 — MINOR (wording/line precision), FINDINGS, SIL 3 PLAN RE-AUDIT — issue #801 (r2)
 
 ### Community 1077 - "AUDIT REPORT 20261214-141210"
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 20261214-141210, FINDINGS, VERIFICATION (against plan-704.md r4, P1-P4 steps 1-32 and INV-Q-1..17)
 
 ### Community 1078 - "RingRec"
-Cohesion: 0.06
-Nodes (43): ap_aff0(), ap_entry_pa(), ap_main(), bring_up(), clean_to_ram(), cpu_aff0(), method_is(), psci_call() (+35 more)
+Cohesion: 0.04
+Nodes (43): BootStage, pl031_read32(), RTC::init(), read_cr2(), NetPacketDesc, flags, len, slot (+35 more)
 
 ### Community 1079 - "register_mem_handover_tests"
 Cohesion: 0.29
-Nodes (7): VfsBackendStatus, bytes, faults, magic, ops, rsvd, version
+Nodes (6): DECISION: APPROVED, FINDINGS, LIMITATIONS, Scope, SIL 3 Code Audit — issue #49 WP1 (release profile freeze + check-config gate), Verification performed by the auditor (independent)
 
 ### Community 1080 - "register_memory_determinism_tests"
-Cohesion: 0.29
-Nodes (7): VfsOpenMeta, backend, handle, object_ino, perms, rsvd, size
+Cohesion: 0.15
+Nodes (12): TaskControlBlock, Endpoint, badge, bind_receiver, bound_receiver, dispose, disposed_, lock_ (+4 more)
 
 ### Community 1081 - "file_finding.sh"
 Cohesion: 0.83
@@ -5962,24 +5997,24 @@ Cohesion: 0.18
 Nodes (10): AFFECTED FILES, DESIGN, INVARIANTS, PLAN #718 - terminal halt paths must flush their evidence, PROBLEM (evidence), RETRIEVAL ARTIFACTS, ROLLBACK, SIL 3 RISKS (+2 more)
 
 ### Community 1086 - "register_config_checks_tests"
-Cohesion: 0.29
-Nodes (7): VfsResolveResult, backend, mode, object_ino, parent_ino, rsvd, size
+Cohesion: 0.33
+Nodes (11): dbg_dump_pml4(), dbg_dump_tables(), entry_has_user_flag(), entry_is_meaningful(), entry_is_table(), entry_is_user_owned(), entry_leaf_frame(), entry_present() (+3 more)
 
 ### Community 1087 - "test_dmesg.cpp"
-Cohesion: 0.20
-Nodes (9): DmarInfo, found, malformed, unit, RemappingUnit, base_phys, include_pci_all, present (+1 more)
+Cohesion: 0.15
+Nodes (13): TimerRpc, clock_id, epoch, flags, interval_ns, op, owner_gen, owner_id (+5 more)
 
 ### Community 1088 - "register_hal_bits_tests"
 Cohesion: 0.25
 Nodes (7): AFFECTED FILES, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #783 — Misc zero-delta fixes: ProgramRegistry value storage, Shell positional static buffers, centralized PD SHM-window preallocation (kbd-pd), capability fixture handoff, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 1089 - "SCtx"
-Cohesion: 0.06
-Nodes (11): Uart16550Snapshot, ier, lcr, lsr, mcr, Serial::uart_snapshot(), register_debug_dump_tests(), run_debug_dump_group() (+3 more)
+Cohesion: 0.29
+Nodes (6): exports, ./tui, name, private, type, version
 
 ### Community 1090 - "register_libc_malloc_tests"
-Cohesion: 0.50
-Nodes (4): flush, init, drain_controller(), reset_keyboard()
+Cohesion: 0.33
+Nodes (6): IopbGrantEntry, active, cap_ptr, count, owner, start
 
 ### Community 1091 - "register_libc_thread_tests"
 Cohesion: 0.33
@@ -5998,8 +6033,8 @@ Cohesion: 0.18
 Nodes (11): ShmStats, consult, deny, epoch_bumps, epoch_rejects, fallback, grant_rpc, hit (+3 more)
 
 ### Community 1095 - "register_pointer_isolation_tests"
-Cohesion: 0.33
-Nodes (10): is_timerfd_fd(), kNeg(), make_timerfd_tag(), Syscall::sys_clock_gettime(), Syscall::sys_nanosleep(), Syscall::sys_timer_create(), Syscall::sys_timerfd_create(), timerfd_read_entry() (+2 more)
+Cohesion: 0.17
+Nodes (11): CarvedObjectCap, bytes, create, is_user, kCarvedObjectTag, kind, phys, tag (+3 more)
 
 ### Community 1096 - "register_static_pools_tests"
 Cohesion: 0.33
@@ -6014,8 +6049,8 @@ Cohesion: 0.33
 Nodes (5): AUDIT REPORT 20261224T215000Z, FINDINGS, LIMITATIONS, PRIOR FINDINGS STATUS (r2 → r3), S3 NOTES (non-blocking)
 
 ### Community 1099 - "test_shell_redirect.cpp"
-Cohesion: 0.03
-Nodes (45): preallocate_user_window, boot_allocate(), CNode, grant_one_segment(), grant_storage(), regrant(), register_block_srv_tests(), register_keyboard_decode_tests() (+37 more)
+Cohesion: 0.06
+Nodes (30): error_string(), CapError, preallocate_user_window, boot_allocate(), CNode, grant_one_segment(), grant_storage(), regrant() (+22 more)
 
 ### Community 1100 - "apply_gate_term_hold_count"
 Cohesion: 0.33
@@ -6026,8 +6061,8 @@ Cohesion: 0.33
 Nodes (5): AUDIT REPORT 20261224T224500Z, FINDINGS, LIMITATIONS, PATCH, VERIFIED / PRIOR S2-1 ITEM STATUS
 
 ### Community 1102 - "lockpark_arm_count"
-Cohesion: 0.22
-Nodes (9): 1. Severity semantics, 2. Codebase identifiers and canonical numbers, 3. Complete error-code list with severity, 4. Event records (emission catalogue), 5. Emission inventory (who pushes what), 6. Legacy compatibility (old → new map), 7. Render format, 8. Concurrency & safety contract (+1 more)
+Cohesion: 0.04
+Nodes (23): DirectSwitchOracles, ParkLockGuard, entry_if_, SpinLock, Scheduler::read_direct_switch_oracles(), TaskControlBlock, resched_park_gate_base(), resched_park_gate_task() (+15 more)
 
 ### Community 1103 - "lockpark_rearm_count"
 Cohesion: 0.35
@@ -6042,32 +6077,32 @@ Cohesion: 0.22
 Nodes (9): VirtioPciCap, bar, cap_len, cap_next, cap_vndr, cfg_type, length, offset (+1 more)
 
 ### Community 1106 - "note_arm_under_lock"
-Cohesion: 0.29
-Nodes (10): expect_text(), FrameCursor, data, length, offset, overrun, register_gcov_tests(), take_u32() (+2 more)
+Cohesion: 0.33
+Nodes (9): expect_text(), FrameCursor, data, length, offset, overrun, take_u32(), take_u64() (+1 more)
 
 ### Community 1107 - "register_block_device_tests"
-Cohesion: 0.20
+Cohesion: 0.22
 Nodes (10): IrqLatencyHistogram, BUCKETS, count_, dump, init, max_ns_, RANGE_NS, record (+2 more)
 
 ### Community 1108 - "register_cap_broker_live_tests"
-Cohesion: 0.22
-Nodes (9): apply_gate_arm_epoch_bump_cpu(), apply_gate_episode_clear_cpu(), apply_gate_episode_reset_all(), apply_gate_episode_reset_cpu(), apply_gate_reset_for_test(), restore_tss_rsp0_for_current(), Scheduler::scheduler_apply_gate_reset_for_test(), scheduler_validate_pending_switch() (+1 more)
+Cohesion: 0.20
+Nodes (10): apply_gate_arm_epoch_bump_cpu(), apply_gate_episode_clear_cpu(), apply_gate_episode_reset_all(), apply_gate_episode_reset_cpu(), apply_gate_reset_for_test(), restore_tss_rsp0_for_current(), s582_failclosed(), Scheduler::scheduler_apply_gate_reset_for_test() (+2 more)
 
 ### Community 1109 - "register_cap_shm_tests"
-Cohesion: 0.33
-Nodes (6): VfsStatMeta, backend, ino, mode, rsvd, size
+Cohesion: 0.17
+Nodes (12): CapRecord, addr, gen, kind, msix_entry, pages, pci_bdf, rsvd (+4 more)
 
 ### Community 1110 - "register_cap_tcb_tests"
 Cohesion: 0.20
 Nodes (10): True when the starvation ladder must skip this lane. Pure.      Two suppression, True when an IDLE lane's input-wait has no engine order behind it. Pure.     The, True when a non-starved tick should preserve the starvation store.      Pure. Sa, True when a non-starved tick should preserve the starvation store.      Pure (is, Sorted starved roles for both lanes. Pure apart from inputs.      Runs on final, starvation_era_continues(), starvation_gap(), starvation_should_preserve() (+2 more)
 
 ### Community 1111 - "register_cap_untyped_tests"
-Cohesion: 0.20
-Nodes (10): policy_stats(), PolicyStats, consult, deny, hit, miss, refresh_fail, refresh_ok (+2 more)
+Cohesion: 0.17
+Nodes (12): WheelDiagSnapshot, expire_cap_count, fire_total, live_count, lock_busy, scan_skip_count, slots, WheelSlotPeek (+4 more)
 
 ### Community 1112 - "register_checked_ptr_api_tests"
-Cohesion: 0.20
-Nodes (10): DerivationEdge, child_gen, child_node_gen, child_node_slot, child_slot, depth, occupied, parent_gen (+2 more)
+Cohesion: 0.18
+Nodes (10): AFFECTED FILES, DEFERRED TO STAGE B / C (explicit non-goals), INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #49 WP2 Stage A — mem-mgr PD skeleton (`PdRole::MEM_MGR`, role/SDF/PD/RPC/handover), `CONFIG_MEM_MGR_SRV=0` default, REVISION 3 — r2 findings disposition, REVISION 4 — r3 findings disposition, SIL 3 / SAFETY RISKS (+2 more)
 
 ### Community 1113 - "register_debug_syscall_tests"
 Cohesion: 0.22
@@ -6078,12 +6113,12 @@ Cohesion: 0.22
 Nodes (8): AFFECTED FILES, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #771 — restore cross-build held-SpinLock census for console deferral and lock-park admission (station KVM wake stalls), Retrieval artifacts, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 1115 - "register_ipc_oracle_gate_tests"
-Cohesion: 0.20
-Nodes (3): Scheduler::charge_task_memory(), Scheduler::credit_task_memory(), Scheduler::release_memory_pages()
+Cohesion: 0.40
+Nodes (5): MsixTableEntry, msg_addr_high, msg_addr_low, msg_data, vector_control
 
 ### Community 1116 - "register_ipi_batching_tests"
-Cohesion: 0.13
-Nodes (14): Endpoint, TaskControlBlock, Endpoint, badge, bind_receiver, bound_receiver, create, dispose (+6 more)
+Cohesion: 0.40
+Nodes (5): VirtqDesc, addr, flags, len, next
 
 ### Community 1117 - "register_jitter_tests"
 Cohesion: 0.22
@@ -6110,8 +6145,8 @@ Cohesion: 0.25
 Nodes (7): DECISIONS / CHANGES, INVARIANTS / BOUNDARIES, PLAN #722 addendum — release build/link fixes + guard precision, PROBLEM, RETRIEVAL ARTIFACTS, RISKS, VERIFICATION
 
 ### Community 1124 - "register_ramdisk_fs_tests"
-Cohesion: 0.20
-Nodes (10): FramebufferTag, addr, bpp, height, pitch, reserved, size, type (+2 more)
+Cohesion: 0.40
+Nodes (5): EntropyKey, key, nonce, expand(), make_key()
 
 ### Community 1125 - "register_stack_alloc_tests"
 Cohesion: 0.60
@@ -6132,10 +6167,6 @@ Nodes (4): AUDIT REPORT 20261224T220500Z, FINDINGS, LIMITATIONS, PRIOR FINDINGS 
 ### Community 1129 - "register_stress_hrt_tests"
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 20261224T221500Z, FINDINGS, LIMITATIONS, PRIOR FINDINGS STATUS (r4 → r5)
-
-### Community 1130 - "register_tlb_latency_tests"
-Cohesion: 0.43
-Nodes (6): pit0_elapsed_ns(), pit0_latch_start(), pit1_arm(), pit1_expired(), watchdog_arm(), watchdog_check_inline()
 
 ### Community 1131 - "register_vfs_errors_tests"
 Cohesion: 0.40
@@ -6166,16 +6197,16 @@ Cohesion: 0.25
 Nodes (7): 1. r1 S2 findings — status, 2. r1 S3 notes — status, 3. Findings (r2), 4. Verification checklist, 5. Audit limitations, 6. Verdict, PLAN AUDIT r2 — issue #777
 
 ### Community 1138 - "H2Event"
-Cohesion: 0.36
-Nodes (7): DeadlineMissWithinWcet, TaskControlBlock, register_wcet_overrun_tests(), release_task(), run_wcet_task(), TEST_CLASS(), WcetOverrunDetectionFires
+Cohesion: 0.20
+Nodes (8): ThreadCap, dispose, kThreadCapTag, revoke, tag, target_gen, target_id, Syscall::sys_thread_wrap()
 
 ### Community 1139 - "sample_user_page_skips"
 Cohesion: 0.40
 Nodes (4): CODE AUDIT — #764/#766/#767 fixes (nexios-audit), Scope 1 — 5-item production diff (APPROVED), Scope 2 — syscall receive timeout reorder (APPROVED), Verification supporting audit
 
 ### Community 1140 - "test_wcet_memory.cpp"
-Cohesion: 0.05
-Nodes (43): error_string(), from_bufpool_error(), from_ipc_error(), from_mempool_error(), from_pmm_error(), from_sched_context_error(), from_sched_error(), from_sync_error() (+35 more)
+Cohesion: 0.04
+Nodes (36): error_string(), from_bufpool_error(), from_ipc_error(), from_mempool_error(), from_pmm_error(), from_sched_context_error(), from_sched_error(), from_sync_error() (+28 more)
 
 ### Community 1141 - "vfs_srv_bind"
 Cohesion: 0.40
@@ -6394,16 +6425,16 @@ Cohesion: 0.40
 Nodes (4): FINDINGS, LIMITATIONS, PLAN AUDIT — #722 build-precision addendum (r1), VERIFIED CLAIMS (no finding)
 
 ### Community 1195 - "AUDIT REPORT 2026-12-21T08-29-48Z"
-Cohesion: 0.22
-Nodes (9): ChannelFd, cap, epoch, gen, offset, owner_gen, owner_id, refcount (+1 more)
+Cohesion: 0.18
+Nodes (11): ServerRecord, denied, epoch, generation, last_death_tick, last_observed_tick, pid, pressure_count (+3 more)
 
 ### Community 1196 - "LivenessSlot"
 Cohesion: 0.21
 Nodes (8): impl_dedupe_note(), order_dedupe_action(), peer_mention(), peer_ready_offers(), file | noop | reuse for a proposed repeat order. Pure.      noop when a standing, (line, store) for a standing READY, or (None, None). Pure.      Transition-only:, Whole-word, case-insensitive peer mention in a post body. Pure., Unanswered READY offers from PEER[peer] addressed to peer, newest first.      Ea
 
 ### Community 1198 - "parse_and_exec"
-Cohesion: 0.24
-Nodes (9): bench_latency_nonzero(), BenchResult, avg, max, min, total, F, measure() (+1 more)
+Cohesion: 0.47
+Nodes (3): TaskControlBlock, register_supervisor(), task_live_supervisor()
 
 ### Community 1199 - "AUDIT REPORT 20261217T221928Z"
 Cohesion: 0.50
@@ -6446,8 +6477,8 @@ Cohesion: 0.25
 Nodes (7): AFFECTED FILES, INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: #791 — gated cross-CPU acknowledged shootdown for table/root release (r7), SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
 ### Community 1209 - "MemInfoVnode"
-Cohesion: 0.22
-Nodes (9): BpShadow, len, orig, sie_saved, target_gen, target_id, temp, used (+1 more)
+Cohesion: 0.50
+Nodes (3): AUDIT REPORT 20261230T033334Z, FINDINGS, PATCH
 
 ### Community 1210 - "PciVnode"
 Cohesion: 0.29
@@ -6462,16 +6493,16 @@ Cohesion: 0.50
 Nodes (3): AUDIT REPORT 20261221T201900Z, FINDINGS, VALIDATION EVIDENCE (developer)
 
 ### Community 1213 - "GDTDescriptor"
-Cohesion: 0.29
-Nodes (7): CapType, object_sizing(), ObjectSizing, align, bytes, carvable, variable_size
+Cohesion: 0.50
+Nodes (4): ProbeLatch, fired, lock_addr, site
 
 ### Community 1214 - "test_checked_ptr.cpp"
 Cohesion: 0.29
 Nodes (6): 1. Static verification of the plan's claims (source is authoritative), 2. Findings, 3. Verification checklist (non-blocking confirmations), 4. Audit limitations, 5. Verdict, PLAN AUDIT — issue #776 (round 1)
 
 ### Community 1215 - "PidCellRestore"
-Cohesion: 0.50
-Nodes (4): CloseEntry, epoch, handle, rsvd
+Cohesion: 0.18
+Nodes (11): Ipv4Header, checksum, dscp_ecn, dst, flags_frag, ident, protocol, src (+3 more)
 
 ### Community 1216 - "OCtx"
 Cohesion: 0.29
@@ -6490,8 +6521,8 @@ Cohesion: 0.33
 Nodes (5): AUDIT REPORT 20261226T074155Z, EVIDENCE REVIEW (check 11), FINDINGS, SCOPE CHECK, STATIC REVIEW OF THE DIFF
 
 ### Community 1222 - "lockpark_covered_ticks"
-Cohesion: 0.25
-Nodes (8): ApParam, ap_main_hh, hart, logical, percpu_hh, satp, stack_hh, stack_pa
+Cohesion: 0.35
+Nodes (10): SchedContextError, TaskControlBlock, TcbCtlError, sc_error_return(), Syscall::sys_tcb_configure(), Syscall::sys_tcb_resume(), Syscall::sys_tcb_suspend(), tcb_ctl_return() (+2 more)
 
 ### Community 1223 - "register_boot_deterministic_tests"
 Cohesion: 0.22
@@ -6526,51 +6557,47 @@ Cohesion: 0.67
 Nodes (3): QueueMessage, data, size
 
 ### Community 1237 - "EdfReadyList"
-Cohesion: 0.25
-Nodes (4): InterruptVector, ISRHandler, IDT::register_handler(), IDT::register_handler_raw()
+Cohesion: 0.18
+Nodes (11): pd_rebind_role(), pd_restart_entropy_srv(), pd_restart_fb(), pd_restart_kbd(), pd_restart_mem_mgr_srv(), pd_restart_net(), pd_restart_rtc(), pd_restart_sched_policy_srv() (+3 more)
 
 ### Community 1238 - "DirectSeamScope"
 Cohesion: 0.33
 Nodes (5): FINDINGS, Non-blocking notes (S3), PLAN AUDIT r2 — issue #783 (ProgramRegistry/Shell static storage + centralized role-gated PD SHM-window preallocation), Previous blocking findings — resolution verified, Unchanged verified-good parts (re-checked)
 
 ### Community 1239 - "check"
-Cohesion: 0.29
-Nodes (7): TaskControlBlock, Scheduler::read_times(), TaskTimes, exec_ns_total, exec_period_ns, executed_ticks, wcet_ticks
+Cohesion: 0.40
+Nodes (5): TaskTimes, exec_ns_total, exec_period_ns, executed_ticks, wcet_ticks
 
 ### Community 1240 - "qe476_gate_driver.sh"
 Cohesion: 0.50
 Nodes (4): ack_by_ts(), file_order_deadline(), ack-by deadline stamp for an order ts, or None. Pure., Record the ack-by deadline for a freshly filed order. Pure.      Mutates and ret
 
 ### Community 1241 - "qe645_driver.sh"
-Cohesion: 0.56
-Nodes (7): TaskControlBlock, debug_frame_is_user(), debug_frame_slot(), debug_read_regs(), debug_step_arm(), debug_step_disarm(), debug_write_regs()
-
-### Community 1242 - "qe718_driver.sh"
-Cohesion: 0.29
-Nodes (7): TaskControlBlock, TaskState, LCtx, gate_, mutex_, release_task(), wait_state()
+Cohesion: 1.00
+Nodes (3): main(), require_fail(), run_cfg()
 
 ### Community 1243 - "qe719_driver.sh"
 Cohesion: 0.33
 Nodes (5): Amendment verification (MMIO window preallocation), BLOCKING FINDING — required fix (S2, incomplete role coverage for MMIO), FINDINGS, Non-blocking notes, PLAN AUDIT r3 — issue #783 (MMIO-window preallocation amendment; RTC role gap)
 
 ### Community 1244 - "qe721_driver.sh"
-Cohesion: 0.50
-Nodes (4): net_packet_desc, flags, len, slot
+Cohesion: 0.67
+Nodes (3): Tombstone, owner_gen, owner_id
 
 ### Community 1245 - "test_sched_policy_srv.cpp"
-Cohesion: 0.06
-Nodes (61): SchedPolicy, SchedulerError, TaskControlBlock, Scheduler::admission_check_cpu_locked(), Scheduler::admission_check_locked(), Scheduler::admission_exempted(), Scheduler::check_wcet_locked(), server_budget_for_admission() (+53 more)
+Cohesion: 0.42
+Nodes (8): SchedulerError, TaskControlBlock, Scheduler::admission_check_cpu_locked(), Scheduler::admission_check_locked(), Scheduler::admission_exempted(), Scheduler::check_wcet_locked(), server_budget_for_admission(), check_wcet_locked
 
 ### Community 1246 - "lookup_irq_like"
 Cohesion: 0.33
 Nodes (6): Boot / degraded / reboot, Capabilities, Non-goals (follow-ups), Opcodes (400-series), Ramdisk Service (ramdiskd) — issue #275, Wire format (64 B IPC payload)
 
 ### Community 1247 - "lockpark_class_of"
-Cohesion: 0.38
-Nodes (5): Semaphore, TaskControlBlock, destroy_denied_srv(), make_srv_task(), register_aperiodic_servers_tests()
+Cohesion: 0.47
+Nodes (4): Semaphore, TaskControlBlock, destroy_denied_srv(), make_srv_task()
 
 ### Community 1248 - "syscall_trap_exit"
-Cohesion: 0.29
+Cohesion: 0.22
 Nodes (7): current_horizon(), Horizon, fork_cycles, ipc_burst, name, pmm_pages, rounds
 
 ### Community 1250 - "main"
@@ -6594,16 +6621,16 @@ Cohesion: 0.40
 Nodes (4): FINDINGS, PATCH, PLAN AUDIT — issue #194 dev-r3 (D1–D5 ON-leg fixes + P6 flip, narrowed retirement, docs, parity gate), VERIFICATION NOTES (designs checked against live tree — no S1/S2 defect found in these)
 
 ### Community 1255 - "rand.hpp"
-Cohesion: 0.22
-Nodes (9): RowBounds, death_watches, declared_caps, declared_channels, declared_untyped, declared_watches, max_caps, object_budget (+1 more)
+Cohesion: 0.38
+Nodes (10): main(), ramdiskd_check_range(), ramdiskd_chunk_ptr(), ramdiskd_dispatch(), ramdiskd_handle_grant(), ramdiskd_handle_read(), ramdiskd_handle_stat(), ramdiskd_handle_write() (+2 more)
 
 ### Community 1256 - "RelayCtx"
-Cohesion: 0.36
-Nodes (9): TaskControlBlock, PosixTime, drain_owner, reapply_wakes, sat_add, sleep_arm, sleep_cancel, sleep_fire (+1 more)
+Cohesion: 0.22
+Nodes (6): cpuid(), CpuIdResult, eax, ebx, ecx, edx
 
 ### Community 1257 - "PingPong"
-Cohesion: 0.40
-Nodes (5): PingPong, done, k_trips, receiver_id, samples
+Cohesion: 0.67
+Nodes (3): RoRange, len, vaddr
 
 ### Community 1258 - "test_serial_logic.cpp"
 Cohesion: 0.25
@@ -6634,20 +6661,20 @@ Cohesion: 0.25
 Nodes (7): #021 — all-1 GPF at IpcConcurrentSenders (test 80/745), #022 — PCP mutex retry budget exhaustion, H2 — deferred-switch race (Scheduler / IPC, `ipc_send_sync_roundtrip` hang), Kernel — ElfLoader (H2 deferred-switch family), Kernel — VM / Page Table, Open Issues, Resolved
 
 ### Community 1265 - "SporadicServer 14-Test Suite"
-Cohesion: 0.10
-Nodes (11): storm_mask_line(), plic_claim_s(), plic_complete_s(), plic_s_context_for_hart(), plic_set_priority(), plic_threshold_s_for_hart(), ArchInterruptController::init(), handle_plic_trap() (+3 more)
+Cohesion: 0.08
+Nodes (11): plic_claim_s(), plic_complete_s(), plic_s_context_for_hart(), plic_set_priority(), plic_threshold_s_for_hart(), ArchInterruptController::init(), handle_kernel_exception(), handle_plic_trap() (+3 more)
 
 ### Community 1266 - "reset_keyboard"
 Cohesion: 0.40
 Nodes (4): FINDINGS, Non-blocking findings (S3 — no rejection), PLAN AUDIT — issue #785 (off-x86 test-mode console wire must not wake drv-serial), Verification performed
 
 ### Community 1267 - "Implemented Test Files Inventory"
-Cohesion: 0.43
-Nodes (6): available, read_ns_goldfish(), read_seconds_mtime(), RTC::init(), RTC::read_seconds(), RTC::source_name()
+Cohesion: 0.20
+Nodes (10): VirtioTopology, device_id, found, irq, mmio, mmio_base_phys, mmio_size, modern (+2 more)
 
 ### Community 1268 - "QemuDebugcon"
-Cohesion: 0.25
-Nodes (8): DisjointWalkerState, done, mismatches, observer_phys, observer_va, root_phys, started, stop
+Cohesion: 0.20
+Nodes (10): policy_stats(), PolicyStats, consult, deny, hit, miss, refresh_fail, refresh_ok (+2 more)
 
 ### Community 1269 - "fork exec Crash Debugging"
 Cohesion: 0.33
@@ -6662,8 +6689,8 @@ Cohesion: 0.29
 Nodes (6): 1. Current State (verified), 2. Concrete Bug: error-code classification of newer exceptions, 3. Hardening Adopted From Cyjon's Approach, 4. Test Plan, 5. Non-Goals, Exception Vector Table Audit — Modern x86_64 Vectors & Uniform Frames
 
 ### Community 1272 - "Shell Crash Cascade Fix"
-Cohesion: 0.18
-Nodes (17): append_dec(), append_hex(), append_str(), base_error_string(), LogEntry, current_wall_ms(), default_severity_for(), dmesg_push_sev() (+9 more)
+Cohesion: 0.16
+Nodes (19): append_dec(), append_hex(), append_str(), base_error_string(), LogEntry, current_wall_ms(), default_severity_for(), dmesg_push() (+11 more)
 
 ### Community 1273 - "VMM Page-Table Corruption Bugs"
 Cohesion: 0.29
@@ -6674,12 +6701,12 @@ Cohesion: 0.40
 Nodes (4): FINDINGS, Non-blocking notes (S3), PLAN AUDIT r2 — issue #784 (block-srv restart SHM-window preallocation, aligned helper contract), r2 alignment verification
 
 ### Community 1276 - "MapOut"
-Cohesion: 0.29
-Nodes (3): From, bit_cast(), To
+Cohesion: 0.20
+Nodes (10): DerivationEdge, child_gen, child_node_gen, child_node_slot, child_slot, depth, occupied, parent_gen (+2 more)
 
 ### Community 1277 - "register_apply_gate_vectors_tests"
-Cohesion: 0.29
-Nodes (7): PolicyWord, broker_epoch, mask, sup_epoch, target_gen, target_id, valid
+Cohesion: 0.27
+Nodes (10): arm_console_wake(), capture_append(), push_text(), putc(), putchar(), puts(), ring_write(), track_text() (+2 more)
 
 ### Community 1278 - "Test Class System (safe/all/scheduler/etc)"
 Cohesion: 0.17
@@ -6706,8 +6733,8 @@ Cohesion: 0.33
 Nodes (6): H2 Deferred-Switch Race Fix (debug `all` hang with trace OFF), H2 Residual — RESOLVED 2026-08-08 (arm-clear state symmetry), RESIDUAL H2 RACE — Investigation Log (2026-08-05), Timing-Cluster Freeze at test 348 — ROOT CAUSE + FIX (2026-08-05), v0.3.9 — H2 Deferred-Switch Race + Timing-Cluster Fix (Completed 2026-08-05), v0.3.9 — Released (bundles v0.3.9.0 + v0.3.10 + v0.3.11 milestone work)
 
 ### Community 1289 - "PeerCrossing"
-Cohesion: 0.08
-Nodes (17): Rlimit, rlim_cur, rlim_max, Syscall::sys_exit(), Syscall::sys_getrandom(), Syscall::sys_klog(), Syscall::sys_reboot(), Timeval (+9 more)
+Cohesion: 0.29
+Nodes (7): Utsname, domainname, machine, nodename, release, sysname, version
 
 ### Community 1290 - "register_mem_handover_tests"
 Cohesion: 0.29
@@ -6722,12 +6749,12 @@ Cohesion: 0.18
 Nodes (10): DECISION, F1 — S1 — Committed `SYS_PAGER_MAP` cap pins are never released; client teardown frees the pager's frames (refcount leak + double-free / stale-aliasing), F2 — S1 — `delegate_fault` blocks on `s_lock_` from the #PF ISR: unrecoverable spin deadlock (the same class the watchdog `try_lock` was created for), F3 — S2 — `SYS_PAGER_UNREGISTER` has no caller-authority check (third-party registration eviction), F4 — S2 — `SYS_PAGER_MAP` does not validate `count <= fc->count` (cross-capacity frame mapping), F5 — S2 — Test honesty: leaks are logged but never fail; counters are masked after every test, F6 — S2 — `drain_task` does not defer `map_in_progress` records → unmap into a concurrently-freed PML4, FINDINGS (+2 more)
 
 ### Community 1293 - "OwnerCtx"
-Cohesion: 0.29
-Nodes (7): DeathRecord, cause, dead_gen, dead_id, die_tick, exit_code, flags
+Cohesion: 0.20
+Nodes (10): FramebufferTag, addr, bpp, height, pitch, reserved, size, type (+2 more)
 
 ### Community 1294 - "Phase 4: Hard Real-Time (v0.3.x)"
-Cohesion: 0.67
-Nodes (3): FrameCap, TaskControlBlock, install_frame()
+Cohesion: 0.20
+Nodes (10): ArpHeader, hlen, htype, oper, plen, ptype, sha, spa (+2 more)
 
 ### Community 1295 - "qe_baseline_due"
 Cohesion: 0.40
@@ -6754,8 +6781,8 @@ Cohesion: 0.40
 Nodes (4): Amendment verification, Conditional alignment finding (non-blocking for #784's own call site), FINDINGS, PLAN AUDIT r3 — issue #784 (block-srv restart hook, MMIO-prealloc amendment)
 
 ### Community 1301 - "VFS Touched Flag (Test Isolation Optimization)"
-Cohesion: 0.25
-Nodes (7): AUDIT-AGENT PERSONA (SIL 3 VERIFIER), Audit Scope, Core Directive, INPUT PROTOCOL (minimize information exchange), Operational Rules, OUTPUT PROTOCOL, REPORT FORMAT (structured output)
+Cohesion: 0.22
+Nodes (8): AUDIT-AGENT PERSONA (SIL 3 VERIFIER), Audit Scope, Context Economy (MANDATORY — auditor role), Core Directive, INPUT PROTOCOL (minimize information exchange), Operational Rules, OUTPUT PROTOCOL, REPORT FORMAT (structured output)
 
 ### Community 1302 - "net_virtq_avail"
 Cohesion: 0.33
@@ -6790,8 +6817,8 @@ Cohesion: 0.83
 Nodes (3): counter(), freq_hz(), probe()
 
 ### Community 1313 - "Utsname"
-Cohesion: 0.29
-Nodes (6): run_stack_cookie_group(), TaskControlBlock, load_probe(), read_live_u64(), register_stack_cookie_tests(), write_live_u64()
+Cohesion: 0.20
+Nodes (7): icmp_checksum(), IcmpHeader, checksum, code, ident, seq, type
 
 ### Community 1314 - "2. VULN-002 — Unsynchronized PMM/MemPool Mutation (CRITICAL)"
 Cohesion: 0.10
@@ -6819,11 +6846,11 @@ Nodes (8): DECISION: APPROVED, FINDINGS, Iteration-2 findings F1–F6 — verifi
 
 ### Community 1320 - "5. VULN-005 — Non-Atomic Memory Budget Counter (MEDIUM)"
 Cohesion: 0.12
-Nodes (19): ISRHandler, TaskControlBlock, IrqThread, count_, destroy, for_vector, handler_, instances_ (+11 more)
+Nodes (18): ISRHandler, TaskControlBlock, IrqThread, count_, destroy, for_vector, handler_, instances_ (+10 more)
 
 ### Community 1321 - "register_config_checks_tests"
-Cohesion: 0.29
-Nodes (7): TestElfSym, st_info, st_name, st_other, st_shndx, st_size, st_value
+Cohesion: 0.22
+Nodes (8): DECISION: APPROVED, FINDINGS, Focus 1 — S1 invariants from the approved plan, Focus 2 — OFF identity (`CONFIG_MEM_MGR_SRV=0`), Focus 3 — cross-arch, footprint, config/docs, test sanctity, process, Focus 4 — `userspace/mem-mgr-pd.c` static-table PD, SIL 3 CODE AUDIT — Issue #49 WP2 Stage A (mem-mgr PD), Verifications re-run by auditor (read-only)
 
 ### Community 1322 - "test_dmesg.cpp"
 Cohesion: 0.40
@@ -6839,23 +6866,23 @@ Nodes (4): 1. What is verified correct in r4, 2. Findings, 3. Evidence / limitat
 
 ### Community 1325 - "IpcRctx"
 Cohesion: 0.22
-Nodes (9): RsdpLayout, checksum, ext_checksum, length, oem_id, revision, rsdt_addr, signature (+1 more)
+Nodes (9): 1. Severity semantics, 2. Codebase identifiers and canonical numbers, 3. Complete error-code list with severity, 4. Event records (emission catalogue), 5. Emission inventory (who pushes what), 6. Legacy compatibility (old → new map), 7. Render format, 8. Concurrency & safety contract (+1 more)
 
 ### Community 1326 - "Jarvis RTOS — Kernel Audit Report: `src/kernel/task/*`"
 Cohesion: 0.50
 Nodes (3): Appendix — Findings Filtered as False Positives / Out of Scope, Confirmed Findings, Jarvis RTOS — Kernel Audit Report: `src/kernel/task/*`
 
 ### Community 1328 - "Rlimit"
-Cohesion: 0.16
-Nodes (19): iopb_load, iopb_mask_all, TaskControlBlock, iopb_claim(), iopb_grant_count(), iopb_grant_range(), iopb_ledger_add(), iopb_ledger_clear_cap() (+11 more)
+Cohesion: 0.24
+Nodes (13): iopb_load, iopb_mask_all, TaskControlBlock, iopb_claim(), iopb_grant_count(), iopb_grant_range(), iopb_ledger_add(), iopb_ledger_clear_cap() (+5 more)
 
 ### Community 1329 - "11. VULN-011 — Unsynchronized CRC State (LOW)"
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 2026-09-30T15:39:08Z, FINDINGS, PATCH, VERIFIED-CLEAN (no finding; recorded so the developer knows each was checked, not skipped)
 
 ### Community 1330 - "SharedRingHeader"
-Cohesion: 0.14
-Nodes (22): shm_ring_wake_arm(), shm_ring_wake_clear(), shm_ring_wake_is_set(), SharedRingHeader, capacity, drain_hold, element_size, epoch (+14 more)
+Cohesion: 0.10
+Nodes (23): ring_header_ok(), shm_ring_wake_arm(), shm_ring_wake_clear(), shm_ring_wake_is_set(), SharedRingHeader, capacity, drain_hold, element_size (+15 more)
 
 ### Community 1331 - "register_libc_thread_tests"
 Cohesion: 0.40
@@ -6870,8 +6897,8 @@ Cohesion: 0.33
 Nodes (5): Audit Disposition: Attacker report reviewed against source. Findings below are CONFIRMED. Non-substantiated claims are logged in the Dismissal Log for traceability and excluded from the fix queue., DISMISSAL LOG (False Positives — do NOT action), FIX QUEUE (Confirmed Defects), JARVIS RTOS — VERIFIED SAFETY DEFECT LIST, Module: Hardware Drivers & Interrupts | Target: ASIL-D Freestanding C++20
 
 ### Community 1335 - "register_memory_integrity_tests"
-Cohesion: 0.36
-Nodes (8): ensure_running(), snapshot_reset, debug_putchar(), debug_task_switch(), debug_write(), debug_write_dec(), debug_write_hex(), init_task_main()
+Cohesion: 0.22
+Nodes (9): 1.1 Send-path rollback (VULN-IPC-01) [IMPLEMENTED], 1. Message-Queue Model, 2.1 IPC wake sweep: busy-defer + persistence backstop (issue #642,, 2. `send_sync` Contract, 3. Mutex / PCP Contract, 4. Deferred-Switch Machinery (carrier for IPC blocking), 5. Sync Audit Findings (status ledger), 6. Gaps (+1 more)
 
 ### Community 1336 - "register_mempool_tests"
 Cohesion: 0.29
@@ -6890,8 +6917,8 @@ Cohesion: 0.33
 Nodes (5): AUDIT REPORT 2026-12-28T17:47:22Z — PLAN AUDIT #791 (r7), FINDINGS, R6 FINDINGS ADJUDICATED, VERDICT, VERIFIED-GOOD (r7 plan)
 
 ### Community 1344 - "is_foreign_singleton"
-Cohesion: 0.48
-Nodes (7): bind_cap(), bind_ring_cap(), bind_scanout_cap(), bind_status_cap(), bind_transport_cap(), map_frame(), map_mmio()
+Cohesion: 0.22
+Nodes (8): IDTEntry, ist, offset_high, offset_low, offset_mid, selector, type_attr, zero
 
 ### Community 1345 - "lockpark_covered_ticks"
 Cohesion: 0.50
@@ -6902,24 +6929,24 @@ Cohesion: 0.33
 Nodes (6): Grant, mask, mgr_epoch, owner_gen, owner_id, valid
 
 ### Community 1347 - "register_apic_timer_tests"
-Cohesion: 0.25
-Nodes (8): build_summary(), clip_text(), Short one-line render; '-' for missing, ellipsis when truncated. Pure., Per-issue end-of-run row as plain data. Pure, no I/O., End-of-run summary text. Pure: dicts in, string out., Next-step read for one worker lane. Pure, read-only (no rings).      Escalated w, status_planned_lane(), summary_snapshot()
+Cohesion: 0.22
+Nodes (9): ChannelFd, cap, epoch, gen, offset, owner_gen, owner_id, refcount (+1 more)
 
 ### Community 1348 - "register_apic_tpr_tests"
-Cohesion: 0.33
-Nodes (6): ProcfsNode, ino, is_dir, mode, pid, size
+Cohesion: 0.22
+Nodes (9): VfsChanReq, flags, len, offset, op, rsvd, rsvd2, rsvd3 (+1 more)
 
 ### Community 1351 - "types.h"
-Cohesion: 0.40
-Nodes (5): LivenessSlot, owner_id, ready_age, reserved, wait_ticks
+Cohesion: 0.47
+Nodes (8): ArpCache, ArpCache::ArpCache(), clear, find, find_empty, lookup, remove, update
 
 ### Community 1352 - "register_cap_broker_live_tests"
 Cohesion: 0.67
 Nodes (3): Tombstone, owner_gen, owner_id
 
 ### Community 1354 - "register_cap_tcb_tests"
-Cohesion: 0.29
-Nodes (7): CarvedObjectCap, TableLocal, cap, level, path, path_len, phys
+Cohesion: 0.33
+Nodes (8): Semaphore, TaskControlBlock, release_task(), spawn_ss_exhausted(), TEST_CLASS(), SsDeadlineMissDuringReplenish, SsExhaustionTriggersDeadline, SsObjectListSnapshotCycle
 
 ### Community 1355 - "register_cap_vspace_tests"
 Cohesion: 0.40
@@ -6933,9 +6960,9 @@ Nodes (4): AUDIT REPORT 2026-12-28T16:34:34Z — PLAN AUDIT #791 (r3), FINDINGS,
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 2026-12-28T16:55:33Z — PLAN AUDIT #791 (r4/r4b), FINDINGS, VERDICT, VERIFIED-GOOD (r3 findings adjudicated)
 
-### Community 1358 - "register_cross_boundary_tests"
-Cohesion: 0.33
-Nodes (6): bench_latency_nonzero(), BenchResult, avg, max, min, total
+### Community 1358 - "SIL 3 PLAN AUDIT (r4) — issue #49 WP2 Stage A (mem-mgr PD) — `plan-49-wp2a.md` Revision 4"
+Cohesion: 0.25
+Nodes (7): 1. r3 findings closure, 2. Regression check — previously closed findings remain intact, 3. Mandatory global checks (r4), 4. Minor advisory notes for the implementation/audit stage (non-blocking, no plan change required), 5. Audit limitations, DECISION: **APPROVED**, SIL 3 PLAN AUDIT (r4) — issue #49 WP2 Stage A (mem-mgr PD) — `plan-49-wp2a.md` Revision 4
 
 ### Community 1359 - "register_debug_dump_tests"
 Cohesion: 0.40
@@ -6945,9 +6972,9 @@ Nodes (6): ensure_bound(), rx_live(), rx_poll_byte(), serial_isr_or_invalid_cont
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 2026-12-28T17:13:40Z — PLAN AUDIT #791 (r5), FINDINGS, VERDICT, VERIFIED-GOOD (r4 findings adjudicated / r5 structure)
 
-### Community 1361 - "register_elf_shared_tests"
-Cohesion: 0.33
-Nodes (5): TaskControlBlock, destroy_queued_task(), make_queued_task(), register_load_balancer_tests(), run_load_balancer_group()
+### Community 1361 - ".atomic_mods"
+Cohesion: 0.25
+Nodes (4): push_ring, update_modifiers, Keyboard::handle_irq(), Keyboard::update_modifiers()
 
 ### Community 1362 - "register_fpu_inv_tests"
 Cohesion: 0.40
@@ -6965,21 +6992,21 @@ Nodes (5): Benchmarks / Generated, Jarvis RTOS — Technical Documentation, Rela
 Cohesion: 0.33
 Nodes (5): 1. Design Principles (binding), 2. VULN Status Ledger (boundary audit, 12/21 confirmed), 3. Privilege / Ring-Level Audit (v0.2.9), 4. Gaps, Syscall / VFS / ELF Boundary Specification
 
-### Community 1369 - "register_invpcid_tests"
-Cohesion: 0.33
-Nodes (6): Coherence, corruption, self, task_count, TaskControlBlock, snapshot_coherence()
+### Community 1369 - "get_tpr_class"
+Cohesion: 0.39
+Nodes (4): TprGuard, saved_, get_tpr_class, tpr_raise
 
 ### Community 1370 - "IcmpHeader"
 Cohesion: 0.29
 Nodes (6): Checks disposition, DECISION: REJECTED, FINDINGS, [S1] `src/kernel/task/scheduler.cpp:5479` — generation-mismatch skip fail-open: armed watchdogs never fire, [S3] `src/kernel/vfs/procfs.cpp:1682` — `self_lookup` uses a shared static `PidWatchdogVnode`, SIL 3 Audit Report — NexIOS RTOS issue #41 (per-task watchdog kernel foundation)
 
-### Community 1371 - "register_ioapic_tests"
-Cohesion: 0.33
-Nodes (4): VMM::smp_tlb_shootdown_hook(), VMM::smp_tlb_shootdown_hook(), VMM::smp_tlb_shootdown_hook(), smp_shootdown_ack_impl
+### Community 1371 - "BlockIrqStats"
+Cohesion: 0.25
+Nodes (8): BlockIrqStats, irq_completions, irq_timeouts, irq_waits, magic, poll_fallbacks, version, block_srv_irq_stats()
 
-### Community 1372 - "SharedPathGuard"
-Cohesion: 0.40
-Nodes (5): net_virtq_desc, addr, flags, len, next
+### Community 1372 - "DeathRecord"
+Cohesion: 0.25
+Nodes (8): recv, DeathRecord, cause, dead_gen, dead_id, die_tick, exit_code, flags
 
 ### Community 1373 - "register_pointer_isolation_tests"
 Cohesion: 0.40
@@ -6989,17 +7016,17 @@ Nodes (4): AUDIT REPORT 2026-12-29T15:31:43Z, FINDINGS, PATCH, VERIFIED NOTES (s
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-12-28T15:36:51Z — PLAN AUDIT #791, FINDINGS, VERDICT
 
-### Community 1375 - "register_release_build_tests"
-Cohesion: 0.33
-Nodes (6): Msg, arg0, arg1, path, sender_id, type
+### Community 1375 - "pd_preallocate_shm_window"
+Cohesion: 0.36
+Nodes (8): PdRole, TaskControlBlock, pd_preallocate_shm_window(), pd_restart_block_srv(), pd_restart_shm_mgr(), pd_restart_vfs_srv(), pd_role_maps_frames(), pd_role_maps_mmio()
 
 ### Community 1376 - "register_smp_census_tests"
 Cohesion: 0.50
 Nodes (3): write_tp(), percpu_init_ap(), percpu_init_bsp()
 
-### Community 1377 - "register_acpi_parse_tests"
-Cohesion: 0.33
-Nodes (6): Reply, data0, data1, data2, data3, result
+### Community 1377 - "test_locking_stress.cpp"
+Cohesion: 0.29
+Nodes (7): TaskControlBlock, TaskState, LCtx, gate_, mutex_, release_task(), wait_state()
 
 ### Community 1378 - "register_apic_timer_tests"
 Cohesion: 0.50
@@ -7013,13 +7040,17 @@ Nodes (14): 0 Scope / non-goals, 10 CI / CD, 11 Dual-system exit criteria, 12 Tr
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-12-27T13:38:28Z, FINDINGS, PATCH
 
+### Community 1381 - "DisjointWalkerState"
+Cohesion: 0.25
+Nodes (8): DisjointWalkerState, done, mismatches, observer_phys, observer_va, root_phys, started, stop
+
 ### Community 1382 - "walk4"
 Cohesion: 0.70
 Nodes (4): main(), 4-level page-table walk of VA using direct-map reads of phys tables., rd(), walk4()
 
-### Community 1383 - "register_cap_pager_tests"
-Cohesion: 0.40
-Nodes (5): UdpHeader, checksum, dst_port, length, src_port
+### Community 1383 - "test_watchdog.cpp"
+Cohesion: 0.43
+Nodes (6): pit0_elapsed_ns(), pit0_latch_start(), pit1_arm(), pit1_expired(), watchdog_arm(), watchdog_check_inline()
 
 ### Community 1384 - "peer_ready_offers"
 Cohesion: 0.40
@@ -7049,17 +7080,17 @@ Nodes (3): dump_stack(), main(), rd()
 Cohesion: 0.25
 Nodes (7): AFFECTED FILES (decided), INVARIANTS & CONCURRENCY BOUNDARIES, OPEN QUESTIONS, PLAN: runelf end-to-end user ELF execution (#77) — wire take_completed into run/schedulable + admission + argv + acceptance, SIL 3 / SAFETY RISKS, STEP-BY-STEP CHANGES, TEST STRATEGY
 
-### Community 1391 - "register_cap_syscall_tests"
-Cohesion: 0.50
-Nodes (4): net_virtq_avail, flags, idx, ring
+### Community 1391 - "build_summary"
+Cohesion: 0.25
+Nodes (8): build_summary(), clip_text(), Short one-line render; '-' for missing, ellipsis when truncated. Pure., Per-issue end-of-run row as plain data. Pure, no I/O., End-of-run summary text. Pure: dicts in, string out., Next-step read for one worker lane. Pure, read-only (no rings).      Escalated w, status_planned_lane(), summary_snapshot()
 
 ### Community 1392 - ".outb"
 Cohesion: 0.14
 Nodes (14): 0. Corrections to the issue text (binding), 1. Monitor-loop contract (normative), 2.1 Stack monitoring — reuse, publish low-water, 2.2 CPU accounting — derive, do not sample TSC, 2.3 Heap / memory — budget pages yes, MemPool attribution no, 2.4 Utilization (per-mille) — from existing counters, 2.5 RT / WCET-observed — compare, never overwrite design values, 2.6 Diagnostics / stall — flag, feed existing handlers (+6 more)
 
-### Community 1393 - "initarray-probe.c"
-Cohesion: 0.36
-Nodes (7): CNode, TaskControlBlock, install_dest_cspace(), register_cap_syscall_tests(), run_cap_task(), teardown_dest_cspace(), run_cap_syscall_group()
+### Community 1393 - "test_wcet_overrun.cpp"
+Cohesion: 0.43
+Nodes (6): DeadlineMissWithinWcet, TaskControlBlock, release_task(), run_wcet_task(), TEST_CLASS(), WcetOverrunDetectionFires
 
 ### Community 1394 - "CpioBuilder"
 Cohesion: 0.23
@@ -7078,36 +7109,40 @@ Cohesion: 0.25
 Nodes (7): AUDIT REPORT 2026-08-30T11-14-39Z, Carried kernel-side findings (iteration-2) re-verified fixed in this patch, CRITICAL CHECKS 1-6 (complete patch), FINDINGS, Test-change 1: test_idle_task.cpp derived MAX_ITER — sound, no Heisenbug, Test-change 2: test_o1_scheduler.cpp relaxed priority assertion — sound, no Heisenbug, VERIFICATION NOTES (iteration 3)
 
 ### Community 1402 - "task_errors.hpp"
-Cohesion: 0.33
-Nodes (6): SequentialWaitContext, child1_id_, child2_id_, result_, status1_, status2_
+Cohesion: 0.12
+Nodes (15): TaskControlBlock, seam_full_funnel(), seam_funnel_no_wake(), seam_noop(), seam_observe_only(), sequential_wait_parent_entry(), wait_for_child(), WaitContext (+7 more)
 
-### Community 1403 - "apply_gate_force_denied_count"
-Cohesion: 0.33
-Nodes (6): F, CycleStats, avg, max, min, measure_cycles()
+### Community 1403 - "Mem-mgr PD (issue #193) — Stage A contract (WP2, #49)"
+Cohesion: 0.29
+Nodes (6): 1. SDF row (`PdRole::MEM_MGR = 20`), 2. `MemRpc` wire (48 B, `static_assert(sizeof(MemRpc) == 48)`), 3. Map page (`MemMapPage`, 1 page), 4. Identity and BIND, 5. Deviations and deferrals, Mem-mgr PD (issue #193) — Stage A contract (WP2, #49)
 
 ### Community 1404 - "PROMPT-planning.md"
 Cohesion: 0.50
 Nodes (4): Commits, KernelObject Shared-Reference-Count Foundation (2026-08-13, commits `ee2f24c0`..`62467804`), Ownership classes, Validation
 
-### Community 1405 - "register_wcet_memory_tests"
-Cohesion: 0.40
-Nodes (5): FaultWaitContext, child_id_, resumed_, slot0_, status_
+### Community 1405 - "VirtqUsed"
+Cohesion: 0.29
+Nodes (7): VirtqUsed, flags, idx, ring, VirtqUsedElem, id, len
 
-### Community 1406 - "apply_gate_term_hold_count"
-Cohesion: 0.40
-Nodes (3): sfence_vma_asid(), arch_page_table_tlb_flush_all(), tlb_purge_context()
+### Community 1406 - "PolicyWord"
+Cohesion: 0.29
+Nodes (7): PolicyWord, broker_epoch, mask, sup_epoch, target_gen, target_id, valid
 
-### Community 1407 - "lockpark_escalated_count"
-Cohesion: 0.40
-Nodes (5): ShootSlot, addrs, count, full_fence_token, SLOTS
+### Community 1407 - "ObjectSizing"
+Cohesion: 0.29
+Nodes (7): CapType, object_sizing(), ObjectSizing, align, bytes, carvable, variable_size
 
-### Community 1408 - "VirtqDesc"
-Cohesion: 0.40
-Nodes (5): MadtInfo, found, lapic_ids, malformed, ncpus
+### Community 1408 - "VfsBackendStatus"
+Cohesion: 0.29
+Nodes (7): VfsBackendStatus, bytes, faults, magic, ops, rsvd, version
 
-### Community 1409 - "TaskControlBlock"
-Cohesion: 0.40
-Nodes (3): TaskControlBlock, SimpleTaskDeleter, TaskDeleter
+### Community 1409 - "VfsOpenMeta"
+Cohesion: 0.29
+Nodes (7): VfsOpenMeta, backend, handle, object_ino, perms, rsvd, size
+
+### Community 1410 - "VfsResolveResult"
+Cohesion: 0.29
+Nodes (7): VfsResolveResult, backend, mode, object_ino, parent_ino, rsvd, size
 
 ### Community 1411 - "test_syscall_affinity.cpp"
 Cohesion: 0.50
@@ -7141,81 +7176,133 @@ Nodes (4): derive_row(), find_ovmf(), lgraep(), run_all_classes.sh script
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-12-29T16-44-34Z, FINDINGS, PATCH
 
-### Community 1423 - "TSSBlock"
-Cohesion: 0.50
-Nodes (4): DeadlockNestedMutexLoad, PriorityInversionChain5, SchedulerStarvation, TEST_CLASS()
+### Community 1423 - "IcmpEchoReply"
+Cohesion: 0.29
+Nodes (7): IcmpEchoReply, ident, received, rx_tick, seq, src, net_icmp_last_reply()
 
 ### Community 1424 - "MsixCacheEntry"
 Cohesion: 0.50
 Nodes (4): PreallocWin, base, end, pml4
 
-### Community 1425 - "apply_shootdowns"
-Cohesion: 0.50
-Nodes (4): apply_shootdowns(), handle_sswi_ipi(), full_seq_commit, full_seq_snapshot
+### Community 1425 - "Nic"
+Cohesion: 0.29
+Nodes (7): Nic, driver_data, gateway, ip, mac, name, subnet
 
-### Community 1426 - "Caps"
-Cohesion: 0.50
-Nodes (4): Caps, apic, tsc_deadline, x2apic
+### Community 1426 - "TableLocal"
+Cohesion: 0.29
+Nodes (7): CarvedObjectCap, TableLocal, cap, level, path, path_len, phys
 
 ### Community 1427 - "MapOut"
-Cohesion: 0.50
-Nodes (4): RingRec, occupied, pages, phys
+Cohesion: 0.33
+Nodes (5): try_notify, wake_one, TaskControlBlock, peer_stale(), waiter_awakeable()
 
-### Community 1428 - "ProbeLatch"
-Cohesion: 0.50
-Nodes (4): SleepCtx, budget_ns, elapsed_ns, result
+### Community 1428 - "H2Event"
+Cohesion: 0.29
+Nodes (7): H2Event, a, b, c, depth, ev, gen
 
-### Community 1430 - "PeerCrossing"
-Cohesion: 0.50
-Nodes (4): PeerCrossing, completed, k_trips, receiver_id
+### Community 1430 - "validate_all"
+Cohesion: 0.33
+Nodes (7): name_empty(), name_eq(), name_len(), server_params_valid(), taskdefs_server_params_valid(), taskdefs_valid(), validate_all()
+
+### Community 1432 - "register_s5a_devfs_tests"
+Cohesion: 0.29
+Nodes (7): TestElfSym, st_info, st_name, st_other, st_shndx, st_size, st_value
 
 ### Community 1433 - "register_o1_scheduler_tests"
-Cohesion: 0.06
-Nodes (21): error_string(), SdfError, await_broker_ready(), broker_serving(), ensure_broker_serving(), register_cap_broker_live_tests(), register_cap_broker_tests(), register_proc_mgr_tests() (+13 more)
+Cohesion: 0.32
+Nodes (6): CNode, TaskControlBlock, install_tcb_cap(), run_tcb_task(), tcb_handle(), tcb_wait_settled()
 
-### Community 1435 - "OwnerCtx"
-Cohesion: 0.50
-Nodes (4): OwnerCtx, acquired_, gate_, sem_
+### Community 1434 - "test_task_metering.cpp"
+Cohesion: 0.33
+Nodes (3): TaskControlBlock, release_meter_task(), run_meter_task()
 
-### Community 1436 - "LifecycleWaitContext"
-Cohesion: 0.50
-Nodes (4): LifecycleWaitContext, child_id_, status_, woke_
+### Community 1435 - "test_mem_mgr_wire_parity.py"
+Cohesion: 0.52
+Nodes (6): kernel_enum(), kernel_value(), layout(), main(), pd_defines(), struct_fields()
 
-### Community 1437 - "qe_baseline_due"
-Cohesion: 0.50
-Nodes (4): qe_baseline_due(), qe_baseline_posted(), Whether any qe post carries a baseline tally. Pure.      A baseline tally is a q, Missing-baseline NEED gate pre-IMPL (#460). Pure.      True when no IMPL READY i
+### Community 1436 - "log_srv_bind_op"
+Cohesion: 0.33
+Nodes (6): LogSrvOp, log_srv_bind_op(), log_srv_fault_drop(), log_srv_probe_bind(), probe_loopback(), probe_meter()
 
-### Community 1438 - "net_virtq_used"
-Cohesion: 0.50
-Nodes (4): net_virtq_used, flags, idx, ring
+### Community 1437 - "PagerFaultMsg"
+Cohesion: 0.33
+Nodes (6): PagerFaultMsg, client_id, fault_flags, fault_id, fault_va, recv
 
-### Community 1440 - "SbiRet"
-Cohesion: 0.67
-Nodes (3): SbiRet, error, value
+### Community 1438 - "Msg"
+Cohesion: 0.33
+Nodes (6): Msg, arg0, arg1, path, sender_id, type
 
-### Community 1441 - "register_riscv64_test_suite"
-Cohesion: 0.67
-Nodes (3): SleepReq, tv_nsec, tv_sec
+### Community 1440 - "Reply"
+Cohesion: 0.33
+Nodes (6): Reply, data0, data1, data2, data3, result
 
-### Community 1442 - "Tombstone"
-Cohesion: 0.67
-Nodes (3): net_virtq_used_elem, id, len
+### Community 1441 - "VfsStatMeta"
+Cohesion: 0.33
+Nodes (6): VfsStatMeta, backend, ino, mode, rsvd, size
+
+### Community 1442 - "register_config_checks_tests"
+Cohesion: 0.27
+Nodes (3): register_config_checks_tests(), run_configuration_build_group(), register_shell_redirect_tests()
+
+### Community 1443 - "test_sched_admission.cpp"
+Cohesion: 0.47
+Nodes (4): Semaphore, TaskControlBlock, destroy_denied(), make_task()
 
 ### Community 1444 - "check"
-Cohesion: 1.00
-Nodes (3): counters_differ(), ResourceCounters, check
-
-### Community 1445 - "ExecContext"
 Cohesion: 0.67
-Nodes (3): TaskControlBlock, ExecContext, target_
+Nodes (3): ResField, name, ResourceCounters
 
-### Community 1449 - "IpcRctx"
-Cohesion: 0.67
-Nodes (3): IpcRctx, out_, peer_id_
+### Community 1445 - "PinnedWpCtx"
+Cohesion: 0.33
+Nodes (6): PinnedWpCtx, child_id_, child_on_, child_spin_, result_, status_
 
-### Community 1458 - "Rlimit"
-Cohesion: 0.67
-Nodes (3): Rlimit, rlim_cur, rlim_max
+### Community 1446 - "SequentialWaitContext"
+Cohesion: 0.33
+Nodes (6): SequentialWaitContext, child1_id_, child2_id_, result_, status1_, status2_
+
+### Community 1447 - "ScopeGuard"
+Cohesion: 0.47
+Nodes (4): Fn, ScopeGuard, active_, fn_
+
+### Community 1448 - "TaskControlBlock"
+Cohesion: 0.40
+Nodes (3): TaskControlBlock, SimpleTaskDeleter, TaskDeleter
+
+### Community 1449 - "PingPong"
+Cohesion: 0.40
+Nodes (5): PingPong, done, k_trips, receiver_id, samples
+
+### Community 1450 - "IrqOutcome"
+Cohesion: 0.40
+Nodes (5): IrqOutcome, fwd_irq, fwd_payload, got_forward, sent
+
+### Community 1451 - "test_load_balancer.cpp"
+Cohesion: 0.50
+Nodes (3): TaskControlBlock, destroy_queued_task(), make_queued_task()
+
+### Community 1452 - "test_serial_logic.cpp"
+Cohesion: 0.50
+Nodes (3): run_hal_serial_logic_group(), register_serial_logic_tests(), register_serial_rx_tests()
+
+### Community 1453 - "WaitpidTestContext"
+Cohesion: 0.40
+Nodes (5): WaitpidTestContext, blocked_, child_id_, status_, woke_
+
+### Community 1454 - "net_virtq_desc"
+Cohesion: 0.40
+Nodes (5): net_virtq_desc, addr, flags, len, next
+
+### Community 1456 - "CloseEntry"
+Cohesion: 0.50
+Nodes (4): CloseEntry, epoch, handle, rsvd
+
+### Community 1457 - "Scheduler::debugger_resume"
+Cohesion: 0.50
+Nodes (4): TaskControlBlock, Scheduler::canary_check_in_scheduler_hooks(), Scheduler::debug_park_stop(), Scheduler::debugger_resume()
+
+### Community 1458 - "register_mem_handover_tests"
+Cohesion: 0.50
+Nodes (3): register_mem_handover_tests(), register_pmm_tests(), run_memory_pmm_group()
 
 ### Community 1459 - "SETUP-GRAPHIFY.md — graphify + Obsidian + MCP Setup"
 Cohesion: 0.20
@@ -7232,6 +7319,14 @@ Nodes (6): AUDIT REPORT 2026-09-01T15-56-53Z, FINDINGS, iter-3 S1 fix verificati
 ### Community 1462 - "FramebufferTag"
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 20261001T063735Z, FINDINGS, PATCH
+
+### Community 1463 - "register_memory_determinism_tests"
+Cohesion: 0.50
+Nodes (3): register_memory_determinism_tests(), register_no_dynamic_alloc_tests(), run_memory_determinism_group()
+
+### Community 1464 - "OwnerCtx"
+Cohesion: 0.50
+Nodes (4): OwnerCtx, acquired_, gate_, sem_
 
 ### Community 1465 - "FINDINGS"
 Cohesion: 0.29
@@ -7257,9 +7352,9 @@ Nodes (8): 1. Architecture, 2. Servers, 3. opencode Variant, 4. Canonical Tool M
 Cohesion: 0.33
 Nodes (6): TopFrame, execs, ids, n, users, wall_ns
 
-### Community 1471 - "OCtx"
-Cohesion: 0.67
-Nodes (3): OCtx, gate_, mutex_
+### Community 1471 - "LifecycleWaitContext"
+Cohesion: 0.50
+Nodes (4): LifecycleWaitContext, child_id_, status_, woke_
 
 ### Community 1472 - "TaskQueue"
 Cohesion: 0.29
@@ -7285,17 +7380,17 @@ Nodes (8): 1. Ordering contract, 2. Per-arch mapping, 3. Error codes, 4. Hardeni
 Cohesion: 0.22
 Nodes (8): 1. Why, 2. How to run, 3.1 Test seam (issue #717), 3. Kernel side (`src/kernel/gcov/gcov_handler.cpp`), 4. Host side (`tools/coverage_report.py`), 5. Known limitations (Phase B), 6. Phase A (implemented, issue #147), Dynamic Test Coverage
 
-### Community 1478 - "IPC, Synchronisation & Deferred-Switch Contracts"
-Cohesion: 0.22
-Nodes (9): 1.1 Send-path rollback (VULN-IPC-01) [IMPLEMENTED], 1. Message-Queue Model, 2.1 IPC wake sweep: busy-defer + persistence backstop (issue #642,, 2. `send_sync` Contract, 3. Mutex / PCP Contract, 4. Deferred-Switch Machinery (carrier for IPC blocking), 5. Sync Audit Findings (status ledger), 6. Gaps (+1 more)
+### Community 1478 - "qe_baseline_due"
+Cohesion: 0.50
+Nodes (4): qe_baseline_due(), qe_baseline_posted(), Whether any qe post carries a baseline tally. Pure.      A baseline tally is a q, Missing-baseline NEED gate pre-IMPL (#460). Pure.      True when no IMPL READY i
 
 ### Community 1479 - "Contributor License Agreement (CLA) for NexIOS RTOS"
 Cohesion: 0.25
 Nodes (7): 1. Definitions, 2. Grant of Copyright License, 3. Grant of Patent License, 4. Ownership and Flexibility, 5. Your Warranties, 6. No Warranty (As-Is), Contributor License Agreement (CLA) for NexIOS RTOS
 
 ### Community 1480 - "idt.cpp"
-Cohesion: 0.19
-Nodes (24): AuthStepResult, Scheduler::auth_verify_step(), deliver_task_death, latch_task_death, release_zombie, switch_away_from_terminating, task_at, terminate_err (+16 more)
+Cohesion: 0.10
+Nodes (32): wake_reply_waiters_of, Scheduler::charge_task_memory(), Scheduler::credit_task_memory(), Scheduler::release_memory_pages(), Scheduler::current_index(), current_task, deliver_task_death, latch_task_death (+24 more)
 
 ### Community 1481 - "VirtualAddress"
 Cohesion: 0.22
@@ -7309,9 +7404,9 @@ Nodes (3): AUDIT REPORT 2026-09-29T161047Z, FINDINGS, PATCH
 Cohesion: 0.11
 Nodes (17): ACtx, gate_, m1_, BCtx, gate_, m2_, CCtx, gate_ (+9 more)
 
-### Community 1484 - "SCtx"
-Cohesion: 0.67
-Nodes (3): SCtx, out_, recv_
+### Community 1484 - "net_packet_desc"
+Cohesion: 0.50
+Nodes (4): net_packet_desc, flags, len, slot
 
 ### Community 1485 - "shell_task_main"
 Cohesion: 0.13
@@ -7349,13 +7444,29 @@ Nodes (6): GRAPHIFY_GRAPH, OBSIDIAN_VAULT_PATH, npx, /opt/homebrew/opt/python@3.
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-10-01T082925Z, FINDINGS, PATCH
 
-### Community 1496 - "test_keyboard_decode.cpp"
-Cohesion: 0.03
-Nodes (73): mapping_count, handle, death_syscall(), TaskControlBlock, iommu_map_happy_entry(), iommu_map_matrix_entry(), iommu_unmap_dispatch_entry(), register_cap_iommu_tests() (+65 more)
+### Community 1494 - "net_virtq_avail"
+Cohesion: 0.50
+Nodes (4): net_virtq_avail, flags, idx, ring
 
-### Community 1497 - "TestElfSym"
-Cohesion: 0.47
-Nodes (4): Fn, ScopeGuard, active_, fn_
+### Community 1495 - "net_virtq_used"
+Cohesion: 0.50
+Nodes (4): net_virtq_used, flags, idx, ring
+
+### Community 1496 - "test_keyboard_decode.cpp"
+Cohesion: 0.08
+Nodes (26): handle, death_syscall(), irq_waiter_entry(), irq_waiter_entry_cfg(), irq_notify_waiter_entry(), ioport_grant_attempt(), ioport_grant_happy_entry(), pager_syscall() (+18 more)
+
+### Community 1497 - "Tombstone"
+Cohesion: 0.67
+Nodes (3): Tombstone, owner_gen, owner_id
+
+### Community 1498 - "EdfReadyList"
+Cohesion: 0.67
+Nodes (3): EdfReadyList, head_, TaskControlBlock
+
+### Community 1499 - "ExecContext"
+Cohesion: 0.67
+Nodes (3): TaskControlBlock, ExecContext, target_
 
 ### Community 1500 - "main"
 Cohesion: 0.52
@@ -7369,9 +7480,17 @@ Nodes (4): AUDIT REPORT 2026-08-25T15:05:22Z, DECISION: APPROVED, FINDINGS, PATC
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 2026-08-25T17-01-35Z, DECISION: APPROVED, FINDINGS, PATCH
 
+### Community 1503 - "install_frame"
+Cohesion: 0.67
+Nodes (3): FrameCap, TaskControlBlock, install_frame()
+
 ### Community 1506 - "demo.cpp"
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 20260825T060240Z, DECISION: APPROVED, FINDINGS, PATCH
+
+### Community 1507 - "IpcRctx"
+Cohesion: 0.67
+Nodes (3): IpcRctx, out_, peer_id_
 
 ### Community 1508 - "AUDIT REPORT 20260903-165844"
 Cohesion: 0.40
@@ -7396,10 +7515,6 @@ Nodes (4): AUDIT REPORT 2026-08-30T20-03-11Z, FINDINGS, PATCH, VERIFIED (no find
 ### Community 1513 - ".push"
 Cohesion: 0.40
 Nodes (4): AUDIT REPORT 2026-08-30T20-40-06Z, FINDINGS, PATCH, VERIFICATION OF ITERATION-1 FINDINGS (all re-checked)
-
-### Community 1515 - ".operator()"
-Cohesion: 0.33
-Nodes (6): IcmpHeader, checksum, code, ident, seq, type
 
 ### Community 1516 - "RegsCommand"
 Cohesion: 0.40
@@ -7433,9 +7548,9 @@ Nodes (4): AUDIT REPORT 20260920T190825Z, FINDINGS, PATCH, VERIFIED CLEAN (no fi
 Cohesion: 0.19
 Nodes (14): audit(), check_config(), main(), picolibc(), Mirror `make user-rust-hello` (x86_64 only, needs bootstrapped toolchain)., Dispatch one named check., Run a command from the repo root, echoing it first., Mirror `make check-config` (validates nexios_config.h). (+6 more)
 
-### Community 1527 - "register_cap_tcb_tests"
-Cohesion: 0.20
-Nodes (10): CNode, TaskControlBlock, install_tcb_cap(), register_cap_tcb_tests(), register_tcb_control_tests(), run_tcb_task(), tcb_handle(), tcb_wait_settled() (+2 more)
+### Community 1529 - "Rlimit"
+Cohesion: 0.67
+Nodes (3): Rlimit, rlim_cur, rlim_max
 
 ### Community 1530 - "AUDIT REPORT 2026-09-01T15-23-23Z"
 Cohesion: 0.50
@@ -7493,9 +7608,25 @@ Nodes (3): AUDIT REPORT 2026-09-01T163155Z, FINDINGS, PATCH
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-09-01T07-20-38Z, FINDINGS, PATCH
 
+### Community 1544 - "SleepReq"
+Cohesion: 0.67
+Nodes (3): SleepReq, tv_nsec, tv_sec
+
+### Community 1545 - "OCtx"
+Cohesion: 0.67
+Nodes (3): OCtx, gate_, mutex_
+
 ### Community 1546 - "install_dest_cspace"
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-09-01T15-12-36Z, FINDINGS, PATCH
+
+### Community 1547 - "SCtx"
+Cohesion: 0.67
+Nodes (3): SCtx, out_, recv_
+
+### Community 1548 - "tls_yield"
+Cohesion: 0.67
+Nodes (3): read_live_tls(), tls_ping_body(), tls_yield()
 
 ### Community 1549 - "LifecycleWaitContext"
 Cohesion: 0.15
@@ -7506,8 +7637,8 @@ Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-09-01T15-23-23Z, FINDINGS, PATCH
 
 ### Community 1552 - "ACtx"
-Cohesion: 0.02
-Nodes (60): arch::early_irq_init(), EarlyIrqResult, fm_cleanup(), fm_write_file(), register_aarch64_tests(), irq_cap_vector_max(), irq_cap_vector_min(), irq_cap_vector_valid() (+52 more)
+Cohesion: 0.06
+Nodes (26): InterruptVector, ISRHandler, IDT::init(), IDT::register_handler(), IDT::register_handler_raw(), make_entry(), ap_main(), bring_up() (+18 more)
 
 ### Community 1553 - "AUDIT REPORT 20260914-211525"
 Cohesion: 0.50
@@ -7573,10 +7704,6 @@ Nodes (3): AUDIT REPORT 20260915-181504, CHECKS (1-7) disposition, FINDINGS
 Cohesion: 0.50
 Nodes (3): FINDINGS, SIL 3 Audit Report — NexIOS issue #184 bring-up patch, VERIFICATION (read-only)
 
-### Community 1570 - "ExecContext"
-Cohesion: 0.40
-Nodes (5): WaitpidTestContext, blocked_, child_id_, status_, woke_
-
 ### Community 1572 - "AUDIT REPORT 20260916T185611Z"
 Cohesion: 0.50
 Nodes (3): AUDIT REPORT 2026-09-19T09-43-44Z, CHECKS, FINDINGS
@@ -7594,8 +7721,8 @@ Cohesion: 0.50
 Nodes (3): AUDIT REPORT 20261002-145523, CHECKS, FINDINGS
 
 ### Community 1691 - "libfdt.h"
-Cohesion: 0.28
-Nodes (8): TaskControlBlock, fill_queue(), IpcCtx, out_, peer_id_, register_blocked_receiver(), register_ipc_tests(), spawn_draining_receiver()
+Cohesion: 0.32
+Nodes (7): TaskControlBlock, fill_queue(), IpcCtx, out_, peer_id_, register_blocked_receiver(), spawn_draining_receiver()
 
 ### Community 1692 - "AUDIT REPORT 20260915-175650"
 Cohesion: 0.50
@@ -7658,7 +7785,7 @@ Cohesion: 0.50
 Nodes (3): Active cautions (curated digest — read at session start; cap ~12 lines), Entry format, LEARNINGS — Knowledge Base (FEEDBACK transition artifact)
 
 ### Community 1717 - "concepts.hpp"
-Cohesion: 0.20
+Cohesion: 0.22
 Nodes (9): Anchor (wall clock), Bounded wait, Cancellation exactness (INV-T5), Lifecycle / epoch / tombstones, Shipped state (issue #194 M6), timer-srv — Timer/Event Externalization Proxy (issue #194), Wake model (server), What stays in kernel (decided) (+1 more)
 
 ### Community 1718 - "register_config_checks_tests"
@@ -7684,10 +7811,6 @@ Nodes (4): asid_alloc(), asid_free(), live_claim(), live_clear()
 ### Community 1813 - "v0.3.11 — BufferPool +1 PMM Leak (Completed 2026-08-06)"
 Cohesion: 0.67
 Nodes (3): BufferPool user-stack PT-page +1 leak (FIXED 2026-08-06 — ZERO PMM WARNs), v0.3.11 — BufferPool +1 PMM Leak (Completed 2026-08-06), v0.3.11 — Released (BufferPool +1 PMM leak + Test-Suite Compliance + Notify deadlock fix)
-
-### Community 1814 - "TaskControlBlock::init_sporadic_server"
-Cohesion: 0.13
-Nodes (20): sys_alarm(), sys_clock_gettime(), sys_gettod(), sys_nanosleep(), alarm(), clock_gettime(), gettimeofday(), map_err() (+12 more)
 
 ### Community 1816 - "IpcCtx"
 Cohesion: 0.39
@@ -7876,10 +7999,6 @@ Nodes (6): ASSESSMENT, AUDIT REPORT 2026-10-10T14-25-08Z, FINDINGS, RE-AUDIT SCO
 ### Community 1963 - "GDTEntry"
 Cohesion: 0.33
 Nodes (5): AUDIT REPORT 2026-10-17T18-50-45Z, EVIDENCE, FINDINGS, PATCH, VERIFICATION (static only — no QEMU/make run)
-
-### Community 1965 - "TEST_CLASS"
-Cohesion: 0.13
-Nodes (6): IrqLatencyHistogram::dump(), Case, expect, wall_ns, register_kernel_top_tests(), run_kernel_top_group()
 
 ### Community 1966 - "AUDIT REPORT 2026-10-03T15-25-29Z"
 Cohesion: 0.33
@@ -8110,8 +8229,8 @@ Cohesion: 0.40
 Nodes (4): AUDIT REPORT 2026-10-20T12-10-02Z, CHECK DISPOSITIONS, FINDINGS, PATCH
 
 ### Community 2075 - "test_procfs_ops.cpp"
-Cohesion: 0.19
-Nodes (17): _acquire(), append_row(), class_of(), history_path_for(), main(), prefix_for(), Path, Append one row (no trailing newline required) atomically. (+9 more)
+Cohesion: 0.05
+Nodes (51): compressRequestMessages(), compressResultPart(), DenseWorker, __dirname, __filename, isNexiosProject(), KEEP_RECENT, maybeCompressText() (+43 more)
 
 ### Community 2084 - "register_kernel_top_tests"
 Cohesion: 0.60
@@ -8410,24 +8529,24 @@ Cohesion: 0.53
 Nodes (4): gate2(), qe_attributed(), qe_commit(), check_no_cross_edits.sh script
 
 ## Knowledge Gaps
-- **9516 isolated node(s):** `entrypoint.sh script`, `/opt/homebrew/opt/python@3.14/bin/python3.14`, `GRAPHIFY_GRAPH`, `npx`, `OBSIDIAN_VAULT_PATH` (+9511 more)
+- **9704 isolated node(s):** `entrypoint.sh script`, `/opt/homebrew/opt/python@3.14/bin/python3.14`, `GRAPHIFY_GRAPH`, `npx`, `OBSIDIAN_VAULT_PATH` (+9699 more)
   These have ≤1 connection - possible missing edges or undocumented components.
-- **414 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **423 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Scheduler` connect `Scheduler / Daemon Management` to `ProcFS PID Dir`, `PeerCrossing`, `AArch64 CPUID`, `ProcFS / PMM Stats`, `GDT / Segment Registers`, `Sporadic Server`, `RISC-V / AArch64 Rand`, `RISC-V Timer`, `test_park_seam.cpp`, `RingRec`, `PCI Enumeration / BAR`, `idt.cpp`, `VirtualAddress`, `pthread_verify.c`, `aarch64_2test__stubs_8cpp.js`, `Coding Style / Ensure Assert`, `test_sched_policy_srv.cpp`, `Tmpfs I/O Timeout`, `bootinfo_8hpp.js`, `classarch_1_1_keyboard.js`?**
-  _High betweenness centrality (0.020) - this node is a cross-community bridge._
-- **Why does `APIC` connect `Bit Manipulation HAL` to `Timer / Interrupt HAL`, `FPU Multi-Task Tests`, `apple-sdk.cpp`, `SporadicServer 14-Test Suite`, `RISC-V / AArch64 Rand`?**
-  _High betweenness centrality (0.007) - this node is a cross-community bridge._
-- **Why does `snapshot_restore()` connect `Memory Diagnostics / PMM` to `Tombstone`, `Physical Memory Manager`, `PCI Enumeration / BAR`, `VMM / DMA Scatter-Gather`, `Memory Pool Allocator`, `DMA / Tmpfs Tests`, `ProcFS PID Dir`, `Resource Tracker / Test Isolation`, `Scheduler Validation / Logger`, `ProcFS / PMM Stats`, `Driver Framework`, `MsixTableEntry`, `RISC-V Timer`, `register_memory_integrity_tests`?**
+- **Why does `Scheduler` connect `Scheduler / Daemon Management` to `ProcFS PID Dir`, `GDT / Segment Registers`, `Sporadic Server`, `RISC-V / AArch64 Rand`, `RISC-V Timer`, `Scheduler Validation / Logger`, `PCI Enumeration / BAR`, `idt.cpp`, `VirtualAddress`, `Memory Pool Allocator`, `pthread_verify.c`, `aarch64_2interrupt__controller_8cpp.js`, `Coding Style / Ensure Assert`, `test_sched_policy_srv.cpp`, `arp_8hpp.js`, `Tmpfs I/O Timeout`, `bootinfo_8hpp.js`, `Daemon Manager Entry`, `classarch_1_1_keyboard.js`?**
+  _High betweenness centrality (0.022) - this node is a cross-community bridge._
+- **Why does `APIC` connect `Bit Manipulation HAL` to `Timer / Interrupt HAL`, `Test Infrastructure / Address Space`, `FPU Multi-Task Tests`, `test_sched_admission.cpp`, `get_tpr_class`?**
   _High betweenness centrality (0.007) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `info` (e.g. with `vprint` and `init`) actually correct?**
   _`info` has 2 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `entrypoint.sh script`, `/opt/homebrew/opt/python@3.14/bin/python3.14`, `GRAPHIFY_GRAPH` to the rest of the system?**
-  _9974 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _10182 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `Hardware Abstraction Layer` be split into smaller, more focused modules?**
   _Cohesion score 0.02631578947368421 - nodes in this community are weakly interconnected._
 - **Should `Test Infrastructure / Address Space` be split into smaller, more focused modules?**
-  _Cohesion score 0.11764705882352941 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.021968253968253967 - nodes in this community are weakly interconnected._
+- **Should `Scheduler / Daemon Management` be split into smaller, more focused modules?**
+  _Cohesion score 0.010070631123262702 - nodes in this community are weakly interconnected._

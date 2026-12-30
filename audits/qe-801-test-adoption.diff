@@ -1,0 +1,69 @@
+--- a/src/kernel/test/test_sched_helpers.hpp	2026-12-30 04:26:14
++++ b/src/kernel/test/test_sched_helpers.hpp	2026-12-30 04:26:14
+@@ -151,7 +151,7 @@
+     arch::IrqGuard guard;
+     auto *original = Scheduler::current_task();
+     Scheduler::set_current(task);
+-    __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
++    ::kernel::Scheduler::SwSlots::request_yield_to(task.id);
+     Scheduler::set_current(*original);
+     // set_current(task) re-enqueued `original` (the harness) into the ready
+     // queue because it was RUNNING at the time.  We restored it as current
+@@ -231,8 +231,7 @@
+     while (Scheduler::is_current_on_any_cpu(task)) {
+         if (arch::Timer::ticks() - ticks0 >= tick_budget)
+             return false;
+-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+-                         __ATOMIC_RELEASE);
++        ::kernel::Scheduler::SwSlots::request_yield_to(task->id);
+         arch::hlt();
+     }
+     return true;
+@@ -430,8 +429,7 @@
+         return;
+     while (TaskControlBlock::is_valid(task) &&
+            task->state != TaskState::TERMINATED) {
+-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+-                         __ATOMIC_RELEASE);
++        ::kernel::Scheduler::SwSlots::request_yield_to(task->id);
+         arch::hlt();
+     }
+ }
+@@ -474,8 +472,7 @@
+             Logger::raw_write("\n");
+             return false;
+         }
+-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+-                         __ATOMIC_RELEASE);
++        ::kernel::Scheduler::SwSlots::request_yield_to(task->id);
+         arch::hlt();
+     }
+     return true;
+@@ -514,8 +511,7 @@
+         if (arch::Timer::ticks() - ticks0 >= tick_budget) {
+             return false;
+         }
+-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
+-                         __ATOMIC_RELEASE);
++        ::kernel::Scheduler::SwSlots::request_yield_any();
+         arch::hlt();
+     }
+ }
+--- a/src/kernel/test/test_testrunner.cpp	2026-12-30 04:26:14
++++ b/src/kernel/test/test_testrunner.cpp	2026-12-30 04:26:14
+@@ -115,6 +115,7 @@
+     // Let receiver drain remaining messages
+     for (int h = 0; h < 50; ++h) {
+         Scheduler::reschedule();
++        ::kernel::Scheduler::SwSlots::request_yield_any();
+         arch::hlt();
+     }
+     ipc_test_done_ = true;
+@@ -199,6 +200,7 @@
+     // drift while keeping the drain-before-break logic.
+     for (int h = 0; h < 500; ++h) {
+         Scheduler::reschedule();
++        ::kernel::Scheduler::SwSlots::request_yield_any();
+         arch::hlt();
+         if (ipc_recv_count_ > IPC_MAX_QUEUE_MSG)
+             break;

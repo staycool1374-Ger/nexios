@@ -56,6 +56,8 @@ extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_kernel_cr3;
 extern bool scheduler_need_resched[CONFIG_MAX_CPUS];
+extern uint64_t scheduler_yield_target[CONFIG_MAX_CPUS];
+extern bool scheduler_yield_any[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_force_apply[CONFIG_MAX_CPUS];
 }
 
@@ -1049,9 +1051,11 @@ class Scheduler {
     /// @brief Checks if a context switch is needed (reschedule flag).
     /// @return True if a switch is pending.
     static bool needs_switch() noexcept;
-    /// @brief Selects the next task to run according to RM policy.
-    /// @return Pointer to the next TaskControlBlock.
-    static TaskControlBlock *next_task() noexcept;
+    /// @brief Selects next task; nonzero floor_prio (#801) rejects strictly
+    ///        lower bitmap candidates without dequeue unless id == yield_target_id.
+    /// @return Pointer to the next TaskControlBlock, or nullptr if floored.
+    static TaskControlBlock *next_task(uint64_t floor_prio = 0,
+                                       uint64_t yield_target_id = 0) noexcept;
     /// @brief Sets the current running task.
     /// @param task Reference to the task to set as current.
     static void set_current(TaskControlBlock &task) noexcept;
@@ -1776,24 +1780,30 @@ struct SwSlots {
     static uint64_t &generation() {
         return scheduler_switch_generation[this_cpu()];
     }
+    /// @brief Task-context yield marker (INV-YIELD-LATCH-1, #801).
     static bool &need_resched() {
         return scheduler_need_resched[this_cpu()];
     }
+    /// @brief Explicit lower handoff tokens (#801); helpers set these.
+    static uint64_t &yield_target() {
+        return scheduler_yield_target[this_cpu()];
+    }
+    static bool &yield_any() {
+        return scheduler_yield_any[this_cpu()];
+    }
+    /// @brief Atomic task-context yield request (#801): no tick race.
+    static void request_yield_any() noexcept;
+    static void request_yield_to(uint64_t target_id) noexcept;
     static uint64_t &force_apply() {
         return scheduler_force_apply[this_cpu()];
     }
 };
-    /// @brief AP dispatch-only tick body (issue #25 C1): runs
-    ///        rate_monotonic_schedule() on the AP's own state.  No
-    ///        accounting/deadlines/watchdogs/zombies/sporadic (BSP-only).
-    static void ap_tick() noexcept;
-    /// @brief #706 INV-1a: repair THIS CPU's published current cache from
-    ///        its own live RSP (the INV-1 authority).  Called only by the
-    ///        owning CPU after a quiesce-cancelled arm; repoints only to the
-    ///        true stack owner, or to own idle when the cached task
-    ///        provably does not hold the live SP.  Never repoints away from
-    ///        a task whose stack holds the live SP (INV-197).  No lock, no
-    ///        allocation, bounded scan (≤ task_count()).
+    /// @brief AP dispatch-only tick body (#25 C1, #801 yield tokens).
+    static void ap_tick(bool yield_hint, bool consume_need_resched,
+                        bool yield_any = false,
+                        uint64_t yield_target = 0) noexcept;
+    /// @brief #706 INV-1a: repair THIS CPU's published current from its own
+    ///        live RSP after a quiesce-cancelled arm (INV-197, bounded).
     static void reconcile_own_current_from_rsp() noexcept;
 
   private:
@@ -2126,8 +2136,11 @@ struct SwSlots {
     ///        PfA-A: stored in the injected TestContext (see set_test_active).
 #endif
 
-    /// @brief Performs rate-monotonic scheduling decision.
-    static void rate_monotonic_schedule() noexcept;
+    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1).
+    static void rate_monotonic_schedule(bool yield_hint,
+                                        bool consume_need_resched,
+                                        bool yield_any = false,
+                                        uint64_t yield_target = 0) noexcept;
 
     /// @brief Publish a cross-CPU wake to CPU cpu's mailbox ring, then
     ///        IPI it (issue #25 C1).  Caller holds NO mailbox lock (taken
@@ -2181,9 +2194,7 @@ extern uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS];
 extern uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS];
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS];
-/// @brief Valid stack window of the save target published with the arm
-///        (#718 INV-SAVE-OWNER-1; 0 = none).  Read by the runner-change
-///        hook, cleared with the arm.
+/// @brief Save-target stack window (#718 INV-SAVE-OWNER-1).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS];
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
@@ -2192,30 +2203,17 @@ extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
 ///        (publish-then-bump-then-arm protocol; asm re-verifies before apply).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS];
-/// @brief Static kernel PML4 (physical).  isr_stubs.asm falls back to this when
-///        scheduler_load_cr3_from is null/outdated while returning to the
-///        kernel/harness context.
+/// @brief Static kernel PML4 fallback for isr_stubs.asm.
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_kernel_cr3;
-/// @brief Per-CPU reschedule request flag (task-context producers; each
-///        CPU's timer ISR is the sole publisher of its own switch buffer —
-///        the single-writer-per-tick discipline from the two-publisher fix).
+/// @brief Per-CPU task-context reschedule request flag (single-writer tick).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern bool scheduler_need_resched[CONFIG_MAX_CPUS];
-/// @brief Per-CPU one-shot force-apply for terminate-driven arms (issue
-///        #221).  Set by switch_away_from_terminating when it publishes (or
-///        keeps) a switch-away arm; the riscv64 trap epilogue applies the
-///        pending arm unconditionally while set, then clears it.  Without
-///        this, a terminating task's epilogue can gate-skip the arm and
-///        sret back into the dead task (double-fault park, IRQs masked).
+/// @brief #221: one-shot force-apply for terminate-driven arms.
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 extern uint64_t scheduler_force_apply[CONFIG_MAX_CPUS];
-/// @brief Current ISR nesting depth (single-core archs ONLY: the plain
-///        global in global_state.cpp, read via isr_nesting_own()).
-///        On x86_64 the depth lives in per_cpu[cpu].isr_nesting_depth
-///        (gs:0x20, issue #27) with NO global definition — any bare use
-///        here fails to link by design (migration proof).  Do not add
-///        readers of this symbol; use isr_nesting_own().
+/// @brief ISR nesting depth (single-core archs only; use isr_nesting_own()).
+///        x86_64 keeps it in per_cpu[cpu].isr_nesting_depth (gs:0x20, #27).
 // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
 #if !defined(CONFIG_ARCH_X86_64)
 extern uint64_t isr_nesting_depth;

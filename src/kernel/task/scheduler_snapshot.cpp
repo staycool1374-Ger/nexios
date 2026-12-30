@@ -158,8 +158,6 @@ void Scheduler::capture_percpu(SchedPerCpuPod &out) noexcept {
 }
 
 void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
-    // BSP current ([0]) is owned by the RSP-match re-identification
-    // (restore_state) — never overwrite it here.
     for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
         TaskControlBlock *t = src.current[c];
         if (t && t->magic == TaskControlBlock::TCB_MAGIC &&
@@ -178,19 +176,18 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
         scheduler_load_kstack_base[c] = src.load_kstack_base[c];
         scheduler_load_kstack_top[c] = src.load_kstack_top[c];
         scheduler_switch_generation[c] = src.switch_generation[c];
-        scheduler_need_resched[c] = src.need_resched[c] != 0;
+        scheduler_need_resched[c] = false;
+        scheduler_yield_any[c] = false;
+        scheduler_yield_target[c] = 0;
         __atomic_store_n(&scheduler_save_stack_base[c], src.save_stack_base[c],
                          __ATOMIC_RELEASE);
         __atomic_store_n(&scheduler_save_stack_top[c], src.save_stack_top[c],
                          __ATOMIC_RELEASE);
         uint64_t *save = reinterpret_cast<uint64_t *>(src.save_rsp_to[c]);
         scheduler_save_rsp_to[c] = save;
-        // Issue #718 INV-APPLY-2: restore rewrites the AP arm/generation
-        // (after the snapshot tick rewind); bump/clear the apply-defer
-        // episode so a pre-rewind validator store cannot be trusted.
+        // #718 INV-APPLY-2: invalidate pre-rewind validator stores.
         gs::apply_gate_episode_reset_cpu(c);
-        // #718 INV-SAVE-OWNER-1: re-validate the restored arm against the
-        // restored current's saved RSP (0 = fail closed -> discard).
+        // #718 INV-SAVE-OWNER-1: re-validate arm against saved RSP.
         {
             TaskControlBlock *t = __atomic_load_n(&kernel::cpu_ctx(c).current,
                                                   __ATOMIC_ACQUIRE);
@@ -271,6 +268,8 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
     __atomic_store_n(&scheduler_save_rsp_to[0], (uint64_t *)nullptr,
                      __ATOMIC_RELEASE);
     __atomic_store_n(&scheduler_need_resched[0], false, __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_yield_any[0], false, __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_yield_target[0], 0ULL, __ATOMIC_RELEASE);
     // Issue #513: deliberately LEAVE load_kstack_base/top untouched here.
     // Zeroing them strands a live user task that resumes without an
     // intervening switch_to_task (its next trap would park on slot==0).

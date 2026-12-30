@@ -1,0 +1,7 @@
+# Context-compression tooling used by tools/context_tools.py and the
+# nexios-context MCP server (tools/context_mcp_server.py).
+# Install into the repo-local venv:
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+densely>=0.2.2
+supercompress>=0.5.0
+mcp>=1.0

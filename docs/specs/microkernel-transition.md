@@ -103,6 +103,63 @@ tracking issue; it is never presented as already true.
 | Process mgmt | `FORK/EXEC/WAITPID/KILL/GETPID` in kernel | proc-mgr PD over TCB/VSpace mechanisms | F11 |
 | Syscalls | `MAX_SYSCALL = 105` (`syscall/syscall.hpp:SyscallNumber`) | closed certified set (§3) | #49 |
 
+### 2.1 Authoritative release profile (WP1)
+
+`tools/meson/release-profile.tsv` is the machine-checked twin of this table;
+both change in the same commit. Statuses: `ENFORCED` (shipped default == target,
+including arch-scoped fail-closed `target=0`), `PENDING:WPn` (target flip owned by
+WPn), `TEST_ONLY` (debug-only fault injection), `HARD_ERROR` (retired `#error`).
+Spec-only rows (no knob yet): WP6 `PdRole::IRQ_MUX` / `userspace/irq-mux.c`
+(direct delivery invariant, per-line NOTIFY bitmask), WP7 certified syscall
+surface, WP8 passive-server donation / SDF RPC bounds, WP9 final 2x3 + audit.
+
+| Subsystem | Knob(s) | Debug / Release | Target | PD ELF / role | Kernel mechanism retained | SDF composition row | Fallback status | Owner WP |
+|---|---|---|---|---|---|---|---|---|
+| time | `CONFIG_TIMER_SRV` | 1 / 1 | 1 | PdRole::TIMER_SRV / bin/timer-srv.c.elf | tick + budget + timeout faults | declared | `hard-error` | WP1 |
+| vfs | `CONFIG_VFS_SRV` | 1 / 1 | 1 | PdRole::VFS_SRV / bin/vfsd.c.elf | fd-table + authorize + per-open channel transport | declared | `pending:WP9` | WP1 |
+| block | `CONFIG_BLOCK_SRV` | 1 / 1 | 1 | PdRole::BLOCK_SRV / bin/block-srv.c.elf | SDF cap routing + channel transport | declared | `pending:WP9` | WP1 |
+| serial | `CONFIG_SERIAL_TX_SHM` | 1 / 1 | 1 | - / - | SHM ring transport + panic raw output | kernel mechanism | `pending:WP9` | WP1 |
+| serial | `CONFIG_DRIVER_PD_SERIAL` | 1 / 1 | 1 | PdRole::SERIAL / bin/serial-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
+| rtc | `CONFIG_DRIVER_PD_RTC` | 1 / 1 | 1 | PdRole::RTC / bin/rtc-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
+| fb | `CONFIG_DRIVER_PD_FB` | 1 / 1 | 1 | PdRole::FB / bin/console.c.elf | panic raw write only | declared | `pending:WP9` | WP1 |
+| net | `CONFIG_DRIVER_PD_NET` | 1 / 1 | 1 | PdRole::NET / bin/net-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
+| kbd | `CONFIG_DRIVER_PD_KBD (x86_64)` | 1 / 1 | 1 | PdRole::KBD / bin/kbd-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
+| kbd | `CONFIG_DRIVER_PD_KBD (aarch64)` | 0 / 0 | 0 | PdRole::KBD / bin/kbd-pd.c.elf | fail-closed off-x86 | declared | `hard-error` | WP1 |
+| kbd | `CONFIG_DRIVER_PD_KBD (riscv64)` | 0 / 0 | 0 | PdRole::KBD / bin/kbd-pd.c.elf | fail-closed off-x86 | declared | `hard-error` | WP1 |
+| term | `CONFIG_TERM_SRV` | 0 / 0 | 0 | - / - | panic raw write only | kernel mechanism | `hard-error` | WP1 |
+| block | `CONFIG_DRIVER_PD_BLOCK` | 0 / 0 | 0 | - / - | none (block-srv sole owner) | kernel mechanism | `hard-error` | WP1 |
+| time | `CONFIG_TIMER_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| vfs | `CONFIG_VFS_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| block | `CONFIG_BLOCK_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| driver | `CONFIG_DRIVER_PD_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| proc | `CONFIG_PROC_MGR_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| sync | `CONFIG_SYNC_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| shm | `CONFIG_SHM_MGR_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| entropy | `CONFIG_ENTROPY_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| sched | `CONFIG_SCHED_POLICY_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| log | `CONFIG_LOG_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
+| memory | `CONFIG_MEM_MGR_BOOTSTRAP` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | boot handover + fixed pools | declared | `pending:WP2` | WP2 |
+| memory | `CONFIG_STATIC_POOLS_ONLY` | 0 / 0 | 1 | - / - | post-freeze PMM deny | kernel mechanism | `pending:WP2` | WP2 |
+| memory | `CONFIG_MEM_MGR_SRV` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | handover target + MemRpc serve (ALLOC/STATS; FREE unsupported) | declared | `pending:WP2` | WP2 |
+| proc | `CONFIG_PROC_MGR` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | clone/ELF/waitpid/trap mechanism in caller context | declared | `pending:WP3` | WP3 |
+| proc | `CONFIG_PROC_MGR_CARVE_FORK` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | retype + VSPACE_MAP mechanism | declared | `pending:WP3` | WP3 |
+| supervision | `CONFIG_SUPERVISOR` | 1 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | death latch + TCB suspend/resume | declared | `pending:WP4` | WP4 |
+| supervision | `CONFIG_DAEMON_CRASH_RESTART` | 0 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | SDF compose/rebind mechanism | declared | `pending:WP4` | WP4 |
+| sync | `CONFIG_SYNC_SRV` | 1 / 0 | 1 | PdRole::SYNC_SRV / bin/sync-srv.c.elf | Notify wake + death/restart | declared | `pending:WP5` | WP5 |
+| shm | `CONFIG_SHM_MGR` | 0 / 0 | 1 | PdRole::SHM_MGR / bin/shm-mgr.c.elf | capability map + ring header/epoch check | declared | `pending:WP5` | WP5 |
+| shm | `CONFIG_SHM_MGR_ENFORCE` | 0 / 0 | 1 | PdRole::SHM_MGR / bin/shm-mgr.c.elf | capability map + ring epoch check | declared | `pending:WP5` | WP5 |
+| entropy | `CONFIG_ENTROPY_SRV` | 0 / 0 | 1 | PdRole::ENTROPY_SRV / bin/entropy-srv.c.elf | hardware entropy mechanism | declared | `pending:WP5` | WP5 |
+| entropy | `CONFIG_ENTROPY_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::ENTROPY_SRV / bin/entropy-srv.c.elf | hardware entropy mechanism | declared | `pending:WP5` | WP5 |
+| sched | `CONFIG_SCHED_POLICY_SRV` | 0 / 0 | 1 | PdRole::SCHED_POLICY_SRV / bin/sched-policy.c.elf | admission/clamp/mutation mechanism | declared | `pending:WP5` | WP5 |
+| sched | `CONFIG_SCHED_POLICY_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::SCHED_POLICY_SRV / bin/sched-policy.c.elf | admission/clamp/mutation mechanism | declared | `pending:WP5` | WP5 |
+| log | `CONFIG_LOG_SRV` | 0 / 0 | 1 | PdRole::LOG_SRV / bin/log-srv.c.elf | fixed dmesg/klog rings + panic raw write | declared | `pending:WP5` | WP5 |
+| log | `CONFIG_LOG_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::LOG_SRV / bin/log-srv.c.elf | fixed dmesg/klog rings + renderer | declared | `pending:WP5` | WP5 |
+| cap | `CONFIG_CAP_BROKER` | 0 / 0 | 1 | PdRole::CAP_BROKER / bin/cap-broker.c.elf | capability enforcement/cache lookup | declared | `pending:WP5` | WP5 |
+| cap | `CONFIG_CAP_BROKER_ENFORCE` | 0 / 0 | 1 | PdRole::CAP_BROKER / bin/cap-broker.c.elf | capability enforcement/cache lookup | declared | `pending:WP5` | WP5 |
+| procfs | `CONFIG_PROCFS_SRV` | 0 / 0 | 1 | PdRole::PROCFS_SRV / bin/procfs-srv.c.elf | fd-table + authorize + readdir listing | declared | `pending:WP5` | WP5 |
+| watchdog | `CONFIG_WDOG_MON` | 0 / 0 | 1 | PdRole::WDOG_MON / bin/wdog-mon.c.elf | tick scan + death pulses + watchdogd | declared | `pending:WP5` | WP5 |
+
+---
 ## 3. Target kernel API
 
 ### 3.1 Rule
@@ -641,6 +698,13 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    after M4; OOM returns a typed error, never a panic; partition isolation;
    `CONFIG_STATIC_POOLS_ONLY=1` build passes the class once the switch covers
    every post-init PMM entry point (§7.2, F21).
+6. **Stage A status (WP2, #49).** Landed (`CONFIG_MEM_MGR_SRV=0` default):
+   `PdRole::MEM_MGR` row (`CapKind::CNODE`/`ENDPOINT`, §6.1 19+45=64 slot
+   budget), 48 B `MemRpc` (BIND/ALLOC/STATS; FREE → `MEM_ERR_UNSUPPORTED`),
+   map-page publication + `transfer_all_to` handover, `userspace/mem-mgr-pd.c`
+   skeleton, kernel-origin identity bit (`IpcFlags::KERNEL_ORIGIN` / bit 63)
+   and `ipc_recv_from`; see `docs/specs/mem-mgr.md`. Stage B (reclaim flip)
+   and Stage C (creation flip) remain open.
 
 ### 8.3 IRQ routing and multiplexer (#192)
 
@@ -1226,13 +1290,30 @@ Every rule is verified by a kill/restart cycle under `test_isolate` with
   certification-only deferred halt): the IRQ-contract failure policy
   (issue #546-A, taxonomy in `irq-preemption-contract.md` §9).
 
-- Each server lands behind `CONFIG_<X>_SRV`, default 0, following
-  `CONFIG_TIMER_SRV` (now shipped 1; `CONFIG_TIMER_SRV=0` retired).
-- A certified build SHALL select exactly one path per subsystem (kernel or
-  server) at compile time. Runtime failover from a crashed server back into
-  kernel code SHALL NOT exist.
+- The frozen profile is §2.1 / `tools/meson/release-profile.tsv`, evaluated
+  by `python3 tools/check-config.py --arch <arch> --build release|debug`
+  (header defaults only; `--build debug` seeds `CONFIG_DEBUG=1`).
+  **A certified build SHALL select exactly one path per subsystem at compile
+  time.** Runtime failover from a crashed server back into kernel code
+  SHALL NOT exist.
 - The kernel fallback is kept for one milestone after a flip, as a build
-  option only, then deleted after the subsystem's gate.
+  option only, then deleted after the subsystem's gate. Explicit `-Dconfig_defs`
+  OFF override legs for already-flipped subsystems (VFS, BLOCK, driver PDs,
+  `CONFIG_SERIAL_TX_SHM`) remain available as **QE-only / non-certified**
+  builddirs and do not satisfy the frozen profile; they are recorded as
+  `fallback=pending:WP9` and retired by WP9/owning WP (no WP1 `#error`
+  conversion). `CONFIG_TIMER_SRV=0`, `CONFIG_TERM_SRV` and
+  `CONFIG_DRIVER_PD_BLOCK` are hard errors.
+- Master-switch coverage is header-driven (`discover_master_switches()` in
+  `tools/check-config.py`): every `Master switch` / `externalization master`
+  label minus the documented debug kill-switch exclusions
+  (`CONFIG_LOCK_PARK_ENABLE`, `CONFIG_IDLE_MONITOR_ENABLED`) must have a
+  manifest row; a stale exclusion or new unmanifested master switch fails the
+  gate. `ENFORCED` requires release effective == release_default == target
+  (target may be 0) and debug effective == debug_default; `PENDING:WPn`
+  requires current defaults to match the manifest with target != release
+  default and owner_wp == WPn; `HARD_ERROR` requires an active token-bounded
+  `#error` guard.
 - vfs-srv shadow-mode exit criterion (Q6 DECIDED, owner, #512 — closed list, no
   further TBD): (a) byte-identical results across the parity class;
   (b) tracker delta 0; (c) zero fallback hits over the full gate run on all
@@ -1289,7 +1370,8 @@ Only these are valid:
 | `srv_sched_policy` | §8.10, T-1 77 (F15 #568; placement verdict only — the clamp chain and admission stay kernel mechanism; flips at M15) |
 | `srv_log` | §8.10, T-1 4/48 (F16 #569; sink/mirror + read verdict only — the rings, renderer, user copy, clear arm and panic path stay kernel mechanism; flips at M7) |
 | `revoke_cascade`, `stale_use_fails`, `death_drain` | #50 |
-| `core_footprint`, `no_kernel_fs` | #49 kernel minimality (#89 tracker) |
+| `core_footprint` | #49 WP1 kernel minimality: build-aware profile constants (manifest `debug_default` under `CONFIG_DEBUG`, `release_default` otherwise; ENFORCED shipped-ON knobs; fault-inject == 0), build-aware mechanism boundary (kernel supervisor/proc-mgr/sync branch matches active knob; SDF role row count matches enabled profile), `test_isolate` snapshot/restore + `ResourceTracker` delta 0 |
+| `no_kernel_fs` | #49 WP1 kernel minimality: with vfsd absent/crashed, FS syscalls return typed fail-closed error with no kernel backend fallback; legacy kernel FS identities unreachable in shipped profile; `test_isolate` snapshot/restore + `ResourceTracker` delta 0 |
 | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
 | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
 | `pid_reuse_safe` | §8.8 |

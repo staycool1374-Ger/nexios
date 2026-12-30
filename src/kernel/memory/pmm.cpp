@@ -570,13 +570,9 @@ void PMM::mark_init_done() {
     freeze_pools();
 }
 
-/// @brief Freeze kernel pools at end of composition (M4, #563).
-/// Single pass over the window: collects maximal free runs, keeps the
-/// largest CONFIG_MEM_HANDOVER_MAX_RUNS (top-N by size, insertion into
-/// the fixed table), sorts ascending, withholds the kernel reserve from
-/// the low end, marks every handed run allocated in the bitmap (no
-/// longer PMM-free) and records it. Surplus/small runs stay kernel-
-/// retained (bitmap-free). Idempotent: a second call changes nothing.
+/// @brief Freeze kernel pools at end of composition (M4, #563): maximal
+/// free runs (top-N, SRV caps at CONFIG_MEM_MGR_MAX_RUNS), reserve carve,
+/// bitmap mark; surplus retained, idempotent.
 void PMM::freeze_pools() noexcept {
     sync::IrqSpinLockGuard lock(pmm_lock_);
     if (g_pmm_frozen) {
@@ -595,8 +591,14 @@ void PMM::freeze_pools() noexcept {
         uint64_t phys;
         uint64_t pages;
     };
-    // Top-N reservoir, descending by size (largest first); insertion
-    // keeps it sorted so the smallest (tail) is the eviction candidate.
+    // Top-N reservoir (descending by size); tail is the eviction candidate.
+    constexpr uint32_t kConfiguredRunCap =
+        CONFIG_MEM_MGR_SRV != 0 ? CONFIG_MEM_MGR_MAX_RUNS
+                                : CONFIG_MEM_HANDOVER_MAX_RUNS;
+    constexpr uint32_t kRunCap =
+        kConfiguredRunCap < CONFIG_MEM_HANDOVER_MAX_RUNS
+            ? kConfiguredRunCap
+            : CONFIG_MEM_HANDOVER_MAX_RUNS;
     Run top[CONFIG_MEM_HANDOVER_MAX_RUNS] = {};
     uint32_t top_count = 0;
     uint64_t run_start = 0;
@@ -606,19 +608,19 @@ void PMM::freeze_pools() noexcept {
             return;
         }
         Run cand{start_page * PAGE_SIZE, pages};
-        if (top_count < CONFIG_MEM_HANDOVER_MAX_RUNS) {
+        if (top_count < kRunCap) {
             top[top_count] = cand;
             ++top_count;
         } else if (pages <= top[top_count - 1].pages) {
+#if CONFIG_MEM_MGR_SRV
+            __atomic_fetch_add(&g_handover_dropped, 1U, __ATOMIC_RELAXED);
+#endif
             return; // smaller than everything kept — retained by kernel
         } else {
-            // Evict the reservoir tail: the table had kept it, the
-            // candidate displaces it. The evicted run is the dropped one
-            // (diagnostic: handover_dropped_runs()).
+            // Evict the reservoir tail; evicted run is the dropped one.
             top[top_count - 1] = cand;
             __atomic_fetch_add(&g_handover_dropped, 1U, __ATOMIC_RELAXED);
         }
-        // Insertion sort step (descending by pages; N <= 64, boot-only).
         for (uint32_t i = top_count; i > 1; --i) {
             if (top[i - 1].pages > top[i - 2].pages) {
                 const Run tmp = top[i - 1];
@@ -629,8 +631,7 @@ void PMM::freeze_pools() noexcept {
             }
         }
     };
-    // Seed the scan below the window so a run starting at the window
-    // base is opened by the same transition logic (no special case).
+    // Seed scan below window so base run opens via transition logic.
     bool prev_free = false;
     for (uint64_t idx = window_base_page_; idx < window_end_page_; ++idx) {
         const bool free = !bitmap_test(idx);
@@ -662,7 +663,7 @@ void PMM::freeze_pools() noexcept {
     }
     uint64_t reserve =
         static_cast<uint64_t>(CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES);
-    for (uint32_t i = 0; i < top_count && g_handover_runs < CONFIG_MEM_HANDOVER_MAX_RUNS; ++i) {
+    for (uint32_t i = 0; i < top_count && g_handover_runs < kRunCap; ++i) {
         uint64_t phys = top[i].phys;
         uint64_t pages = top[i].pages;
         // Withhold the kernel reserve from the low end first.
@@ -1670,7 +1671,6 @@ void PMM::post_snapshot_overlay_apply() noexcept {
         pages = tracked;
     // Page-wise (not byte-block OR): the pool start is not guaranteed
     // byte-aligned in the main bitmap, so overlay bit p maps to absolute
-    // bit start_bit + p.
     for (uint64_t p = 0; p < pages; ++p) {
         if (s_post_snap_overlay_[p / 8] &
             static_cast<uint8_t>(1U << (p % 8))) {

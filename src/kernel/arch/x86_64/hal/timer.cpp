@@ -113,27 +113,31 @@ void Timer::init(uint32_t frequency_hz) {
 
     #if CONFIG_USE_APIC_TIMER
     if (arch::APIC::is_enabled()) {
-        // Register the tick handler at the dedicated APIC timer vector.
-        // The handler increments ticks and calls the scheduler.
+        // Register tick handler at the dedicated APIC timer vector.
         IDT::register_handler_raw(APIC::APIC_TIMER_VECTOR,
                                   [](uint64_t, uint64_t, uint64_t rip) {
-                                      // Issue #26: the tick never runs
-                                      // raised — heal any stale class on
-                                      // entry (covers BSP + AP branches;
-                                      // the ISR tail restores from the
-                                      // shadow before return).
+                                      // #801: AP yield-latch snapshot (load
+                                      // only; ap_tick() RMS tail consumes), so
+                                      // a BSP on_tick() sees the same tokens.
+                                      const bool y = __atomic_load_n(
+                                          &kernel::Scheduler::SwSlots::need_resched(),
+                                          __ATOMIC_ACQUIRE);
+                                      const bool ya = __atomic_load_n(
+                                          &kernel::Scheduler::SwSlots::yield_any(),
+                                          __ATOMIC_ACQUIRE);
+                                      const uint64_t yt = __atomic_load_n(
+                                          &kernel::Scheduler::SwSlots::yield_target(),
+                                          __ATOMIC_ACQUIRE);
+                                      // #26: heal stale TPR class on entry.
                                       arch::per_cpu_current()->tpr_shadow =
                                           APIC::TPR_CLASS_ACCEPT_ALL;
                                       APIC::tpr_restore(
                                           APIC::TPR_CLASS_ACCEPT_ALL);
-                                      // Issue #225: record the interrupted
-                                      // PC for the debugger park check in
-                                      // rate_monotonic_schedule (covers AP
-                                      // tasks too).
+                                      // #225: interrupted PC for debug park.
                                       kernel::Scheduler::note_debug_tick_pc(
                                           rip);
                                       if (arch::cpu_index() != 0) {
-                                          kernel::Scheduler::ap_tick();
+                                          kernel::Scheduler::ap_tick(y, true, ya, yt);
                                           if (arch::APIC::is_timer_active())
                                               arch::APIC::timer_start();
                                           return;
@@ -144,31 +148,23 @@ void Timer::init(uint32_t frequency_hz) {
                                       if (arch::APIC::is_timer_active())
                                           arch::APIC::timer_start();
                                   });
-        // Initialise and start the APIC timer (TSC-deadline or periodic).
         arch::APIC::timer_init(frequency_hz);
         arch::APIC::timer_start();
-        // The PIT is no longer needed for ticks — stop programming it.
-        // (The PIT counter continues to count but its output is ignored
-        //  by the I/O APIC since IRQ0 is routed through the APIC.)
+        // PIT output ignored (IRQ0 routed through APIC).
         return;
     }
-    // Fall through to PIT if APIC is not enabled
 #endif
-
     // Legacy PIT timer
     set_frequency(frequency_hz);
     IDT::register_handler(InterruptVector::TIMER,
                           [](uint64_t, uint64_t, uint64_t rip) {
                               handle_irq(rip);
-                              // Issue #225: record for the debugger park.
                               kernel::Scheduler::note_debug_tick_pc(rip);
                               kernel::Scheduler::on_tick();
                           });
 }
 
-/// @brief Program the PIT to fire at a given frequency.
-/// @param frequency_hz Desired frequency; the PIT base frequency is divided by
-/// this value.
+/// @brief Program the PIT divisor for frequency_hz.
 void Timer::set_frequency(uint32_t frequency_hz) {
     if (frequency_hz == 0) {
         return;

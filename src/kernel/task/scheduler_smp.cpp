@@ -235,15 +235,15 @@ void Scheduler::quiesce_exit() noexcept {
         // kick takes NO lock and publishes no mailbox payload, so the
         // global->leaf order is untouched even on callers that still hold
         // scheduler_lock_ across quiesce_exit (set_affinity_err's refusal
-        // path); the IPI handler drains the empty mailbox and sets
-        // need_resched.  Best-effort: a refused send or an AP that cannot
-        // take the IPI defers to its next tick - both need_resched and the
-        // latch persist.  Never waits (SMP-RESTORE-6).
+        // path); the IPI handler drains the empty mailbox and calls
+        // ap_tick(false, false) directly.  No need_resched latch is set or
+        // persisted (INV-YIELD-LATCH-1, issue #801) — re-drive uses the
+        // RMS floor/EDF paths, never a yield bypass.  Best-effort: a
+        // refused send defers to the AP's next tick.  Never waits
+        // (SMP-RESTORE-6).
         for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
             if (__atomic_load_n(&sched_ap_arm_lost_[c], __ATOMIC_ACQUIRE) !=
                 0) {
-                __atomic_store_n(&scheduler_need_resched[c], true,
-                                 __ATOMIC_RELEASE);
                 (void)arch::send_resched_ipi(c);
             }
         }
@@ -331,20 +331,17 @@ void Scheduler::mailbox_drain() noexcept {
 
 void Scheduler::sched_ipi_handler() noexcept {
     mailbox_drain();
-    __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                     __ATOMIC_RELEASE);
-    // Issue #736: a cross-CPU reschedule IPI on an AP must dispatch the
-    // queued target now, not merely latch need_resched for a later timer
-    // tick.  The AP tick's scheduler_lock_ try_lock can lose to the BSP, so
-    // depending on the timer alone can starve remote enqueue dispatch
-    // indefinitely.  ap_tick is the established dispatch-only ISR entry
-    // (same try_lock discipline; quiesce parks it fail-closed).  BSP keeps
-    // its full tick path unchanged.
+    // Issue #736 + INV-YIELD-LATCH-1 (#801): a cross-CPU reschedule IPI on
+    // an AP dispatches the queued target directly via ap_tick(false, false)
+    // — no need_resched store, so a remote wake of a lower-priority task
+    // cannot lift the bitmap priority floor.  BSP keeps its full tick path
+    // unchanged.
     if (sched_cpu() != 0)
-        ap_tick();
+        ap_tick(false, false);
 }
 
-void Scheduler::ap_tick() noexcept {
+void Scheduler::ap_tick(bool yield_hint, bool consume_need_resched,
+                        bool yield_any, uint64_t yield_target) noexcept {
     // AP dispatch-only tick (spec §3.4.4): quiesce parks everything;
     // otherwise run the standard decision on own state (try_lock inside;
     // loser retries next tick). No accounting/deadlines/watchdogs.
@@ -363,7 +360,8 @@ void Scheduler::ap_tick() noexcept {
     // cannot be stranded until the next IPI.
     if (__atomic_load_n(&wake_mailbox_count_[own], __ATOMIC_ACQUIRE) != 0)
         mailbox_drain();
-    rate_monotonic_schedule();
+    rate_monotonic_schedule(yield_hint, consume_need_resched,
+                            yield_any, yield_target);
 }
 
 }  // namespace kernel

@@ -9,6 +9,10 @@ int ipc_recv(void* buf, size_t max_size) {
     return (int)__syscall5(2, 0, (long)buf, (long)max_size, 0);
 }
 
+int ipc_recv_from(void* buf, size_t max_size, unsigned long* sender_out) {
+    return (int)__syscall5(2, (long)sender_out, (long)buf, (long)max_size, 0);
+}
+
 int ipc_recv_timeout(void* buf, size_t max_size, unsigned long timeout_ticks) {
     return (int)__syscall5(2, 0, (long)buf, (long)max_size, (long)timeout_ticks);
 }

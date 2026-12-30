@@ -1,0 +1,53 @@
+# Authoritative shipped release profile (issue #49 WP1). Machine-checked twin of
+# docs/specs/microkernel-transition.md §2.1 and docs/specs/configuration.md §1.12c.
+# Columns: subsystem|knob|arch|debug_default|release_default|target|status|owner_wp|pd_role|pd_elf|kernel_mechanism|fallback
+# arch: any | x86_64 | aarch64 | riscv64 (any is exclusive with per-arch rows).
+# status: ENFORCED | PENDING:WPn | TEST_ONLY | HARD_ERROR | DELETED | SPEC (knob '-' only).
+# ENFORCED target may be 0 (arch-scoped fail-closed rows); gate parses header defaults only.
+time|CONFIG_TIMER_SRV|any|1|1|1|ENFORCED|WP1|PdRole::TIMER_SRV|bin/timer-srv.c.elf|tick + budget + timeout faults|hard-error
+vfs|CONFIG_VFS_SRV|any|1|1|1|ENFORCED|WP1|PdRole::VFS_SRV|bin/vfsd.c.elf|fd-table + authorize + per-open channel transport|pending:WP9
+block|CONFIG_BLOCK_SRV|any|1|1|1|ENFORCED|WP1|PdRole::BLOCK_SRV|bin/block-srv.c.elf|SDF cap routing + channel transport|pending:WP9
+serial|CONFIG_SERIAL_TX_SHM|any|1|1|1|ENFORCED|WP1|-|-|SHM ring transport + panic raw output|pending:WP9
+serial|CONFIG_DRIVER_PD_SERIAL|any|1|1|1|ENFORCED|WP1|PdRole::SERIAL|bin/serial-pd.c.elf|SDF IRQ/cap routing|pending:WP9
+rtc|CONFIG_DRIVER_PD_RTC|any|1|1|1|ENFORCED|WP1|PdRole::RTC|bin/rtc-pd.c.elf|SDF IRQ/cap routing|pending:WP9
+fb|CONFIG_DRIVER_PD_FB|any|1|1|1|ENFORCED|WP1|PdRole::FB|bin/console.c.elf|panic raw write only|pending:WP9
+net|CONFIG_DRIVER_PD_NET|any|1|1|1|ENFORCED|WP1|PdRole::NET|bin/net-pd.c.elf|SDF IRQ/cap routing|pending:WP9
+kbd|CONFIG_DRIVER_PD_KBD|x86_64|1|1|1|ENFORCED|WP1|PdRole::KBD|bin/kbd-pd.c.elf|SDF IRQ/cap routing|pending:WP9
+kbd|CONFIG_DRIVER_PD_KBD|aarch64|0|0|0|ENFORCED|WP1|PdRole::KBD|bin/kbd-pd.c.elf|fail-closed off-x86|hard-error
+kbd|CONFIG_DRIVER_PD_KBD|riscv64|0|0|0|ENFORCED|WP1|PdRole::KBD|bin/kbd-pd.c.elf|fail-closed off-x86|hard-error
+term|CONFIG_TERM_SRV|any|0|0|0|HARD_ERROR|WP1|-|-|panic raw write only|hard-error
+block|CONFIG_DRIVER_PD_BLOCK|any|0|0|0|HARD_ERROR|WP1|-|-|none (block-srv sole owner)|hard-error
+time|CONFIG_TIMER_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+vfs|CONFIG_VFS_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+block|CONFIG_BLOCK_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+driver|CONFIG_DRIVER_PD_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+proc|CONFIG_PROC_MGR_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+sync|CONFIG_SYNC_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+shm|CONFIG_SHM_MGR_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+entropy|CONFIG_ENTROPY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+sched|CONFIG_SCHED_POLICY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+log|CONFIG_LOG_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+memory|CONFIG_MEM_MGR_BOOTSTRAP|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|boot handover + fixed pools|pending:WP2
+memory|CONFIG_STATIC_POOLS_ONLY|any|0|0|1|PENDING:WP2|WP2|-|-|post-freeze PMM deny|pending:WP2
+memory|CONFIG_MEM_MGR_SRV|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|handover target + MemRpc serve (ALLOC/STATS; FREE unsupported)|pending:WP2
+proc|CONFIG_PROC_MGR|any|1|0|1|PENDING:WP3|WP3|PdRole::PROC_MGR|bin/proc-mgr.c.elf|clone/ELF/waitpid/trap mechanism in caller context|pending:WP3
+proc|CONFIG_PROC_MGR_CARVE_FORK|any|1|0|1|PENDING:WP3|WP3|PdRole::PROC_MGR|bin/proc-mgr.c.elf|retype + VSPACE_MAP mechanism|pending:WP3
+supervision|CONFIG_SUPERVISOR|any|1|0|1|PENDING:WP4|WP4|PdRole::SUPERVISOR|userspace/supervisor.c|death latch + TCB suspend/resume|pending:WP4
+supervision|CONFIG_DAEMON_CRASH_RESTART|any|0|0|1|PENDING:WP4|WP4|PdRole::SUPERVISOR|userspace/supervisor.c|SDF compose/rebind mechanism|pending:WP4
+sync|CONFIG_SYNC_SRV|any|1|0|1|PENDING:WP5|WP5|PdRole::SYNC_SRV|bin/sync-srv.c.elf|Notify wake + death/restart|pending:WP5
+shm|CONFIG_SHM_MGR|any|0|0|1|PENDING:WP5|WP5|PdRole::SHM_MGR|bin/shm-mgr.c.elf|capability map + ring header/epoch check|pending:WP5
+shm|CONFIG_SHM_MGR_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::SHM_MGR|bin/shm-mgr.c.elf|capability map + ring epoch check|pending:WP5
+entropy|CONFIG_ENTROPY_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::ENTROPY_SRV|bin/entropy-srv.c.elf|hardware entropy mechanism|pending:WP5
+entropy|CONFIG_ENTROPY_SRV_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::ENTROPY_SRV|bin/entropy-srv.c.elf|hardware entropy mechanism|pending:WP5
+sched|CONFIG_SCHED_POLICY_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::SCHED_POLICY_SRV|bin/sched-policy.c.elf|admission/clamp/mutation mechanism|pending:WP5
+sched|CONFIG_SCHED_POLICY_SRV_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::SCHED_POLICY_SRV|bin/sched-policy.c.elf|admission/clamp/mutation mechanism|pending:WP5
+log|CONFIG_LOG_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::LOG_SRV|bin/log-srv.c.elf|fixed dmesg/klog rings + panic raw write|pending:WP5
+log|CONFIG_LOG_SRV_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::LOG_SRV|bin/log-srv.c.elf|fixed dmesg/klog rings + renderer|pending:WP5
+cap|CONFIG_CAP_BROKER|any|0|0|1|PENDING:WP5|WP5|PdRole::CAP_BROKER|bin/cap-broker.c.elf|capability enforcement/cache lookup|pending:WP5
+cap|CONFIG_CAP_BROKER_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::CAP_BROKER|bin/cap-broker.c.elf|capability enforcement/cache lookup|pending:WP5
+procfs|CONFIG_PROCFS_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::PROCFS_SRV|bin/procfs-srv.c.elf|fd-table + authorize + readdir listing|pending:WP5
+watchdog|CONFIG_WDOG_MON|any|0|0|1|PENDING:WP5|WP5|PdRole::WDOG_MON|bin/wdog-mon.c.elf|tick scan + death pulses + watchdogd|pending:WP5
+irq|-|any|-|-|-|SPEC|WP6|PdRole::IRQ_MUX|userspace/irq-mux.c|direct owner routing + storm limiter|pending:WP6
+syscalls|-|any|-|-|-|SPEC|WP7|-|-|closed certified syscall set|pending:WP7
+scheduling|-|any|-|-|-|SPEC|WP8|-|-|scheduler core + SchedContext donation|pending:WP8
+audit|-|any|-|-|-|SPEC|WP9|-|-|2x3 matrix + SIL 3 audit|pending:WP9

@@ -56,7 +56,7 @@ uint64_t g_tombstone_count = 0;
 uint64_t g_iocd_pid = 0;
 bool g_keyboard_owned = false;
 uint64_t g_cap_counts[sdf::kPdRoleCount] = {};
-CapRecord g_caps[sdf::kPdRoleCount][kMaxCapsPerRole] = {};
+CapRecord g_caps[sdf::kPdRoleCount][kMaxStoredCapsPerRole] = {};
 
 bool role_index_valid(sdf::PdRole role) noexcept {
     return static_cast<uint64_t>(role) < sdf::kPdRoleCount;
@@ -152,7 +152,7 @@ void clear_role_caps(sdf::PdRole role) noexcept {
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
     const uint64_t r = role_index(role);
     g_cap_counts[r] = 0;
-    for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+    for (uint64_t i = 0; i < kMaxStoredCapsPerRole; ++i) {
         g_caps[r][i] = CapRecord{};
     }
 }
@@ -162,12 +162,12 @@ bool publish_role_caps(sdf::PdRole role, const CapRecord *caps,
     if (!role_index_valid(role)) {
         return false;
     }
-    if (count > kMaxCapsPerRole || (count != 0 && caps == nullptr)) {
+    if (count > kMaxStoredCapsPerRole || (count != 0 && caps == nullptr)) {
         return false;
     }
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
     const uint64_t r = role_index(role);
-    for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+    for (uint64_t i = 0; i < kMaxStoredCapsPerRole; ++i) {
         g_caps[r][i] = (i < count) ? caps[i] : CapRecord{};
     }
     g_cap_counts[r] = count;
@@ -175,7 +175,7 @@ bool publish_role_caps(sdf::PdRole role, const CapRecord *caps,
 }
 
 bool get_role_cap(sdf::PdRole role, uint64_t idx, CapRecord &out) noexcept {
-    if (!role_index_valid(role) || idx >= kMaxCapsPerRole) {
+    if (!role_index_valid(role) || idx >= kMaxStoredCapsPerRole) {
         return false;
     }
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
@@ -206,7 +206,9 @@ bool find_role_cap_by_tag(sdf::PdRole role, sdf::CapTag tag,
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
     const uint64_t r = role_index(role);
     const uint8_t want = static_cast<uint8_t>(tag);
-    for (uint64_t i = 0; i < g_cap_counts[r] && i < kMaxCapsPerRole; ++i) {
+    for (uint64_t i = 0; i < g_cap_counts[r] &&
+                        i < kMaxStoredCapsPerRole;
+         ++i) {
         if (g_caps[r][i].slot >= 0 && g_caps[r][i].tag == want) {
             idx_out = i;
             out = g_caps[r][i];
@@ -223,7 +225,9 @@ bool get_role_shm(sdf::PdRole role, uint64_t &phys_out,
     }
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
     const uint64_t r = role_index(role);
-    for (uint64_t i = 0; i < g_cap_counts[r] && i < kMaxCapsPerRole; ++i) {
+    for (uint64_t i = 0; i < g_cap_counts[r] &&
+                        i < kMaxStoredCapsPerRole;
+         ++i) {
         const CapRecord &rec = g_caps[r][i];
         if (rec.slot >= 0 && rec.kind ==
                                  static_cast<uint8_t>(sdf::CapKind::SHM) &&
@@ -245,7 +249,9 @@ bool get_role_shm_by_tag(sdf::PdRole role, sdf::CapTag tag,
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
     const uint64_t r = role_index(role);
     const uint8_t want = static_cast<uint8_t>(tag);
-    for (uint64_t i = 0; i < g_cap_counts[r] && i < kMaxCapsPerRole; ++i) {
+    for (uint64_t i = 0; i < g_cap_counts[r] &&
+                        i < kMaxStoredCapsPerRole;
+         ++i) {
         const CapRecord &rec = g_caps[r][i];
         if (rec.slot >= 0 &&
             rec.kind == static_cast<uint8_t>(sdf::CapKind::SHM) &&
@@ -261,7 +267,7 @@ bool get_role_shm_by_tag(sdf::PdRole role, sdf::CapTag tag,
 
 bool get_role_frame(sdf::PdRole role, uint64_t idx, uint64_t &phys_out,
                     uint64_t &pages_out) noexcept {
-    if (!role_index_valid(role) || idx >= kMaxCapsPerRole) {
+    if (!role_index_valid(role) || idx >= kMaxStoredCapsPerRole) {
         return false;
     }
     sync::IrqSpinLockGuard guard(g_pd_state_lock);
@@ -297,7 +303,7 @@ Snapshot capture_snapshot() noexcept {
         snap.role_pids[r] =
             __atomic_load_n(&g_role_pids[r], __ATOMIC_RELAXED);
         snap.cap_counts[r] = g_cap_counts[r];
-        for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+        for (uint64_t i = 0; i < kMaxStoredCapsPerRole; ++i) {
             snap.caps[r][i] = g_caps[r][i];
         }
     }
@@ -327,11 +333,11 @@ void restore_snapshot(const Snapshot &snap) noexcept {
             __atomic_store_n(&g_role_pids[r], snap.role_pids[r],
                              __ATOMIC_RELAXED);
             const uint64_t cc =
-                (snap.cap_counts[r] > kMaxCapsPerRole)
-                    ? kMaxCapsPerRole
+                (snap.cap_counts[r] > kMaxStoredCapsPerRole)
+                    ? kMaxStoredCapsPerRole
                     : snap.cap_counts[r];
             g_cap_counts[r] = cc;
-            for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+            for (uint64_t i = 0; i < kMaxStoredCapsPerRole; ++i) {
                 g_caps[r][i] = snap.caps[r][i];
             }
         }
@@ -538,7 +544,7 @@ bool pd_bind_caps(sdf::PdRole role) {
         return false;
     }
     const uint64_t count = pd_registry::role_cap_count(role);
-    if (count == 0 || count > sdf::kMaxCapsPerRole) {
+    if (count == 0 || count > sdf::kMaxStoredCapsPerRole) {
         return false;
     }
     const uint32_t epoch = pd_registry::epoch();

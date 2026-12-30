@@ -1085,11 +1085,10 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
         // correct, but the narrower window avoids the interleaving
         // entirely. Do not hoist without a re-audit.
         release_lock();
-        // Issue #718 INV-CLR-1: TLS is stored FIRST inside the IRQ-masked
-        // publish block (own-CPU traps masked), before next_task_id, the
-        // generation bump and save_rsp_to - so no same-CPU trap observes
-        // new-arm TLS with save_rsp_to==0.
+        // #718 INV-CLR-1: TLS first in masked publish.
         __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
                          __ATOMIC_RELEASE);
         // H2 ring: an ARM published while a previous arm is still pending
         // (save_rsp_to != 0) strands the previous arm's dequeued target; an
@@ -1318,13 +1317,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
         // Issue #793: IOPB is applied at commit
         // (scheduler_on_context_switch), not on this arm path.
 
-        // Issue #722 Slice C: keep IRQs masked across the scheduler-lock
-        // release and the arm publication.  The IrqGuard is declared AFTER
-        // the guard, so on scope exit it is destroyed FIRST (restoring the
-        // caller's IF), then the guard destructor runs the deferred
-        // park/console hooks.  Without this, a timer ISR could enter the
-        // release->publish window, run a nested tick and publish its own arm,
-        // which this publish would then overwrite.
+        // #722 Slice C: IRQs masked across lock release and arm publish;
+        // IrqGuard declared after guard so it is destroyed first.
         // #718 INV-SAVE-OWNER-1: the RSP saved at apply is the live one.
         const uint64_t live_rsp = sched_switch::current_sp();
         arch::IrqGuard ig{};
@@ -1332,6 +1326,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
         // IRQ-guarded publish step (lock released).
         // Issue #718 INV-CLR-1: TLS first inside the masked block.
         __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
                          __ATOMIC_RELEASE);
         __atomic_store_n(&Scheduler::SwSlots::next_task_id(), next->id, __ATOMIC_RELEASE);
         // Generation-lock: bump the generation after the load side is published
