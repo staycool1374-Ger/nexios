@@ -1,91 +1,127 @@
---- a/audits/plan-194-dev-r3.md
-+++ b/audits/plan-194-dev-r3.md
-@@ -2,7 +2,7 @@
+diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
+--- a/src/kernel/task/scheduler_tick.cpp
++++ b/src/kernel/task/scheduler_tick.cpp
+@@ -90,12 +90,15 @@ bool sweep_bitmap_absent(const TaskControlBlock &task) noexcept {
+ } // namespace
  
- ## SETTLEMENT & RETRIEVAL
+ void Scheduler::on_tick() noexcept {
+-    // #801 INV-YIELD-LATCH-1: entry snapshot of task-context yield marker.
++    // #801 INV-YIELD-LATCH-1: entry snapshot of task-context yield marker and
++    // explicit handoff tokens.  Load only — tokens are cleared at the RMS tail
++    // (consume_need_resched=true) so early returns and IPI/arm publishes never
++    // lose a pending handoff.
+     const bool tick_entry_yield_hint =
+         __atomic_load_n(&Scheduler::SwSlots::need_resched(),
+                         __ATOMIC_ACQUIRE);
+-    const bool tick_entry_yield_any = __atomic_exchange_n(
+-        &Scheduler::SwSlots::yield_any(), false, __ATOMIC_ACQ_REL);
+-    const uint64_t tick_entry_yield_target = __atomic_exchange_n(
+-        &Scheduler::SwSlots::yield_target(), 0ULL, __ATOMIC_ACQ_REL);
++    const bool tick_entry_yield_any =
++        __atomic_load_n(&Scheduler::SwSlots::yield_any(), __ATOMIC_ACQUIRE);
++    const uint64_t tick_entry_yield_target =
++        __atomic_load_n(&Scheduler::SwSlots::yield_target(), __ATOMIC_ACQUIRE);
  
--Increment 1 is landed (commit `cfce2aee9`); P1–P5 from `audits/plan-194.md` must not be re-written. The QE port has landed on main (`0bd91c572` / `069e8c0fb`).
-+Increment 1 is landed (commit `cfce2aee9`); P1–P5 from `audits/plan-194.md` must not be re-written. The QE port has landed on main (`4c16e33c7`).
+@@ -1401,10 +1404,12 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+         (is_test_active() && harness_task_ptr_ != nullptr &&
+          current == harness_task_ptr_ &&
+          current->state == TaskState::RUNNING);
+     // #19: EDF urgency overrides harness protection (EDF is bitmap-blind).
+-    if (harness_nonpreempt && !(yield_hint && explicit_yield) &&
++    // #801: an explicit handoff token overrides the guard even if the
++    // need_resched hint was cleared by a committed arm publish.
++    if (harness_nonpreempt && !explicit_yield &&
+         edf_preempt_candidate() == nullptr &&
+         !Scheduler::edf_yield_release_armed()) {
+         uint64_t cur_prio = effective_priority(current);
+         uint64_t highest_ready = rq_own().highest_ready_priority();
+         if (highest_ready < cur_prio) {
+@@ -1516,10 +1521,12 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+             starve_ticks_[cpu] = 0;
+         }
+     }
+-    // #801 INV-TICK-FLOOR-1: floor bitmap pick at current unless yield_hint;
+-    // EDF, breaker_next and non-runnable currents keep their semantics.
++    // #801 INV-TICK-FLOOR-1: floor bitmap pick at current unless an explicit
++    // request_yield_any() token is pending; request_yield_to() keeps the floor
++    // and exempts only its matching target id in next_task().  EDF, breaker_next
++    // and non-runnable currents keep their semantics.
+     uint64_t next_floor = 0;
+-    if ((!yield_hint || !explicit_yield) &&
++    if (!yield_any &&
+         (current->state == TaskState::RUNNING ||
+          current->state == TaskState::READY)) {
+         next_floor = effective_priority(current);
+@@ -1531,8 +1538,9 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+                 next_floor = 0;
+         }
+     }
+     auto *next = breaker_next ? breaker_next
+-                              : next_task(next_floor, yield_target);
++                              : next_task(next_floor,
++                                          explicit_yield ? yield_target : 0);
+ #if defined(CONFIG_DEBUG_IPC_SCHED)
+     if (all_tasks_.size() == 7) {
+         auto *r6 = Scheduler::find_task(6);
+diff --git a/src/kernel/arch/x86_64/hal/timer.cpp b/src/kernel/arch/x86_64/hal/timer.cpp
+--- a/src/kernel/arch/x86_64/hal/timer.cpp
++++ b/src/kernel/arch/x86_64/hal/timer.cpp
+@@ -116,16 +116,18 @@ void Timer::init(uint32_t frequency_hz) {
+         // Register tick handler at the dedicated APIC timer vector.
+         IDT::register_handler_raw(APIC::APIC_TIMER_VECTOR,
+                                   [](uint64_t, uint64_t, uint64_t rip) {
+-                                      // #801: AP yield-latch snapshot.
++                                      // #801: AP yield-latch snapshot (load
++                                      // only; ap_tick() RMS tail consumes), so
++                                      // a BSP on_tick() sees the same tokens.
+                                       const bool y = __atomic_load_n(
+                                           &kernel::Scheduler::SwSlots::need_resched(),
+                                           __ATOMIC_ACQUIRE);
+-                                      const bool ya = __atomic_exchange_n(
+-                                          &kernel::Scheduler::SwSlots::yield_any(),
+-                                          false, __ATOMIC_ACQ_REL);
+-                                      const uint64_t yt = __atomic_exchange_n(
+-                                          &kernel::Scheduler::SwSlots::yield_target(),
+-                                          0ULL, __ATOMIC_ACQ_REL);
++                                      const bool ya = __atomic_load_n(
++                                          &kernel::Scheduler::SwSlots::yield_any(),
++                                          __ATOMIC_ACQUIRE);
++                                      const uint64_t yt = __atomic_load_n(
++                                          &kernel::Scheduler::SwSlots::yield_target(),
++                                          __ATOMIC_ACQUIRE);
+                                       // #26: heal stale TPR class on entry.
+                                       arch::per_cpu_current()->tpr_shadow =
+                                           APIC::TPR_CLASS_ACCEPT_ALL;
+diff --git a/src/kernel/task/scheduler_snapshot.cpp b/src/kernel/task/scheduler_snapshot.cpp
+--- a/src/kernel/task/scheduler_snapshot.cpp
++++ b/src/kernel/task/scheduler_snapshot.cpp
+@@ -270,7 +270,9 @@ void Scheduler::restore_state(const SchedStatePod &pod) noexcept {
+                      __ATOMIC_RELEASE);
+     __atomic_store_n(&scheduler_save_rsp_to[0], (uint64_t *)nullptr,
+                      __ATOMIC_RELEASE);
+     __atomic_store_n(&scheduler_need_resched[0], false, __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_any[0], false, __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_target[0], 0ULL, __ATOMIC_RELEASE);
+     // Issue #513: deliberately LEAVE load_kstack_base/top untouched here.
+     // Zeroing them strands a live user task that resumes without an
+     // intervening switch_to_task (its next trap would park on slot==0).
+diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
+--- a/docs/specs/scheduler.md
++++ b/docs/specs/scheduler.md
+@@ -106,4 +106,4 @@
+ | INV-4 | Runnable set derived from `state`; ready queue is a **cache, not authority**. `next_task()` = `peek_highest()` + commit-dequeue | [IMPLEMENTED] |
+-| INV-TICK-FLOOR-1 | On a timer tick, `next_task(floor_prio, yield_target)` dispatches a bitmap (FIXED) candidate only when `effective_priority(candidate) >= floor` or `candidate->id == yield_target`, where `floor = effective_priority(current)` for a READY/RUNNING current, `0` for a non-runnable current, and `0` only when a task-context explicit `request_yield_any()` token was consumed at tick entry. `Scheduler::reschedule()` never lifts the floor: a voluntary reschedule by a RUNNING task cannot be preempted by strictly-lower ready tasks (#801). Test-only carve-out (`is_test_active()`): a READY harness may resume over a higher-priority fixture worker (BUGS#021/#764; production `is_test_active() == false`). Equal-priority round-robin (`>=`), strictly-higher preemption, EDF preempt/release, the starvation-breaker `breaker_next` pick (which does not zero the floor for other picks), and non-runnable currents keep their semantics; a floor-rejected head is never dequeued (#801) | [IMPLEMENTED] |
+-| INV-YIELD-LATCH-1 | `scheduler_need_resched[c]` is the per-CPU task-context reschedule marker; `scheduler_yield_target[c]` / `scheduler_yield_any[c]` are explicit lower-priority handoff tokens set atomically under IRQ-off by `SwSlots::request_yield_to(id)` / `request_yield_any()` (test helpers). `Scheduler::reschedule()` requests a reschedule without lifting the strict floor; IPI (`sched_ipi_handler`), `quiesce_exit`, on_tick-internal waker stores, and snapshot restore never set or restore these markers. Tick entry snapshots `yield_hint` and consumes the explicit tokens; a tick-body `reschedule()` (sporadic-server budget exhaustion) is a same-tick transient scrubbed on every RMS exit when entry `yield_hint == false`; tokens are cleared only by the timer tick (RMS tail) or snapshot restore, never by deferred-arm publishes or IPI `ap_tick(false,false)`. Cross-arch tick entry snapshot: `on_tick()` AP branch (aarch64/riscv64) and x86_64 APIC AP handler pass all four values (#801) | [IMPLEMENTED] |
++| INV-TICK-FLOOR-1 | On a timer tick, `next_task(floor_prio, yield_target)` dispatches a bitmap (FIXED) candidate only when `effective_priority(candidate) >= floor` or `candidate->id == yield_target`, where `floor = effective_priority(current)` for a READY/RUNNING current, `0` for a non-runnable current, and `0` only when a task-context explicit `request_yield_any()` token is honored by the tick. `Scheduler::reschedule()` never lifts the floor: a voluntary reschedule by a RUNNING task cannot be preempted by strictly-lower ready tasks (#801). Test-only carve-out (`is_test_active()`): a READY harness may resume over a higher-priority fixture worker (BUGS#021/#764; production `is_test_active() == false`). Equal-priority round-robin (`>=`), strictly-higher preemption, EDF preempt/release, the starvation-breaker `breaker_next` pick (which does not zero the floor for other picks), and non-runnable currents keep their semantics; a floor-rejected head is never dequeued (#801) | [IMPLEMENTED] |
++| INV-YIELD-LATCH-1 | `scheduler_need_resched[c]` is the per-CPU task-context reschedule marker; `scheduler_yield_target[c]` / `scheduler_yield_any[c]` are explicit lower-priority handoff tokens set atomically under IRQ-off by `SwSlots::request_yield_to(id)` / `request_yield_any()` (test helpers). `Scheduler::reschedule()` requests a reschedule without lifting the strict floor; IPI (`sched_ipi_handler`), `quiesce_exit`, on_tick-internal waker stores, and snapshot restore never set or restore these markers. Tick entry snapshots `yield_hint` and loads the explicit tokens without clearing them; a tick-body `reschedule()` (sporadic-server budget exhaustion) is a same-tick transient scrubbed on every RMS exit when entry `yield_hint == false`; tokens are cleared only by the timer tick (RMS tail) or snapshot restore, never by deferred-arm publishes or IPI `ap_tick(false,false)`. Cross-arch tick entry snapshot: `on_tick()` AP branch (aarch64/riscv64) and x86_64 APIC AP handler pass all four values (#801) | [IMPLEMENTED] |
+ | INV-4a | `reschedule()` never returns to a still-BLOCKED caller: a BLOCKED caller hlt-waits (timer wakes every tick) until dispatched instead of running on while BLOCKED+dequeued (F1 #545) | [IMPLEMENTED] |
+@@ -388,3 +388,7 @@
+ write is scrubbed at every RMS exit when entry `yield_hint` is false, and
+-tokens are consumed only by the timer tick (RMS tail) or snapshot restore.
++tokens are consumed only by the timer tick (RMS tail, `consume_need_resched`)
++or snapshot restore (BSP and AP slots).  The tick entry snapshot loads the
++explicit tokens without clearing them, and a pending token is honored
++independently of the cleared `yield_hint` marker, so a deferred-arm publish
++never loses it.
  
- | Item | State | Evidence |
- |---|---|---|
-@@ -14,7 +14,7 @@
- | QE test port (ON-leg `test_posix_time`, `test_srv_timer`, isolate hookup, counts 13/3, policy 8 s) | landed | `test_posix_time.cpp`, `test_srv_timer.cpp:140-459`, `test_isolate.cpp:2080-2086`, `test_expected_counts.hpp:219/303`, `test-policy.tsv:93` |
- | P6 flip + narrowed retirement + docs + parity script | **not landed** | `nexios_config.h:657-659` still 0 |
- 
--Retrieval artifacts: `graphify query_graph` — "timer-srv anchor invalidate publish_anchor refresh_anchor deadline_ns fire_due" (used: confirmed `publish_anchor`/`refresh_anchor`/`tmr_fire_due`/`tmr_send_fire`/`rpc_once` call graph; confirmed all edits stay in the listed files) and "MessageQueue stamp_from_try find_best_reply_from send_sync_bounded reply token" (used: confirmed `MessageQueue` is the only sync-reply matcher and `send_sync_bounded_err` is the only bounded path needing type threading); `obsidian_search_vault` ("timer-srv 194", "CONFIG_TIMER_SRV flag retirement") — **negative (0 matches)**; in-tree files and `audits/plan-194-dev.md` are authoritative. Draft `audits/plan-194-dev.md` read; Q1 resolved (`CONFIG_DRIVER_PD_RTC` already default 1), Q2 resolved (QE port landed), Q3 resolved below.
-+Retrieval artifacts: `graphify query_graph` — "timer-srv anchor invalidate publish_anchor refresh_anchor deadline_ns fire_due" (used: confirmed `publish_anchor`/`refresh_anchor`/`tmr_fire_due`/`tmr_send_fire`/`rpc_once` call graph; confirmed all edits stay in the listed files) and "MessageQueue stamp_from_try find_best_reply_from send_sync_bounded reply token" (used: confirmed `MessageQueue` is the only sync-reply matcher and `send_sync_bounded_err` is the only bounded path needing type threading); `obsidian_search_vault` ("timer-srv 194", "CONFIG_TIMER_SRV flag retirement") — **negative (0 matches)**; in-tree files and `audits/plan-194-dev.md` are authoritative. Draft `audits/plan-194-dev.md` (referenced in the handoff; absent from `audits/` at r3 — the tree and this plan are authoritative); Q1 resolved (`CONFIG_DRIVER_PD_RTC` already default 1), Q2 resolved (QE port landed), Q3 resolved below.
- 
- ## AFFECTED FILES
- 
-@@ -23,12 +23,12 @@
- - `src/kernel/time/timer_srv.hpp` — D5: keep `kTimerSrvReplyType = 0xF0000002ULL` (sync replies), add `kTimerSrvEventType = 0xF0000003ULL`; comment rewrite; D4 doc comment on anchor cell.
- - `src/kernel/time/timer_srv.cpp` — D4 kernel anchor cell → monotone offset floor (single atomic scalar); D5: `rpc_once` uses typed bounded send + reply-type/op checks; `is_fire_event` checks `kTimerSrvEventType`; `publish_anchor`/`anchor_realtime_ns` rewritten; `check_reply` adds `reply.op == req.op`.
- - `src/kernel/ipc/ipc.hpp` — D5: add trailing defaulted `uint64_t reply_type = 0` to `send_sync_bounded`, `send_sync_bounded_err`; doc comment on typed matching (0 = wildcard, existing behavior).
--- `src/kernel/ipc/ipc.cpp` — D5: `MessageQueue::stamp_from_try`, `find_best_reply_from`, `pop_reply_from`, `pop_reply_from_clamped`, `has_reply_from`, `probe_pop_reply_from`, `probe_pop_reply_from_clamped` accept `reply_type` (0 wildcard) and filter `msgs[idx].type`; thread `reply_type` through the 5 call sites in `send_sync_bounded_err` (:1573, :1574, :1620, :1665, :1669). `send_sync_err` untouched (defaults wildcard).
-+- `src/kernel/ipc/ipc.cpp` — D5: `MessageQueue::stamp_from_try`, `find_best_reply_from`, `pop_reply_from`, `pop_reply_from_clamped`, `has_reply_from`, `probe_pop_reply_from`, `probe_pop_reply_from_clamped` accept `reply_type` (0 wildcard) and filter `msgs[idx].type`; thread `reply_type` through the 5 call sites in `send_sync_bounded_err` (:1573, :1574, :1620, :1665, :1669) and forward it through the `send_sync_bounded` wrapper (:1728-1732). `send_sync_err` untouched (defaults wildcard).
- - `src/kernel/task/task.hpp` — D5: matching defaulted `reply_type = 0` parameters/declarations on the MessageQueue reply functions listed above; `find_best_reply_from` private declaration.
- - `src/kernel/nexios_config.h` — P6a: `CONFIG_TIMER_SRV` default `0 → 1`, comment rewritten to shipped contract; P6b: guard `#if CONFIG_TIMER_SRV != 1 / #error "CONFIG_TIMER_SRV=0 is retired (#194 M6)"`.
- - `src/kernel/syscall/syscall_handlers_posix_time.cpp` — D1: `[[maybe_unused]]` on `timerfd_tag` (commit A); P6b: delete all `#else` OFF bodies + `#if/#else/#endif` wrappers for 80/81/82/83 + `timerfd_read_entry`, delete now-unused helpers (`timerfd_tag`, `copy_timespec_in`, `copy_timespec_out`, `AbiTimespec`, `AbiItimerspec` if unreferenced), keep `make_timerfd_tag`, tag index/gen helpers, `is_timerfd_fd`, `timerfd_read_entry` common prefix + ON body.
- - `src/kernel/syscall/syscall_handlers_misc.cpp` — P6b: `sys_gettod` (:226-234) remove `#else rtc_client::read_seconds()` branch, keep `anchor_realtime_ns() / 1e9` unconditionally; prune unused include.
--- `src/kernel/time/posix_time.hpp` — P6b: delete retireable declarations/members (`boot_latch`, `clock_monotonic_ns`, `clock_realtime_ns`, `anchor_reset_for_test`, `timer_create/settime/gettime/delete`, `timerfd_slot_alloc`, `timerfd_slot_gen_for_owner`, `timerfd_settime`, `timerfd_consume`, `timerfd_waiter_arm`, `timerfd_waiter_clear`, `timerfd_slot_free`, `timer_fire`, `timerfd_fire`, `TimerSlot`/`TimerFdSlot`, `decode_timer_id`/`encode_timer_id`/`bump_gen`, `free_*_slot_locked`, `lock_`, `timers_`, `timerfds_`, `anchor_latched_`, `anchor_ns_`, `mono_at_anchor_ns_`; delete `ItimerspecU` if unreferenced). Keep unconditionally: `PosixClock`, `PosixTimerOp`, `TimespecU`, `kPosixErr*`, `sat_add`, `timespec_to_ns`, `ns_to_timespec`, `sleep_arm`, `sleep_cancel`, `sleep_fire`, `drain_owner`, `reapply_wakes`, `snapshot_reset`, `CONFIG_PARK_DIAG` methods (INV-T2-R).
-+- `src/kernel/time/posix_time.hpp` — P6b: delete retireable declarations/members (`boot_latch`, `clock_monotonic_ns`, `clock_realtime_ns`, `anchor_reset_for_test`, `timer_create/settime/gettime/delete`, `timerfd_slot_alloc`, `timerfd_slot_gen_for_owner`, `timerfd_settime`, `timerfd_consume`, `timerfd_waiter_arm`, `timerfd_waiter_clear`, `timerfd_slot_free`, `timer_fire`, `timerfd_fire`, `TimerSlot`/`TimerFdSlot`, `decode_timer_id`/`encode_timer_id`/`bump_gen`, `free_*_slot_locked`, `lock_`, `timers_`, `timerfds_`, `anchor_latched_`, `anchor_ns_`, `mono_at_anchor_ns_`; delete `ItimerspecU` if unreferenced; delete now-unreferenced `kMaxPosixTimers`/`kMaxTimerfds`/`kTimerIdIndexBits`; refresh the stale header comments in `posix_time.hpp`/`timer_srv.hpp`/`timer_srv.cpp` that still name `CONFIG_TIMER_SRV=0` the shipped default). Keep unconditionally: `PosixClock`, `PosixTimerOp`, `TimespecU`, `kPosixErr*`, `sat_add`, `timespec_to_ns`, `ns_to_timespec`, `sleep_arm`, `sleep_cancel`, `sleep_fire`, `drain_owner`, `reapply_wakes`, `snapshot_reset`, `CONFIG_PARK_DIAG` methods (INV-T2-R).
- - `src/kernel/time/posix_time.cpp` — P6b: delete definitions matching the retirement list; `drain_owner` → `{ sleep_cancel(task); }`; `reapply_wakes` → no-op stub `{ (void)sched_cpu; }`; `snapshot_reset` → no-op/tracker-reset only (no retired arrays/anchor); `timerfd::create/settime/read/close` deleted; `timerfd::resolve_tag/set_tag/retain_tag/close_tag` retained, `close_tag` unconditional `timer_srv::timerfd_disarm`; `rtc_client` namespace retained.
- - `src/kernel/time/timerfd.hpp` — P6b: delete `create`, `settime`, `read`, `close` declarations; comment update (`close_tag` unconditional, no "when enabled").
- - `docs/specs/timer-srv.md` — shipped contract head (default 1, OFF deleted), wire message-type paragraph (:24-26) sync `0xF0000002` vs event `0xF0000003`, INV-T2-R + retained sleep note, unarmed-sentinel and anchor-floor contracts; replace "Pre-flip → increment-1 status" tail.
-@@ -36,7 +36,7 @@
- - `docs/specs/configuration.md` — §1.12 (:263-276) `CONFIG_TIMER_SRV` default (1; 0 retired `#error`), explicit-0-override exception, `CONFIG_TIMER_SRV_MAX_*` note.
- - `tools/timer-srv-parity.sh` — replace no-op stub with shipped-ON gate (below).
- 
--NOT edited (verification only): `tools/meson/footprint-manifest.txt` — pinned per-file ceilings; exact-ceiling files (`timer_srv.cpp` 1120, `timer_srv.hpp` 194, `ipc.hpp` 297, `task.hpp` 1736, `nexios_config.h` 2586, `syscall_handlers_posix_time.cpp` 666→shrinks) must stay at or below ceiling; `ipc.cpp` has headroom (ceiling 8410). Do not bump the manifest.
-+NOT edited (verification only): `tools/meson/footprint-manifest.txt` — pinned per-file ceilings; exact-ceiling files (`timer_srv.cpp` 1120, `timer_srv.hpp` 194, `ipc.hpp` 297, `task.hpp` 1736, `syscall_handlers_posix_time.cpp` 666→shrinks, `posix_time.cpp` 1204, `posix_time.hpp` 257, `timerfd.hpp` 70) must stay at or below ceiling; `nexios_config.h` has 15 lines headroom (2571/2586) and `ipc.cpp` only 36 lines headroom (8374/8410 — compact comments there too). Do not bump the manifest.
- 
- QE handoff (testbed, not dev-edited):
- - None required for D1–D4 or the flip: `test_posix_time` 13 tests + `test_srv_timer` 3 tests already cover D2 (unarmed slot must not fire → SETTIME once again returns 0), D3 (bounded wait computations → no 8 s timeout/hang), D4 (`srv_timer_rtc_disconnect` `!ts_lt(cur,last)` across `anchor_invalidate()` + `anchor_valid()` true + `before < after`), D1 (ON build).
-@@ -82,22 +82,22 @@
-    - `anchor_realtime_ns()` (:499-521): if `!valid`, keep the boot fallback exactly (`boot_sec = rtc_client::read_seconds()`, saturating mul, `publish_anchor(boot_ns, arch::Timer::ns_monotonic(), 0)`); then `now = arch::Timer::ns_monotonic(); offset = atomic_load_acquire(&g_anchor_offset_ns); return PosixTime::sat_add(now, offset);`. Remove the old anchor+delta arithmetic; `anchor_invalidate()` stays `valid=false` only (offset retained).
-    - `publish_anchor` path coverage: boot fallback, `refresh_anchor` poll reply (:558), and any `ANCHOR_PUSH` reply all go through it; a zero/stale reply gives candidate 0 and is clamped to the floor. Monotonicity: `now` and `offset` are both nondecreasing, `sat_add` is monotone in both arguments; single-scalar publication eliminates the old two-field reader tearing.
- 5. **D5 server/kernel/header changes.**
--   - `userspace/timer-srv.c`: add `#define MSG_TYPE_EVENT 0xF0000003`; in `tmr_send_fire()` (:251) use `MSG_TYPE_EVENT`; all 15 sync reply `ipc_send(..., MSG_TYPE_REPLY, ...)` sites unchanged.
-+   - `userspace/timer-srv.c`: add `#define MSG_TYPE_EVENT 0xF0000003`; in `tmr_send_fire()` (:251) use `MSG_TYPE_EVENT`; all 18 sync reply `ipc_send(..., MSG_TYPE_REPLY, ...)` sites unchanged.
-    - `timer_srv.hpp`: keep `kTimerSrvReplyType = 0xF0000002ULL` (sync reply), add `kTimerSrvEventType = 0xF0000003ULL` (async fire); update the comment (:62-65) and wire doc.
-    - `timer_srv.cpp`: `is_fire_event()` (:215) requires `raw.type == kTimerSrvEventType`. `check_reply()` (:99) adds `reply.op == req.op`. `rpc_once()` (:121) calls `IPC::send_sync_bounded(pid, msg, raw, kRpcGuardTicks, kTimerSrvReplyType)`; after size check require `raw.sender_id == pid && raw.type == kTimerSrvReplyType` before copying/checking.
-    - `task.hpp` + `ipc.cpp`: add `uint64_t reply_type = 0` parameter (wildcard 0) to `MessageQueue` reply path; `stamp_from_try` stamps only `msgs[idx].sender_id == sender_id && (reply_type == 0 || msgs[idx].type == reply_type)`; `find_best_reply_from` skips `reply_type != 0 && msgs[idx].type != reply_type`; forward through `pop_reply_from`, `pop_reply_from_clamped`, `has_reply_from`, `probe_pop_reply_from`, `probe_pop_reply_from_clamped`.
-    - `ipc.hpp` + `ipc.cpp`: add `uint64_t reply_type = 0` trailing parameter to `send_sync_bounded_err`/`send_sync_bounded`; thread it into the five bounded-loop call sites (:1573, :1574, :1620, :1665, :1669). `send_sync_err` and all existing callers keep wildcard 0 → behavior byte-identical for other servers/tests.
-    - `deliver_with_reply_rule` (:640-686) stays untouched; note in a comment that an event arriving under a live ticket may consume the ticket and carry the token, but the waiter re-arms its ticket each iteration and the type-filtered sweep/pop recovers the real reply; events are never selected as replies and remain for `wait_for_fire`/`timerfd_try_consume`.
--6. **Line-footprint budget (all commits).** Keep net line counts at/below manifest ceilings: `timer_srv.cpp` 1120, `timer_srv.hpp` 194, `ipc.hpp` 297, `task.hpp` 1736, `nexios_config.h` 2586 (offset additions by compacting comments; `ipc.cpp` has ~500 lines headroom). Verify with `python3 tools/meson/check_footprint.py --root . --manifest tools/meson/footprint-manifest.txt` (also run automatically by `tools/meson/build.sh`).
-+6. **Line-footprint budget (all commits).** Keep net line counts at/below manifest ceilings: `timer_srv.cpp` 1120, `timer_srv.hpp` 194, `ipc.hpp` 297, `task.hpp` 1736, `nexios_config.h` 2586 (offset additions by compacting comments); `ipc.cpp` has only 36 lines headroom (8374/8410) and `nexios_config.h` 15 (2571/2586) — compact comments in both, do not assume slack. Verify with `python3 tools/meson/check_footprint.py --root . --manifest tools/meson/footprint-manifest.txt` (also run automatically by `tools/meson/build.sh`).
- 
- ### Commit B — P6 flip, narrowed OFF-leg retirement, docs, parity gate (after Commit A ON-leg proof)
- 
- 7. **`nexios_config.h` flip.** `#define CONFIG_TIMER_SRV 1`; rewrite the comment (:652-656) to shipped contract (tick/budget/EDF stay in kernel; POSIX deadlines handled by timer-srv PD; 0 retired). Replace guard (:1781-1782) with `#if CONFIG_TIMER_SRV != 1` / `#error "CONFIG_TIMER_SRV=0 is retired (#194 M6): timer-srv is the only time path"` / `#endif` (precedent: `CONFIG_DRIVER_PD_BLOCK` retirement). Keep `_MAX_TIMERS/_MAX_TIMERFDS` bounds and `_FAULT_INJECT`/`_RTC_DEGRADE` 0/1 guards; ensure fault-inject still requires server knob (macro already 1).
- 8. **Narrowed retirement — `posix_time.hpp` / `posix_time.cpp` / `timerfd.hpp`.** Apply the keep/delete lists in AFFECTED FILES. With the single valid path (Q3 = `#error`), delete retired definitions/declarations outright (no `#if !CONFIG_TIMER_SRV` dead blocks). `drain_owner` = `sleep_cancel(task)` only; `reapply_wakes` = no-op stub; `snapshot_reset` = no retired-state touch (keep `track_posix_timer_reset()`/`track_posix_timerfd_reset()` calls for baseline alignment, or empty body — symbols `sleep_arm/sleep_cancel/sleep_fire/drain_owner/reapply_wakes/snapshot_reset/sat_add/timespec_to_ns/ns_to_timespec` must link from `park_lock.cpp`, `task.cpp`, `scheduler_tick.cpp`, `timer_srv.cpp`, `test_isolate.cpp`). `timerfd` namespace keeps `resolve_tag/set_tag/retain_tag/close_tag`; `close_tag` body becomes unconditionally `timer_srv::timerfd_disarm(slot, gen)` with `(void)owner_id; (void)owner_gen;`. Update `timerfd.hpp` declarations accordingly.
- 9. **Narrowed retirement — syscall handlers.** `syscall_handlers_posix_time.cpp`: collapse `#if CONFIG_TIMER_SRV ... #else ... #endif` in `sys_clock_gettime`, `sys_nanosleep`, `sys_timer_create`, `sys_timerfd_create`, `timerfd_read_entry` to the ON body only; delete `#else` bodies and helpers they alone used (`timerfd_tag`, `copy_timespec_in`, `copy_timespec_out`, `AbiTimespec`/`AbiItimerspec` if no ON reference remains); keep `make_timerfd_tag`, `timerfd_tag_index/gen`, `is_timerfd_fd`, `kNeg` and `timerfd_ops`-relevant bits the ON path uses. `syscall_handlers_misc.cpp`: keep `anchor_realtime_ns()/1e9` unconditional, delete the `#else rtc_client::read_seconds()` branch and unreferenced includes.
--10. **Docs.** `docs/specs/timer-srv.md`: rewrite head + "Pre-flip" tail to shipped contract (default 1; OFF deleted; `CONFIG_TIMER_SRV=0` → `#error`); wire flags/message-type paragraph (sync `0xF0000002`, async event `0xF0000003`, typed reply matching, `rpc_once` op/type check); wake model unarmed-sentinel rule (INV-D2/D3); anchor section replace "latches monotone" with offset-floor formula + invalidation retains floor + `!ts_lt` guarantee; keep cancellation/bounded-wait/carried-limitation; add INV-T2-R retained sleep-registry note. `docs/specs/microkernel-transition.md`: update §2 Time row, syscall rows (:148, :183), §7 role list note, §8.4 state/invariants/verification (shipped default 1, OFF removed, typed reply + anchor floor; remaining dependencies #190 timeout faults/budget and #192 periodic RTC ticks via irq-mux), §12 knob sentence ("Each server lands behind `CONFIG_<X>_SRV` default 0, following `CONFIG_TIMER_SRV`" → note timer-srv now shipped 1 and retired-0 exception), §14 M6 row (flipped/shipped; close needs `srv_timer` 3/3 + 2×3 matrix). `docs/specs/configuration.md`: §1.12 defaults line `CONFIG_TIMER_SRV (1; 0 retired #error)`, explicit-override exception, bounds mention.
--11. **`tools/timer-srv-parity.sh`.** Replace stub with a real gate: fail if `grep -E '^#define CONFIG_TIMER_SRV 1' src/kernel/nexios_config.h` fails; run `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class srv_timer` and `--class posix_time`, capture logs to `build/timer-srv-parity/<UTC>/`, require a PASSED line with `FAILED: 0` for both (expected `srv_timer` 3/3, `posix_time` 13/13), write `verdict.txt`, exit non-zero on missing/failed; remove the "pre-flip … OFF default vs ON shim" text. Usage comment documents shipped-ON single leg (no OFF build leg after Q3).
--12. **Grep assertions (paste into commit message):** no `PosixTime::timer_`/`timerfd_` calls outside `posix_time.cpp` removed set/tests; no `time::timerfd::{create,settime,read,close}` references; `TimerWheel::arm` callers only kernel-internal (`ipc.cpp`, `irq_delivery.cpp`, `tick_watchdog`, `posix_time.cpp` `sleep_arm`); no `CONFIG_TIMER_SRV=0` build scripts remain; `CONFIG_TIMER_SRV=0` build fails with the new `#error` (record as expected-fail probe); `git diff` touches no INV-T3 fence file; `graphify update .` after code changes (no new TU; check `project_structure.txt` diff empty).
-+10. **Docs.** `docs/specs/timer-srv.md`: rewrite head + "Pre-flip" tail to shipped contract (default 1; OFF deleted; `CONFIG_TIMER_SRV=0` → `#error`); wire flags/message-type paragraph (sync `0xF0000002`, async event `0xF0000003`, typed reply matching, `rpc_once` op/type check); wake model unarmed-sentinel rule (INV-D2/D3); anchor section replace "latches monotone" with offset-floor formula + invalidation retains floor + `!ts_lt` guarantee; keep cancellation/bounded-wait/carried-limitation; add INV-T2-R retained sleep-registry note. `docs/specs/microkernel-transition.md`: update §2 Time row, syscall rows (:148, :183), §7 role list note, §8.4 state/invariants/verification (shipped default 1, OFF removed, typed reply + anchor floor; closed-reference follow-ups #190 (timeout faults/budget) and #192 (irq-mux; periodic RTC ticks still polled-only in #194) — phrase them as closed issue references, not open blockers), §12 knob sentence ("Each server lands behind `CONFIG_<X>_SRV` default 0, following `CONFIG_TIMER_SRV`" → note timer-srv now shipped 1 and retired-0 exception), §14 M6 row (flipped/shipped; close needs `srv_timer` 3/3 + 2×3 matrix). `docs/specs/configuration.md`: §1.12 defaults line `CONFIG_TIMER_SRV (1; 0 retired #error)`, explicit-override exception, bounds mention.
-+11. **`tools/timer-srv-parity.sh`.** Replace stub with a real gate: fail if `grep -E '^#define CONFIG_TIMER_SRV 1' src/kernel/nexios_config.h` fails; run `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --class srv_timer` and `--class posix_time`, capture logs to `build/timer-srv-parity/<UTC>/`, require the guest summary to report `PASSED: 3` / `FAILED: 0` for `srv_timer` and `PASSED: 13` / `FAILED: 0` for `posix_time` (the guest emits separate `PASSED:`/`FAILED:` lines, `qemu_test.py:906-909`; parse both or `RESULT: PASS`), write `verdict.txt`, exit non-zero on missing/failed; remove the "pre-flip … OFF default vs ON shim" text. Usage comment documents shipped-ON single leg (no OFF build leg after Q3).
-+12. **Grep assertions (paste into commit message):** no `PosixTime::timer_`/`timerfd_` calls outside `posix_time.cpp` removed set/tests; no `time::timerfd::{create,settime,read,close}` references; `TimerWheel::arm` callers only kernel-internal (`ipc.cpp` recv timeout, `irq_delivery.cpp` wait timeout, `services/shell.cpp` input timeout/idle nap, `posix_time.cpp` `sleep_arm`; `tick_watchdog` is not a direct arm caller); no `CONFIG_TIMER_SRV=0` build scripts remain; `CONFIG_TIMER_SRV=0` build fails with the new `#error` (record as expected-fail probe); `git diff` touches no INV-T3 fence file; `graphify update .` after code changes (no new TU; check `project_structure.txt` diff empty).
- 
- ## TEST STRATEGY
- 
-@@ -107,15 +107,15 @@
- - Build: `tools/meson/build.sh build/meson-x86_64` (runs style, sched-lock, footprint, compile, FP gate) → clean. Host suite: `meson test -C build/meson-x86_64 --suite host` → 0 fail (flag parity, counts, registry).
- - ON scratch: `meson setup build/meson-x86_64-tsrv-on --cross-file cross/x86_64-elf.txt -Darch=x86_64 "-Dconfig_defs=-DCONFIG_TIMER_SRV=1" -Db_lto=false` then `tools/meson/build.sh build/meson-x86_64-tsrv-on` → clean (proves D1).
- - ON runtime (x86_64 debug, scratch builddir, one class at a time): `python3 tools/meson/qemu_test.py --arch x86_64 --build debug --builddir build/meson-x86_64-tsrv-on --class srv_timer` (expect PASSED: 3 FAILED: 0; covers D2/D3/D4) then `--class posix_time` (PASSED: 13 FAILED: 0). Record rows (`test_history.py`, auto via qemu_test.py; verify TIME present).
--- Default OFF regression after D5 IPC/header edits: `--class ipc`, `--class ipc_reply`, `--class ipc_core`, `--class ipc_robustness`, `--class posix_time` on `build/meson-x86_64` → 0 failures (wildcard reply_type 0 preserves all IPC callers).
-+- Default OFF regression after D5 IPC/header edits: `--class ipc`, `--class ipc_core`, `--class ipc_robustness`, `--class posix_time` on `build/meson-x86_64` → 0 failures (wildcard reply_type 0 preserves all IPC callers; the reply-token suite is `register_ipc_reply_tests` inside `ipc_core`/`ipc` — there is no standalone `ipc_reply` class).
- - Cross-arch compile of Commit A: configure + build aarch64 and riscv64 builddirs (no `-DCONFIG_TIMER_SRV` override needed for compile proof; policy for aarch64/riscv64 compile only) and confirm ON scratch compile at least x86_64 (full ON runtime on all arches lands with Commit B flip).
- - Format changed C++ files with project `.clang-format`; `make check-style` (or build.sh) Errors 0.
- 
- Commit B gates (shipped default 1, no `-D` override):
- - Build all 3 arches: `tools/meson/build.sh build/meson-{x86_64,aarch64,riscv64}` → clean; footprint gate passes without manifest edits.
--- x86_64 debug local runtime, one class at a time: `srv_timer` (3/3), `posix_time` (13/13), `timer_wheel` (8/8; retained wheel), `servers` (PD supervision/restart for always-present timer-srv row), `ipc`, `ipc_core`, `ipc_reply` (typed reply regression), `core_syscall` (80–83 + 34 dispatch), `core_sync` (park_lock sleep registry INV-T2-R), `timing_core` (incl. hrt monotonic), `capability`, `selftest` → 0 failures each; append each history row with measured TIME (`STATUS:` tag only on abnormal end).
-+- x86_64 debug local runtime, one class at a time: `srv_timer` (3/3), `posix_time` (13/13), `timer_wheel` (8/8; retained wheel), `servers` (PD supervision/restart for always-present timer-srv row), `ipc`, `ipc_core` (includes `register_ipc_reply_tests` — typed reply regression), `core_syscall` (80–83 + 34 dispatch), `core_sync` (park_lock sleep registry INV-T2-R), `timing_core` (incl. hrt monotonic), `capability`, `selftest` → 0 failures each; append each history row with measured TIME (`STATUS:` tag only on abnormal end).
- - Station 3-arch: dispatch on `nexios-qe` and wait via `./scripts/wait_station.sh 194`; run debug classes `srv_timer`, `posix_time`, `servers`, `ipc`, `timing_core` on aarch64 + riscv64 (riscv64 additionally `posix_time` for Goldfish/RTC_NEVER degrade, `srv_timer` RTC disconnect; policy per `tools/test-policy.tsv`), and x86_64 if station owns the gate.
--- Release close gate: `bash scripts/run_all_classes.sh {x86_64,aarch64,riscv64} release` (3 runs, 0 failures) before issue close; verify `timer-srv` PD ELF is packaged in release ISO and the PD segment serves a live REALTIME read.
-+- Release close gate (2×3 close criteria): `bash scripts/run_all_classes.sh {x86_64,aarch64,riscv64} release` (3 runs, 0 failures) before issue close — `posix_time` runs there via the `deadline` aggregate — AND, because `srv_timer` is a standalone class not in any aggregate or `run_all_classes.sh` list, explicit release runs `python3 tools/meson/qemu_test.py --arch <arch> --build release --class srv_timer` for `{x86_64,aarch64,riscv64}` (expect PASSED: 3 FAILED: 0 each, history rows appended); verify `timer-srv` PD ELF is packaged in release ISO and the PD segment serves a live REALTIME read.
- - Parity script: `tools/timer-srv-parity.sh` → prints artifact dir, verdict PASS (`srv_timer` 3/3 + `posix_time` 13/13), exit 0.
- 
- Expected counts: `posix_time` 13 tests, `srv_timer` 3 tests (both legs registered; unchanged post-flip), `timer_wheel` 8; aggregate/`deadline` rows unchanged in `test_expected_counts.hpp`. QE handoff optional D5 test would bump `srv_timer` to 4; coordinate count row if QE lands it.
+

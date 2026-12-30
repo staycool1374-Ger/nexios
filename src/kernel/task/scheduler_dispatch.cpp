@@ -17,8 +17,7 @@
  */
 
 /// @file scheduler_dispatch.cpp
-/// @brief Dispatch decision core for Scheduler (issue #323): preemption
-///        predicate + next-task selection.  Pure move out of scheduler.cpp.
+/// @brief Dispatch decision core for Scheduler (#323): preemption + pick.
 
 #include <kernel/task/scheduler.hpp>
 #include <kernel/task/scheduler_queue_internal.hpp>
@@ -47,10 +46,7 @@ bool Scheduler::needs_switch() noexcept {
         current->state != TaskState::RUNNING)
         return true;
 
-    // Issue #19: earlier-deadline EDF preemption.  Cross-class comparison
-    // stays priority-based below, so exempt/system tasks keep exact
-    // current behavior — EDF only ADDS a preemption source, never removes
-    // the bitmap one.
+    // #19: EDF preemption adds a preemption source; cross-class stays RMS.
     if (edf_preempt_candidate() != nullptr)
         return true;
 
@@ -60,20 +56,17 @@ bool Scheduler::needs_switch() noexcept {
     return highest_ready > cur_eff;
 }
 
-TaskControlBlock *Scheduler::next_task() noexcept {
+TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
+                                       uint64_t yield_target_id) noexcept {
     if (all_tasks_.size() <= 1) [[unlikely]]
         return own_idle();
 
-    // Issue #19: the EDF candidate agreed with needs_switch() — dispatch
-    // it first so the arm and the decision can never disagree.
+    // #19: EDF candidate wins first (agrees with needs_switch).
     if (auto *edf_next = edf_preempt_candidate()) [[unlikely]] {
         edf_remove(*edf_next, sched_cpu());
         return edf_next;
     }
-    // Issue #667 INV-EDF-1/INV-EDF-3: consume a voluntary-yield release
-    // exactly once — the EDF head runs instead of the bitmap pick for one
-    // dispatch. The latch is cleared on read (consume-once); a null head
-    // falls through to the bitmap unchanged.
+    // #667 INV-EDF-1/3: consume yield-release once; null head falls through.
     if (edf_yield_release_take(sched_cpu())) {
         if (auto *rel = sched_queue::edf_release_candidate()) {
             edf_remove(*rel, sched_cpu());
@@ -84,8 +77,7 @@ TaskControlBlock *Scheduler::next_task() noexcept {
     }
 
     {
-        // Issue #25 C1: dequeue from the OWN queue only (no stealing);
-        // candidates not affine here are skipped (defense-in-depth).
+        // #25 C1: own queue only, no stealing.
         while (auto *candidate = rq_own().peek_highest()) {
             if (candidate == current_task() ||
                 (candidate->state != TaskState::READY &&
@@ -94,6 +86,12 @@ TaskControlBlock *Scheduler::next_task() noexcept {
             rq_own().dequeue_highest();
             continue;
         }
+            // #801: reject lower head without dequeue (explicit target exempt).
+
+            if (floor_prio != 0 &&
+                candidate->id != yield_target_id &&
+                effective_priority(candidate) < floor_prio)
+                return nullptr;
             kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
             rq_own().dequeue_highest();
             kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);

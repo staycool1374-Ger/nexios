@@ -92,10 +92,10 @@ uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS] = {};
 uint64_t scheduler_kernel_cr3 = 0;
 bool scheduler_need_resched[CONFIG_MAX_CPUS] = {};
-// Issue #221: one-shot force-apply for terminate-driven arms (see
-// switch_away_from_terminating).  A terminating task's trap epilogue can
-// otherwise skip a pending arm (depth/source gate) and sret back into the
-// dead task, re-faulting forever (double-fault park with IRQs masked).
+uint64_t scheduler_yield_target[CONFIG_MAX_CPUS] = {};
+bool scheduler_yield_any[CONFIG_MAX_CPUS] = {};
+// #221: one-shot force-apply for terminate-driven arms (avoids sret into
+// the dead task on skipped depth/source gates; IRQs masked).
 uint64_t scheduler_force_apply[CONFIG_MAX_CPUS] = {};
 // Issue #417: per-CPU scheduler_lock_ take depth (see
 // task/scheduler_lock_guard.hpp).  Zero-initialised; slot [cpu]

@@ -1,0 +1,892 @@
+diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
+index 36236c659..3005d1555 100644
+--- a/docs/specs/scheduler.md
++++ b/docs/specs/scheduler.md
+@@ -104,6 +104,8 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
+ | INV-2 | Single deferred-switch slot; exactly one writer (`switch_to_task`), exactly one applier (ISR epilogue) | binding |
+ | INV-3 | ISR epilogue applies the switch gated on nesting depth ≤ 2 | binding |
+ | INV-4 | Runnable set derived from `state`; ready queue is a **cache, not authority**. `next_task()` = `peek_highest()` + commit-dequeue | [IMPLEMENTED] |
++| INV-TICK-FLOOR-1 | On a timer tick, `next_task(floor_prio, yield_target)` dispatches a bitmap (FIXED) candidate only when `effective_priority(candidate) >= floor` or `candidate->id == yield_target`, where `floor = effective_priority(current)` for a READY/RUNNING current, `0` for a non-runnable current, and `0` only when a task-context explicit `request_yield_any()` token is honored by the tick. `Scheduler::reschedule()` never lifts the floor: a voluntary reschedule by a RUNNING task cannot be preempted by strictly-lower ready tasks (#801). Test-only carve-out (`is_test_active()`): a READY harness may resume over a higher-priority fixture worker (BUGS#021/#764; production `is_test_active() == false`). Equal-priority round-robin (`>=`), strictly-higher preemption, EDF preempt/release, the starvation-breaker `breaker_next` pick (which does not zero the floor for other picks), and non-runnable currents keep their semantics; a floor-rejected head is never dequeued (#801) | [IMPLEMENTED] |
++| INV-YIELD-LATCH-1 | `scheduler_need_resched[c]` is the per-CPU task-context reschedule marker; `scheduler_yield_target[c]` / `scheduler_yield_any[c]` are explicit lower-priority handoff tokens set atomically under IRQ-off by `SwSlots::request_yield_to(id)` / `request_yield_any()` (test helpers). `Scheduler::reschedule()` requests a reschedule without lifting the strict floor; IPI (`sched_ipi_handler`), `quiesce_exit`, on_tick-internal waker stores, and snapshot restore never set or restore these markers. Tick entry snapshots `yield_hint` and loads the explicit tokens without clearing them; a tick-body `reschedule()` (sporadic-server budget exhaustion) is a same-tick transient scrubbed on every RMS exit when entry `yield_hint == false`; tokens are cleared only by the timer tick (RMS tail) or snapshot restore, never by deferred-arm publishes or IPI `ap_tick(false,false)`. Cross-arch tick entry snapshot: `on_tick()` AP branch (aarch64/riscv64) and x86_64 APIC AP handler pass all four values (#801) | [IMPLEMENTED] |
+ | INV-4a | `reschedule()` never returns to a still-BLOCKED caller: a BLOCKED caller hlt-waits (timer wakes every tick) until dispatched instead of running on while BLOCKED+dequeued (F1 #545) | [IMPLEMENTED] |
+ | INV-4b | A task with `state == BLOCKED` takes **no spinlock**.  The dequeue + BLOCKED marking + (where needed) unlock happen as one atomic IF=0 step; loops gate lock-taking paths on `state != BLOCKED` (F1 #545) | [IMPLEMENTED] |
+ | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
+@@ -367,6 +369,29 @@ atomics + `next_task_id`), then scheduling proceeds; `next_task()` re-selects
+ immediately.  Dropped switch worst case = one tick of lag.  This removed the
+ "frozen switch window" that blocked the old lazy-rebuild.
+ 
++**Tick bitmap floor & yield-latch discipline (#801, INV-TICK-FLOOR-1 /
++INV-YIELD-LATCH-1):** `on_tick()` snapshots `need_resched` plus the explicit
++`yield_target` / `yield_any` handoff tokens at ISR entry before any tick-body
++work (aarch64/riscv64 AP ticks via the `on_tick()` AP branch; x86_64 APIC AP
++handler snapshots the same values and calls `ap_tick(y, true, ya, yt)`). For a
++READY/RUNNING current, `next_task(next_floor, yield_target)` floors the bitmap
++pick at `effective_priority(current)`, denying strictly-lower FIXED preemption
++without dequeuing the rejected head; only `request_yield_any()` (floor 0) or a
++matching `yield_target` id exempts a lower candidate, and `reschedule()` never
++lifts the floor. Under `is_test_active()`, a READY harness bypasses the floor
++so it can resume over higher-priority fixture workers (BUGS#021/#764); this
++carve-out is absent in certified production builds. EDF preempt/release, the
++starvation-breaker `breaker_next` pick, and non-runnable currents keep their
++semantics; equal-priority round-robin is inclusive. IPI (`sched_ipi_handler` →
++`ap_tick(false,false)`), `quiesce_exit`, on_tick-internal waker stores, and
++snapshot restore no longer set/restore the markers; a tick-body `reschedule()`
++write is scrubbed at every RMS exit when entry `yield_hint` is false, and
++tokens are consumed only by the timer tick (RMS tail, `consume_need_resched`)
++or snapshot restore (BSP and AP slots).  The tick entry snapshot loads the
++explicit tokens without clearing them, and a pending token is honored
++independently of the cleared `yield_hint` marker, so a deferred-arm publish
++never loses it.
++
+ ### 3.3 Starvation-breaker (issues #242, #598) [IMPLEMENTED]
+ Strict RMS starves every lower level forever when the top READY level never
+ drains (convicted: two prio-11 never-blocking spinners alternate and the
+diff --git a/src/kernel/arch/x86_64/hal/timer.cpp b/src/kernel/arch/x86_64/hal/timer.cpp
+index 4c67c839a..247acf32b 100644
+--- a/src/kernel/arch/x86_64/hal/timer.cpp
++++ b/src/kernel/arch/x86_64/hal/timer.cpp
+@@ -113,27 +113,31 @@ void Timer::init(uint32_t frequency_hz) {
+ 
+     #if CONFIG_USE_APIC_TIMER
+     if (arch::APIC::is_enabled()) {
+-        // Register the tick handler at the dedicated APIC timer vector.
+-        // The handler increments ticks and calls the scheduler.
++        // Register tick handler at the dedicated APIC timer vector.
+         IDT::register_handler_raw(APIC::APIC_TIMER_VECTOR,
+                                   [](uint64_t, uint64_t, uint64_t rip) {
+-                                      // Issue #26: the tick never runs
+-                                      // raised — heal any stale class on
+-                                      // entry (covers BSP + AP branches;
+-                                      // the ISR tail restores from the
+-                                      // shadow before return).
++                                      // #801: AP yield-latch snapshot (load
++                                      // only; ap_tick() RMS tail consumes), so
++                                      // a BSP on_tick() sees the same tokens.
++                                      const bool y = __atomic_load_n(
++                                          &kernel::Scheduler::SwSlots::need_resched(),
++                                          __ATOMIC_ACQUIRE);
++                                      const bool ya = __atomic_load_n(
++                                          &kernel::Scheduler::SwSlots::yield_any(),
++                                          __ATOMIC_ACQUIRE);
++                                      const uint64_t yt = __atomic_load_n(
++                                          &kernel::Scheduler::SwSlots::yield_target(),
++                                          __ATOMIC_ACQUIRE);
++                                      // #26: heal stale TPR class on entry.
+                                       arch::per_cpu_current()->tpr_shadow =
+                                           APIC::TPR_CLASS_ACCEPT_ALL;
+                                       APIC::tpr_restore(
+                                           APIC::TPR_CLASS_ACCEPT_ALL);
+-                                      // Issue #225: record the interrupted
+-                                      // PC for the debugger park check in
+-                                      // rate_monotonic_schedule (covers AP
+-                                      // tasks too).
++                                      // #225: interrupted PC for debug park.
+                                       kernel::Scheduler::note_debug_tick_pc(
+                                           rip);
+                                       if (arch::cpu_index() != 0) {
+-                                          kernel::Scheduler::ap_tick();
++                                          kernel::Scheduler::ap_tick(y, true, ya, yt);
+                                           if (arch::APIC::is_timer_active())
+                                               arch::APIC::timer_start();
+                                           return;
+@@ -144,31 +148,23 @@ void Timer::init(uint32_t frequency_hz) {
+                                       if (arch::APIC::is_timer_active())
+                                           arch::APIC::timer_start();
+                                   });
+-        // Initialise and start the APIC timer (TSC-deadline or periodic).
+         arch::APIC::timer_init(frequency_hz);
+         arch::APIC::timer_start();
+-        // The PIT is no longer needed for ticks — stop programming it.
+-        // (The PIT counter continues to count but its output is ignored
+-        //  by the I/O APIC since IRQ0 is routed through the APIC.)
++        // PIT output ignored (IRQ0 routed through APIC).
+         return;
+     }
+-    // Fall through to PIT if APIC is not enabled
+ #endif
+-
+     // Legacy PIT timer
+     set_frequency(frequency_hz);
+     IDT::register_handler(InterruptVector::TIMER,
+                           [](uint64_t, uint64_t, uint64_t rip) {
+                               handle_irq(rip);
+-                              // Issue #225: record for the debugger park.
+                               kernel::Scheduler::note_debug_tick_pc(rip);
+                               kernel::Scheduler::on_tick();
+                           });
+ }
+ 
+-/// @brief Program the PIT to fire at a given frequency.
+-/// @param frequency_hz Desired frequency; the PIT base frequency is divided by
+-/// this value.
++/// @brief Program the PIT divisor for frequency_hz.
+ void Timer::set_frequency(uint32_t frequency_hz) {
+     if (frequency_hz == 0) {
+         return;
+diff --git a/src/kernel/core/global_state.cpp b/src/kernel/core/global_state.cpp
+index 9e2982f55..419f6e125 100644
+--- a/src/kernel/core/global_state.cpp
++++ b/src/kernel/core/global_state.cpp
+@@ -92,10 +92,10 @@ uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS] = {};
+ uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS] = {};
+ uint64_t scheduler_kernel_cr3 = 0;
+ bool scheduler_need_resched[CONFIG_MAX_CPUS] = {};
+-// Issue #221: one-shot force-apply for terminate-driven arms (see
+-// switch_away_from_terminating).  A terminating task's trap epilogue can
+-// otherwise skip a pending arm (depth/source gate) and sret back into the
+-// dead task, re-faulting forever (double-fault park with IRQs masked).
++uint64_t scheduler_yield_target[CONFIG_MAX_CPUS] = {};
++bool scheduler_yield_any[CONFIG_MAX_CPUS] = {};
++// #221: one-shot force-apply for terminate-driven arms (avoids sret into
++// the dead task on skipped depth/source gates; IRQs masked).
+ uint64_t scheduler_force_apply[CONFIG_MAX_CPUS] = {};
+ // Issue #417: per-CPU scheduler_lock_ take depth (see
+ // task/scheduler_lock_guard.hpp).  Zero-initialised; slot [cpu]
+diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
+index f4777b506..8cda3b18f 100644
+--- a/src/kernel/task/scheduler.hpp
++++ b/src/kernel/task/scheduler.hpp
+@@ -56,6 +56,8 @@ extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
+ extern uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS];
+ extern uint64_t scheduler_kernel_cr3;
+ extern bool scheduler_need_resched[CONFIG_MAX_CPUS];
++extern uint64_t scheduler_yield_target[CONFIG_MAX_CPUS];
++extern bool scheduler_yield_any[CONFIG_MAX_CPUS];
+ extern uint64_t scheduler_force_apply[CONFIG_MAX_CPUS];
+ }
+ 
+@@ -1049,9 +1051,11 @@ class Scheduler {
+     /// @brief Checks if a context switch is needed (reschedule flag).
+     /// @return True if a switch is pending.
+     static bool needs_switch() noexcept;
+-    /// @brief Selects the next task to run according to RM policy.
+-    /// @return Pointer to the next TaskControlBlock.
+-    static TaskControlBlock *next_task() noexcept;
++    /// @brief Selects next task; nonzero floor_prio (#801) rejects strictly
++    ///        lower bitmap candidates without dequeue unless id == yield_target_id.
++    /// @return Pointer to the next TaskControlBlock, or nullptr if floored.
++    static TaskControlBlock *next_task(uint64_t floor_prio = 0,
++                                       uint64_t yield_target_id = 0) noexcept;
+     /// @brief Sets the current running task.
+     /// @param task Reference to the task to set as current.
+     static void set_current(TaskControlBlock &task) noexcept;
+@@ -1776,24 +1780,30 @@ struct SwSlots {
+     static uint64_t &generation() {
+         return scheduler_switch_generation[this_cpu()];
+     }
++    /// @brief Task-context yield marker (INV-YIELD-LATCH-1, #801).
+     static bool &need_resched() {
+         return scheduler_need_resched[this_cpu()];
+     }
++    /// @brief Explicit lower handoff tokens (#801); helpers set these.
++    static uint64_t &yield_target() {
++        return scheduler_yield_target[this_cpu()];
++    }
++    static bool &yield_any() {
++        return scheduler_yield_any[this_cpu()];
++    }
++    /// @brief Atomic task-context yield request (#801): no tick race.
++    static void request_yield_any() noexcept;
++    static void request_yield_to(uint64_t target_id) noexcept;
+     static uint64_t &force_apply() {
+         return scheduler_force_apply[this_cpu()];
+     }
+ };
+-    /// @brief AP dispatch-only tick body (issue #25 C1): runs
+-    ///        rate_monotonic_schedule() on the AP's own state.  No
+-    ///        accounting/deadlines/watchdogs/zombies/sporadic (BSP-only).
+-    static void ap_tick() noexcept;
+-    /// @brief #706 INV-1a: repair THIS CPU's published current cache from
+-    ///        its own live RSP (the INV-1 authority).  Called only by the
+-    ///        owning CPU after a quiesce-cancelled arm; repoints only to the
+-    ///        true stack owner, or to own idle when the cached task
+-    ///        provably does not hold the live SP.  Never repoints away from
+-    ///        a task whose stack holds the live SP (INV-197).  No lock, no
+-    ///        allocation, bounded scan (≤ task_count()).
++    /// @brief AP dispatch-only tick body (#25 C1, #801 yield tokens).
++    static void ap_tick(bool yield_hint, bool consume_need_resched,
++                        bool yield_any = false,
++                        uint64_t yield_target = 0) noexcept;
++    /// @brief #706 INV-1a: repair THIS CPU's published current from its own
++    ///        live RSP after a quiesce-cancelled arm (INV-197, bounded).
+     static void reconcile_own_current_from_rsp() noexcept;
+ 
+   private:
+@@ -2126,8 +2136,11 @@ struct SwSlots {
+     ///        PfA-A: stored in the injected TestContext (see set_test_active).
+ #endif
+ 
+-    /// @brief Performs rate-monotonic scheduling decision.
+-    static void rate_monotonic_schedule() noexcept;
++    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1).
++    static void rate_monotonic_schedule(bool yield_hint,
++                                        bool consume_need_resched,
++                                        bool yield_any = false,
++                                        uint64_t yield_target = 0) noexcept;
+ 
+     /// @brief Publish a cross-CPU wake to CPU cpu's mailbox ring, then
+     ///        IPI it (issue #25 C1).  Caller holds NO mailbox lock (taken
+@@ -2181,9 +2194,7 @@ extern uint64_t scheduler_next_task_id[CONFIG_MAX_CPUS];
+ extern uint64_t scheduler_load_kstack_base[CONFIG_MAX_CPUS];
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ extern uint64_t scheduler_load_kstack_top[CONFIG_MAX_CPUS];
+-/// @brief Valid stack window of the save target published with the arm
+-///        (#718 INV-SAVE-OWNER-1; 0 = none).  Read by the runner-change
+-///        hook, cleared with the arm.
++/// @brief Save-target stack window (#718 INV-SAVE-OWNER-1).
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ extern uint64_t scheduler_save_stack_base[CONFIG_MAX_CPUS];
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+@@ -2192,30 +2203,17 @@ extern uint64_t scheduler_save_stack_top[CONFIG_MAX_CPUS];
+ ///        (publish-then-bump-then-arm protocol; asm re-verifies before apply).
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ extern uint64_t scheduler_switch_generation[CONFIG_MAX_CPUS];
+-/// @brief Static kernel PML4 (physical).  isr_stubs.asm falls back to this when
+-///        scheduler_load_cr3_from is null/outdated while returning to the
+-///        kernel/harness context.
++/// @brief Static kernel PML4 fallback for isr_stubs.asm.
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ extern uint64_t scheduler_kernel_cr3;
+-/// @brief Per-CPU reschedule request flag (task-context producers; each
+-///        CPU's timer ISR is the sole publisher of its own switch buffer —
+-///        the single-writer-per-tick discipline from the two-publisher fix).
++/// @brief Per-CPU task-context reschedule request flag (single-writer tick).
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ extern bool scheduler_need_resched[CONFIG_MAX_CPUS];
+-/// @brief Per-CPU one-shot force-apply for terminate-driven arms (issue
+-///        #221).  Set by switch_away_from_terminating when it publishes (or
+-///        keeps) a switch-away arm; the riscv64 trap epilogue applies the
+-///        pending arm unconditionally while set, then clears it.  Without
+-///        this, a terminating task's epilogue can gate-skip the arm and
+-///        sret back into the dead task (double-fault park, IRQs masked).
++/// @brief #221: one-shot force-apply for terminate-driven arms.
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ extern uint64_t scheduler_force_apply[CONFIG_MAX_CPUS];
+-/// @brief Current ISR nesting depth (single-core archs ONLY: the plain
+-///        global in global_state.cpp, read via isr_nesting_own()).
+-///        On x86_64 the depth lives in per_cpu[cpu].isr_nesting_depth
+-///        (gs:0x20, issue #27) with NO global definition — any bare use
+-///        here fails to link by design (migration proof).  Do not add
+-///        readers of this symbol; use isr_nesting_own().
++/// @brief ISR nesting depth (single-core archs only; use isr_nesting_own()).
++///        x86_64 keeps it in per_cpu[cpu].isr_nesting_depth (gs:0x20, #27).
+ // NOLINTNEXTLINE(bugprone-dynamic-static-initializers)
+ #if !defined(CONFIG_ARCH_X86_64)
+ extern uint64_t isr_nesting_depth;
+diff --git a/src/kernel/task/scheduler_dispatch.cpp b/src/kernel/task/scheduler_dispatch.cpp
+index 3a2b49a72..ad0805cd9 100644
+--- a/src/kernel/task/scheduler_dispatch.cpp
++++ b/src/kernel/task/scheduler_dispatch.cpp
+@@ -17,8 +17,7 @@
+  */
+ 
+ /// @file scheduler_dispatch.cpp
+-/// @brief Dispatch decision core for Scheduler (issue #323): preemption
+-///        predicate + next-task selection.  Pure move out of scheduler.cpp.
++/// @brief Dispatch decision core for Scheduler (#323): preemption + pick.
+ 
+ #include <kernel/task/scheduler.hpp>
+ #include <kernel/task/scheduler_queue_internal.hpp>
+@@ -47,10 +46,7 @@ bool Scheduler::needs_switch() noexcept {
+         current->state != TaskState::RUNNING)
+         return true;
+ 
+-    // Issue #19: earlier-deadline EDF preemption.  Cross-class comparison
+-    // stays priority-based below, so exempt/system tasks keep exact
+-    // current behavior — EDF only ADDS a preemption source, never removes
+-    // the bitmap one.
++    // #19: EDF preemption adds a preemption source; cross-class stays RMS.
+     if (edf_preempt_candidate() != nullptr)
+         return true;
+ 
+@@ -60,20 +56,17 @@ bool Scheduler::needs_switch() noexcept {
+     return highest_ready > cur_eff;
+ }
+ 
+-TaskControlBlock *Scheduler::next_task() noexcept {
++TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
++                                       uint64_t yield_target_id) noexcept {
+     if (all_tasks_.size() <= 1) [[unlikely]]
+         return own_idle();
+ 
+-    // Issue #19: the EDF candidate agreed with needs_switch() — dispatch
+-    // it first so the arm and the decision can never disagree.
++    // #19: EDF candidate wins first (agrees with needs_switch).
+     if (auto *edf_next = edf_preempt_candidate()) [[unlikely]] {
+         edf_remove(*edf_next, sched_cpu());
+         return edf_next;
+     }
+-    // Issue #667 INV-EDF-1/INV-EDF-3: consume a voluntary-yield release
+-    // exactly once — the EDF head runs instead of the bitmap pick for one
+-    // dispatch. The latch is cleared on read (consume-once); a null head
+-    // falls through to the bitmap unchanged.
++    // #667 INV-EDF-1/3: consume yield-release once; null head falls through.
+     if (edf_yield_release_take(sched_cpu())) {
+         if (auto *rel = sched_queue::edf_release_candidate()) {
+             edf_remove(*rel, sched_cpu());
+@@ -84,8 +77,7 @@ TaskControlBlock *Scheduler::next_task() noexcept {
+     }
+ 
+     {
+-        // Issue #25 C1: dequeue from the OWN queue only (no stealing);
+-        // candidates not affine here are skipped (defense-in-depth).
++        // #25 C1: own queue only, no stealing.
+         while (auto *candidate = rq_own().peek_highest()) {
+             if (candidate == current_task() ||
+                 (candidate->state != TaskState::READY &&
+@@ -94,6 +86,12 @@ TaskControlBlock *Scheduler::next_task() noexcept {
+             rq_own().dequeue_highest();
+             continue;
+         }
++            // #801: reject lower head without dequeue (explicit target exempt).
++
++            if (floor_prio != 0 &&
++                candidate->id != yield_target_id &&
++                effective_priority(candidate) < floor_prio)
++                return nullptr;
+             kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
+             rq_own().dequeue_highest();
+             kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
+diff --git a/src/kernel/task/scheduler_smp.cpp b/src/kernel/task/scheduler_smp.cpp
+index d3fe98110..f826206f9 100644
+--- a/src/kernel/task/scheduler_smp.cpp
++++ b/src/kernel/task/scheduler_smp.cpp
+@@ -235,15 +235,15 @@ void Scheduler::quiesce_exit() noexcept {
+         // kick takes NO lock and publishes no mailbox payload, so the
+         // global->leaf order is untouched even on callers that still hold
+         // scheduler_lock_ across quiesce_exit (set_affinity_err's refusal
+-        // path); the IPI handler drains the empty mailbox and sets
+-        // need_resched.  Best-effort: a refused send or an AP that cannot
+-        // take the IPI defers to its next tick - both need_resched and the
+-        // latch persist.  Never waits (SMP-RESTORE-6).
++        // path); the IPI handler drains the empty mailbox and calls
++        // ap_tick(false, false) directly.  No need_resched latch is set or
++        // persisted (INV-YIELD-LATCH-1, issue #801) — re-drive uses the
++        // RMS floor/EDF paths, never a yield bypass.  Best-effort: a
++        // refused send defers to the AP's next tick.  Never waits
++        // (SMP-RESTORE-6).
+         for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+             if (__atomic_load_n(&sched_ap_arm_lost_[c], __ATOMIC_ACQUIRE) !=
+                 0) {
+-                __atomic_store_n(&scheduler_need_resched[c], true,
+-                                 __ATOMIC_RELEASE);
+                 (void)arch::send_resched_ipi(c);
+             }
+         }
+@@ -331,20 +331,17 @@ void Scheduler::mailbox_drain() noexcept {
+ 
+ void Scheduler::sched_ipi_handler() noexcept {
+     mailbox_drain();
+-    __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                     __ATOMIC_RELEASE);
+-    // Issue #736: a cross-CPU reschedule IPI on an AP must dispatch the
+-    // queued target now, not merely latch need_resched for a later timer
+-    // tick.  The AP tick's scheduler_lock_ try_lock can lose to the BSP, so
+-    // depending on the timer alone can starve remote enqueue dispatch
+-    // indefinitely.  ap_tick is the established dispatch-only ISR entry
+-    // (same try_lock discipline; quiesce parks it fail-closed).  BSP keeps
+-    // its full tick path unchanged.
++    // Issue #736 + INV-YIELD-LATCH-1 (#801): a cross-CPU reschedule IPI on
++    // an AP dispatches the queued target directly via ap_tick(false, false)
++    // — no need_resched store, so a remote wake of a lower-priority task
++    // cannot lift the bitmap priority floor.  BSP keeps its full tick path
++    // unchanged.
+     if (sched_cpu() != 0)
+-        ap_tick();
++        ap_tick(false, false);
+ }
+ 
+-void Scheduler::ap_tick() noexcept {
++void Scheduler::ap_tick(bool yield_hint, bool consume_need_resched,
++                        bool yield_any, uint64_t yield_target) noexcept {
+     // AP dispatch-only tick (spec §3.4.4): quiesce parks everything;
+     // otherwise run the standard decision on own state (try_lock inside;
+     // loser retries next tick). No accounting/deadlines/watchdogs.
+@@ -363,7 +360,8 @@ void Scheduler::ap_tick() noexcept {
+     // cannot be stranded until the next IPI.
+     if (__atomic_load_n(&wake_mailbox_count_[own], __ATOMIC_ACQUIRE) != 0)
+         mailbox_drain();
+-    rate_monotonic_schedule();
++    rate_monotonic_schedule(yield_hint, consume_need_resched,
++                            yield_any, yield_target);
+ }
+ 
+ }  // namespace kernel
+diff --git a/src/kernel/task/scheduler_snapshot.cpp b/src/kernel/task/scheduler_snapshot.cpp
+index 3bfd8ccaf..b978b15f2 100644
+--- a/src/kernel/task/scheduler_snapshot.cpp
++++ b/src/kernel/task/scheduler_snapshot.cpp
+@@ -158,8 +158,6 @@ void Scheduler::capture_percpu(SchedPerCpuPod &out) noexcept {
+ }
+ 
+ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
+-    // BSP current ([0]) is owned by the RSP-match re-identification
+-    // (restore_state) — never overwrite it here.
+     for (uint64_t c = 1; c < CONFIG_MAX_CPUS; ++c) {
+         TaskControlBlock *t = src.current[c];
+         if (t && t->magic == TaskControlBlock::TCB_MAGIC &&
+@@ -178,19 +176,18 @@ void Scheduler::restore_percpu(const SchedPerCpuPod &src) noexcept {
+         scheduler_load_kstack_base[c] = src.load_kstack_base[c];
+         scheduler_load_kstack_top[c] = src.load_kstack_top[c];
+         scheduler_switch_generation[c] = src.switch_generation[c];
+-        scheduler_need_resched[c] = src.need_resched[c] != 0;
++        scheduler_need_resched[c] = false;
++        scheduler_yield_any[c] = false;
++        scheduler_yield_target[c] = 0;
+         __atomic_store_n(&scheduler_save_stack_base[c], src.save_stack_base[c],
+                          __ATOMIC_RELEASE);
+         __atomic_store_n(&scheduler_save_stack_top[c], src.save_stack_top[c],
+                          __ATOMIC_RELEASE);
+         uint64_t *save = reinterpret_cast<uint64_t *>(src.save_rsp_to[c]);
+         scheduler_save_rsp_to[c] = save;
+-        // Issue #718 INV-APPLY-2: restore rewrites the AP arm/generation
+-        // (after the snapshot tick rewind); bump/clear the apply-defer
+-        // episode so a pre-rewind validator store cannot be trusted.
++        // #718 INV-APPLY-2: invalidate pre-rewind validator stores.
+         gs::apply_gate_episode_reset_cpu(c);
+-        // #718 INV-SAVE-OWNER-1: re-validate the restored arm against the
+-        // restored current's saved RSP (0 = fail closed -> discard).
++        // #718 INV-SAVE-OWNER-1: re-validate arm against saved RSP.
+         {
+             TaskControlBlock *t = __atomic_load_n(&kernel::cpu_ctx(c).current,
+                                                   __ATOMIC_ACQUIRE);
+@@ -271,6 +268,8 @@ void Scheduler::restore_state(TaskControlBlock *const *tasks_in,
+     __atomic_store_n(&scheduler_save_rsp_to[0], (uint64_t *)nullptr,
+                      __ATOMIC_RELEASE);
+     __atomic_store_n(&scheduler_need_resched[0], false, __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_any[0], false, __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_target[0], 0ULL, __ATOMIC_RELEASE);
+     // Issue #513: deliberately LEAVE load_kstack_base/top untouched here.
+     // Zeroing them strands a live user task that resumes without an
+     // intervening switch_to_task (its next trap would park on slot==0).
+diff --git a/src/kernel/task/scheduler_switch.cpp b/src/kernel/task/scheduler_switch.cpp
+index 3c6bcec8d..389b54a4b 100644
+--- a/src/kernel/task/scheduler_switch.cpp
++++ b/src/kernel/task/scheduler_switch.cpp
+@@ -1085,12 +1085,11 @@ void switch_to_task(TaskControlBlock *current, TaskControlBlock &next,
+         // correct, but the narrower window avoids the interleaving
+         // entirely. Do not hoist without a re-audit.
+         release_lock();
+-        // Issue #718 INV-CLR-1: TLS is stored FIRST inside the IRQ-masked
+-        // publish block (own-CPU traps masked), before next_task_id, the
+-        // generation bump and save_rsp_to - so no same-CPU trap observes
+-        // new-arm TLS with save_rsp_to==0.
++        // #718 INV-CLR-1: TLS first in masked publish.
+         __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
+                          __ATOMIC_RELEASE);
++        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
++                         __ATOMIC_RELEASE);
+         // H2 ring: an ARM published while a previous arm is still pending
+         // (save_rsp_to != 0) strands the previous arm's dequeued target; an
+         // IDLE arm aimed at the harness strands the harness itself.
+@@ -1318,13 +1317,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
+         // Issue #793: IOPB is applied at commit
+         // (scheduler_on_context_switch), not on this arm path.
+ 
+-        // Issue #722 Slice C: keep IRQs masked across the scheduler-lock
+-        // release and the arm publication.  The IrqGuard is declared AFTER
+-        // the guard, so on scope exit it is destroyed FIRST (restoring the
+-        // caller's IF), then the guard destructor runs the deferred
+-        // park/console hooks.  Without this, a timer ISR could enter the
+-        // release->publish window, run a nested tick and publish its own arm,
+-        // which this publish would then overwrite.
++        // #722 Slice C: IRQs masked across lock release and arm publish;
++        // IrqGuard declared after guard so it is destroyed first.
+         // #718 INV-SAVE-OWNER-1: the RSP saved at apply is the live one.
+         const uint64_t live_rsp = sched_switch::current_sp();
+         arch::IrqGuard ig{};
+@@ -1333,6 +1327,8 @@ void Scheduler::switch_away_from_terminating_impl(TaskControlBlock &exiting,
+         // Issue #718 INV-CLR-1: TLS first inside the masked block.
+         __atomic_store_n(&Scheduler::SwSlots::load_tls_from(), tls_pub,
+                          __ATOMIC_RELEASE);
++        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
++                         __ATOMIC_RELEASE);
+         __atomic_store_n(&Scheduler::SwSlots::next_task_id(), next->id, __ATOMIC_RELEASE);
+         // Generation-lock: bump the generation after the load side is published
+         // (written above under the lock) and before arming save_rsp_to.  The
+diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
+index 0c267d599..e7b88cf49 100644
+--- a/src/kernel/task/scheduler_tick.cpp
++++ b/src/kernel/task/scheduler_tick.cpp
+@@ -90,18 +90,27 @@ bool sweep_bitmap_absent(const TaskControlBlock &task) noexcept {
+ } // namespace
+ 
+ void Scheduler::on_tick() noexcept {
++    // #801 INV-YIELD-LATCH-1: entry snapshot of task-context yield marker and
++    // explicit handoff tokens.  Load only — tokens are cleared at the RMS tail
++    // (consume_need_resched=true) so early returns and IPI/arm publishes never
++    // lose a pending handoff.
++    const bool tick_entry_yield_hint =
++        __atomic_load_n(&Scheduler::SwSlots::need_resched(),
++                        __ATOMIC_ACQUIRE);
++    const bool tick_entry_yield_any =
++        __atomic_load_n(&Scheduler::SwSlots::yield_any(), __ATOMIC_ACQUIRE);
++    const uint64_t tick_entry_yield_target =
++        __atomic_load_n(&Scheduler::SwSlots::yield_target(), __ATOMIC_ACQUIRE);
++
+ #if defined(CONFIG_DEBUG)
+     __atomic_fetch_add(&g_diag_tick_count, 1ULL, __ATOMIC_RELAXED);
+ #endif
+-    // Issue #546-A: always-on tick-arrival lateness sample (INV-IRQOFF-1).
+-    // One raw_counter read + saturating high-water; identical in both
+-    // builds. Runs before the AP branch so late AP ticks are visible too.
++    // #546-A INV-IRQOFF-1: tick-arrival lateness sample before AP branch.
+     irq_contract::note_tick_arrival();
+-    // Issue #25 C1: APs run dispatch-only ticks (spec §3.4.4).  The full
+-    // body below is BSP-only (unchanged); the AP skips accounting,
+-    // deadlines, watchdogs, zombies and sporadic (non-real-time in C1).
++    // #25 C1: APs run dispatch-only ticks; full body below is BSP-only.
+     if (sched_cpu() != 0) {
+-        ap_tick();
++        ap_tick(tick_entry_yield_hint, true,
++                tick_entry_yield_any, tick_entry_yield_target);
+         return;
+     }
+     uint64_t current_tick = arch::Timer::ticks();
+@@ -117,13 +126,8 @@ void Scheduler::on_tick() noexcept {
+         }
+     }
+     // ==== Lock-contention detector (diagnostic only) ====
+-    // NOTE: on_tick may be called from task context (e.g. tests calling
+-    // Scheduler::on_tick() in a loop).  In that case the lock is legitimately
+-    // held by the *caller's* on_tick body, not by the ISR.  The timer ISR's
+-    // on_tick then repeatedly finds lk=0 until the caller's on_tick returns.
+-    // This is NOT a stuck lock — it is temporary contention.  Track the holder
+-    // address across invocations: if the holder changes, the lock was released
+-    // and re-acquired — not stuck.
++    // Task-context on_tick() callers legitimately hold the lock; track holder
++    // changes to distinguish contention from a stuck lock.
+     {
+         bool held = scheduler_lock_.try_lock();
+         const void *curr_holder = scheduler_lock_.holder();
+@@ -515,8 +519,6 @@ void Scheduler::on_tick() noexcept {
+                 continue;
+             }
+             enqueue_ready(*task);
+-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                             __ATOMIC_RELEASE);
+         }
+ 
+         // Issue #47 step-b2: bounded-IRQ-wait timeout apply.  Same contract
+@@ -555,8 +557,6 @@ void Scheduler::on_tick() noexcept {
+                 continue;
+             }
+             enqueue_ready(*task);
+-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                             __ATOMIC_RELEASE);
+         }
+ 
+         // Issue #76: bounded-nanosleep apply + timerfd waiter wakes. Wheel
+@@ -629,8 +629,6 @@ void Scheduler::on_tick() noexcept {
+             else if (task->state != TaskState::READY)
+                 continue;
+             enqueue_ready(*task);
+-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                             __ATOMIC_RELEASE);
+         }
+         // Timerfd waiter wakes live in the PosixTime registry (slots are
+         // not TCB fields): same lock position, leaf posix lock only.
+@@ -698,8 +696,6 @@ void Scheduler::on_tick() noexcept {
+                     }
+                 }
+                 enqueue_ready(*task);
+-                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                                 __ATOMIC_RELEASE);
+                 continue;
+             }
+             if (task->in_edf_queue_)
+@@ -749,8 +745,6 @@ void Scheduler::on_tick() noexcept {
+                 }
+             }
+             enqueue_ready(*task);
+-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                             __ATOMIC_RELEASE);
+         }
+ 
+ #if CONFIG_IPC_WAKE_SWEEP_ENABLE == 1
+@@ -878,8 +872,6 @@ void Scheduler::on_tick() noexcept {
+                 }
+                 Scheduler::set_task_ready_locked(*sweep_cand);
+                 sweep_cand->remaining_ticks = sweep_cand->period_ticks;
+-                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
+-                                 __ATOMIC_RELEASE);
+             }
+         }
+ #endif
+@@ -1067,15 +1059,8 @@ void Scheduler::on_tick() noexcept {
+         gs::lockpark_service_tick_miss();
+     }
+ 
+-    // FIX(sched-race): The deferred-kill flush, sporadic budget management,
+-    // and zombie reap/flush all mutate scheduler state (ready-queue priority
+-    // buckets via move_priority, sporadic server state read by
+-    // effective_priority(), zombie list).  on_tick() normally runs from the
+-    // timer ISR where IRQs are off, but it is ALSO invoked from task context
+-    // (tests).  When the scheduler lock was not acquired (a task holds it
+-    // mid-mutation), these tail sections must not run concurrently with the
+-    // lock holder.  Gate them on lock_acquired and hold IrqGuard so they are
+-    // atomic against both nested IRQs and the lock holder's partial writes.
++    // sched-race: tail mutations need lock_acquired + IrqGuard against
++    // task-context on_tick() callers holding scheduler_lock_.
+     if (lock_acquired) {
+         arch::IrqGuard irq_guard{};
+ 
+@@ -1310,13 +1295,10 @@ void Scheduler::on_tick() noexcept {
+     // (Issue #191 poke lives in the %100 gated block above, as the
+     // else-branch of the restart gate — same lock-free tail discipline.)
+ 
+-    // Issue #582 §4.4 S2: tick service point — immediately before the
+-    // RMS call below (same tick => same-tick dispatch after the clear).
+-    // The pre-RMS core runs rules 1-2, then rule 3 (clear + stash for the
+-    // post-RMS confirm) when deliverable, else rules 4/5/6.  All actions
+-    // are lock-free-safe (atomics + re-validated reads).
++    // #582 §4.4 S2: tick service point immediately before RMS (lock-free).
+     gs::lockpark_service_tick_pre();
+-    rate_monotonic_schedule();
++    rate_monotonic_schedule(tick_entry_yield_hint, true,
++                            tick_entry_yield_any, tick_entry_yield_target);
+     gs::lockpark_service_tick_post();
+ 
+     // M2 §6.2 item 6: TSC-domain tick watchdog notes every completed BSP
+@@ -1328,40 +1310,46 @@ void Scheduler::on_tick() noexcept {
+ // Rate-monotonic schedule / reschedule
+ // ---------------------------------------------------------------------------
+ 
+-void Scheduler::rate_monotonic_schedule() noexcept {
++void Scheduler::rate_monotonic_schedule(bool yield_hint,
++                                        bool consume_need_resched,
++                                        bool yield_any,
++                                        uint64_t yield_target) noexcept {
++    const bool explicit_yield = yield_any || yield_target != 0;
+ #if defined(CONFIG_DEBUG)
+     __atomic_fetch_add(&g_diag_rms_count, 1ULL, __ATOMIC_RELAXED);
+ #endif
++    // #801: scrub tick-body reschedule() hint on RMS exit when !yield_hint;
++    // genuine task yields survive early returns (consume=false on IPI).
++    auto scrub_tick_body_hint = [&]() noexcept {
++        if (consume_need_resched && !yield_hint) {
++            __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
++                             __ATOMIC_RELEASE);
++        }
++    };
+     // Issue #26: RMS never raises TPR itself.  It tolerates preemption
+     // only from strictly higher classes (the tick at 0xE0 is above every
+     // raised class, INV-TPR5); the try_lock + skip discipline below is
+     // unchanged by TPR state.
+-    if (all_tasks_.size() <= 1)
++    if (all_tasks_.size() <= 1) {
++        scrub_tick_body_hint();
+         return;
++    }
+ 
+-    if (!scheduler_lock_.try_lock())
++    if (!scheduler_lock_.try_lock()) {
++        scrub_tick_body_hint();
+         return;
++    }
+     SchedulerLockGuard guard(scheduler_lock_, adopt_lock);
+ 
+     auto *current = current_task();
+-    if (!current || current->magic != TaskControlBlock::TCB_MAGIC)
++    if (!current || current->magic != TaskControlBlock::TCB_MAGIC) {
++        scrub_tick_body_hint();
+         return;
++    }
+ 
+-    // Issue #225: debugger deferred-stop park. Runs inside the normal
+-    // tick decision (lock held) so the battle-tested pick/switch flow
+-    // below handles the parked task (including empty-queue/idle) exactly
+-    // like any blocking path — no bespoke ISR switch dance (whose
+-    // reschedule() arm can legitimately decide there is nothing to
+-    // switch to yet, stranding a BLOCKED-marked task on CPU). The stop
+-    // is taken only at a user-mode boundary: stop requested + RUNNING +
+-    // recorded interrupted PC below the user limit (nested ticks record
+-    // kernel PCs and skip for a later tick). Consumes the request; marks
+-    // has_utrap_frame (the tick wrote the U-frame slot). The park is
+-    // notified via debug_note_requested_park (event + poke, mirroring
+-    // the trap path): without it a pre-fetch park strands the target —
+-    // the debugger never learns the stop and sel2 polls empty forever
+-    // (issue #295). Detached tasks (id 0) never park: nobody could
+-    // resume them.
++    // #225/#295: debugger deferred-stop park at user-mode boundary inside
++    // the normal tick decision; notifies via debug_note_requested_park.
++    // Detached tasks (id 0) never park.
+     {
+         uint64_t cpu = sched_cpu();
+         uint64_t tick_pc = (cpu < CONFIG_MAX_CPUS)
+@@ -1385,13 +1373,7 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+             kernel::debug::debug_note_requested_park(*current, tick_pc);
+         }
+     }
+-    // F4 admin deferred stop (issue #557, INV-ADM-9): same position and
+-    // preconditions shape as the #225 debugger block above (own CPU,
+-    // user-mode boundary).  Consumes admin_stop_requested and parks the
+-    // RUNNING target via the shared park tail (watchdog screened,
+-    // deadline node removed).  The debugger keeps precedence: a
+-    // debug-parked target is refused here (suspend refused it at the
+-    // edge, and debug_park_stop refuses a latched target).
++    // #557 INV-ADM-9: admin deferred stop at user-mode boundary.
+     {
+         uint64_t cpu = sched_cpu();
+         uint64_t tick_pc = (cpu < CONFIG_MAX_CPUS)
+@@ -1404,12 +1386,7 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+     }
+ 
+ #if CONFIG_CANARY_GUARD
+-    // v0.4.0 MP-3: per-tick kernel-stack canary check.  Pure read under the
+-    // scheduler lock; catches a corrupted stack base within one tick.  This
+-    // per-tick probe also serves as the documented H2-residual timing mask
+-    // (docs/_archive/ipc_blocking-analysis.md §H2: a single per-tick
+-    // instruction changed the boot interleaving and masked the residual
+-    // 25/25 runs).
++    // MP-3: per-tick kernel-stack canary check under scheduler_lock_.
+     if (!canary_verify_kernel_stack(current)) {
+         kernel::Logger::fatal(
+             "CANARY TRIP (kernel stack, tick): task '%s' id=%u top=0x%lx",
+@@ -1427,27 +1404,22 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+         (is_test_active() && harness_task_ptr_ != nullptr &&
+          current == harness_task_ptr_ &&
+          current->state == TaskState::RUNNING);
+-    // Issue #19: EDF urgency overrides harness protection (same
+-    // switch_to_task machinery as priority preemption — the harness is
+-    // requeued to the bitmap and resumes when the EDF queue drains).
+-    // Without this, an EDF-ready task never preempts a spinning harness
+-    // once need_resched is clear (bitmap is blind to the EDF queue).
+-    if (harness_nonpreempt &&
+-        !__atomic_load_n(&Scheduler::SwSlots::need_resched(), __ATOMIC_ACQUIRE) &&
++    // #19: EDF urgency overrides harness protection (EDF is bitmap-blind).
++    // #801: an explicit handoff token overrides the guard even if the
++    // need_resched hint was cleared by a committed arm publish.
++    if (harness_nonpreempt && !explicit_yield &&
+         edf_preempt_candidate() == nullptr &&
+         !Scheduler::edf_yield_release_armed()) {
+         uint64_t cur_prio = effective_priority(current);
+         uint64_t highest_ready = rq_own().highest_ready_priority();
+-        if (highest_ready < cur_prio)
++        if (highest_ready < cur_prio) {
++            scrub_tick_body_hint();
+             return;
++        }
+     }
+ 
+-    // Clear any pending deferred switch.  State symmetry: switch_to_task()
+-    // set the preempted current READY + enqueued it (and the target RUNNING);
+-    // clearing the arm without applying it must undo BOTH, or the
+-    // physically-running harness stays READY+queued (INV-4) and next_task()
+-    // skips it, falling through to idle (H2 residual hang).  This mirrors the
+-    // drop_arm restore in scheduler_validate_pending_switch (CLR-MISC).
++    // Clear any pending deferred switch with State symmetry (INV-4/H2):
++    // undo both READY+enqueue and target RUNNING, as in CLR-MISC.
+     if (__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) != 0) {
+         uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
+                                          __ATOMIC_RELAXED);
+@@ -1549,7 +1521,26 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+             starve_ticks_[cpu] = 0;
+         }
+     }
+-    auto *next = breaker_next ? breaker_next : next_task();
++    // #801 INV-TICK-FLOOR-1: floor bitmap pick at current unless an explicit
++    // request_yield_any() token is pending; request_yield_to() keeps the floor
++    // and exempts only its matching target id in next_task().  EDF, breaker_next
++    // and non-runnable currents keep their semantics.
++    uint64_t next_floor = 0;
++    if (!yield_any &&
++        (current->state == TaskState::RUNNING ||
++         current->state == TaskState::READY)) {
++        next_floor = effective_priority(current);
++        // #021/#764: READY harness resumes over fixture workers (test only).
++        if (is_test_active()) {
++            auto *h = get_harness_task();
++            if (h && h != current && h->state == TaskState::READY &&
++                h->in_ready_queue_)
++                next_floor = 0;
++        }
++    }
++    auto *next = breaker_next ? breaker_next
++                              : next_task(next_floor,
++                                          explicit_yield ? yield_target : 0);
+ #if defined(CONFIG_DEBUG_IPC_SCHED)
+     if (all_tasks_.size() == 7) {
+         auto *r6 = Scheduler::find_task(6);
+@@ -1569,22 +1560,42 @@ void Scheduler::rate_monotonic_schedule() noexcept {
+         switch_to_task(current, *next, nullptr);
+     }
+ 
+-    __atomic_store_n(&Scheduler::SwSlots::need_resched(), false, __ATOMIC_RELEASE);
++    if (consume_need_resched) {
++        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
++                         __ATOMIC_RELEASE);
++        __atomic_store_n(&Scheduler::SwSlots::yield_any(), false,
++                         __ATOMIC_RELEASE);
++        __atomic_store_n(&Scheduler::SwSlots::yield_target(), 0ULL,
++                         __ATOMIC_RELEASE);
++    }
+     // Issue #667 INV-EDF-3: the yield-release latch never survives the tick
+     // that armed it — consume-or-clear unconditionally (a lost wake keeps
+     // no stale arm for the next tick).
+     edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 0;
+ }
+ 
++void Scheduler::SwSlots::request_yield_any() noexcept {
++    arch::IrqGuard guard{};
++    __atomic_store_n(&scheduler_need_resched[this_cpu()], true,
++                     __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_any[this_cpu()], true,
++                     __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_target[this_cpu()], 0ULL,
++                     __ATOMIC_RELEASE);
++}
++
++void Scheduler::SwSlots::request_yield_to(uint64_t target_id) noexcept {
++    arch::IrqGuard guard{};
++    __atomic_store_n(&scheduler_need_resched[this_cpu()], true,
++                     __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_target[this_cpu()], target_id,
++                     __ATOMIC_RELEASE);
++    __atomic_store_n(&scheduler_yield_any[this_cpu()], false,
++                     __ATOMIC_RELEASE);
++}
++
+ namespace {
+-// F1 (#545 wedge hunt, INV-4a): reschedule() park gate + park body.
+-// reschedule() only arms the deferred switch and returns; a caller that
+-// marked itself BLOCKED keeps executing until the tick switches it.  Any
+-// lock taken in that zombie window strands permanently when the tick-tail
+-// direct switch (which has no INV-C1 check) preempts mid-critical-section
+-// — nobody will reschedule the stranded task back.  The park closes the
+-// window: a BLOCKED caller hlt-waits (the timer wakes every tick) until
+-// dispatched instead of running on while BLOCKED+dequeued.
++// #545 INV-4a: park gate closes the BLOCKED zombie window until tick.
+ 
+ #if defined(CONFIG_DEBUG)
+ uint64_t g_resched_park_entries = 0;
+@@ -1781,6 +1792,8 @@ void Scheduler::note_block_transition(const char *site,
+ }
+ 
+ void Scheduler::reschedule() noexcept {
++    // #801 INV-YIELD-LATCH-1: stores below are the sole pre-tick producer;
++    // tick-body invocation is scrubbed by RMS when entry !yield_hint.
+ #if CONFIG_IRQ_CONTRACT_ASSERT != 0
+     // M2 §6.2 item 2 (INV-C1): no tracked spinlock may be held across
+     // reschedule() or a BLOCKED transition.  Owner-id matched: a task
+@@ -1846,18 +1859,9 @@ void Scheduler::reschedule() noexcept {
+     // is no better task to switch to (running on while BLOCKED is the
+     // F1 bug).  Pre-candidate breaks leave the candidate null (no park).
+     do {
+-    // Single-core UP: read-only ready-queue peek needs only IRQ-safety,
+-    // not the full scheduler_lock_ (issue #369 T4b: it is IF=0 — not a
+-    // held lock — that prevents the timer ISR from running at all here,
+-    // so its try_lock() in rate_monotonic_schedule() never even fires;
+-    // without this guard an ISR tick between the peek below and the
+-    // switch_to_task() call could dispatch a different task first,
+-    // stranding this reschedule's pick for a tick (latency, not
+-    // corruption — the generation re-verify still orders the applies).
+-    // Lock-free by design: the ipc_blocking harness spins in
+-    // `while (state != TERMINATED) reschedule();` — a blocking take here
+-    // would self-deadlock any holder (see T2b no-reentrant-take rule).
++    // #369 T4b: IF=0 only (no reentrant take) around the read-only peek.
+     arch::IrqGuard irq_guard{};
++    // #801: yield tokens are consumed only by a timer tick (RMS tail).
+ 
+     if (all_tasks_.size() <= 1)
+         break;

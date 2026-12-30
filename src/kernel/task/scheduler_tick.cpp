@@ -90,18 +90,27 @@ bool sweep_bitmap_absent(const TaskControlBlock &task) noexcept {
 } // namespace
 
 void Scheduler::on_tick() noexcept {
+    // #801 INV-YIELD-LATCH-1: entry snapshot of task-context yield marker and
+    // explicit handoff tokens.  Load only — tokens are cleared at the RMS tail
+    // (consume_need_resched=true) so early returns and IPI/arm publishes never
+    // lose a pending handoff.
+    const bool tick_entry_yield_hint =
+        __atomic_load_n(&Scheduler::SwSlots::need_resched(),
+                        __ATOMIC_ACQUIRE);
+    const bool tick_entry_yield_any =
+        __atomic_load_n(&Scheduler::SwSlots::yield_any(), __ATOMIC_ACQUIRE);
+    const uint64_t tick_entry_yield_target =
+        __atomic_load_n(&Scheduler::SwSlots::yield_target(), __ATOMIC_ACQUIRE);
+
 #if defined(CONFIG_DEBUG)
     __atomic_fetch_add(&g_diag_tick_count, 1ULL, __ATOMIC_RELAXED);
 #endif
-    // Issue #546-A: always-on tick-arrival lateness sample (INV-IRQOFF-1).
-    // One raw_counter read + saturating high-water; identical in both
-    // builds. Runs before the AP branch so late AP ticks are visible too.
+    // #546-A INV-IRQOFF-1: tick-arrival lateness sample before AP branch.
     irq_contract::note_tick_arrival();
-    // Issue #25 C1: APs run dispatch-only ticks (spec §3.4.4).  The full
-    // body below is BSP-only (unchanged); the AP skips accounting,
-    // deadlines, watchdogs, zombies and sporadic (non-real-time in C1).
+    // #25 C1: APs run dispatch-only ticks; full body below is BSP-only.
     if (sched_cpu() != 0) {
-        ap_tick();
+        ap_tick(tick_entry_yield_hint, true,
+                tick_entry_yield_any, tick_entry_yield_target);
         return;
     }
     uint64_t current_tick = arch::Timer::ticks();
@@ -117,13 +126,8 @@ void Scheduler::on_tick() noexcept {
         }
     }
     // ==== Lock-contention detector (diagnostic only) ====
-    // NOTE: on_tick may be called from task context (e.g. tests calling
-    // Scheduler::on_tick() in a loop).  In that case the lock is legitimately
-    // held by the *caller's* on_tick body, not by the ISR.  The timer ISR's
-    // on_tick then repeatedly finds lk=0 until the caller's on_tick returns.
-    // This is NOT a stuck lock — it is temporary contention.  Track the holder
-    // address across invocations: if the holder changes, the lock was released
-    // and re-acquired — not stuck.
+    // Task-context on_tick() callers legitimately hold the lock; track holder
+    // changes to distinguish contention from a stuck lock.
     {
         bool held = scheduler_lock_.try_lock();
         const void *curr_holder = scheduler_lock_.holder();
@@ -515,8 +519,6 @@ void Scheduler::on_tick() noexcept {
                 continue;
             }
             enqueue_ready(*task);
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
         }
 
         // Issue #47 step-b2: bounded-IRQ-wait timeout apply.  Same contract
@@ -555,8 +557,6 @@ void Scheduler::on_tick() noexcept {
                 continue;
             }
             enqueue_ready(*task);
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
         }
 
         // Issue #76: bounded-nanosleep apply + timerfd waiter wakes. Wheel
@@ -629,8 +629,6 @@ void Scheduler::on_tick() noexcept {
             else if (task->state != TaskState::READY)
                 continue;
             enqueue_ready(*task);
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
         }
         // Timerfd waiter wakes live in the PosixTime registry (slots are
         // not TCB fields): same lock position, leaf posix lock only.
@@ -698,8 +696,6 @@ void Scheduler::on_tick() noexcept {
                     }
                 }
                 enqueue_ready(*task);
-                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                                 __ATOMIC_RELEASE);
                 continue;
             }
             if (task->in_edf_queue_)
@@ -749,8 +745,6 @@ void Scheduler::on_tick() noexcept {
                 }
             }
             enqueue_ready(*task);
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
         }
 
 #if CONFIG_IPC_WAKE_SWEEP_ENABLE == 1
@@ -878,8 +872,6 @@ void Scheduler::on_tick() noexcept {
                 }
                 Scheduler::set_task_ready_locked(*sweep_cand);
                 sweep_cand->remaining_ticks = sweep_cand->period_ticks;
-                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                                 __ATOMIC_RELEASE);
             }
         }
 #endif
@@ -1067,15 +1059,8 @@ void Scheduler::on_tick() noexcept {
         gs::lockpark_service_tick_miss();
     }
 
-    // FIX(sched-race): The deferred-kill flush, sporadic budget management,
-    // and zombie reap/flush all mutate scheduler state (ready-queue priority
-    // buckets via move_priority, sporadic server state read by
-    // effective_priority(), zombie list).  on_tick() normally runs from the
-    // timer ISR where IRQs are off, but it is ALSO invoked from task context
-    // (tests).  When the scheduler lock was not acquired (a task holds it
-    // mid-mutation), these tail sections must not run concurrently with the
-    // lock holder.  Gate them on lock_acquired and hold IrqGuard so they are
-    // atomic against both nested IRQs and the lock holder's partial writes.
+    // sched-race: tail mutations need lock_acquired + IrqGuard against
+    // task-context on_tick() callers holding scheduler_lock_.
     if (lock_acquired) {
         arch::IrqGuard irq_guard{};
 
@@ -1310,13 +1295,10 @@ void Scheduler::on_tick() noexcept {
     // (Issue #191 poke lives in the %100 gated block above, as the
     // else-branch of the restart gate — same lock-free tail discipline.)
 
-    // Issue #582 §4.4 S2: tick service point — immediately before the
-    // RMS call below (same tick => same-tick dispatch after the clear).
-    // The pre-RMS core runs rules 1-2, then rule 3 (clear + stash for the
-    // post-RMS confirm) when deliverable, else rules 4/5/6.  All actions
-    // are lock-free-safe (atomics + re-validated reads).
+    // #582 §4.4 S2: tick service point immediately before RMS (lock-free).
     gs::lockpark_service_tick_pre();
-    rate_monotonic_schedule();
+    rate_monotonic_schedule(tick_entry_yield_hint, true,
+                            tick_entry_yield_any, tick_entry_yield_target);
     gs::lockpark_service_tick_post();
 
     // M2 §6.2 item 6: TSC-domain tick watchdog notes every completed BSP
@@ -1328,40 +1310,46 @@ void Scheduler::on_tick() noexcept {
 // Rate-monotonic schedule / reschedule
 // ---------------------------------------------------------------------------
 
-void Scheduler::rate_monotonic_schedule() noexcept {
+void Scheduler::rate_monotonic_schedule(bool yield_hint,
+                                        bool consume_need_resched,
+                                        bool yield_any,
+                                        uint64_t yield_target) noexcept {
+    const bool explicit_yield = yield_any || yield_target != 0;
 #if defined(CONFIG_DEBUG)
     __atomic_fetch_add(&g_diag_rms_count, 1ULL, __ATOMIC_RELAXED);
 #endif
+    // #801: scrub tick-body reschedule() hint on RMS exit when !yield_hint;
+    // genuine task yields survive early returns (consume=false on IPI).
+    auto scrub_tick_body_hint = [&]() noexcept {
+        if (consume_need_resched && !yield_hint) {
+            __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
+                             __ATOMIC_RELEASE);
+        }
+    };
     // Issue #26: RMS never raises TPR itself.  It tolerates preemption
     // only from strictly higher classes (the tick at 0xE0 is above every
     // raised class, INV-TPR5); the try_lock + skip discipline below is
     // unchanged by TPR state.
-    if (all_tasks_.size() <= 1)
+    if (all_tasks_.size() <= 1) {
+        scrub_tick_body_hint();
         return;
+    }
 
-    if (!scheduler_lock_.try_lock())
+    if (!scheduler_lock_.try_lock()) {
+        scrub_tick_body_hint();
         return;
+    }
     SchedulerLockGuard guard(scheduler_lock_, adopt_lock);
 
     auto *current = current_task();
-    if (!current || current->magic != TaskControlBlock::TCB_MAGIC)
+    if (!current || current->magic != TaskControlBlock::TCB_MAGIC) {
+        scrub_tick_body_hint();
         return;
+    }
 
-    // Issue #225: debugger deferred-stop park. Runs inside the normal
-    // tick decision (lock held) so the battle-tested pick/switch flow
-    // below handles the parked task (including empty-queue/idle) exactly
-    // like any blocking path — no bespoke ISR switch dance (whose
-    // reschedule() arm can legitimately decide there is nothing to
-    // switch to yet, stranding a BLOCKED-marked task on CPU). The stop
-    // is taken only at a user-mode boundary: stop requested + RUNNING +
-    // recorded interrupted PC below the user limit (nested ticks record
-    // kernel PCs and skip for a later tick). Consumes the request; marks
-    // has_utrap_frame (the tick wrote the U-frame slot). The park is
-    // notified via debug_note_requested_park (event + poke, mirroring
-    // the trap path): without it a pre-fetch park strands the target —
-    // the debugger never learns the stop and sel2 polls empty forever
-    // (issue #295). Detached tasks (id 0) never park: nobody could
-    // resume them.
+    // #225/#295: debugger deferred-stop park at user-mode boundary inside
+    // the normal tick decision; notifies via debug_note_requested_park.
+    // Detached tasks (id 0) never park.
     {
         uint64_t cpu = sched_cpu();
         uint64_t tick_pc = (cpu < CONFIG_MAX_CPUS)
@@ -1385,13 +1373,7 @@ void Scheduler::rate_monotonic_schedule() noexcept {
             kernel::debug::debug_note_requested_park(*current, tick_pc);
         }
     }
-    // F4 admin deferred stop (issue #557, INV-ADM-9): same position and
-    // preconditions shape as the #225 debugger block above (own CPU,
-    // user-mode boundary).  Consumes admin_stop_requested and parks the
-    // RUNNING target via the shared park tail (watchdog screened,
-    // deadline node removed).  The debugger keeps precedence: a
-    // debug-parked target is refused here (suspend refused it at the
-    // edge, and debug_park_stop refuses a latched target).
+    // #557 INV-ADM-9: admin deferred stop at user-mode boundary.
     {
         uint64_t cpu = sched_cpu();
         uint64_t tick_pc = (cpu < CONFIG_MAX_CPUS)
@@ -1404,12 +1386,7 @@ void Scheduler::rate_monotonic_schedule() noexcept {
     }
 
 #if CONFIG_CANARY_GUARD
-    // v0.4.0 MP-3: per-tick kernel-stack canary check.  Pure read under the
-    // scheduler lock; catches a corrupted stack base within one tick.  This
-    // per-tick probe also serves as the documented H2-residual timing mask
-    // (docs/_archive/ipc_blocking-analysis.md §H2: a single per-tick
-    // instruction changed the boot interleaving and masked the residual
-    // 25/25 runs).
+    // MP-3: per-tick kernel-stack canary check under scheduler_lock_.
     if (!canary_verify_kernel_stack(current)) {
         kernel::Logger::fatal(
             "CANARY TRIP (kernel stack, tick): task '%s' id=%u top=0x%lx",
@@ -1427,27 +1404,22 @@ void Scheduler::rate_monotonic_schedule() noexcept {
         (is_test_active() && harness_task_ptr_ != nullptr &&
          current == harness_task_ptr_ &&
          current->state == TaskState::RUNNING);
-    // Issue #19: EDF urgency overrides harness protection (same
-    // switch_to_task machinery as priority preemption — the harness is
-    // requeued to the bitmap and resumes when the EDF queue drains).
-    // Without this, an EDF-ready task never preempts a spinning harness
-    // once need_resched is clear (bitmap is blind to the EDF queue).
-    if (harness_nonpreempt &&
-        !__atomic_load_n(&Scheduler::SwSlots::need_resched(), __ATOMIC_ACQUIRE) &&
+    // #19: EDF urgency overrides harness protection (EDF is bitmap-blind).
+    // #801: an explicit handoff token overrides the guard even if the
+    // need_resched hint was cleared by a committed arm publish.
+    if (harness_nonpreempt && !explicit_yield &&
         edf_preempt_candidate() == nullptr &&
         !Scheduler::edf_yield_release_armed()) {
         uint64_t cur_prio = effective_priority(current);
         uint64_t highest_ready = rq_own().highest_ready_priority();
-        if (highest_ready < cur_prio)
+        if (highest_ready < cur_prio) {
+            scrub_tick_body_hint();
             return;
+        }
     }
 
-    // Clear any pending deferred switch.  State symmetry: switch_to_task()
-    // set the preempted current READY + enqueued it (and the target RUNNING);
-    // clearing the arm without applying it must undo BOTH, or the
-    // physically-running harness stays READY+queued (INV-4) and next_task()
-    // skips it, falling through to idle (H2 residual hang).  This mirrors the
-    // drop_arm restore in scheduler_validate_pending_switch (CLR-MISC).
+    // Clear any pending deferred switch with State symmetry (INV-4/H2):
+    // undo both READY+enqueue and target RUNNING, as in CLR-MISC.
     if (__atomic_load_n(&Scheduler::SwSlots::save_rsp_to(), __ATOMIC_ACQUIRE) != 0) {
         uint64_t armed = __atomic_load_n(&Scheduler::SwSlots::next_task_id(),
                                          __ATOMIC_RELAXED);
@@ -1549,7 +1521,26 @@ void Scheduler::rate_monotonic_schedule() noexcept {
             starve_ticks_[cpu] = 0;
         }
     }
-    auto *next = breaker_next ? breaker_next : next_task();
+    // #801 INV-TICK-FLOOR-1: floor bitmap pick at current unless an explicit
+    // request_yield_any() token is pending; request_yield_to() keeps the floor
+    // and exempts only its matching target id in next_task().  EDF, breaker_next
+    // and non-runnable currents keep their semantics.
+    uint64_t next_floor = 0;
+    if (!yield_any &&
+        (current->state == TaskState::RUNNING ||
+         current->state == TaskState::READY)) {
+        next_floor = effective_priority(current);
+        // #021/#764: READY harness resumes over fixture workers (test only).
+        if (is_test_active()) {
+            auto *h = get_harness_task();
+            if (h && h != current && h->state == TaskState::READY &&
+                h->in_ready_queue_)
+                next_floor = 0;
+        }
+    }
+    auto *next = breaker_next ? breaker_next
+                              : next_task(next_floor,
+                                          explicit_yield ? yield_target : 0);
 #if defined(CONFIG_DEBUG_IPC_SCHED)
     if (all_tasks_.size() == 7) {
         auto *r6 = Scheduler::find_task(6);
@@ -1569,22 +1560,42 @@ void Scheduler::rate_monotonic_schedule() noexcept {
         switch_to_task(current, *next, nullptr);
     }
 
-    __atomic_store_n(&Scheduler::SwSlots::need_resched(), false, __ATOMIC_RELEASE);
+    if (consume_need_resched) {
+        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::yield_any(), false,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::yield_target(), 0ULL,
+                         __ATOMIC_RELEASE);
+    }
     // Issue #667 INV-EDF-3: the yield-release latch never survives the tick
     // that armed it — consume-or-clear unconditionally (a lost wake keeps
     // no stale arm for the next tick).
     edf_yield_release_[sched_cpu() % CONFIG_MAX_CPUS] = 0;
 }
 
+void Scheduler::SwSlots::request_yield_any() noexcept {
+    arch::IrqGuard guard{};
+    __atomic_store_n(&scheduler_need_resched[this_cpu()], true,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_yield_any[this_cpu()], true,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_yield_target[this_cpu()], 0ULL,
+                     __ATOMIC_RELEASE);
+}
+
+void Scheduler::SwSlots::request_yield_to(uint64_t target_id) noexcept {
+    arch::IrqGuard guard{};
+    __atomic_store_n(&scheduler_need_resched[this_cpu()], true,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_yield_target[this_cpu()], target_id,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&scheduler_yield_any[this_cpu()], false,
+                     __ATOMIC_RELEASE);
+}
+
 namespace {
-// F1 (#545 wedge hunt, INV-4a): reschedule() park gate + park body.
-// reschedule() only arms the deferred switch and returns; a caller that
-// marked itself BLOCKED keeps executing until the tick switches it.  Any
-// lock taken in that zombie window strands permanently when the tick-tail
-// direct switch (which has no INV-C1 check) preempts mid-critical-section
-// — nobody will reschedule the stranded task back.  The park closes the
-// window: a BLOCKED caller hlt-waits (the timer wakes every tick) until
-// dispatched instead of running on while BLOCKED+dequeued.
+// #545 INV-4a: park gate closes the BLOCKED zombie window until tick.
 
 #if defined(CONFIG_DEBUG)
 uint64_t g_resched_park_entries = 0;
@@ -1781,6 +1792,8 @@ void Scheduler::note_block_transition(const char *site,
 }
 
 void Scheduler::reschedule() noexcept {
+    // #801 INV-YIELD-LATCH-1: stores below are the sole pre-tick producer;
+    // tick-body invocation is scrubbed by RMS when entry !yield_hint.
 #if CONFIG_IRQ_CONTRACT_ASSERT != 0
     // M2 §6.2 item 2 (INV-C1): no tracked spinlock may be held across
     // reschedule() or a BLOCKED transition.  Owner-id matched: a task
@@ -1846,18 +1859,9 @@ void Scheduler::reschedule() noexcept {
     // is no better task to switch to (running on while BLOCKED is the
     // F1 bug).  Pre-candidate breaks leave the candidate null (no park).
     do {
-    // Single-core UP: read-only ready-queue peek needs only IRQ-safety,
-    // not the full scheduler_lock_ (issue #369 T4b: it is IF=0 — not a
-    // held lock — that prevents the timer ISR from running at all here,
-    // so its try_lock() in rate_monotonic_schedule() never even fires;
-    // without this guard an ISR tick between the peek below and the
-    // switch_to_task() call could dispatch a different task first,
-    // stranding this reschedule's pick for a tick (latency, not
-    // corruption — the generation re-verify still orders the applies).
-    // Lock-free by design: the ipc_blocking harness spins in
-    // `while (state != TERMINATED) reschedule();` — a blocking take here
-    // would self-deadlock any holder (see T2b no-reentrant-take rule).
+    // #369 T4b: IF=0 only (no reentrant take) around the read-only peek.
     arch::IrqGuard irq_guard{};
+    // #801: yield tokens are consumed only by a timer tick (RMS tail).
 
     if (all_tasks_.size() <= 1)
         break;
