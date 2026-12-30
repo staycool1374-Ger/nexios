@@ -2188,7 +2188,7 @@ extern "C" void panic(const char *msg);
 /// 1 = wdog-mon PD serves supervision policy; kernel keeps tick-scan +
 /// death pulses + watchdogd mechanism. All wdog-mon kernel code is `#if
 /// CONFIG_WDOG_MON`-guarded (empty TU when 0); no runtime `if` on this
-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
+/// knob. Default: 0 in both builds (target 1 = WP5; stale comment fixed).
 #ifndef CONFIG_WDOG_MON
 #define CONFIG_WDOG_MON 0
 #endif
@@ -2198,7 +2198,7 @@ extern "C" void panic(const char *msg);
 /// 1 = procfs-srv PD serves node renders; kernel keeps fd-table +
 /// authorize + readdir_merged listing. All procfs-srv kernel code is `#if
 /// CONFIG_PROCFS_SRV`-guarded (empty TU when 0); no runtime `if` on this
-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
+/// knob. Default: 0 in both builds (target 1 = WP5; stale comment fixed).
 #ifndef CONFIG_PROCFS_SRV
 #define CONFIG_PROCFS_SRV 0
 #endif

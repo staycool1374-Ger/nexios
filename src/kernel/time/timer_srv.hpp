@@ -25,8 +25,8 @@
 ///        drain, and the sys_* proxy entry points used by the 80–83 handlers
 ///        when `CONFIG_TIMER_SRV=1`. Everything here is declaration-only;
 ///        definitions live in timer_srv.cpp inside `#if CONFIG_TIMER_SRV`,
-///        so the OFF build (`CONFIG_TIMER_SRV=0`, shipped default) is
-///        byte-identical to the pre-#241 tree.
+///        shipped default is CONFIG_TIMER_SRV=1 (the only time path;
+///        CONFIG_TIMER_SRV=0 is retired by #error in nexios_config.h).
 
 #include <types.hpp>
 #include <kernel/nexios_config.h>

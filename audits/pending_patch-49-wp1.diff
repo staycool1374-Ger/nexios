@@ -1,0 +1,835 @@
+diff --git a/docs/specs/configuration.md b/docs/specs/configuration.md
+index 9e2e2c640..cbf283b3e 100644
+--- a/docs/specs/configuration.md
++++ b/docs/specs/configuration.md
+@@ -145,6 +145,64 @@ feeds must be re-validated** (check-config cross-check).
+ | `CONFIG_IOMMU_MAX_MAPPINGS` | 128 | outstanding DMA mappings per domain (bounded record table; exhausting fails closed; issue #4) |
+ | `CONFIG_IOMMU_MAX_BUSES` | 8 | PCI buses with a static IOMMU context table (256×16 B .bss each; issue #4) |
+ 
++### 1.12c Release profile matrix (WP1)
++
++`tools/meson/release-profile.tsv` is the machine-checked authority for
++the shipped release profile; this table mirrors it (§2.1 of
++`docs/specs/microkernel-transition.md` is the normative twin). Statuses:
++`ENFORCED`, `PENDING:WPn`, `TEST_ONLY`, `HARD_ERROR`; `SPEC` rows cover
++WP6 IRQ mux, WP7 syscall surface, WP8 donation/bounds, WP9 final audit.
++
++| Subsystem | Knob(s) | Debug / Release | Target | PD ELF / role | Kernel mechanism retained | SDF composition row | Fallback status | Owner WP |
++|---|---|---|---|---|---|---|---|---|
++| time | `CONFIG_TIMER_SRV` | 1 / 1 | 1 | PdRole::TIMER_SRV / bin/timer-srv.c.elf | tick + budget + timeout faults | declared | `hard-error` | WP1 |
++| vfs | `CONFIG_VFS_SRV` | 1 / 1 | 1 | PdRole::VFS_SRV / bin/vfsd.c.elf | fd-table + authorize + per-open channel transport | declared | `pending:WP9` | WP1 |
++| block | `CONFIG_BLOCK_SRV` | 1 / 1 | 1 | PdRole::BLOCK_SRV / bin/block-srv.c.elf | SDF cap routing + channel transport | declared | `pending:WP9` | WP1 |
++| serial | `CONFIG_SERIAL_TX_SHM` | 1 / 1 | 1 | - / - | SHM ring transport + panic raw output | kernel mechanism | `pending:WP9` | WP1 |
++| serial | `CONFIG_DRIVER_PD_SERIAL` | 1 / 1 | 1 | PdRole::SERIAL / bin/serial-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| rtc | `CONFIG_DRIVER_PD_RTC` | 1 / 1 | 1 | PdRole::RTC / bin/rtc-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| fb | `CONFIG_DRIVER_PD_FB` | 1 / 1 | 1 | PdRole::FB / bin/console.c.elf | panic raw write only | declared | `pending:WP9` | WP1 |
++| net | `CONFIG_DRIVER_PD_NET` | 1 / 1 | 1 | PdRole::NET / bin/net-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| kbd | `CONFIG_DRIVER_PD_KBD (x86_64)` | 1 / 1 | 1 | PdRole::KBD / bin/kbd-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| kbd | `CONFIG_DRIVER_PD_KBD (aarch64)` | 0 / 0 | 0 | PdRole::KBD / bin/kbd-pd.c.elf | fail-closed off-x86 | declared | `hard-error` | WP1 |
++| kbd | `CONFIG_DRIVER_PD_KBD (riscv64)` | 0 / 0 | 0 | PdRole::KBD / bin/kbd-pd.c.elf | fail-closed off-x86 | declared | `hard-error` | WP1 |
++| term | `CONFIG_TERM_SRV` | 0 / 0 | 0 | - / - | panic raw write only | kernel mechanism | `hard-error` | WP1 |
++| block | `CONFIG_DRIVER_PD_BLOCK` | 0 / 0 | 0 | - / - | none (block-srv sole owner) | kernel mechanism | `hard-error` | WP1 |
++| time | `CONFIG_TIMER_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| vfs | `CONFIG_VFS_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| block | `CONFIG_BLOCK_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| driver | `CONFIG_DRIVER_PD_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| proc | `CONFIG_PROC_MGR_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| sync | `CONFIG_SYNC_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| shm | `CONFIG_SHM_MGR_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| entropy | `CONFIG_ENTROPY_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| sched | `CONFIG_SCHED_POLICY_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| log | `CONFIG_LOG_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| memory | `CONFIG_MEM_MGR_BOOTSTRAP` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | boot handover + fixed pools | declared | `pending:WP2` | WP2 |
++| memory | `CONFIG_STATIC_POOLS_ONLY` | 0 / 0 | 1 | - / - | post-freeze PMM deny | kernel mechanism | `pending:WP2` | WP2 |
++| proc | `CONFIG_PROC_MGR` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | clone/ELF/waitpid/trap mechanism in caller context | declared | `pending:WP3` | WP3 |
++| proc | `CONFIG_PROC_MGR_CARVE_FORK` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | retype + VSPACE_MAP mechanism | declared | `pending:WP3` | WP3 |
++| supervision | `CONFIG_SUPERVISOR` | 1 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | death latch + TCB suspend/resume | declared | `pending:WP4` | WP4 |
++| supervision | `CONFIG_DAEMON_CRASH_RESTART` | 0 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | SDF compose/rebind mechanism | declared | `pending:WP4` | WP4 |
++| sync | `CONFIG_SYNC_SRV` | 1 / 0 | 1 | PdRole::SYNC_SRV / bin/sync-srv.c.elf | Notify wake + death/restart | declared | `pending:WP5` | WP5 |
++| shm | `CONFIG_SHM_MGR` | 0 / 0 | 1 | PdRole::SHM_MGR / bin/shm-mgr.c.elf | capability map + ring header/epoch check | declared | `pending:WP5` | WP5 |
++| shm | `CONFIG_SHM_MGR_ENFORCE` | 0 / 0 | 1 | PdRole::SHM_MGR / bin/shm-mgr.c.elf | capability map + ring epoch check | declared | `pending:WP5` | WP5 |
++| entropy | `CONFIG_ENTROPY_SRV` | 0 / 0 | 1 | PdRole::ENTROPY_SRV / bin/entropy-srv.c.elf | hardware entropy mechanism | declared | `pending:WP5` | WP5 |
++| entropy | `CONFIG_ENTROPY_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::ENTROPY_SRV / bin/entropy-srv.c.elf | hardware entropy mechanism | declared | `pending:WP5` | WP5 |
++| sched | `CONFIG_SCHED_POLICY_SRV` | 0 / 0 | 1 | PdRole::SCHED_POLICY_SRV / bin/sched-policy.c.elf | admission/clamp/mutation mechanism | declared | `pending:WP5` | WP5 |
++| sched | `CONFIG_SCHED_POLICY_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::SCHED_POLICY_SRV / bin/sched-policy.c.elf | admission/clamp/mutation mechanism | declared | `pending:WP5` | WP5 |
++| log | `CONFIG_LOG_SRV` | 0 / 0 | 1 | PdRole::LOG_SRV / bin/log-srv.c.elf | fixed dmesg/klog rings + panic raw write | declared | `pending:WP5` | WP5 |
++| log | `CONFIG_LOG_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::LOG_SRV / bin/log-srv.c.elf | fixed dmesg/klog rings + renderer | declared | `pending:WP5` | WP5 |
++| cap | `CONFIG_CAP_BROKER` | 0 / 0 | 1 | PdRole::CAP_BROKER / bin/cap-broker.c.elf | capability enforcement/cache lookup | declared | `pending:WP5` | WP5 |
++| cap | `CONFIG_CAP_BROKER_ENFORCE` | 0 / 0 | 1 | PdRole::CAP_BROKER / bin/cap-broker.c.elf | capability enforcement/cache lookup | declared | `pending:WP5` | WP5 |
++| procfs | `CONFIG_PROCFS_SRV` | 0 / 0 | 1 | PdRole::PROCFS_SRV / bin/procfs-srv.c.elf | fd-table + authorize + readdir listing | declared | `pending:WP5` | WP5 |
++| watchdog | `CONFIG_WDOG_MON` | 0 / 0 | 1 | PdRole::WDOG_MON / bin/wdog-mon.c.elf | tick scan + death pulses + watchdogd | declared | `pending:WP5` | WP5 |
++
++Header-driven master-switch discovery excludes the two documented debug
++kill-switches `CONFIG_LOCK_PARK_ENABLE` and `CONFIG_IDLE_MONITOR_ENABLED`
++(tracked in `EXCLUDED_HEADER_MASTER_SWITCHES` in `tools/check-config.py`).
++
++---
+ ## 2. The Matrix Runners
+ 
+ ### 2.1 `scripts/run_config_matrix.sh` — 48 meaningful deadline/WCET combos
+@@ -219,10 +277,37 @@ harness recovers a digit-free-suffixed summary block (F21 residuals,
+ 
+ - Parses `nexios_config.h` (crude `#if/#elif/#else/#endif` preprocessor +
+   `defined()`/integer expression evaluator); seeds arch flags from `--arch` /
+-  `ARCH` env / host detection.
++  `ARCH` env / host detection. `--build release|debug` (default `release`)
++  seeds `CONFIG_DEBUG=1` for debug-profile evaluation of header defaults.
+ - Validates per tuner: documented range, cross-dependencies, arch constraints.
+-- Exit codes: **0** pass, **1** errors, **2** warnings.  Wired into
+-  `meson compile check-config -C <builddir>` / the build gate.
++- Frozen release-profile gate: `--release-profile PATH` (default
++  `tools/meson/release-profile.tsv`) loads the 12-field manifest
++  (`subsystem|knob|arch|debug_default|release_default|target|status|owner_wp|pd_role|pd_elf|kernel_mechanism|fallback`)
++  and checks all three arches × {release, debug}. `arch` is `any` or the three
++  explicit arch rows (exclusive). Statuses:
++  - `ENFORCED`: release effective == release_default == target (`target` may
++    be 0, e.g. off-x86 KBD) and debug effective == debug_default.
++  - `PENDING:WPn`: release/debug effective == declared defaults,
++    target != release_default, `owner_wp == WPn`.
++  - `TEST_ONLY`: release effective == release_default == target == 0.
++  - `HARD_ERROR`: effective 0 (knob absent from preprocess map allowed),
++    header token `<knob>` exists in non-comment source, and an active
++    non-comment `#error` directive line matches `#\s*error\b.*\b<knob>\b`.
++  - `DELETED`: no active `#define <knob>` line; effective 0.
++  - `SPEC` rows use knob `-` (schema/spec-only WP6–WP9 markers).
++  Coverage is header-driven: `discover_master_switches()` finds every
++  `Master switch` / `externalization master` label minus the documented
++  `EXCLUDED_HEADER_MASTER_SWITCHES` (`CONFIG_LOCK_PARK_ENABLE`,
++  `CONFIG_IDLE_MONITOR_ENABLED`); a new unmanifested master switch or stale
++  exclusion fails the gate.
++- **Scope:** header defaults only, never `-Dconfig_defs` overrides. Explicit
++  OFF override builddirs (`CONFIG_VFS_SRV=0`, `CONFIG_BLOCK_SRV=0`,
++  `CONFIG_DRIVER_PD_*=0`, `CONFIG_SERIAL_TX_SHM=0`) are QE-only /
++  non-certified legs recorded `fallback=pending:WP9`; they do not satisfy the
++  frozen profile.
++- Exit codes: **0** pass, **1** errors, **2** warnings. Wired into
++  `meson compile check-config -C <builddir>` / the build gate and host fixture
++  `tools/meson/tests/test_release_profile_gate.py`.
+ 
+ **Validation rules that must hold for any matrix row:**
+ 1. Exactly one `CONFIG_ARCH_*` active; `PAGE_SIZE`/`HHDM_OFFSET`/
+@@ -295,10 +380,11 @@ knobs (`NEXIOS_SDF_COMPOSE_ENABLED`); a knob-off build reports refusals
+ exactly as a knob-on build and can never install a cap.
+ 
+ ### 1.13 Server PD externalization — term/log (issue #51, step a)
+-`CONFIG_TERM_SRV` (0) · `CONFIG_LOG_SRV` (0) ·
+-`CONFIG_TERM_SRV_FAULT_INJECT` (0) · `CONFIG_LOG_SRV_FAULT_INJECT` (0).
+-Same discipline as §1.12 (OFF = bit-identical in-kernel behavior;
+-fault-inject requires its server knob).
++`CONFIG_TERM_SRV` and `CONFIG_TERM_SRV_FAULT_INJECT` are retired/absent since
++#476 S5-A (`CONFIG_TERM_SRV` is a `#error` on definition; no header knob).
++`CONFIG_LOG_SRV` (debug 0 / release 0, target 1 = WP5) ·
++`CONFIG_LOG_SRV_FAULT_INJECT` (0, test-only). Same discipline as §1.12
++(fault-inject requires its server knob).
+ 
+ ### 1.13a #476 S2 config gate (FB flipped; MAX_CAPS pending)
+ `CONFIG_DRIVER_PD_FB` is 1 by default since #750 S5-C; `CONFIG_DRIVER_PD_MAX_CAPS`
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index 942823d3f..60b080e69 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -103,6 +103,62 @@ tracking issue; it is never presented as already true.
+ | Process mgmt | `FORK/EXEC/WAITPID/KILL/GETPID` in kernel | proc-mgr PD over TCB/VSpace mechanisms | F11 |
+ | Syscalls | `MAX_SYSCALL = 105` (`syscall/syscall.hpp:SyscallNumber`) | closed certified set (§3) | #49 |
+ 
++### 2.1 Authoritative release profile (WP1)
++
++`tools/meson/release-profile.tsv` is the machine-checked twin of this table;
++both change in the same commit. Statuses: `ENFORCED` (shipped default == target,
++including arch-scoped fail-closed `target=0`), `PENDING:WPn` (target flip owned by
++WPn), `TEST_ONLY` (debug-only fault injection), `HARD_ERROR` (retired `#error`).
++Spec-only rows (no knob yet): WP6 `PdRole::IRQ_MUX` / `userspace/irq-mux.c`
++(direct delivery invariant, per-line NOTIFY bitmask), WP7 certified syscall
++surface, WP8 passive-server donation / SDF RPC bounds, WP9 final 2x3 + audit.
++
++| Subsystem | Knob(s) | Debug / Release | Target | PD ELF / role | Kernel mechanism retained | SDF composition row | Fallback status | Owner WP |
++|---|---|---|---|---|---|---|---|---|
++| time | `CONFIG_TIMER_SRV` | 1 / 1 | 1 | PdRole::TIMER_SRV / bin/timer-srv.c.elf | tick + budget + timeout faults | declared | `hard-error` | WP1 |
++| vfs | `CONFIG_VFS_SRV` | 1 / 1 | 1 | PdRole::VFS_SRV / bin/vfsd.c.elf | fd-table + authorize + per-open channel transport | declared | `pending:WP9` | WP1 |
++| block | `CONFIG_BLOCK_SRV` | 1 / 1 | 1 | PdRole::BLOCK_SRV / bin/block-srv.c.elf | SDF cap routing + channel transport | declared | `pending:WP9` | WP1 |
++| serial | `CONFIG_SERIAL_TX_SHM` | 1 / 1 | 1 | - / - | SHM ring transport + panic raw output | kernel mechanism | `pending:WP9` | WP1 |
++| serial | `CONFIG_DRIVER_PD_SERIAL` | 1 / 1 | 1 | PdRole::SERIAL / bin/serial-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| rtc | `CONFIG_DRIVER_PD_RTC` | 1 / 1 | 1 | PdRole::RTC / bin/rtc-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| fb | `CONFIG_DRIVER_PD_FB` | 1 / 1 | 1 | PdRole::FB / bin/console.c.elf | panic raw write only | declared | `pending:WP9` | WP1 |
++| net | `CONFIG_DRIVER_PD_NET` | 1 / 1 | 1 | PdRole::NET / bin/net-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| kbd | `CONFIG_DRIVER_PD_KBD (x86_64)` | 1 / 1 | 1 | PdRole::KBD / bin/kbd-pd.c.elf | SDF IRQ/cap routing | declared | `pending:WP9` | WP1 |
++| kbd | `CONFIG_DRIVER_PD_KBD (aarch64)` | 0 / 0 | 0 | PdRole::KBD / bin/kbd-pd.c.elf | fail-closed off-x86 | declared | `hard-error` | WP1 |
++| kbd | `CONFIG_DRIVER_PD_KBD (riscv64)` | 0 / 0 | 0 | PdRole::KBD / bin/kbd-pd.c.elf | fail-closed off-x86 | declared | `hard-error` | WP1 |
++| term | `CONFIG_TERM_SRV` | 0 / 0 | 0 | - / - | panic raw write only | kernel mechanism | `hard-error` | WP1 |
++| block | `CONFIG_DRIVER_PD_BLOCK` | 0 / 0 | 0 | - / - | none (block-srv sole owner) | kernel mechanism | `hard-error` | WP1 |
++| time | `CONFIG_TIMER_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| vfs | `CONFIG_VFS_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| block | `CONFIG_BLOCK_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| driver | `CONFIG_DRIVER_PD_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| proc | `CONFIG_PROC_MGR_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| sync | `CONFIG_SYNC_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| shm | `CONFIG_SHM_MGR_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| entropy | `CONFIG_ENTROPY_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| sched | `CONFIG_SCHED_POLICY_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| log | `CONFIG_LOG_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
++| memory | `CONFIG_MEM_MGR_BOOTSTRAP` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | boot handover + fixed pools | declared | `pending:WP2` | WP2 |
++| memory | `CONFIG_STATIC_POOLS_ONLY` | 0 / 0 | 1 | - / - | post-freeze PMM deny | kernel mechanism | `pending:WP2` | WP2 |
++| proc | `CONFIG_PROC_MGR` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | clone/ELF/waitpid/trap mechanism in caller context | declared | `pending:WP3` | WP3 |
++| proc | `CONFIG_PROC_MGR_CARVE_FORK` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | retype + VSPACE_MAP mechanism | declared | `pending:WP3` | WP3 |
++| supervision | `CONFIG_SUPERVISOR` | 1 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | death latch + TCB suspend/resume | declared | `pending:WP4` | WP4 |
++| supervision | `CONFIG_DAEMON_CRASH_RESTART` | 0 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | SDF compose/rebind mechanism | declared | `pending:WP4` | WP4 |
++| sync | `CONFIG_SYNC_SRV` | 1 / 0 | 1 | PdRole::SYNC_SRV / bin/sync-srv.c.elf | Notify wake + death/restart | declared | `pending:WP5` | WP5 |
++| shm | `CONFIG_SHM_MGR` | 0 / 0 | 1 | PdRole::SHM_MGR / bin/shm-mgr.c.elf | capability map + ring header/epoch check | declared | `pending:WP5` | WP5 |
++| shm | `CONFIG_SHM_MGR_ENFORCE` | 0 / 0 | 1 | PdRole::SHM_MGR / bin/shm-mgr.c.elf | capability map + ring epoch check | declared | `pending:WP5` | WP5 |
++| entropy | `CONFIG_ENTROPY_SRV` | 0 / 0 | 1 | PdRole::ENTROPY_SRV / bin/entropy-srv.c.elf | hardware entropy mechanism | declared | `pending:WP5` | WP5 |
++| entropy | `CONFIG_ENTROPY_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::ENTROPY_SRV / bin/entropy-srv.c.elf | hardware entropy mechanism | declared | `pending:WP5` | WP5 |
++| sched | `CONFIG_SCHED_POLICY_SRV` | 0 / 0 | 1 | PdRole::SCHED_POLICY_SRV / bin/sched-policy.c.elf | admission/clamp/mutation mechanism | declared | `pending:WP5` | WP5 |
++| sched | `CONFIG_SCHED_POLICY_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::SCHED_POLICY_SRV / bin/sched-policy.c.elf | admission/clamp/mutation mechanism | declared | `pending:WP5` | WP5 |
++| log | `CONFIG_LOG_SRV` | 0 / 0 | 1 | PdRole::LOG_SRV / bin/log-srv.c.elf | fixed dmesg/klog rings + panic raw write | declared | `pending:WP5` | WP5 |
++| log | `CONFIG_LOG_SRV_ENFORCE` | 0 / 0 | 1 | PdRole::LOG_SRV / bin/log-srv.c.elf | fixed dmesg/klog rings + renderer | declared | `pending:WP5` | WP5 |
++| cap | `CONFIG_CAP_BROKER` | 0 / 0 | 1 | PdRole::CAP_BROKER / bin/cap-broker.c.elf | capability enforcement/cache lookup | declared | `pending:WP5` | WP5 |
++| cap | `CONFIG_CAP_BROKER_ENFORCE` | 0 / 0 | 1 | PdRole::CAP_BROKER / bin/cap-broker.c.elf | capability enforcement/cache lookup | declared | `pending:WP5` | WP5 |
++| procfs | `CONFIG_PROCFS_SRV` | 0 / 0 | 1 | PdRole::PROCFS_SRV / bin/procfs-srv.c.elf | fd-table + authorize + readdir listing | declared | `pending:WP5` | WP5 |
++| watchdog | `CONFIG_WDOG_MON` | 0 / 0 | 1 | PdRole::WDOG_MON / bin/wdog-mon.c.elf | tick scan + death pulses + watchdogd | declared | `pending:WP5` | WP5 |
++
++---
+ ## 3. Target kernel API
+ 
+ ### 3.1 Rule
+@@ -1226,13 +1282,30 @@ Every rule is verified by a kill/restart cycle under `test_isolate` with
+   certification-only deferred halt): the IRQ-contract failure policy
+   (issue #546-A, taxonomy in `irq-preemption-contract.md` §9).
+ 
+-- Each server lands behind `CONFIG_<X>_SRV`, default 0, following
+-  `CONFIG_TIMER_SRV` (now shipped 1; `CONFIG_TIMER_SRV=0` retired).
+-- A certified build SHALL select exactly one path per subsystem (kernel or
+-  server) at compile time. Runtime failover from a crashed server back into
+-  kernel code SHALL NOT exist.
++- The frozen profile is §2.1 / `tools/meson/release-profile.tsv`, evaluated
++  by `python3 tools/check-config.py --arch <arch> --build release|debug`
++  (header defaults only; `--build debug` seeds `CONFIG_DEBUG=1`).
++  **A certified build SHALL select exactly one path per subsystem at compile
++  time.** Runtime failover from a crashed server back into kernel code
++  SHALL NOT exist.
+ - The kernel fallback is kept for one milestone after a flip, as a build
+-  option only, then deleted after the subsystem's gate.
++  option only, then deleted after the subsystem's gate. Explicit `-Dconfig_defs`
++  OFF override legs for already-flipped subsystems (VFS, BLOCK, driver PDs,
++  `CONFIG_SERIAL_TX_SHM`) remain available as **QE-only / non-certified**
++  builddirs and do not satisfy the frozen profile; they are recorded as
++  `fallback=pending:WP9` and retired by WP9/owning WP (no WP1 `#error`
++  conversion). `CONFIG_TIMER_SRV=0`, `CONFIG_TERM_SRV` and
++  `CONFIG_DRIVER_PD_BLOCK` are hard errors.
++- Master-switch coverage is header-driven (`discover_master_switches()` in
++  `tools/check-config.py`): every `Master switch` / `externalization master`
++  label minus the documented debug kill-switch exclusions
++  (`CONFIG_LOCK_PARK_ENABLE`, `CONFIG_IDLE_MONITOR_ENABLED`) must have a
++  manifest row; a stale exclusion or new unmanifested master switch fails the
++  gate. `ENFORCED` requires release effective == release_default == target
++  (target may be 0) and debug effective == debug_default; `PENDING:WPn`
++  requires current defaults to match the manifest with target != release
++  default and owner_wp == WPn; `HARD_ERROR` requires an active token-bounded
++  `#error` guard.
+ - vfs-srv shadow-mode exit criterion (Q6 DECIDED, owner, #512 — closed list, no
+   further TBD): (a) byte-identical results across the parity class;
+   (b) tracker delta 0; (c) zero fallback hits over the full gate run on all
+@@ -1289,7 +1362,8 @@ Only these are valid:
+ | `srv_sched_policy` | §8.10, T-1 77 (F15 #568; placement verdict only — the clamp chain and admission stay kernel mechanism; flips at M15) |
+ | `srv_log` | §8.10, T-1 4/48 (F16 #569; sink/mirror + read verdict only — the rings, renderer, user copy, clear arm and panic path stay kernel mechanism; flips at M7) |
+ | `revoke_cascade`, `stale_use_fails`, `death_drain` | #50 |
+-| `core_footprint`, `no_kernel_fs` | #49 kernel minimality (#89 tracker) |
++| `core_footprint` | #49 WP1 kernel minimality: build-aware profile constants (manifest `debug_default` under `CONFIG_DEBUG`, `release_default` otherwise; ENFORCED shipped-ON knobs; fault-inject == 0), build-aware mechanism boundary (kernel supervisor/proc-mgr/sync branch matches active knob; SDF role row count matches enabled profile), `test_isolate` snapshot/restore + `ResourceTracker` delta 0 |
++| `no_kernel_fs` | #49 WP1 kernel minimality: with vfsd absent/crashed, FS syscalls return typed fail-closed error with no kernel backend fallback; legacy kernel FS identities unreachable in shipped profile; `test_isolate` snapshot/restore + `ResourceTracker` delta 0 |
+ | `vfs_server_restart`, `block_dma_isolated`, `vfs_authorize_toctou` | §8.5 |
+ | `driver_crash_isolated`, `irq_no_ambient`, `fb_fault_isolated`, `scroll_bounded`, `log_no_block` | §8.6, §8.9 |
+ | `pid_reuse_safe` | §8.8 |
+diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
+index a27867a04..17a5d6d36 100644
+--- a/src/kernel/nexios_config.h
++++ b/src/kernel/nexios_config.h
+@@ -2188,7 +2188,7 @@ extern "C" void panic(const char *msg);
+ /// 1 = wdog-mon PD serves supervision policy; kernel keeps tick-scan +
+ /// death pulses + watchdogd mechanism. All wdog-mon kernel code is `#if
+ /// CONFIG_WDOG_MON`-guarded (empty TU when 0); no runtime `if` on this
+-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
++/// knob. Default: 0 in both builds (target 1 = WP5; stale comment fixed).
+ #ifndef CONFIG_WDOG_MON
+ #define CONFIG_WDOG_MON 0
+ #endif
+@@ -2198,7 +2198,7 @@ extern "C" void panic(const char *msg);
+ /// 1 = procfs-srv PD serves node renders; kernel keeps fd-table +
+ /// authorize + readdir_merged listing. All procfs-srv kernel code is `#if
+ /// CONFIG_PROCFS_SRV`-guarded (empty TU when 0); no runtime `if` on this
+-/// knob. Default: 1 on DEBUG, 0 on release (since M14/F11 Stage D b4d5ac153, 2x3 matrix 2026-11-25).
++/// knob. Default: 0 in both builds (target 1 = WP5; stale comment fixed).
+ #ifndef CONFIG_PROCFS_SRV
+ #define CONFIG_PROCFS_SRV 0
+ #endif
+diff --git a/src/kernel/time/timer_srv.hpp b/src/kernel/time/timer_srv.hpp
+index 8954da9e4..3660a63af 100644
+--- a/src/kernel/time/timer_srv.hpp
++++ b/src/kernel/time/timer_srv.hpp
+@@ -25,8 +25,8 @@
+ ///        drain, and the sys_* proxy entry points used by the 80–83 handlers
+ ///        when `CONFIG_TIMER_SRV=1`. Everything here is declaration-only;
+ ///        definitions live in timer_srv.cpp inside `#if CONFIG_TIMER_SRV`,
+-///        so the OFF build (`CONFIG_TIMER_SRV=0`, shipped default) is
+-///        byte-identical to the pre-#241 tree.
++///        shipped default is CONFIG_TIMER_SRV=1 (the only time path;
++///        CONFIG_TIMER_SRV=0 is retired by #error in nexios_config.h).
+ 
+ #include <types.hpp>
+ #include <kernel/nexios_config.h>
+diff --git a/tests/meson.build b/tests/meson.build
+index 737def411..b95364b72 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -51,6 +51,7 @@ host_tests = [
+   'test_log_srv_wire_parity',
+   'test_apply_gate_vectors',
+   'test_footprint_gate',
++  'test_release_profile_gate',
+ ]
+ foreach name : host_tests
+   test('host/' + name,
+diff --git a/tools/check-config.py b/tools/check-config.py
+index 4f8784792..5731f528e 100755
+--- a/tools/check-config.py
++++ b/tools/check-config.py
+@@ -8,7 +8,9 @@ architecture constraints.  Exits with code 0 on success, 1 on
+ errors, 2 on warnings.
+ 
+ Usage:
+-    python3 tools/check-config.py [--nexios-config path]
++    python3 tools/check-config.py [--nexios-config path] [--arch ARCH]
++                                  [--build release|debug]
++                                  [--release-profile PATH]
+ """
+ 
+ import argparse
+@@ -17,9 +19,19 @@ import re
+ import sys
+ from pathlib import Path
+ 
++ARCHES = ("x86_64", "aarch64", "riscv64")
++
++# Debug-only kill-switches labelled "Master switch" in nexios_config.h; they
++# are not subsystem externalization/profile switches (issue #49 WP1).
++EXCLUDED_HEADER_MASTER_SWITCHES = {
++    "CONFIG_LOCK_PARK_ENABLE": "debug timed-park kill-switch",
++    "CONFIG_IDLE_MONITOR_ENABLED": "debug idle-monitor slice switch",
++}
++
+ # ─── Preprocessor evaluator ────────────────────────────────────────────────
+ 
+-def preprocess(filepath: str, arch: str | None = None) -> dict[str, int]:
++def preprocess(filepath: str, arch: str | None = None,
++               build: str = "release") -> dict[str, int]:
+     """
+     Crude preprocessor: reads #define lines and evaluates #if/#elif/#else/#endif.
+     Returns a dict of macro -> integer value.
+@@ -27,6 +39,9 @@ def preprocess(filepath: str, arch: str | None = None) -> dict[str, int]:
+     !, &&, ||, ==, !=, >=, <=, >, <, numeric comparisons.
+     """
+     defines: dict[str, int] = {}
++    # Seed CONFIG_DEBUG for debug-profile evaluation (header defaults only).
++    if build == "debug":
++        defines["CONFIG_DEBUG"] = 1
+     # Seed with architecture flags from the build environment.
+     # Priority: 1) `arch` argument (from --arch CLI or ARCH env var),
+     #           2) host platform detection.
+@@ -429,6 +444,201 @@ def validate(cfg: dict[str, int]):
+             E("CONFIG_ARCH_RISCV64 requires CONFIG_HAS_SBI=1")
+ 
+ 
++# ─── Release profile gate (issue #49 WP1) ──────────────────────────────────
++
++PROFILE_FIELDS = 12
++PROFILE_STATUSES = {"ENFORCED", "TEST_ONLY", "HARD_ERROR", "DELETED", "SPEC"}
++MASTER_LABEL_RE = re.compile(r"(?i)(master\s+switch|externalization\s+master)")
++CONFIG_TOKEN_RE = re.compile(r"\bCONFIG_[A-Z0-9_]+\b")
++CONFIG_DECL_RE = re.compile(
++    r"^\s*#\s*(?:ifndef|define)\s+(CONFIG_[A-Z0-9_]+)\b")
++
++
++def discover_master_switches(header_text: str) -> list[str]:
++    """Find CONFIG_* master switches labelled in nexios_config.h comments."""
++    lines = header_text.splitlines()
++    found: list[str] = []
++    for i, line in enumerate(lines):
++        if not MASTER_LABEL_RE.search(line):
++            continue
++        m = CONFIG_TOKEN_RE.search(line)
++        name = m.group(0) if m else None
++        if name is None:
++            for j in range(i + 1, min(i + 14, len(lines))):
++                dm = CONFIG_DECL_RE.match(lines[j])
++                if dm:
++                    name = dm.group(1)
++                    break
++        if name and name not in found:
++            found.append(name)
++    return found
++
++
++def _non_comment_lines(header_text: str) -> list[str]:
++    out = []
++    for line in header_text.splitlines():
++        stripped = line.lstrip()
++        if stripped.startswith("//") or stripped.startswith("/*") or \
++                stripped.startswith("*"):
++            continue
++        out.append(re.sub(r"//.*$", "", line))
++    return out
++
++
++def load_release_profile(path: str) -> list[dict]:
++    """Parse tools/meson/release-profile.tsv with strict schema checks."""
++    rows: list[dict] = []
++    seen: set[tuple[str, str]] = set()
++    by_knob: dict[str, dict[str, list[dict]]] = {}
++
++    def bad(line_no: int, msg: str):
++        errors.append(
++            f"ERROR: release profile manifest: line {line_no}: {msg}")
++
++    for line_no, raw in enumerate(Path(path).read_text().splitlines(), 1):
++        line = raw.strip()
++        if not line or line.startswith("#"):
++            continue
++        parts = [p.strip() for p in line.split("|")]
++        if len(parts) != PROFILE_FIELDS:
++            bad(line_no, f"expected {PROFILE_FIELDS} fields, got {len(parts)}")
++            continue
++        (subsystem, knob, arch, dbg, rel, target, status, owner,
++         role, elf, mechanism, fallback) = parts
++        if not subsystem or arch not in ("any",) + ARCHES:
++            bad(line_no, f"invalid arch '{arch}'")
++            continue
++        is_spec = (knob == "-")
++        if is_spec:
++            if status != "SPEC":
++                bad(line_no, f"knob '-' requires status SPEC, got '{status}'")
++                continue
++        else:
++            if not re.fullmatch(r"CONFIG_[A-Z0-9_]+", knob):
++                bad(line_no, f"invalid knob '{knob}'")
++                continue
++            valid_status = (status in PROFILE_STATUSES and status != "SPEC") or \
++                bool(re.fullmatch(r"PENDING:WP[0-9]+", status))
++            if not valid_status:
++                bad(line_no, f"invalid status '{status}'")
++                continue
++            for name, val in (("debug_default", dbg),
++                              ("release_default", rel),
++                              ("target", target)):
++                if not re.fullmatch(r"[01]", val):
++                    bad(line_no, f"invalid {name} '{val}'")
++                    continue
++            if status.startswith("PENDING:"):
++                wp = status.split(":", 1)[1]
++                if not re.fullmatch(r"WP[0-9]+", wp) or owner != wp:
++                    bad(line_no,
++                        f"PENDING owner_wp '{owner}' must equal '{wp}'")
++                    continue
++        row = dict(subsystem=subsystem, knob=knob, arch=arch,
++                   debug_default=dbg, release_default=rel, target=target,
++                   status=status, owner_wp=owner, pd_role=role, pd_elf=elf,
++                   kernel_mechanism=mechanism, fallback=fallback)
++        key = (knob, arch) if not is_spec else ("-", f"SPEC:{line_no}")
++        if key in seen:
++            bad(line_no, f"duplicate (knob, arch) {knob}[{arch}]")
++            continue
++        seen.add(key)
++        by_knob.setdefault(knob, {"any": [], "arch": []})
++        by_knob[knob]["any" if arch == "any" else "arch"].append(row)
++        rows.append(row)
++
++    for knob, groups in by_knob.items():
++        if groups["any"] and groups["arch"]:
++            errors.append(
++                f"ERROR: release profile manifest: knob {knob} mixes 'any' "
++                "and per-arch rows")
++        if groups["arch"]:
++            archs = {r["arch"] for r in groups["arch"]}
++            if archs != set(ARCHES):
++                errors.append(
++                    f"ERROR: release profile manifest: knob {knob} per-arch "
++                    "rows must cover x86_64,aarch64,riscv64")
++    return rows
++
++
++def validate_release_profile(header_path: str, manifest_path: str):
++    """Validate header defaults against the frozen release profile manifest."""
++    if not Path(manifest_path).exists():
++        errors.append(
++            f"ERROR: release profile manifest: {manifest_path} not found")
++        return
++    header_text = Path(header_path).read_text()
++    non_comment = _non_comment_lines(header_text)
++    header_tokens = "\n".join(non_comment)
++    rows = load_release_profile(manifest_path)
++
++    discovered = set(discover_master_switches(header_text))
++    exclusions = set(EXCLUDED_HEADER_MASTER_SWITCHES)
++    for knob in sorted(exclusions - discovered):
++        errors.append(
++            f"ERROR: release profile coverage: stale exclusion {knob} "
++            "not discovered")
++    covered = {r["knob"] for r in rows if r["knob"] != "-"}
++    for knob in sorted((discovered - exclusions) - covered):
++        errors.append(
++            f"ERROR: release profile coverage: {knob} missing from manifest "
++            "(master-switch label in header)")
++
++    cfgs = {(arch, build): preprocess(str(header_path), arch, build)
++            for arch in ARCHES for build in ("release", "debug")}
++
++    for row in rows:
++        knob = row["knob"]
++        if knob == "-":
++            continue
++        if not re.search(rf"\b{re.escape(knob)}\b", header_tokens):
++            errors.append(f"ERROR: release profile manifest: unknown knob {knob}")
++            continue
++        status = row["status"]
++        owner = row["owner_wp"]
++        expected_rel = int(row["release_default"])
++        expected_dbg = int(row["debug_default"])
++        target = int(row["target"])
++        archs = ARCHES if row["arch"] == "any" else (row["arch"],)
++        guard_re = re.compile(rf"^\s*#\s*error\b.*\b{re.escape(knob)}\b")
++        def_re = re.compile(rf"^\s*#\s*define\s+{re.escape(knob)}\b")
++        for arch in archs:
++            tag = f"{knob}[{arch}]"
++            rel_eff = cfgs[(arch, "release")].get(knob, 0)
++            dbg_eff = cfgs[(arch, "debug")].get(knob, 0)
++            mismatch = (
++                f"ERROR: release profile mismatch: {tag} release "
++                f"effective={rel_eff} expected={expected_rel} "
++                f"(status={status} owner_wp={owner})")
++            if status == "ENFORCED":
++                if rel_eff != expected_rel or expected_rel != target or \
++                        target not in (0, 1):
++                    errors.append(mismatch)
++            elif status.startswith("PENDING:"):
++                if rel_eff != expected_rel or expected_rel == target:
++                    errors.append(mismatch)
++            elif status == "TEST_ONLY":
++                if rel_eff != expected_rel or expected_rel != 0 or target != 0:
++                    errors.append(mismatch)
++            elif status == "HARD_ERROR":
++                if rel_eff != expected_rel or expected_rel != 0 or target != 0:
++                    errors.append(mismatch)
++                if not any(guard_re.match(line) for line in non_comment):
++                    errors.append(
++                        f"ERROR: release profile: HARD_ERROR row {knob} "
++                        "has no active #error guard in header")
++            elif status == "DELETED":
++                if any(def_re.match(line) for line in non_comment) or \
++                        rel_eff != 0:
++                    errors.append(
++                        f"ERROR: release profile: DELETED row {knob} "
++                        "is still defined")
++            if dbg_eff != expected_dbg:
++                errors.append(
++                    f"ERROR: release profile debug mismatch: {tag} debug "
++                    f"effective={dbg_eff} expected={expected_dbg}")
++
++
+ # ─── Main ──────────────────────────────────────────────────────────────────
+ 
+ def main():
+@@ -439,6 +649,14 @@ def main():
+     parser.add_argument("--arch", default=None,
+                         help="Target architecture: x86_64, aarch64, or riscv64 "
+                              "(default: detect from host)")
++    parser.add_argument("--build", choices=("release", "debug"),
++                        default="release",
++                        help="Header-default build profile (default: release)")
++    parser.add_argument("--release-profile",
++                        default=str(Path(__file__).resolve().parent /
++                                    "meson" / "release-profile.tsv"),
++                        help="Release profile manifest "
++                             "(default: tools/meson/release-profile.tsv)")
+     args = parser.parse_args()
+ 
+     path = Path(args.nexios_config)
+@@ -452,8 +670,9 @@ def main():
+     if args.arch is None:
+         args.arch = os.environ.get("ARCH", None)
+ 
+-    cfg = preprocess(str(path), args.arch)
++    cfg = preprocess(str(path), args.arch, args.build)
+     validate(cfg)
++    validate_release_profile(str(path), args.release_profile)
+ 
+     # Print results
+     print(f"Checked {len(cfg)} configuration symbols from {path}")
+diff --git a/tools/meson/release-profile.tsv b/tools/meson/release-profile.tsv
+new file mode 100644
+index 000000000..3c386229a
+--- /dev/null
++++ b/tools/meson/release-profile.tsv
+@@ -0,0 +1,52 @@
++# Authoritative shipped release profile (issue #49 WP1). Machine-checked twin of
++# docs/specs/microkernel-transition.md §2.1 and docs/specs/configuration.md §1.12c.
++# Columns: subsystem|knob|arch|debug_default|release_default|target|status|owner_wp|pd_role|pd_elf|kernel_mechanism|fallback
++# arch: any | x86_64 | aarch64 | riscv64 (any is exclusive with per-arch rows).
++# status: ENFORCED | PENDING:WPn | TEST_ONLY | HARD_ERROR | DELETED | SPEC (knob '-' only).
++# ENFORCED target may be 0 (arch-scoped fail-closed rows); gate parses header defaults only.
++time|CONFIG_TIMER_SRV|any|1|1|1|ENFORCED|WP1|PdRole::TIMER_SRV|bin/timer-srv.c.elf|tick + budget + timeout faults|hard-error
++vfs|CONFIG_VFS_SRV|any|1|1|1|ENFORCED|WP1|PdRole::VFS_SRV|bin/vfsd.c.elf|fd-table + authorize + per-open channel transport|pending:WP9
++block|CONFIG_BLOCK_SRV|any|1|1|1|ENFORCED|WP1|PdRole::BLOCK_SRV|bin/block-srv.c.elf|SDF cap routing + channel transport|pending:WP9
++serial|CONFIG_SERIAL_TX_SHM|any|1|1|1|ENFORCED|WP1|-|-|SHM ring transport + panic raw output|pending:WP9
++serial|CONFIG_DRIVER_PD_SERIAL|any|1|1|1|ENFORCED|WP1|PdRole::SERIAL|bin/serial-pd.c.elf|SDF IRQ/cap routing|pending:WP9
++rtc|CONFIG_DRIVER_PD_RTC|any|1|1|1|ENFORCED|WP1|PdRole::RTC|bin/rtc-pd.c.elf|SDF IRQ/cap routing|pending:WP9
++fb|CONFIG_DRIVER_PD_FB|any|1|1|1|ENFORCED|WP1|PdRole::FB|bin/console.c.elf|panic raw write only|pending:WP9
++net|CONFIG_DRIVER_PD_NET|any|1|1|1|ENFORCED|WP1|PdRole::NET|bin/net-pd.c.elf|SDF IRQ/cap routing|pending:WP9
++kbd|CONFIG_DRIVER_PD_KBD|x86_64|1|1|1|ENFORCED|WP1|PdRole::KBD|bin/kbd-pd.c.elf|SDF IRQ/cap routing|pending:WP9
++kbd|CONFIG_DRIVER_PD_KBD|aarch64|0|0|0|ENFORCED|WP1|PdRole::KBD|bin/kbd-pd.c.elf|fail-closed off-x86|hard-error
++kbd|CONFIG_DRIVER_PD_KBD|riscv64|0|0|0|ENFORCED|WP1|PdRole::KBD|bin/kbd-pd.c.elf|fail-closed off-x86|hard-error
++term|CONFIG_TERM_SRV|any|0|0|0|HARD_ERROR|WP1|-|-|panic raw write only|hard-error
++block|CONFIG_DRIVER_PD_BLOCK|any|0|0|0|HARD_ERROR|WP1|-|-|none (block-srv sole owner)|hard-error
++time|CONFIG_TIMER_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++vfs|CONFIG_VFS_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++block|CONFIG_BLOCK_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++driver|CONFIG_DRIVER_PD_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++proc|CONFIG_PROC_MGR_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++sync|CONFIG_SYNC_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++shm|CONFIG_SHM_MGR_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++entropy|CONFIG_ENTROPY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++sched|CONFIG_SCHED_POLICY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++log|CONFIG_LOG_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++memory|CONFIG_MEM_MGR_BOOTSTRAP|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|boot handover + fixed pools|pending:WP2
++memory|CONFIG_STATIC_POOLS_ONLY|any|0|0|1|PENDING:WP2|WP2|-|-|post-freeze PMM deny|pending:WP2
++proc|CONFIG_PROC_MGR|any|1|0|1|PENDING:WP3|WP3|PdRole::PROC_MGR|bin/proc-mgr.c.elf|clone/ELF/waitpid/trap mechanism in caller context|pending:WP3
++proc|CONFIG_PROC_MGR_CARVE_FORK|any|1|0|1|PENDING:WP3|WP3|PdRole::PROC_MGR|bin/proc-mgr.c.elf|retype + VSPACE_MAP mechanism|pending:WP3
++supervision|CONFIG_SUPERVISOR|any|1|0|1|PENDING:WP4|WP4|PdRole::SUPERVISOR|userspace/supervisor.c|death latch + TCB suspend/resume|pending:WP4
++supervision|CONFIG_DAEMON_CRASH_RESTART|any|0|0|1|PENDING:WP4|WP4|PdRole::SUPERVISOR|userspace/supervisor.c|SDF compose/rebind mechanism|pending:WP4
++sync|CONFIG_SYNC_SRV|any|1|0|1|PENDING:WP5|WP5|PdRole::SYNC_SRV|bin/sync-srv.c.elf|Notify wake + death/restart|pending:WP5
++shm|CONFIG_SHM_MGR|any|0|0|1|PENDING:WP5|WP5|PdRole::SHM_MGR|bin/shm-mgr.c.elf|capability map + ring header/epoch check|pending:WP5
++shm|CONFIG_SHM_MGR_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::SHM_MGR|bin/shm-mgr.c.elf|capability map + ring epoch check|pending:WP5
++entropy|CONFIG_ENTROPY_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::ENTROPY_SRV|bin/entropy-srv.c.elf|hardware entropy mechanism|pending:WP5
++entropy|CONFIG_ENTROPY_SRV_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::ENTROPY_SRV|bin/entropy-srv.c.elf|hardware entropy mechanism|pending:WP5
++sched|CONFIG_SCHED_POLICY_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::SCHED_POLICY_SRV|bin/sched-policy.c.elf|admission/clamp/mutation mechanism|pending:WP5
++sched|CONFIG_SCHED_POLICY_SRV_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::SCHED_POLICY_SRV|bin/sched-policy.c.elf|admission/clamp/mutation mechanism|pending:WP5
++log|CONFIG_LOG_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::LOG_SRV|bin/log-srv.c.elf|fixed dmesg/klog rings + panic raw write|pending:WP5
++log|CONFIG_LOG_SRV_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::LOG_SRV|bin/log-srv.c.elf|fixed dmesg/klog rings + renderer|pending:WP5
++cap|CONFIG_CAP_BROKER|any|0|0|1|PENDING:WP5|WP5|PdRole::CAP_BROKER|bin/cap-broker.c.elf|capability enforcement/cache lookup|pending:WP5
++cap|CONFIG_CAP_BROKER_ENFORCE|any|0|0|1|PENDING:WP5|WP5|PdRole::CAP_BROKER|bin/cap-broker.c.elf|capability enforcement/cache lookup|pending:WP5
++procfs|CONFIG_PROCFS_SRV|any|0|0|1|PENDING:WP5|WP5|PdRole::PROCFS_SRV|bin/procfs-srv.c.elf|fd-table + authorize + readdir listing|pending:WP5
++watchdog|CONFIG_WDOG_MON|any|0|0|1|PENDING:WP5|WP5|PdRole::WDOG_MON|bin/wdog-mon.c.elf|tick scan + death pulses + watchdogd|pending:WP5
++irq|-|any|-|-|-|SPEC|WP6|PdRole::IRQ_MUX|userspace/irq-mux.c|direct owner routing + storm limiter|pending:WP6
++syscalls|-|any|-|-|-|SPEC|WP7|-|-|closed certified syscall set|pending:WP7
++scheduling|-|any|-|-|-|SPEC|WP8|-|-|scheduler core + SchedContext donation|pending:WP8
++audit|-|any|-|-|-|SPEC|WP9|-|-|2x3 matrix + SIL 3 audit|pending:WP9
+diff --git a/tools/meson/tests/test_release_profile_gate.py b/tools/meson/tests/test_release_profile_gate.py
+new file mode 100644
+index 000000000..02dfcbff6
+--- /dev/null
++++ b/tools/meson/tests/test_release_profile_gate.py
+@@ -0,0 +1,208 @@
++#!/usr/bin/env python3
++"""Host fixture: frozen release-profile gate (issue #49 WP1).
++
++Exercises tools/check-config.py --release-profile against the shipping header
++and manifest plus negative probes on temp copies. Stdlib only; the working-tree
++header and manifest are never modified (sha256 asserted).
++"""
++
++import hashlib
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++REPO = Path(__file__).resolve().parent.parent.parent.parent
++CHECK = REPO / "tools" / "check-config.py"
++HEADER = REPO / "src" / "kernel" / "nexios_config.h"
++MANIFEST = REPO / "tools" / "meson" / "release-profile.tsv"
++SPECS = (REPO / "docs" / "specs" / "microkernel-transition.md",
++         REPO / "docs" / "specs" / "configuration.md")
++ARCHES = ("x86_64", "aarch64", "riscv64")
++
++
++def run_cfg(header, arch, build="release", manifest=None, omit_build=False):
++    cmd = [sys.executable, str(CHECK), "--nexios-config", str(header),
++           "--arch", arch]
++    if not omit_build:
++        cmd += ["--build", build]
++    if manifest is not None:
++        cmd += ["--release-profile", str(manifest)]
++    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(REPO))
++    return proc.returncode, proc.stdout + proc.stderr
++
++
++def require_fail(header, arch, needle, label, build="release", manifest=None):
++    rc, out = run_cfg(header, arch, build, manifest)
++    if rc != 1:
++        print(f"FAIL {label}: rc={rc} want 1\n{out}")
++        return False
++    if needle not in out:
++        print(f"FAIL {label}: missing '{needle}'\n{out}")
++        return False
++    return True
++
++
++def main():
++    header_sha = hashlib.sha256(HEADER.read_bytes()).hexdigest()
++    manifest_sha = hashlib.sha256(MANIFEST.read_bytes()).hexdigest()
++    header_text = HEADER.read_text()
++    manifest_text = MANIFEST.read_text()
++    manifest_knobs = sorted({p.split("|")[1].strip()
++                             for p in manifest_text.splitlines()
++                             if p.strip() and not p.strip().startswith("#")
++                             and p.split("|")[1].strip() != "-"})
++
++    # (a) baseline: 3 arches x release/debug
++    for arch in ARCHES:
++        for build in ("release", "debug"):
++            rc, out = run_cfg(HEADER, arch, build)
++            if rc != 0:
++                print(f"FAIL baseline {arch} {build}: rc={rc}\n{out}")
++                return 1
++
++    with tempfile.TemporaryDirectory() as tmp:
++        tmpdir = Path(tmp)
++
++        def hdr_case(name, text):
++            p = tmpdir / f"{name}.h"
++            p.write_text(text)
++            return p
++
++        def mf_case(name, text):
++            p = tmpdir / f"{name}.tsv"
++            p.write_text(text)
++            return p
++
++        # (b) ENFORCED drift
++        t = hdr_case("enforced", header_text.replace(
++            "#define CONFIG_TIMER_SRV 1", "#define CONFIG_TIMER_SRV 0", 1))
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile mismatch: "
++                            "CONFIG_TIMER_SRV[x86_64] release effective=0 "
++                            "expected=1 (status=ENFORCED owner_wp=WP1)",
++                            "enforced drift"):
++            return 1
++        t = hdr_case("enforced_vfs", header_text.replace(
++            "#define CONFIG_VFS_SRV 1", "#define CONFIG_VFS_SRV 0", 1))
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile mismatch: "
++                            "CONFIG_VFS_SRV[x86_64] release effective=0 "
++                            "expected=1 (status=ENFORCED owner_wp=WP1)",
++                            "enforced VFS drift"):
++            return 1
++
++        # (c) silent PENDING flip
++        t = hdr_case("pending", header_text.replace(
++            "#define CONFIG_PROC_MGR 0", "#define CONFIG_PROC_MGR 1", 1))
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile mismatch: "
++                            "CONFIG_PROC_MGR[x86_64] release effective=1 "
++                            "expected=0 (status=PENDING:WP3 owner_wp=WP3)",
++                            "silent pending flip"):
++            return 1
++
++        # (d1) HARD_ERROR guard stripped (only line 875)
++        lines = header_text.splitlines()
++        guard_idx = next(i for i, l in enumerate(lines)
++                         if "#error \"CONFIG_TERM_SRV retired" in l)
++        t = hdr_case("no_guard", "\n".join(
++            l for i, l in enumerate(lines) if i != guard_idx) + "\n")
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile: HARD_ERROR row "
++                            "CONFIG_TERM_SRV has no active #error guard "
++                            "in header", "HARD_ERROR guard stripped"):
++            return 1
++
++        # (d2) HARD_ERROR knob defined
++        t = hdr_case("term_defined", header_text + "\n#define CONFIG_TERM_SRV 1\n")
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile mismatch: "
++                            "CONFIG_TERM_SRV[x86_64]", "HARD_ERROR knob defined"):
++            return 1
++
++        # (d3) new master switch in header without manifest row
++        t = hdr_case("new_master", header_text +
++                     "\n/// Master switch for test\n"
++                     "#ifndef CONFIG_NEW_PROFILE_KNOB\n"
++                     "#define CONFIG_NEW_PROFILE_KNOB 1\n#endif\n")
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile coverage: "
++                            "CONFIG_NEW_PROFILE_KNOB missing from manifest",
++                            "new master switch coverage"):
++            return 1
++
++        # (d4) stale exclusion
++        t = hdr_case("stale_excl", "\n".join(
++            l for l in header_text.splitlines()
++            if "Master switch for timed park" not in l) + "\n")
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile coverage: stale exclusion "
++                            "CONFIG_LOCK_PARK_ENABLE not discovered",
++                            "stale exclusion"):
++            return 1
++
++        # (d5) malformed / duplicate / any+arch mix / unknown status / owner / knob
++        bad_rows = [
++            ("malformed", "vfs|CONFIG_VFS_SRV|any|1|1\n", "expected 12 fields"),
++            ("duplicate",
++             "vfs|CONFIG_VFS_SRV|any|1|1|1|ENFORCED|WP1|-|-|tick|hard-error\n",
++             "duplicate (knob, arch)"),
++            ("mix",
++             "kbd|CONFIG_DRIVER_PD_KBD|any|1|1|1|ENFORCED|WP1|-|-|SDF|pending:WP9\n",
++             "mixes 'any' and per-arch rows"),
++            ("status",
++             "vfs|CONFIG_VFS_SRV|any|1|1|1|BOGUS|WP1|-|-|tick|hard-error\n",
++             "invalid status 'BOGUS'"),
++            ("owner",
++             "proc|CONFIG_PROC_MGR|any|1|0|1|PENDING:WP9|WP3|-|-|mech|pending:WP3\n",
++             "PENDING owner_wp 'WP3' must equal 'WP9'"),
++            ("unknown",
++             "vfs|CONFIG_NOT_A_KNOB|any|0|0|0|TEST_ONLY|WP1|-|-|none|test-only\n",
++             "unknown knob CONFIG_NOT_A_KNOB"),
++        ]
++        for name, row, needle in bad_rows:
++            m = mf_case(name, manifest_text + row + "\n")
++            if not require_fail(HEADER, "x86_64",
++                                "ERROR: release profile manifest:",
++                                f"manifest {name}", manifest=m):
++                return 1
++            rc, out = run_cfg(HEADER, "x86_64", manifest=m)
++            if needle not in out:
++                print(f"FAIL manifest {name}: missing '{needle}'\n{out}")
++                return 1
++
++        # (e) debug-branch mismatch
++        t = hdr_case("debug_mismatch", header_text.replace(
++            "#define CONFIG_PROC_MGR 1", "#define CONFIG_PROC_MGR 0", 1))
++        if not require_fail(t, "x86_64",
++                            "ERROR: release profile debug mismatch: "
++                            "CONFIG_PROC_MGR[x86_64] debug effective=0 "
++                            "expected=1", "debug branch mismatch",
++                            build="debug"):
++            return 1
++
++        # (g) --build default equals explicit release
++        rc0, out0 = run_cfg(HEADER, "x86_64", omit_build=True)
++        rc1, out1 = run_cfg(HEADER, "x86_64", build="release")
++        if rc0 != rc1 or out0 != out1:
++            print("FAIL default --build differs from --build release")
++            return 1
++
++    # (f) docs parity smoke (whole-document substring, not matrix-table proof)
++    docs_text = "\n".join(p.read_text() for p in SPECS)
++    for knob in manifest_knobs:
++        if knob not in docs_text:
++            print(f"FAIL docs parity: {knob} missing from spec docs")
++            return 1
++
++    if hashlib.sha256(HEADER.read_bytes()).hexdigest() != header_sha or \
++            hashlib.sha256(MANIFEST.read_bytes()).hexdigest() != manifest_sha:
++        print("FAIL working-tree header or manifest was modified")
++        return 1
++    print("test_release_profile_gate: PASS")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
