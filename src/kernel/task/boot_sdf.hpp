@@ -34,6 +34,8 @@
 #include <types.hpp>
 #include <kernel/nexios_config.h>
 #include <kernel/task/sdf_errors.hpp>
+#include <kernel/memory/mem_handover_errors.hpp>
+#include <kernel/ipc/ipc_errors.hpp>
 
 namespace kernel {
 
@@ -51,10 +53,9 @@ enum class CapKind : uint8_t {
     SHM = 5,    ///< TX-ring channel endpoint (issue #51 step-c-prime:
                 ///< fresh user frames + FrameCap pin, installed in the PD
                 ///< CSpace; kernel producer uses the HHDM alias).
-    DMA_REGION = 6, ///< Shared data window (issue #47 step-b1): fresh
-                ///< user frames + FrameCap pin in the PD CSpace; the
-                ///< kernel side uses the HHDM alias. Unlike SHM, no
-                ///< ring header is initialised (raw sector window).
+    DMA_REGION = 6, ///< Shared data window (issue #47 step-b1).
+    CNODE = 7,      ///< Borrowed client CNode cap (GRANT right).
+    ENDPOINT = 8,   ///< Notify endpoint cap (mem-mgr doorbell/pressure).
 };
 
 /// @brief Role-cap semantic tags (#476 S0 vocabulary).  The tag identifies
@@ -92,6 +93,10 @@ enum class CapTag : uint8_t {
     NET_SHARED_WINDOW = 26,///< NET row: shared packet window
     VFS_BLOCK_SHARED = 27, ///< VFS_SRV row: 1-page FRAME alias to the
                            ///< boot-lifetime block shared data page
+    MEM_DOORBELL = 28,     ///< MEM_MGR row: region-return doorbell endpoint
+    MEM_PRESSURE_EP = 29,  ///< MEM_MGR row: supervisor pressure endpoint
+    MEM_MAP_PAGE = 30,     ///< MEM_MGR row: 1-page MemMapPage DMA_REGION
+    MEM_CLIENT_CNODE = 31, ///< MEM_MGR row: client CNode GRANT cap
 };
 
 /// @brief Per-role cap order/tag contract (#476 S0; implemented per slice):
@@ -156,12 +161,132 @@ enum class PdRole : uint8_t {
     SYNC_SRV = 16, ///< Sync-server PD (issue #565, F12; EVENT_SET/EVENT_WAIT).
     SHM_MGR = 17,  ///< SHM-manager PD (issue #567, F14; BUF_* authority).
     ENTROPY_SRV = 18, ///< Entropy-server PD (issue #566, F13; GETRANDOM).
-    SCHED_POLICY_SRV = 19, ///< Placement-policy PD (issue #568, F15; verdict
-                          ///< only - §3.5 keeps the mechanism in the kernel).
+    SCHED_POLICY_SRV = 19, ///< Placement-policy PD (issue #568, F15).
+    MEM_MGR = 20,          ///< Userspace frame/region manager (WP2 Stage A).
 };
 
 /// @brief Maximum CapSpecs per role row (== CONFIG_DRIVER_PD_MAX_CAPS).
 inline constexpr uint64_t kMaxCapsPerRole = CONFIG_DRIVER_PD_MAX_CAPS;
+/// @brief Compose storage bound: MEM_MGR row + 1 (over-count SDF_ERR_ROW_TOO_WIDE).
+#if CONFIG_MEM_MGR_SRV
+inline constexpr uint64_t kMaxStoredCapsPerRole = 20;
+#else
+inline constexpr uint64_t kMaxStoredCapsPerRole = kMaxCapsPerRole;
+#endif
+inline constexpr uint64_t kMemMgrFixedCaps = 3;
+inline constexpr uint64_t kMemMgrClientCapBudget = 16;
+inline constexpr uint64_t kMemMgrRowMaxCaps =
+    kMemMgrFixedCaps + kMemMgrClientCapBudget;
+inline constexpr uint64_t kMemMgrRegionRemainderSlots = 32;
+inline constexpr uint64_t kMemMgrHoleRemainderSlots = 4;
+inline constexpr uint64_t kMemMgrClientReturnSlots = 4;
+inline constexpr uint64_t kMemMgrDeathReturnSlots = 1;
+inline constexpr uint64_t kMemMgrBindEndpointSlots = 1;
+inline constexpr uint64_t kMemMgrTransientSlots = 3;
+inline constexpr uint64_t kMemMgrReservedSlots =
+    kMemMgrRegionRemainderSlots + kMemMgrHoleRemainderSlots +
+    kMemMgrClientReturnSlots + kMemMgrDeathReturnSlots +
+    kMemMgrBindEndpointSlots + kMemMgrTransientSlots;
+static_assert(kMemMgrRowMaxCaps == 19 && kMemMgrReservedSlots == 45 &&
+                  kMemMgrRowMaxCaps + kMemMgrReservedSlots == CONFIG_CSLOT_COUNT,
+              "mem-mgr §6.1 budget: 19 row caps + 45 reserved == 64 CSlots");
+static_assert(CONFIG_MEM_MGR_MAX_RUNS <= 32 &&
+                  CONFIG_MEM_MGR_MAX_CLIENT_CNODES <= kMemMgrClientCapBudget,
+              "mem-mgr §6.1 config bounds");
+inline constexpr uint32_t kMemMgrDoorbellBadge = 0x4D01u;
+inline constexpr uint32_t kMemMgrPressureBadge = 0x4D02u;
+inline constexpr uint64_t kMemMgrDoorbellPulse = 0x4D454D4442ULL;
+
+/// @brief MemRpc op codes (48 B wire, design §4.1).
+enum class MemRpcOp : uint8_t {
+    BIND = 0, ALLOC = 1, FREE = 2, RETYPE_REQUEST = 3, GRANT = 4,
+    STATS = 5, BUDGET_SET = 6, BREAK = 7, UNPIN = 8, PURGE_EPOCH = 9,
+};
+inline constexpr uint8_t kMemRpcFlagZero = 1u << 0;
+inline constexpr uint8_t kMemRpcFlagPinned = 1u << 1;
+inline constexpr uint8_t kMemRpcFlagLowFirst = 1u << 2;
+inline constexpr uint8_t kMemRpcFlagExact = 1u << 3;
+inline constexpr uint16_t kMemRpcMaxPages = 16;
+
+/// @brief Typed mem-mgr errors (design §4.3; Stage-A FREE arm deleted later).
+enum MemMgrError : int16_t {
+    MEM_ERR_OK = 0, MEM_ERR_EXHAUSTED = 1, MEM_ERR_BUDGET = 2,
+    MEM_ERR_FRAGMENTED = 3, MEM_ERR_GRANTS_FULL = 4, MEM_ERR_CSLOT = 5,
+    MEM_ERR_UNTYPED_FULL = 6, MEM_ERR_QUOTA = 7, MEM_ERR_PINNED = 8,
+    MEM_ERR_NOT_YOURS = 9, MEM_ERR_NO_TARGET = 10, MEM_ERR_BUSY = 11,
+    MEM_ERR_POLICY = 12, MEM_ERR_FAILSAFE = 13, MEM_ERR_UNSUPPORTED = 14,
+    MEM_ERR_NO_RECEIPT = 15, MEM_ERR_STALE_RECEIPT = 16,
+    MEM_ERR_IDENTITY = 17, MEM_ERR_STALE_EPOCH = 18,
+    MEM_ERR_TARGET_UNSUPPORTED = 19, MEM_ERR_SIZE_MISMATCH = 20,
+    MEM_ERR_RANGE_EXCEEDED = 21, MEM_ERR_DEPTH_EXCEEDED = 22,
+    MEM_ERR_TIMEOUT = 23, MEM_ERR_PEER_DIED = 24,
+};
+
+/// @brief 48 B client RPC wire struct (static_assert pinned below).
+struct MemRpc {
+    uint8_t op = 0;
+    uint8_t flags = 0;
+    uint16_t pages = 0;
+    uint32_t epoch = 0;
+    uint32_t owner_id = 0;
+    uint32_t owner_gen = 0;
+    uint64_t handle = 0;
+    uint64_t phys = 0;
+    uint64_t arg = 0;
+    int16_t status = 0;
+    uint16_t obj_kind = 0;
+    uint32_t rsvd = 0;
+};
+static_assert(sizeof(MemRpc) == 48, "MemRpc wire must be 48 B");
+static_assert(__builtin_offsetof(MemRpc, epoch) == 4 &&
+                  __builtin_offsetof(MemRpc, handle) == 16 &&
+                  __builtin_offsetof(MemRpc, arg) == 32 &&
+                  __builtin_offsetof(MemRpc, status) == 40,
+              "MemRpc offsets are ABI");
+
+/// @brief Map-page fixed layout (32 B entry, one page, read-only to PD).
+struct MemMapEntry {
+    uint64_t phys = 0;
+    uint64_t pages = 0;
+    uint64_t handle = 0;
+    uint32_t slot = 0;
+    uint32_t gen = 0;
+};
+static_assert(sizeof(MemMapEntry) == 32, "MemMapEntry must be 32 B");
+struct MemMapPage {
+    uint32_t magic = 0;
+    uint32_t runs_total = 0;
+    uint32_t runs_capped = 0;
+    uint64_t pages_handed = 0;
+    uint64_t pages_retained = 0;
+    uint64_t reserved_pages = 0;
+    int32_t handover_result = 0;
+    uint32_t return_doorbell_slot = 0;
+    uint32_t entry_stride = 0;
+    MemMapEntry entries[CONFIG_MEM_HANDOVER_MAX_RUNS] = {};
+};
+inline constexpr uint32_t kMemMapMagic = 0x4D454D51u; ///< 'MEMP' | v1
+static_assert(sizeof(MemMapPage) <= CONFIG_PAGE_SIZE,
+              "MemMapPage must fit one page");
+
+/// @brief Boot handover seam (transfer + map-page publication, IRQ-off).
+namespace mem_mgr_boot {
+bool handover_to_mem_mgr();
+bool publish_map(TaskControlBlock &mem_mgr, errors::MemHandoverError result,
+                 bool transfer_ok);
+} // namespace mem_mgr_boot
+
+/// @brief Kernel-side mem-mgr proxy (bounded Call, kernel-origin identity).
+namespace mem_mgr_srv {
+uint64_t get_pid();
+bool alive();
+uint32_t epoch();
+void on_restart(uint64_t pid);
+bool ensure_bound();
+errors::IpcError call(const MemRpc &req, MemRpc &reply);
+int64_t probe_bind();
+void snapshot_reset();
+} // namespace mem_mgr_srv
 
 /// @brief Console PD scanout chunking (issue #51): a full scanout
 ///        (pitch*height, e.g. 3 MiB at 1024x768x32) rides as several
@@ -194,16 +319,11 @@ static_assert(kConsoleMaxScanoutChunks == 4,
 /// (#567) appends SHM_MGR as the 18th (SHM-manager PD); F13 (#566)
 /// appends ENTROPY_SRV as the 19th (entropy PD); F15 (#568) appends
 /// SCHED_POLICY_SRV as the 20th (placement-policy PD).
-/// Appending last keeps kPdRoleCount = SCHED_POLICY_SRV + 1 a
-/// truncation-safe single point of change (S2-6: unknown roles fail
-/// closed downstream).
 inline constexpr uint64_t kPdRoleCount =
-    static_cast<uint64_t>(PdRole::SCHED_POLICY_SRV) + 1;
-static_assert(kPdRoleCount == 20, "PdRole grew — revisit role tables");
+    static_cast<uint64_t>(PdRole::MEM_MGR) + 1;
+static_assert(kPdRoleCount == 21, "PdRole grew — revisit role tables");
 
 /// @brief Restart class per SDF row (§9.3, issue #191): who restarts a
-/// dead member and how. Client is declared for completeness; applications
-/// are not composed so no role maps to it here.
 enum class RestartClass : uint8_t {
     Critical = 0,   ///< No restart (supervisor/mem-mgr: Q12 two-phase at M12)
     Restartable = 1,///< Interim restart (dispose own slots + sdf_rebind)
@@ -211,8 +331,6 @@ enum class RestartClass : uint8_t {
 };
 
 /// @brief Channel kinds a row may declare (issue #191): the row declares
-/// the channel, M12 mints it; at M5 the only channel is carried on the
-/// task's embedded notify.
 enum class ChannelKind : uint8_t {
     DEATH_NOTIFY = 0, ///< Death/record observation channel
 };
@@ -227,73 +345,46 @@ struct ChannelSpec {
 inline constexpr uint64_t kMaxChannelsPerRole = 1;
 
 /// @brief TX-ring element size in bytes (issue #51 step-c-prime).
-/// Fixed 8: {uint8 len, char data[7]}. Multiple of 8 per the SPSC
-/// protocol (shm_ring_init requires element_size % 8 == 0). Shared with
-/// userspace (userspace/driver_pd.h SERIAL_TX_RING_ESZ — keep in sync).
 inline constexpr uint64_t kSerialTxRingElemSize = 8;
 
 /// @brief TX-ring backing pages (issue #51 step-c-prime): page 0 holds the
-/// SharedRingHeader, pages 1..N-1 hold the payload. 4 pages = 12 KiB =
-/// 1536 elements ≈ 10 KiB of console text per drain — deep enough for a
-/// boot flood, small enough to waste nothing when idle.
 inline constexpr uint64_t kSerialTxRingPages = 4;
 
 /// @brief RX-ring backing pages (#476 S1): serial-pd produces raw UART RX
-/// bytes into this ring (word-for-word sibling of the TX ring wire).
 inline constexpr uint64_t kSerialRxRingPages = 4;
 
 /// @brief KBD input-ring backing pages (#476 S1): kbd-pd produces decoded
-/// input bytes into this ring (consumed by input_clients).
 inline constexpr uint64_t kKbdInputRingPages = 2;
 
 /// @brief Console PD text-ring pages (issue #51 console flip). Same wire
-/// and element shape as the serial TX ring; 4 pages keeps the same
-/// flooded-boot budget for the framebuffer console path.
 inline constexpr uint64_t kConsoleRingPages = 4;
 /// @brief Console PD status page count (render counters the kernel test
-/// reads directly through the HHDM alias; raw window, no header).
 inline constexpr uint64_t kConsoleStatusPages = 1;
 
 /// @brief NET PD packet-ring page counts (#476 S3): RX/TX SHM rings each
-/// 2 pages (header + 4 KiB data area, 8 B descriptor elements).  Mirrors
-/// userspace/driver_lib.h NET_RING_ELEM_SIZE / ring layout.
 inline constexpr uint64_t kNetRxRingPages = 2;
 inline constexpr uint64_t kNetTxRingPages = 2;
 /// @brief NET PD shared packet window pages (#476 S3): header + 8 RX DMA
-/// slots + 8 RX delivery slots + 8 TX slots (4 KiB each) + 2 queue pages
-/// = 27 pages.  Mirrors userspace/driver_lib.h NET_WINDOW_PAGES.
 inline constexpr uint64_t kNetSharedWindowPages = 27;
 static_assert(kNetSharedWindowPages == 27,
               "userspace/driver_lib.h NET_WINDOW_PAGES mirrors this value");
 
 /// @brief Static row: exactly-declared cap set for @p role.
-/// @param out Filled with the row (untouched on unknown role).
-/// @return Number of CapSpecs, 0 for unknown role (fail-closed).
-/// Compiled in every build (issue #655): pure / state-read only, never
-/// mints.
-uint64_t sdf_row(PdRole role, CapSpec *out);
+uint64_t sdf_row(PdRole role, CapSpec *out,
+                 uint64_t capacity = kMaxCapsPerRole);
 
 #if CONFIG_BLOCK_SRV
 /// @brief Single boot-lifetime owner of the 4-page block shared window
-///        (#476 S5-A): idempotent, allocates zeroed user pages once via
-///        PMM::alloc_user_contiguous, never frees them.  Failure leaves
-///        phys/pages 0 and returns false (degraded capless block row).
-///        Guarded #if CONFIG_BLOCK_SRV: no symbol exists when off.
 bool ensure_block_shared_backing() noexcept;
 #endif
 
 /// @brief Per-row compose-time demand bounds (F10, #563; INV-MK-2).
-///        All members initialized (§10.3); the compose demand check
-///        refuses a row whose declared demand exceeds any of these before
-///        a single cap mints (fail closed, no partial install).
 struct RowBounds {
     uint32_t max_caps = 0;      ///< cap demand ceiling (stack-array bound)
     uint32_t object_budget = 0; ///< TCB object budget for the composed task
     uint32_t untyped_quota = 0; ///< Untyped live-object quota for the row
     uint32_t death_watches = 0; ///< death-watch quota for the row
     // --- Declared demand (issue #191, INV-MK-2 close): what §7.1 requires
-    // the row to state. Bounds above are ceilings; these are the row's own
-    // demand, checked by sdf_check_composition().
     uint32_t declared_caps = 0;     ///< caps the row declares (== max_caps)
     uint32_t declared_channels = 0; ///< declared ChannelSpec count
     uint32_t declared_watches = 0;  ///< declared death-watch demand
@@ -301,133 +392,42 @@ struct RowBounds {
 };
 
 /// @brief Reserved CSlots per SDF row beyond the composed caps (handover
-///        headroom for future M5 rows; 0 today — the mechanism, not the
-///        reservation, is what F10 owes).
 inline constexpr uint32_t kRowReservedSlots = 0;
 
 /// @brief Demand bounds for @p role (values-only over the existing
-///        rows: max_caps = kMaxCapsPerRole, object_budget =
-///        CONFIG_MAX_PER_TASK_OBJECTS, quotas 0; the mem-mgr 256 /
-///        Untyped-quota tuning lands with the M5/M12 rows that need
-///        them). F11 (#564): PROC_MGR reads the same defaults (hold
-///        releases run from the death funnel, never a death watch).
-///        M5 (#191): SUPERVISOR reads object_budget =
-///        CONFIG_MAX_PER_TASK_OBJECTS_INFRA (256, Q7), watches = 16.
-///        Unknown roles read zero bounds. Pure: no locks, no state.
 RowBounds sdf_role_bounds(PdRole role);
 
 /// @brief Restart class for @p role (§9.3, issue #191): SUPERVISOR is
-///        Critical (no restart; Q12 two-phase at M12); every other
-///        composed role is Restartable; out-of-enum values answer
-///        Critical (fail closed, never Restartable). Pure.
 RestartClass sdf_role_restart_class(PdRole role);
 /// @brief Fail-safe declaration probe (issue #191): whether the row
-///        declares a fail-safe contribution for §9.3 R-MEM.
-/// @param[out] bit_out 1 when declared, 0 when not — written on every
-///        return (fail-closed, issue #634).
-/// @return True when declared; false otherwise.
 bool sdf_role_failsafe(PdRole role, uint32_t &bit_out);
 /// @brief Declared channels for @p role (issue #191): SUPERVISOR returns
-///        one DEATH_NOTIFY entry, every other role zero.
-/// @param[out] out Caller-provided buffer (≥ kMaxChannelsPerRole).
-/// @return Declared channel count.
 uint64_t sdf_role_channels(PdRole role, ChannelSpec *out);
 /// @brief Composition-wide demand check (issue #191, the exact INV-MK-2
-///        close): sums every role's declared demand against the §7.3
-///        system bounds and requires a restart class per role plus a
-///        fail-safe contribution per Critical/Restartable row.
-///        Pure, no locks, no state.
-/// @param[out] err_out Specific SdfError on refusal (untouched on success).
-/// @return True when the composed description fits; false otherwise.
 bool sdf_check_composition(errors::SdfError &err_out);
 /// @brief Compose-time demand check (INV-MK-2): the row's declared demand
-///        (cap count, object budget, slot footprint, Untyped quota, death
-///        watches) against its configured bound. Pure, no side effects.
-/// @return true when the row fits; false with @p err_out set to the
-///         specific SdfError otherwise (nothing minted, nothing installed).
 bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
                       errors::SdfError &err_out);
 /// @brief Compose a PD's caps: mint every CapSpec of @p role and install
-/// into the task's CSpace (all-or-nothing; rollback on any failure).
-/// Refuses a row whose demand exceeds its configured bound (INV-MK-2), a
-/// device-cap row for a policy-only role, a row with no fail-safe
-/// contribution (§9.3 R-FAILSAFE, issue #634), or a non-allowlisted
-/// zero-cap row — every refusal clears the persisted (slot, gen) cells
-/// first and mints nothing (#191/#646 ordering).
-/// @return true when every cap minted+installed, false otherwise (nothing
-/// installed on failure — partial installs are unwound first).
-/// The refusal contract (INV-B clear, row demand, policy-only, R-FAILSAFE,
-/// zero-cap allowlist) is compiled in every build; the mint tail is
-/// knob-gated and a knob-off build fails a cap-bearing row closed — the
-/// same contract as a failed mint (nothing installed, issue #655).
 bool sdf_compose(TaskControlBlock &task, PdRole role);
 /// @brief Read back the SDF-composed TX-ring backing store for @p role
-/// (issue #51 step-c-prime): the SHM mint's (phys, pages), written only
-/// after the whole row composes; cleared on any (re)compose start.
-/// @return true with *phys_out/*pages_out filled on a live ring record,
-/// false when the role carries no SHM spec (knob off / compose failed).
 bool sdf_shm_tx_phys(PdRole role, uint64_t &phys_out, uint64_t &pages_out);
 /// @brief Read back the SDF-composed DMA_REGION window for @p role
-/// (issue #47 step-b1): the DMA_REGION mint's (phys, pages), written
-/// only after the whole row composes; cleared on any (re)compose start.
-/// @return true with *phys_out/*pages_out filled on a live record,
-/// false when the role carries no DMA_REGION spec.
 bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
                     uint64_t &pages_out);
 /// @brief Re-derive a PD's caps after disposal (restart path): dispose is
-/// owned by the caller (cap revoke/drain first); this re-mints the row.
-/// Never inherits a domain, vector, or mapping — always fresh mints.
-/// @return Same contract as sdf_compose.
 bool sdf_rebind(TaskControlBlock &task, PdRole role);
 /// @brief Composed cap handle lookup (issue #51 step-c): the (slot,
-///        generation) pair sdf_compose minted for @p role at boot/rebind.
-///        Kernel→PD BIND conveys the PD's own handles back to it through
-///        this table (the PD cannot scan its CSpace).
-/// @return True with @p slot/@p gen filled; false when the role never
-///         composed, when its last compose attempt was refused, or when
-///         @p idx is out of range (fail-closed, PD keeps its BIND-only
-///         behavior and the kernel keeps the raw path).
-/// Compiled in every build (issue #655): state-read only, never mints.
 bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen);
 /// @brief Single device owner (issue #48 S1): exactly one of {kernel, PD}
-/// may own a device. Compile-time selected by the PD knobs.
-/// @return true when @p role owns the device (its OFF knob compiled out
-/// the kernel bring-up), false when the kernel keeps it.
 bool pd_owns_device(PdRole role);
 /// @brief Structural policy-only predicate (issues #47/#51): true only
-/// for roles whose SDF row MUST NOT carry device caps (IRQ/MSIX/MMIO/
-/// DMA) — VFS_SRV by design, TERM_SRV/LOG_SRV/CAP_BROKER/WDOG_MON/
-/// PROCFS_SRV/PROC_MGR/TIMER_SRV/SUPERVISOR policy PDs. Memory caps
-/// (FRAME/SHM/DMA_REGION — fresh user frames, no device authority) are
-/// allowed: VFS_SRV carries its step-b3 data window this way. Used by
-/// compose to reject device-cap rows for these roles, and by #48's SDF
-/// boundary test to prove the emulation side holds no device caps.
-/// @return True for VFS_SRV, TERM_SRV, LOG_SRV, CAP_BROKER, WDOG_MON,
-/// PROCFS_SRV, PROC_MGR, TIMER_SRV, SUPERVISOR; false otherwise.
-/// Compiled in every build (issue #655): pure predicate, never mints.
 bool sdf_policy_only(PdRole role);
 /// @brief Capture block topology for the BLOCK_SRV row (issue #47 S2):
-/// AHCI ABAR (PCI-discovered, x86) or virtio-blk transport ranges.
-/// Idempotent; keeps at most kMaxCapsPerRole page-aligned MMIO specs.
-/// @return true when capture ran (row may still be empty on unknown hw).
 bool capture_block_topology();
 /// @brief Capture NET topology for the NET row (#476 S3): HAL-only
-///        discovery of a virtio-net transport (x86_64 PCI metadata /
-///        off-x86 DTB/board slots).  Discovery only — never maps MMIO,
-///        resets the device, negotiates features or programs a queue.
-///        Idempotent; clears the captured cells first.  Off-x86 the row
-///        still returns zero caps until the SMMU/IOMMU gate lands.
-/// @return true when a NIC topology was discovered.
 bool capture_net_topology();
 /// @brief True when @p role may compose with zero caps (explicit
-/// allowlist): VFS_SRV always (no ambient authority — the row is its
-/// memory-only data window; a zero-cap compose still starts the PD
-/// endpoint-only); degraded BLOCK_SRV when no controller/IOMMU was captured
-/// (logged at the call site; never a silent start); degraded NET when no
-/// NIC was discovered or the DMA gate is absent off-x86 (explicit
-/// no-device row); the policy-only PDs (TERM_SRV/LOG_SRV/CAP_BROKER/
-/// WDOG_MON/PROCFS_SRV/PROC_MGR, empty sets by structural rule).
-/// Compiled in every build (issue #655): pure allowlist, never mints.
 bool sdf_zero_caps_allowed(PdRole role);
 } // namespace sdf
 } // namespace kernel

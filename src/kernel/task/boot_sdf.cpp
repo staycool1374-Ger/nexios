@@ -10,12 +10,15 @@
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER ||                                    \
     CONFIG_WDOG_MON || CONFIG_PROCFS_SRV || CONFIG_PROC_MGR ||                \
     CONFIG_SERIAL_TX_SHM || CONFIG_TIMER_SRV || CONFIG_SYNC_SRV ||            \
-    CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV)
+    CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV ||        \
+    CONFIG_MEM_MGR_SRV)
 
 // Row-metadata includes (unconditional: sdf_row and friends compile in
 // every build, issue #655).
 #include <constants.hpp>
 #include <kernel/task/task_fwd.hpp>
+#include <kernel/task/scheduler.hpp>
+#include <kernel/task/task.hpp>
 #include <kernel/elf/boot_image.hpp>
 #include <kernel/ipc/vfs_client.hpp>
 #include <kernel/ipc/block_client.hpp>
@@ -31,6 +34,14 @@
 #include <kernel/memory/pmm.hpp>
 #include <kernel/arch/virtio.hpp>
 #include <string.hpp>
+#if CONFIG_MEM_MGR_SRV
+#include <kernel/arch/io.hpp>
+#include <kernel/ipc/driver_client.hpp>
+#include <kernel/ipc/ipc.hpp>
+#include <kernel/cap/untyped.hpp>
+#include <kernel/memory/untyped_handover.hpp>
+#include <kernel/task/tcb_control.hpp>
+#endif
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/multiboot2.hpp>
 #else
@@ -258,6 +269,7 @@ bool ensure_scanout_backing() noexcept {
 #include <kernel/cap/msix.hpp>
 #include <kernel/cap/iommu.hpp>
 #include <kernel/cap/frame.hpp>
+#include <kernel/cap/endpoint.hpp>
 #include <kernel/arch/virtio.hpp>
 #include <kernel/iommu/iommu.hpp>
 #include <kernel/log/dmesg.hpp>
@@ -490,6 +502,38 @@ int mint_one(TaskControlBlock &task, const CapSpec &spec, uint32_t *gen_out) {
         type = cap::CapType::Msix;
         break;
     }
+    case CapKind::ENDPOINT: {
+        auto *ep = cap::Endpoint::create(static_cast<uint32_t>(spec.vector));
+        if (ep == nullptr) {
+            return -1;
+        }
+        obj = ep;
+        type = cap::CapType::Endpoint;
+        break;
+    }
+    case CapKind::CNODE: {
+        if (spec.addr == 0) {
+            return -1;
+        }
+        auto *client = Scheduler::find_task(spec.addr);
+        if (client == nullptr ||
+            client->magic != TaskControlBlock::TCB_MAGIC ||
+            client->state == TaskState::TERMINATED ||
+            client->state == TaskState::REAPED) {
+            return -1;
+        }
+        client->ensure_cspace();
+        cap::CNode *client_space = client->get_cspace();
+        if (client_space == nullptr) {
+            return -1;
+        }
+        const int cslot = space->install(client_space, cap::CapType::CNode,
+                                         cap::CapRights::GRANT, gen_out);
+        if (cslot < 0) {
+            return -1;
+        }
+        return cslot;
+    }
     }
     const cap::CapRights rights =
         cap::CapRights::READ | cap::CapRights::WRITE;
@@ -609,10 +653,8 @@ bool sdf_role_frame(PdRole role, uint64_t idx, uint64_t &phys_out,
                     uint64_t &pages_out) {
     return pd_registry::get_role_frame(role, idx, phys_out, pages_out);
 }
-uint64_t sdf_row(PdRole role, CapSpec *out) {
-    if (out == nullptr) {
-        return 0;
-    }
+static uint64_t sdf_row_build(PdRole role, CapSpec *out, uint64_t capacity) {
+    (void)capacity;
     switch (role) {
     case PdRole::SERIAL: {
         // Owned PD (issue #476 S1): tagged UART + TX/RX SHM rings, in the
@@ -1011,14 +1053,67 @@ uint64_t sdf_row(PdRole role, CapSpec *out) {
         // is the empty set by structural rule.
         return 0;
     case PdRole::SCHED_POLICY_SRV:
-        // Placement-verdict policy only (issue #568, F15): envelope +
-        // cross-family authority + churn budget live in the PD static
-        // tables; the clamp chain, the admission arithmetic and the
-        // mutation are kernel mechanism (§3.5). No device caps ever; the
-        // row is the empty set by structural rule.
+        // Placement-verdict policy only (issue #568, F15).
         return 0;
+    case PdRole::MEM_MGR: {
+#if CONFIG_MEM_MGR_SRV
+        uint64_t count = 0;
+        const auto emit = [&](const CapSpec &spec) {
+            if (count < capacity) {
+                out[count] = spec;
+            }
+            ++count;
+        };
+        emit(CapSpec{CapKind::DMA_REGION, 0, arch::PAGE_SIZE, 0, 0, 0, 0,
+                     CapTag::MEM_MAP_PAGE});
+        emit(CapSpec{CapKind::ENDPOINT, 0, 0, kMemMgrDoorbellBadge, 0, 0, 0,
+                     CapTag::MEM_DOORBELL});
+        emit(CapSpec{CapKind::ENDPOINT, 0, 0, kMemMgrPressureBadge, 0, 0, 0,
+                     CapTag::MEM_PRESSURE_EP});
+        for (uint64_t r = 0; r < static_cast<uint64_t>(PdRole::MEM_MGR); ++r) {
+            const auto cr = static_cast<PdRole>(r);
+            if (cr == PdRole::SUPERVISOR) {
+                continue;
+            }
+            const uint64_t pid = pd_registry::role_pid(cr);
+            if (pid == 0) {
+                continue;
+            }
+            auto *client = Scheduler::find_task(pid);
+            if (client == nullptr ||
+                client->magic != TaskControlBlock::TCB_MAGIC ||
+                client->state == TaskState::TERMINATED ||
+                client->state == TaskState::REAPED) {
+                continue;
+            }
+            emit(CapSpec{CapKind::CNODE, pid, 0, 0, 0, 0, 0,
+                         CapTag::MEM_CLIENT_CNODE});
+        }
+        return count;
+#else
+        return 0;
+#endif
+    }
     }
     return 0;
+}
+uint64_t sdf_row(PdRole role, CapSpec *out, uint64_t capacity) {
+    if (out == nullptr) {
+        return 0;
+    }
+    if (role == PdRole::MEM_MGR) {
+        return sdf_row_build(role, out, capacity);
+    }
+    if (capacity >= kMaxCapsPerRole) {
+        return sdf_row_build(role, out, capacity);
+    }
+    CapSpec tmp[kMaxCapsPerRole] = {};
+    const uint64_t n = sdf_row_build(role, tmp, kMaxCapsPerRole);
+    const uint64_t copy = n < capacity ? n : capacity;
+    for (uint64_t i = 0; i < copy; ++i) {
+        out[i] = tmp[i];
+    }
+    return n;
 }
 bool sdf_zero_caps_allowed(PdRole role) {
     // Explicit allowlist: VFS_SRV + TERM_SRV + LOG_SRV + CAP_BROKER +
@@ -1059,7 +1154,7 @@ bool sdf_role_cap(PdRole role, uint64_t idx, int &slot, uint32_t &gen) {
     return true;
 }
 bool sdf_compose(TaskControlBlock &task, PdRole role) {
-    CapSpec specs[kMaxCapsPerRole] = {};
+    CapSpec specs[kMaxStoredCapsPerRole] = {};
     // Issue #191 (S1) + #646 (S2, INV-B): clear the persisted slot cells
     // at (re)compose start — the FIRST side effect, ahead of every refusal
     // below (count guard, sdf_check_bounds, policy-only, fail-safe,
@@ -1091,14 +1186,14 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         (void)display_topology::ensure_scanout_backing();
     }
 #endif
-    const uint64_t count = sdf_row(role, specs);
-    if (count > kMaxCapsPerRole) {
+    const uint64_t count = sdf_row(role, specs, kMaxStoredCapsPerRole);
+    if (count > kMaxStoredCapsPerRole) {
         return false;
     }
     // Compose-time demand check (INV-MK-2, F10): refuse the row before a
     // single cap mints when its declared demand exceeds any configured
-    // bound. Fail closed, nothing installed. The count > kMaxCapsPerRole
-    // guard above stays as the stack-array bound.
+    // bound. Fail closed, nothing installed. The count > storage guard
+    // above stays as the stack-array bound.
     errors::SdfError bound_err = errors::SDF_ERR_OK;
     if (!sdf_check_bounds(role, specs, count, bound_err)) {
         (void)bound_err;
@@ -1112,7 +1207,6 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         // row must never carry DEVICE caps (IRQ/MSIX/MMIO/DMA). Memory
         // caps (FRAME/SHM/DMA_REGION — fresh user frames, no device
         // authority) are allowed: VFS_SRV carries its data window this
-        // way (issue #47 step-b3). Fail closed, never compose.
         for (uint64_t i = 0; i < count; ++i) {
             const auto kind = specs[i].kind;
             if (kind == CapKind::IRQ || kind == CapKind::MSIX ||
@@ -1122,12 +1216,6 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         }
     }
     // R-FAILSAFE per-row refusal (issue #634, spec §9.3): a row that
-    // declares no fail-safe contribution never composes. Mirrors the
-    // sdf_check_bounds refusal shape above. The slot clear runs at
-    // function start (INV-B, #191/#646), so a refused rebind still drops
-    // the dead PD's (slot, gen) pairs; TX-ring/frame cells clear later
-    // for rows that proceed.
-    // Payload columns attach at M12; the probe stays a pure switch.
     uint32_t failsafe_bit = 0;
     if (!sdf_role_failsafe(role, failsafe_bit)) {
         log::dmesg_push_sev(log::ErrorSubsystem::TASK,
@@ -1140,24 +1228,22 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
     (void)failsafe_bit; // M12: safe-output/quiesce payload columns attach here.
     if (count == 0) {
         // Zero-cap rows compose empty only on the explicit allowlist
-        // (planned console PD migration); anything else is a fail-closed
-        // compose failure.
         return sdf_zero_caps_allowed(role);
     }
 #if NEXIOS_SDF_COMPOSE_ENABLED
-    int slots[kMaxCapsPerRole] = {};
-    for (uint64_t i = 0; i < kMaxCapsPerRole; ++i) {
+    int slots[kMaxStoredCapsPerRole] = {};
+    for (uint64_t i = 0; i < kMaxStoredCapsPerRole; ++i) {
         slots[i] = -1;
     }
-    uint32_t gens[kMaxCapsPerRole] = {};
+    uint32_t gens[kMaxStoredCapsPerRole] = {};
     g_last_shm_phys = 0;
     g_last_shm_pages = 0;
     g_last_dma_phys = 0;
     g_last_dma_pages = 0;
-    uint64_t dma_phys[kMaxCapsPerRole] = {};
-    uint64_t dma_pages[kMaxCapsPerRole] = {};
-    uint64_t shm_phys[kMaxCapsPerRole] = {};
-    uint64_t shm_pages[kMaxCapsPerRole] = {};
+    uint64_t dma_phys[kMaxStoredCapsPerRole] = {};
+    uint64_t dma_pages[kMaxStoredCapsPerRole] = {};
+    uint64_t shm_phys[kMaxStoredCapsPerRole] = {};
+    uint64_t shm_pages[kMaxStoredCapsPerRole] = {};
     for (uint64_t i = 0; i < count; ++i) {
         const int slot = mint_one(task, specs[i], &gens[i]);
         if (slot < 0) {
@@ -1174,10 +1260,6 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         }
     }
     // #476 S4: VFSD initrd chunk copy via HHDM at compose.  The row's
-    // TAG_VFS_INITRD_CHUNK DMA_REGION caps are fresh user frames; copy
-    // each chunk's initrd slice into its HHDM alias (bounded by the
-    // CONFIG_VFS_INITRD_MAX_BYTES/CHUNKS budget).  Roll back the whole
-    // row on copy failure (fail-closed, nothing published).
     if (role == PdRole::VFS_SRV) {
         uint64_t chunk_index = 0;
         for (uint64_t i = 0; i < count; ++i) {
@@ -1200,10 +1282,7 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         }
     }
     // Publish the generalized per-cap record set into pd_registry: (slot,
-    // gen, tag, kind, addr/phys, size, pages, vector, bdf, msix) per
-    // index, written only after the whole row composes (all-or-nothing —
-    // a failed row leaves the role records cleared).
-    pd_registry::CapRecord recs[kMaxCapsPerRole] = {};
+    pd_registry::CapRecord recs[kMaxStoredCapsPerRole] = {};
     for (uint64_t i = 0; i < count; ++i) {
         pd_registry::CapRecord &rec = recs[i];
         rec.slot = slots[i];
@@ -1233,21 +1312,16 @@ bool sdf_compose(TaskControlBlock &task, PdRole role) {
         return false;
     }
     // Row budget installs on the composed task only after the
-    // rollback-committed end of the mint loop (all-or-nothing: a failed
-    // row never carries a raised budget).
     task.set_object_budget(sdf_role_bounds(role).object_budget);
     return true;
 #else
     // No PD/server knob set in this build: nothing can consume a minted
-    // row and the mint machinery is not compiled - a cap-bearing row fails
-    // closed, nothing installed, no partial state.
     (void)task;
     return false;
 #endif
 }
 bool sdf_rebind(TaskControlBlock &task, PdRole role) {
     // Restart path: disposal (revoke + drain) is owned by the caller;
-    // re-derive only — never inherit a domain, vector, or mapping.
     return sdf_compose(task, role);
 }
 bool pd_owns_device(PdRole role) {
@@ -1280,6 +1354,7 @@ bool pd_owns_device(PdRole role) {
     case PdRole::SHM_MGR:
     case PdRole::ENTROPY_SRV:
     case PdRole::SCHED_POLICY_SRV:
+    case PdRole::MEM_MGR:
         // Policy-only PDs never own devices (structural rule).
         return false;
     }
@@ -1287,10 +1362,6 @@ bool pd_owns_device(PdRole role) {
 }
 RowBounds sdf_role_bounds(PdRole role) {
     // Values-only over the existing rows (F10 mechanism). Unknown roles
-    // read zero bounds (fail closed downstream). M5 (#191): the
-    // SUPERVISOR row reads the infra object budget (256, Q7) and a
-    // 16-watch quota (the watched set is the daemon table, §10 D8
-    // spares); declared_* values state the row's own demand.
     RowBounds row{};
     const uint64_t idx = static_cast<uint64_t>(role);
     if (idx >= kPdRoleCount) {
@@ -1310,6 +1381,13 @@ RowBounds sdf_role_bounds(PdRole role) {
         row.death_watches = static_cast<uint32_t>(CONFIG_MAX_DAEMONS);
         row.declared_channels = 1;
         row.declared_watches = static_cast<uint32_t>(CONFIG_MAX_DAEMONS);
+    } else if (role == PdRole::MEM_MGR) {
+        row.max_caps = static_cast<uint32_t>(kMemMgrRowMaxCaps);
+        row.object_budget =
+            static_cast<uint32_t>(CONFIG_MAX_PER_TASK_OBJECTS_INFRA);
+        row.declared_caps = static_cast<uint32_t>(kMemMgrRowMaxCaps);
+        row.declared_untyped =
+            static_cast<uint32_t>(CONFIG_MEM_MGR_MAX_RUNS);
     }
     return row;
 }
@@ -1325,15 +1403,14 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
         err_out = errors::SDF_ERR_ROW_TOO_WIDE;
         return false;
     }
-    if (count + kRowReservedSlots >
-        static_cast<uint64_t>(CONFIG_CSLOT_COUNT)) {
+    const uint64_t reserved = (role == PdRole::MEM_MGR)
+                                  ? kMemMgrReservedSlots
+                                  : kRowReservedSlots;
+    if (count + reserved > static_cast<uint64_t>(CONFIG_CSLOT_COUNT)) {
         err_out = errors::SDF_ERR_CSPACE_EXCEEDED;
         return false;
     }
     // Issue #191: the old `count > row.object_budget` line compared a cap
-    // count against an object budget — removed (that conflation is why
-    // INV-MK-2 reads PARTIAL). The row ceiling is checked against the
-    // set_object_budget clamp instead (check d below).
     if (row.object_budget >
         static_cast<uint32_t>(CONFIG_MAX_PER_TASK_OBJECTS_INFRA)) {
         err_out = errors::SDF_ERR_OBJECTS_EXCEEDED;
@@ -1357,10 +1434,9 @@ bool sdf_check_bounds(PdRole role, const CapSpec *specs, uint64_t count,
 }
 RestartClass sdf_role_restart_class(PdRole role) {
     // §9.3 classes, issue #191. SUPERVISOR is Critical (no restart; the
-    // Q12 two-phase lands at M12). Every other composed role is
-    // Restartable. Out-of-enum values answer Critical (fail closed).
     switch (role) {
     case PdRole::SUPERVISOR:
+    case PdRole::MEM_MGR:
         return RestartClass::Critical;
     case PdRole::SERIAL:
     case PdRole::KBD:
@@ -1380,31 +1456,21 @@ RestartClass sdf_role_restart_class(PdRole role) {
         return RestartClass::Restartable;
     case PdRole::SYNC_SRV:
         // Message-only sync PD (issue #565, F12): restartable — the Q12
-        // critical set is supervisor + mem-mgr only.
         return RestartClass::Restartable;
     case PdRole::SHM_MGR:
         // Bind-authority PD (issue #567, F14): restartable — the Q12
-        // critical set is supervisor + mem-mgr only.
         return RestartClass::Restartable;
     case PdRole::ENTROPY_SRV:
         // Draw-authority PD (issue #566, F13): restartable — the Q12
-        // critical set is supervisor + mem-mgr only.
         return RestartClass::Restartable;
     case PdRole::SCHED_POLICY_SRV:
         // Placement-verdict PD (issue #568, F15): restartable — the Q12
-        // critical set is supervisor + mem-mgr only (a policy PD must
-        // never be Critical; D6-3 keeps SET_AFFINITY alive without it).
         return RestartClass::Restartable;
     }
     return RestartClass::Critical;
 }
 bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     // Issue #191: declaration probe for §9.3 R-MEM. Every composed role
-    // declares a fail-safe contribution at M5 (the safe-output/quiesce
-    // payload columns land at M12 — see the M12 marker below).
-    // M12: payload columns (safe outputs, quiesce order) hang off this bit.
-    // Fail-closed (issue #634): the bit reads 0 unless a declared arm
-    // sets it, so an unknown role never inherits a stale declaration.
     bit_out = 0;
     switch (role) {
     case PdRole::SERIAL:
@@ -1427,6 +1493,7 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
     case PdRole::SHM_MGR:
     case PdRole::ENTROPY_SRV:
     case PdRole::SCHED_POLICY_SRV:
+    case PdRole::MEM_MGR:
         bit_out = 1;
         return true;
     }
@@ -1434,7 +1501,6 @@ bool sdf_role_failsafe(PdRole role, uint32_t &bit_out) {
 }
 uint64_t sdf_role_channels(PdRole role, ChannelSpec *out) {
     // Issue #191: SUPERVISOR declares one DEATH_NOTIFY channel; every
-    // other role declares none at M5 (channels mint at M12).
     if (role == PdRole::SUPERVISOR) {
         if (out != nullptr) {
             out[0].kind = ChannelKind::DEATH_NOTIFY;
@@ -1446,18 +1512,18 @@ uint64_t sdf_role_channels(PdRole role, ChannelSpec *out) {
 }
 bool sdf_check_composition(errors::SdfError &err_out) {
     // Issue #191: the exact INV-MK-2 close. Pure, no locks, no state.
-    // Sums every role's declared demand against the §7.3 system bounds
-    // and requires a restart class per role plus a fail-safe
-    // contribution per Critical/Restartable row (§9.3 R-MEM).
     err_out = errors::SDF_ERR_OK;
     uint64_t sum_untyped = 0;
     uint64_t sum_watches = 0;
     for (uint64_t r = 0; r < kPdRoleCount; ++r) {
         const PdRole role = static_cast<PdRole>(r);
-        const RowBounds bounds = sdf_role_bounds(role);
+            const RowBounds bounds = sdf_role_bounds(role);
         sum_untyped += bounds.declared_untyped;
         sum_watches += bounds.declared_watches;
-        if (bounds.declared_caps + kRowReservedSlots >
+        const uint64_t reserved = (role == PdRole::MEM_MGR)
+                                      ? kMemMgrReservedSlots
+                                      : kRowReservedSlots;
+        if (bounds.declared_caps + reserved >
             static_cast<uint64_t>(CONFIG_CSLOT_COUNT)) {
             err_out = errors::SDF_ERR_CSPACE_EXCEEDED;
             return false;
@@ -1468,8 +1534,6 @@ bool sdf_check_composition(errors::SdfError &err_out) {
             return false;
         }
         // Every role has a restart class by construction (the switch is
-        // total: known roles map, unknown answer Critical) — the refusal
-        // below fires only if a future role is left unmapped.
         const RestartClass cls = sdf_role_restart_class(role);
         if (cls != RestartClass::Critical &&
             cls != RestartClass::Restartable && cls != RestartClass::Client) {
@@ -1496,6 +1560,234 @@ bool sdf_check_composition(errors::SdfError &err_out) {
     }
     return true;
 }
+
+#if CONFIG_MEM_MGR_SRV
+namespace mem_mgr_boot {
+
+bool publish_map(TaskControlBlock &mem_mgr, errors::MemHandoverError result,
+                 bool transfer_ok) {
+    uint64_t phys = 0;
+    uint64_t pages = 0;
+    if (!sdf_role_frame(PdRole::MEM_MGR, 0, phys, pages) || phys == 0 ||
+        pages != 1) {
+        return false;
+    }
+    mem_mgr.ensure_cspace();
+    cap::CNode *space = mem_mgr.get_cspace();
+    if (space == nullptr) {
+        return false;
+    }
+    auto *page =
+        reinterpret_cast<MemMapPage *>(arch::HHDM_OFFSET + phys);
+    __builtin_memset(static_cast<void *>(page), 0, arch::PAGE_SIZE);
+    page->entry_stride = static_cast<uint32_t>(sizeof(MemMapEntry));
+    page->reserved_pages =
+        static_cast<uint64_t>(CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES);
+    int door_slot = -1;
+    uint32_t door_gen = 0;
+    if (sdf_role_cap(PdRole::MEM_MGR, 1, door_slot, door_gen) &&
+        door_slot >= 0) {
+        page->return_doorbell_slot = static_cast<uint32_t>(door_slot);
+    }
+    const bool ok = transfer_ok && result == errors::MEM_HANDOVER_ERR_OK;
+    if (!ok) {
+        page->handover_result = static_cast<int32_t>(result);
+        __atomic_store_n(&page->magic, kMemMapMagic, __ATOMIC_RELEASE);
+        return true;
+    }
+    const untyped_handover::HandoverStatus st =
+        untyped_handover::status();
+    page->pages_handed = st.pages_handed;
+    page->pages_retained = st.pages_retained;
+    page->handover_result =
+        static_cast<int32_t>(errors::MEM_HANDOVER_ERR_OK);
+    uint32_t valid = 0;
+    uint32_t capped = st.runs_capped;
+    const uint32_t limit =
+        st.runs_total < CONFIG_MEM_HANDOVER_MAX_RUNS
+            ? st.runs_total
+            : CONFIG_MEM_HANDOVER_MAX_RUNS;
+    for (uint32_t i = 0; i < limit; ++i) {
+        const auto *run = untyped_handover::region(i);
+        if (run == nullptr || run->phys == 0 || run->pages == 0 ||
+            run->obj == nullptr) {
+            ++capped;
+            continue;
+        }
+        const uint64_t handle = cap::encode_user_handle(
+            space->cspace_id, static_cast<int>(run->slot), run->gen);
+        KernelObject *obj = cap::lookup(space, handle,
+                                        cap::CapType::Untyped,
+                                        cap::CapRights::READ);
+        if (obj == nullptr) {
+            ++capped;
+            continue;
+        }
+        auto *ut = static_cast<cap::UntypedMem *>(obj);
+        const bool covers =
+            ut->phys == run->phys &&
+            ut->size == static_cast<size_t>(run->pages * arch::PAGE_SIZE);
+        obj->release();
+        if (!covers) {
+            ++capped;
+            continue;
+        }
+        MemMapEntry &ent = page->entries[valid];
+        ent.phys = run->phys;
+        ent.pages = run->pages;
+        ent.handle = handle;
+        ent.slot = run->slot;
+        ent.gen = run->gen;
+        ++valid;
+    }
+    page->runs_total = valid;
+    page->runs_capped = capped;
+    __atomic_store_n(&page->magic, kMemMapMagic, __ATOMIC_RELEASE);
+    mem_mgr.notify.notify(kMemMgrDoorbellPulse);
+    return true;
+}
+
+bool handover_to_mem_mgr() {
+    const uint64_t pid = pd_registry::role_pid(PdRole::MEM_MGR);
+    if (pid == 0) {
+        return false;
+    }
+    auto *task = Scheduler::find_task(pid);
+    if (task == nullptr || task->magic != TaskControlBlock::TCB_MAGIC ||
+        task->state == TaskState::TERMINATED ||
+        task->state == TaskState::REAPED) {
+        return false;
+    }
+    const errors::MemHandoverError err =
+        untyped_handover::transfer_all_to(*task);
+    const bool ok = publish_map(*task, err,
+                                err == errors::MEM_HANDOVER_ERR_OK);
+    return ok && err == errors::MEM_HANDOVER_ERR_OK;
+}
+
+} // namespace mem_mgr_boot
+
+namespace mem_mgr_srv {
+namespace {
+uint8_t g_mem_mgr_bind_state = 0; ///< 0 idle / 1 binding / 2 bound
+uint32_t g_mem_mgr_epoch = 1;
+
+bool role_alive() {
+    const uint64_t pid = pd_registry::role_pid(PdRole::MEM_MGR);
+    if (pid == 0) {
+        return false;
+    }
+    auto *srv = Scheduler::find_task(pid);
+    return srv != nullptr && srv->magic == TaskControlBlock::TCB_MAGIC &&
+           srv->state != TaskState::TERMINATED &&
+           srv->state != TaskState::REAPED;
+}
+} // namespace
+
+uint64_t get_pid() { return pd_registry::role_pid(PdRole::MEM_MGR); }
+bool alive() { return role_alive(); }
+uint32_t epoch() {
+    return __atomic_load_n(&g_mem_mgr_epoch, __ATOMIC_ACQUIRE);
+}
+void on_restart(uint64_t pid) {
+    __atomic_store_n(&g_mem_mgr_bind_state, 0, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_mem_mgr_epoch, 1U, __ATOMIC_ACQ_REL);
+    pd_registry::set_role_pid(PdRole::MEM_MGR, pid);
+    pd_registry::bump_epoch();
+    tcb_control::tcb_control_set_mem_mgr_pid(pid);
+}
+bool ensure_bound() {
+    if (Scheduler::current_task() == nullptr ||
+        !arch::interrupts_enabled()) {
+        return false;
+    }
+    const uint8_t state =
+        __atomic_load_n(&g_mem_mgr_bind_state, __ATOMIC_ACQUIRE);
+    if (state == 2) {
+        return true;
+    }
+    uint8_t expected = 0;
+    if (!__atomic_compare_exchange_n(&g_mem_mgr_bind_state, &expected, 1,
+                                     false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+        return expected == 2;
+    }
+    const bool ok =
+        role_alive() && driver_client::pd_bind_caps(PdRole::MEM_MGR);
+    __atomic_store_n(&g_mem_mgr_bind_state, ok ? 2 : 0, __ATOMIC_RELEASE);
+    return ok;
+}
+errors::IpcError call(const MemRpc &req, MemRpc &reply) {
+    auto *cur = Scheduler::current_task();
+    if (cur == nullptr) {
+        return errors::IPC_ERR_NO_REPLY;
+    }
+    const uint64_t pid = get_pid();
+    if (pid == 0 || !role_alive()) {
+        return errors::IPC_ERR_PEER_DIED;
+    }
+    if (!ensure_bound()) {
+        return errors::IPC_ERR_NO_DEST;
+    }
+    Message msg{};
+    msg.type = static_cast<uint64_t>(req.op);
+    msg.priority = cur->priority;
+    __builtin_memcpy(msg.data, &req, sizeof(req));
+    msg.data_size = sizeof(req);
+    Message raw{};
+    const errors::IpcError err = IPC::send_sync_bounded_err(
+        pid, msg, raw, driver_client::kRpcGuardTicks, 0,
+        IpcFlags::KERNEL_ORIGIN);
+    if (err != errors::IPC_ERR_OK) {
+        return err;
+    }
+    if (raw.data_size != sizeof(MemRpc) || raw.sender_id != pid) {
+        return errors::IPC_ERR_INVALID_MSG;
+    }
+    MemRpc rep{};
+    __builtin_memcpy(&rep, raw.data, sizeof(rep));
+    if (rep.op != req.op || rep.epoch != req.epoch ||
+        rep.owner_id != req.owner_id || rep.owner_gen != req.owner_gen) {
+        return errors::IPC_ERR_INVALID_MSG;
+    }
+    reply = rep;
+    return errors::IPC_ERR_OK;
+}
+int64_t probe_bind() {
+    MemRpc req{};
+    req.op = static_cast<uint8_t>(MemRpcOp::BIND);
+    req.epoch = epoch();
+    MemRpc rep{};
+    if (call(req, rep) != errors::IPC_ERR_OK) {
+        return -38;
+    }
+    return rep.status;
+}
+void snapshot_reset() {
+    __atomic_store_n(&g_mem_mgr_bind_state, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mem_mgr_epoch, 1U, __ATOMIC_RELEASE);
+}
+} // namespace mem_mgr_srv
+#else
+namespace mem_mgr_boot {
+bool handover_to_mem_mgr() { return false; }
+bool publish_map(TaskControlBlock &, errors::MemHandoverError, bool) {
+    return false;
+}
+} // namespace mem_mgr_boot
+namespace mem_mgr_srv {
+uint64_t get_pid() { return 0; }
+bool alive() { return false; }
+uint32_t epoch() { return 0; }
+void on_restart(uint64_t) {}
+bool ensure_bound() { return false; }
+errors::IpcError call(const MemRpc &, MemRpc &) {
+    return errors::IPC_ERR_NO_DEST;
+}
+int64_t probe_bind() { return -38; }
+void snapshot_reset() {}
+} // namespace mem_mgr_srv
+#endif
 } // namespace sdf
 } // namespace kernel
 

@@ -28,6 +28,8 @@ extern "C" {
 
 int ipc_send(unsigned long dest, unsigned long type, const void* data, unsigned long size, unsigned long flags);
 int ipc_recv(void* buf, unsigned long max_size);
+/// @brief Receive; optional raw kernel-stamped sender id (bit63 = kernel origin).
+int ipc_recv_from(void* buf, unsigned long max_size, unsigned long* sender_out);
 /// @brief Receive with a bounded wheel timeout (issue #241).
 /// @param timeout_ticks 0 = block forever (identical to ipc_recv).
 int ipc_recv_timeout(void* buf, unsigned long max_size, unsigned long timeout_ticks);

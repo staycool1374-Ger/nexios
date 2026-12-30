@@ -790,7 +790,10 @@ static bool ipc_send_internal(uint64_t dest_id, const Message &msg,
     // peer — so token + stamped identity is a sound reply authenticator.
     {
         auto *stamp_cur = Scheduler::current_task();
-        m.sender_id = stamp_cur ? stamp_cur->id : 0;
+        const bool ko = (kernel::to_underlying(flags) &
+                         kernel::to_underlying(IpcFlags::KERNEL_ORIGIN)) != 0;
+        m.sender_id = (stamp_cur ? stamp_cur->id : 0ULL) |
+                      (ko ? kIpcKernelOriginBit : 0ULL);
     }
     bool transferred = false;
     if (msg.buf_handle != 0) {
@@ -910,8 +913,9 @@ bool IPC::recv(Message &msg) noexcept {
 ///        at REPLY_RECV time.
 void IPC::note_delivered_request(TaskControlBlock &receiver,
                                  const Message &msg) noexcept {
-    auto *sender = Scheduler::find_task(msg.sender_id);
-    receiver.last_caller_id = msg.sender_id;
+    const uint64_t sender_id = msg.sender_id & kIpcSenderIdMask;
+    auto *sender = Scheduler::find_task(sender_id);
+    receiver.last_caller_id = sender_id;
     receiver.last_caller_gen =
         (sender != nullptr) ? sender->generation : 0;
 }
@@ -1450,7 +1454,8 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
                                             const Message &msg,
                                             Message &reply,
                                             uint64_t timeout_ticks,
-                                            uint64_t reply_type) noexcept {
+                                            uint64_t reply_type,
+                                            IpcFlags flags) noexcept {
     // #776: exit restores the caller's pre-existing IF (see
     // WaitIrqRestore for the #513 blocked no-guard case).
     WaitIrqRestore wait_irq{};
@@ -1511,7 +1516,7 @@ errors::IpcError IPC::send_sync_bounded_err(uint64_t dest_id,
         }
     }
     auto *send_cur = Scheduler::current_task();
-    if (!ipc_send_internal(dest_id, msg, IpcFlags::NONE, send_cur)) {
+    if (!ipc_send_internal(dest_id, msg, flags, send_cur)) {
         auto *fail_cur = Scheduler::current_task();
         if (fail_cur) {
             ipc_clear_reply_wait_fields(*fail_cur);

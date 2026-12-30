@@ -48,6 +48,7 @@ host_tests = [
   'test_check_config_dead',
   'test_entropy_wire_parity',
   'test_sched_policy_wire_parity',
+  'test_mem_mgr_wire_parity',
   'test_log_srv_wire_parity',
   'test_apply_gate_vectors',
   'test_footprint_gate',

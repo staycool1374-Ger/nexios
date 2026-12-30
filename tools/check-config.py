@@ -336,9 +336,32 @@ def validate(cfg: dict[str, int]):
         if cfg.get(dead_name) is not None:
             E(f"{dead_name} is dead (F21); size the table in mempool.cpp")
 
-    # ── Mem-mgr bootstrap M4 (#563) ──
+    # ── Mem-mgr bootstrap M4 (#563) / WP2 Stage A ──
     check_bool("CONFIG_MEM_MGR_BOOTSTRAP",
                cfg.get("CONFIG_MEM_MGR_BOOTSTRAP", 0))
+    check_bool("CONFIG_MEM_MGR_SRV", cfg.get("CONFIG_MEM_MGR_SRV", 0))
+    if (cfg.get("CONFIG_MEM_MGR_SRV", 0) != 0 and
+            cfg.get("CONFIG_MEM_MGR_BOOTSTRAP", 0) == 0):
+        E("CONFIG_MEM_MGR_SRV=1 requires CONFIG_MEM_MGR_BOOTSTRAP=1")
+    check_ge("CONFIG_MEM_MGR_MAX_CLIENTS",
+             cfg.get("CONFIG_MEM_MGR_MAX_CLIENTS", 16), 1)
+    check_range("CONFIG_MEM_MGR_MAX_CLIENT_CNODES",
+                cfg.get("CONFIG_MEM_MGR_MAX_CLIENT_CNODES", 16), 1, 16,
+                "mem-mgr §6.1 row budget")
+    if (cfg.get("CONFIG_MEM_MGR_MAX_CLIENT_CNODES", 16) + 3 + 45 >
+            cfg.get("CONFIG_CSLOT_COUNT", 64)):
+        E("CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 45 must be <= "
+          "CONFIG_CSLOT_COUNT (mem-mgr §6.1 19+45 budget)")
+    check_range("CONFIG_MEM_MGR_MAX_RUNS",
+                cfg.get("CONFIG_MEM_MGR_MAX_RUNS", 32), 1, 32,
+                "mem-mgr §6.1 run cap")
+    if (cfg.get("CONFIG_MEM_MGR_MAX_RUNS", 32) >
+            cfg.get("CONFIG_CAP_MAX_UNTYPED", 64)):
+        E("CONFIG_MEM_MGR_MAX_RUNS must be <= CONFIG_CAP_MAX_UNTYPED")
+    check_ge("CONFIG_MEM_MGR_MAX_REGIONS",
+             cfg.get("CONFIG_MEM_MGR_MAX_REGIONS", 48), 1)
+    check_ge("CONFIG_MEM_MGR_MAX_GRANTS",
+             cfg.get("CONFIG_MEM_MGR_MAX_GRANTS", 64), 1)
     check_ge("CONFIG_MEM_HANDOVER_MAX_RUNS",
              cfg.get("CONFIG_MEM_HANDOVER_MAX_RUNS", 64), 1)
     check_ge("CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES",

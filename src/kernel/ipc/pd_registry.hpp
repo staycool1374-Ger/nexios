@@ -52,9 +52,9 @@ struct CapRecord {
     uint32_t msix_entry = 0;  ///< MSI-X table entry index
 };
 
-/// @brief Maximum published caps per role (== CONFIG_DRIVER_PD_MAX_CAPS).
+/// @brief Row cap bound (== CONFIG_DRIVER_PD_MAX_CAPS) / storage bound.
 inline constexpr uint64_t kMaxCapsPerRole = sdf::kMaxCapsPerRole;
-
+inline constexpr uint64_t kMaxStoredCapsPerRole = sdf::kMaxStoredCapsPerRole;
 /// @brief Tombstone table capacity (dead-owner records per epoch).
 inline constexpr uint64_t kMaxTombstones = 16;
 
@@ -74,7 +74,7 @@ struct Snapshot {
     Tombstone tombstones[kMaxTombstones] = {};
     uint8_t keyboard_owned = 0;
     uint64_t cap_counts[sdf::kPdRoleCount] = {};
-    CapRecord caps[sdf::kPdRoleCount][kMaxCapsPerRole] = {};
+    CapRecord caps[sdf::kPdRoleCount][kMaxStoredCapsPerRole] = {};
 };
 
 /// @name Role PID cells

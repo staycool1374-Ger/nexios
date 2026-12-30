@@ -1,9 +1,9 @@
 /// @file kernel/memory/mem_pressure.hpp
 /// @brief R-MEM unstable-state warning latch (#575 kernel half).
 ///
-/// Memory exhaustion is unrecoverable: the manager MUST emit an explicit
-/// unstable-state warning (diagnostic + supervisor notify) instead of
-/// failing silently. This TU is the emit half: a zero-alloc, lock-free,
+/// Memory exhaustion is unrecoverable: emit an explicit unstable-state
+/// warning (diagnostic + supervisor notify), never fail silently.
+/// This TU is the emit half: a zero-alloc, lock-free,
 /// one-shot latch callable from inside pmm_lock_/pool_lock_/OOM-handler
 /// windows. The static latch state is the authoritative record; the
 /// dmesg row is a best-effort diagnostic copy. Production never clears
@@ -27,6 +27,7 @@ enum class MemPressureReason : uint8_t {
     HANDOVER_CAPPED = 5, ///< handover run table full, surplus retained
     MEMPOOL_EMPTY = 6,   ///< MemPool class exhausted (free_count == 0)
     PMM_PRESSURE = 7,    ///< post-freeze waterline trip (service_pending)
+    MEM_MGR_DRY = 8,     ///< mem-mgr PD pool-dry report hook (#635)
 };
 
 /// @brief Latch the unstable-state warning. First caller wins and emits
@@ -57,7 +58,6 @@ uint64_t count() noexcept;
 ///        by take_pending()).
 bool pending_notify() noexcept;
 /// @brief Configured pressure threshold percent (policy input for the
-///        waterline trip; default 90 — see CONFIG_MEM_PRESSURE_THRESHOLD_PCT).
 uint8_t threshold_pct() noexcept;
 
 } // namespace mem_pressure

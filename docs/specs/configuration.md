@@ -78,9 +78,13 @@ M4 handover: `CONFIG_MEM_MGR_BOOTSTRAP` (0) ·
 `CONFIG_MEM_HANDOVER_MAX_RUNS` (64) ·
 `CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES` (512, Q-M4-3) ·
 `CONFIG_MEM_PRESSURE_THRESHOLD_PCT` (90, M5 policy input).
+WP2 Stage A mem-mgr PD: `CONFIG_MEM_MGR_SRV` (0, PENDING:WP2; requires
+`CONFIG_MEM_MGR_BOOTSTRAP=1`) · `CONFIG_MEM_MGR_MAX_CLIENTS` (16) ·
+`CONFIG_MEM_MGR_MAX_CLIENT_CNODES` (16) · `CONFIG_MEM_MGR_MAX_RUNS` (32) ·
+`CONFIG_MEM_MGR_MAX_REGIONS` (48) · `CONFIG_MEM_MGR_MAX_GRANTS` (64).
 Per-row TCB object budget (F10, #563): `CONFIG_MAX_PER_TASK_OBJECTS` (32,
-row default) · `CONFIG_MAX_PER_TASK_OBJECTS_INFRA` (256, ceiling for the
-future mem-mgr/supervisor rows; no row uses 256 yet).
+row default) · `CONFIG_MAX_PER_TASK_OBJECTS_INFRA` (256, read by the
+SUPERVISOR row and, under `CONFIG_MEM_MGR_SRV=1`, the MEM_MGR row).
 
 ### 1.5 IPC & Sync
 `CONFIG_IPC_MAX_MSG_SIZE` (64 — fixed; the vfsd `Msg` is exactly this) ·
@@ -180,6 +184,7 @@ WP6 IRQ mux, WP7 syscall surface, WP8 donation/bounds, WP9 final audit.
 | log | `CONFIG_LOG_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
 | memory | `CONFIG_MEM_MGR_BOOTSTRAP` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | boot handover + fixed pools | declared | `pending:WP2` | WP2 |
 | memory | `CONFIG_STATIC_POOLS_ONLY` | 0 / 0 | 1 | - / - | post-freeze PMM deny | kernel mechanism | `pending:WP2` | WP2 |
+| memory | `CONFIG_MEM_MGR_SRV` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | handover target + MemRpc serve (ALLOC/STATS; FREE unsupported) | declared | `pending:WP2` | WP2 |
 | proc | `CONFIG_PROC_MGR` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | clone/ELF/waitpid/trap mechanism in caller context | declared | `pending:WP3` | WP3 |
 | proc | `CONFIG_PROC_MGR_CARVE_FORK` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | retype + VSPACE_MAP mechanism | declared | `pending:WP3` | WP3 |
 | supervision | `CONFIG_SUPERVISOR` | 1 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | death latch + TCB suspend/resume | declared | `pending:WP4` | WP4 |

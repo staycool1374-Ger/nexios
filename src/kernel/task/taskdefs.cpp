@@ -44,6 +44,7 @@
 #include <kernel/proc/proc_mgr_proxy.hpp>
 #endif
 #include <kernel/ipc/pd_registry.hpp>
+#include <kernel/task/tcb_control.hpp>
 #include <kernel/task/dmesg_task.hpp>
 #include <initrd/initrd.hpp>
 #include <services/shell.hpp>
@@ -116,7 +117,8 @@ void pd_preallocate_shm_window(TaskControlBlock *t, sdf::PdRole role) {
 #if CONFIG_DRIVER_PD_SERIAL || CONFIG_DRIVER_PD_KBD ||                        \
     CONFIG_DRIVER_PD_RTC || CONFIG_DRIVER_PD_FB ||                            \
     CONFIG_DRIVER_PD_NET || CONFIG_TIMER_SRV ||                               \
-    CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV
+    CONFIG_SYNC_SRV || CONFIG_ENTROPY_SRV || CONFIG_SCHED_POLICY_SRV ||       \
+    CONFIG_MEM_MGR_SRV
 void pd_rebind_role(kernel::sdf::PdRole role, uint64_t pid) {
     auto *t = kernel::Scheduler::find_task(pid);
     if (t == nullptr || t->magic != TaskControlBlock::TCB_MAGIC) {
@@ -228,6 +230,20 @@ void pd_restart_entropy_srv(uint64_t pid) {
 void pd_restart_sched_policy_srv(uint64_t pid) {
     pd_rebind_role(kernel::sdf::PdRole::SCHED_POLICY_SRV, pid);
     kernel::sched::sched_policy_srv::on_restart(pid);
+}
+#endif
+#if CONFIG_MEM_MGR_SRV
+// mem-mgr PD (WP2 Stage A): restart rebinds the role row + proxy epoch.
+void pd_restart_mem_mgr_srv(uint64_t pid) {
+    pd_rebind_role(kernel::sdf::PdRole::MEM_MGR, pid);
+    kernel::sdf::mem_mgr_srv::on_restart(pid);
+}
+void pd_set_mem_mgr(uint64_t pid) {
+    kernel::pd_registry::set_role_pid(kernel::sdf::PdRole::MEM_MGR, pid);
+    kernel::tcb_control::tcb_control_set_mem_mgr_pid(pid);
+}
+uint64_t pd_pid_mem_mgr() {
+    return kernel::pd_registry::role_pid(kernel::sdf::PdRole::MEM_MGR);
 }
 #endif
 #if CONFIG_DRIVER_PD_FB
@@ -601,6 +617,14 @@ constexpr TaskDef g_task_defs[] = {
      ServerMode::SPORADIC, pd_restart_sched_policy_srv,
      static_cast<uint64_t>(sdf::PdRole::SCHED_POLICY_SRV)},
 #endif
+#if CONFIG_MEM_MGR_SRV
+    // mem-mgr: userspace frame/region manager (WP2 Stage A, #49).
+    {"mem-mgr", TaskType::SPORADIC_SERVER, true, nullptr,
+     "bin/mem-mgr-pd.c.elf", 20, 10, 0, 1, 10, 0, "mem-mgr",
+     pd_set_mem_mgr, pd_pid_mem_mgr, 1, 0, false, ServerMode::SPORADIC,
+     pd_restart_mem_mgr_srv,
+     static_cast<uint64_t>(sdf::PdRole::MEM_MGR)},
+#endif
 #if CONFIG_SUPERVISOR
     // supervisor: M5 in-kernel supervision skeleton (issue #191). Runs
     // after every SPORADIC_SERVER row so the daemon set is complete when
@@ -674,8 +698,7 @@ constexpr bool server_params_valid(const TaskDef &d) {
     if (d.sdf_role != 0xFF) {
         if (d.on_restart_fn == nullptr)
             return false;
-        if (d.sdf_role >
-            static_cast<uint64_t>(sdf::PdRole::SCHED_POLICY_SRV))
+        if (d.sdf_role > static_cast<uint64_t>(sdf::PdRole::MEM_MGR))
             return false;
     }
     return true;
@@ -1043,7 +1066,7 @@ void reboot_from_table() {
     CONFIG_LOG_SRV || CONFIG_CAP_BROKER || CONFIG_WDOG_MON ||                 \
     CONFIG_PROCFS_SRV || CONFIG_PROC_MGR || CONFIG_TIMER_SRV ||               \
     CONFIG_SYNC_SRV || CONFIG_SHM_MGR || CONFIG_ENTROPY_SRV ||               \
-    CONFIG_SCHED_POLICY_SRV
+    CONFIG_SCHED_POLICY_SRV || CONFIG_MEM_MGR_SRV
             if (def.sdf_role != 0xFF) {
                 // SDF compose (issues #47/#48/#51/#240/#390/#54): mint the
                 // role caps into the fresh task. Fail-closed: compose failure
@@ -1078,18 +1101,11 @@ void reboot_from_table() {
     // table loop above.  reboot_from_table() kills the original init task and
     // spawns a fresh TCB at a different address; the old harness_task_ptr_
     // (set during kernel_main) is now a dangling pointer.  Without this fix,
-    // harness_nonpreempt in rate_monotonic_schedule() is always false, the
-    // timer ISR calls next_task() during test execution, and dequeued test
-    // tasks are stranded in READY+not-in-queue limbo — causing intermittent
-    // failures in o1_scheduler and other test classes.
     {
         auto *init_task = Scheduler::find_task(1);
         if (init_task) {
             Scheduler::set_harness_task(init_task);
             // Issue #19: PID 1 stays priority-dispatched (exempt from
-            // global EDF) — preserves the BUGS#021 non-preemption guard
-            // under the new dispatcher.  Migrates the live queue
-            // membership (init was EDF-queued at add_task time).
             Scheduler::set_edf_exempt(*init_task, true);
         }
     }
@@ -1099,11 +1115,6 @@ void reboot_from_table() {
     debug_write("\n");
 #endif
     // M4 (#563): freeze kernel pools at end of composition and hand free
-    // memory to the root task as Untyped caps. Single-threaded here (APs
-    // still parked pre-gate); the IrqGuard scope keeps the freeze walk +
-    // cap minting free of timer-ISR PMM interleavings. Handover itself is
-    // switch-gated (CONFIG_MEM_MGR_BOOTSTRAP); the freeze always lands so
-    // CONFIG_STATIC_POOLS_ONLY gets a correct end-of-composition point.
     {
         arch::IrqGuard freeze_guard{};
         kernel::PMM::freeze_pools();
@@ -1113,21 +1124,20 @@ void reboot_from_table() {
             Scheduler::apply_boot_handover(kernel::PMM::handover_pages());
         }
 #endif
+#if CONFIG_MEM_MGR_SRV
+        (void)kernel::sdf::mem_mgr_boot::handover_to_mem_mgr();
+#endif
     }
 #if defined(CONFIG_ARCH_X86_64)
     // Issue #25 C1: publish the AP scheduler start-gate AFTER spawning
-    // (tables quiescent from here on) and before the idle loop.  APs spin
-    // parked until this lands; post-gate they create their idles and tick.
     kernel::smp::publish_scheduler_ready();
 #endif
 #if defined(CONFIG_ARCH_AARCH64)
     // Issue #351 slice-2: same start-gate contract for aa64 APs (parked in
-    // ap_main until this lands; post-gate they adopt idle tasks and tick).
     kernel::smp::publish_scheduler_ready();
 #endif
 #if defined(CONFIG_ARCH_RISCV64)
     // Issue #351 slice-3: same start-gate contract for rv64 APs (parked in
-    // ap_main until this lands; post-gate they adopt idle tasks and tick).
     kernel::smp::publish_scheduler_ready();
 #endif
     // 5. Switch to idle-task stack and enter the idle loop
@@ -1144,7 +1154,6 @@ void reboot_from_table() {
 #endif
     }
     // Issue #244: reboot/idle diagnostics are debug-only (release boots
-    // straight into a clean console for the shell).
 #if defined(CONFIG_DEBUG)
     debug_write("[DIAG] reboot idle loop entered\n");
     {
@@ -1180,13 +1189,6 @@ void reboot_from_table() {
 #endif
 #if defined(CONFIG_ARCH_AARCH64) || defined(CONFIG_ARCH_RISCV64)
     // Issue #351 slice-2/slice-3: one-shot cross-CPU IPI verification,
-    // last reboot step before unmasking IRQs. Placement is deliberate: the
-    // BSP needs no IRQs of its own (MMIO/SBI send + shared-memory ack
-    // polling), while the APs are already IRQ-live in their idle loops
-    // (start-gate published above). Running it here — instead of after
-    // sti — keeps it deterministic: the first timer tick would otherwise
-    // preempt the idle entry and strand this one-shot behind the
-    // scheduler. Panic on failure (fail-closed).
     kernel::smp::verify_booted_aps();
 #endif
     arch::sti();

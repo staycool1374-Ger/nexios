@@ -140,6 +140,7 @@ surface, WP8 passive-server donation / SDF RPC bounds, WP9 final 2x3 + audit.
 | log | `CONFIG_LOG_SRV_FAULT_INJECT` | 0 / 0 | 0 | - / - | debug-only fault shell command | kernel mechanism | `test-only` | WP1 |
 | memory | `CONFIG_MEM_MGR_BOOTSTRAP` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | boot handover + fixed pools | declared | `pending:WP2` | WP2 |
 | memory | `CONFIG_STATIC_POOLS_ONLY` | 0 / 0 | 1 | - / - | post-freeze PMM deny | kernel mechanism | `pending:WP2` | WP2 |
+| memory | `CONFIG_MEM_MGR_SRV` | 0 / 0 | 1 | PdRole::MEM_MGR / userspace/mem-mgr-pd.c | handover target + MemRpc serve (ALLOC/STATS; FREE unsupported) | declared | `pending:WP2` | WP2 |
 | proc | `CONFIG_PROC_MGR` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | clone/ELF/waitpid/trap mechanism in caller context | declared | `pending:WP3` | WP3 |
 | proc | `CONFIG_PROC_MGR_CARVE_FORK` | 1 / 0 | 1 | PdRole::PROC_MGR / bin/proc-mgr.c.elf | retype + VSPACE_MAP mechanism | declared | `pending:WP3` | WP3 |
 | supervision | `CONFIG_SUPERVISOR` | 1 / 0 | 1 | PdRole::SUPERVISOR / userspace/supervisor.c | death latch + TCB suspend/resume | declared | `pending:WP4` | WP4 |
@@ -697,6 +698,13 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    after M4; OOM returns a typed error, never a panic; partition isolation;
    `CONFIG_STATIC_POOLS_ONLY=1` build passes the class once the switch covers
    every post-init PMM entry point (§7.2, F21).
+6. **Stage A status (WP2, #49).** Landed (`CONFIG_MEM_MGR_SRV=0` default):
+   `PdRole::MEM_MGR` row (`CapKind::CNODE`/`ENDPOINT`, §6.1 19+45=64 slot
+   budget), 48 B `MemRpc` (BIND/ALLOC/STATS; FREE → `MEM_ERR_UNSUPPORTED`),
+   map-page publication + `transfer_all_to` handover, `userspace/mem-mgr-pd.c`
+   skeleton, kernel-origin identity bit (`IpcFlags::KERNEL_ORIGIN` / bit 63)
+   and `ipc_recv_from`; see `docs/specs/mem-mgr.md`. Stage B (reclaim flip)
+   and Stage C (creation flip) remain open.
 
 ### 8.3 IRQ routing and multiplexer (#192)
 
