@@ -707,12 +707,15 @@ uint64_t ProcSvc::kill(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
          (signal_is_fatal(sig) || !t->has_signal_handler(sig)));
     if (!self_fatal) {
 #if CONFIG_PROC_MGR
-        // Issue #564 F11 Stage B (Q-B2 deny-only, INV-PROC-11): the proxy
+        // Issue #564 F11 Stage B (Q-B2 deny-only, INV-PROC-11); #819
+        // INV-PROC-11-KS: proc-mgr owns only user processes, so kernel-task
+        // callers bypass the verdict (mirrors waitpid at :258). The proxy
         // supplies deny vs allow only — it never reclassifies fatal vs
         // handler. Delivery stays pending_signals + the #593 trap-funnel leg
         // in the invoking client's context below, and the gate is called as
         // the client (the unchanged parent_id branch decides).
-        if (proc_verdict_denied(
+        if (syscall_is_user_task() &&
+            proc_verdict_denied(
                 ask_proc_verdict(ProcMgrOp::KILL, target_pid, sig, 0))) {
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         }
@@ -774,8 +777,11 @@ uint64_t ProcSvc::signal(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
     auto handler = reinterpret_cast<sighandler_t>(arg1);
 #if CONFIG_PROC_MGR
     // Issue #564 F11 Stage B: handler-table decision per-TCB (deny-only);
-    // installation below is unchanged mechanism.
-    if (proc_verdict_denied(
+    // #819 INV-PROC-11-KS: kernel-task callers bypass the verdict (proc-mgr
+    // owns only user processes; mirrors waitpid at :258); user-task deny-only
+    // is preserved. Installation below is unchanged mechanism.
+    if (syscall_is_user_task() &&
+        proc_verdict_denied(
             ask_proc_verdict(ProcMgrOp::SIGNAL, sig, arg1, 0))) {
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
     }

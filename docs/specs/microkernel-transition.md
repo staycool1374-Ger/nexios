@@ -1065,7 +1065,11 @@ Each subsection gives: (1) current vs end state and syscall mapping,
    default until the 2x3 matrix re-runs. INV-PROC-11/12/13 are unchanged.
    Verdicts are deny-only (INV-PROC-11): after an OK verdict
    the kernel still runs every existing gate, so a compromised PD can
-   only reduce availability, never widen authority. The fork hold is
+   only reduce availability, never widen authority. INV-PROC-11-KS (#819):
+   the verdict gates user-process policy only — SIGNAL and non-self-fatal
+   KILL callers that are bare kernel tasks (`!syscall_is_user_task()`)
+   bypass the RPC and run the unchanged mechanism, matching WAITPID and
+   giving identical behaviour under `CONFIG_PROC_MGR=1` and `0`. The fork hold is
    installed pre-publication (INV-PROC-12): the target resolves by
    caller-owned pointer since id-table membership is a consequence of
    publication; hold failure destroys the
