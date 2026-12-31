@@ -125,3 +125,4 @@ __attribute__((weak)) void register_pcp_tests() {}
 __attribute__((weak)) void register_lock_validator_tests() {}
 __attribute__((weak)) void register_cpu_load_tests() {}
 __attribute__((weak)) void register_slab_reclaim_tests() {}
+__attribute__((weak)) void register_kernel_minimality_tests() {}

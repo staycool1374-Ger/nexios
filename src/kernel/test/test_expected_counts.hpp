@@ -338,6 +338,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"bench",               39,   0,       0      },  // bench_* (TF_BENCH) incl. 4 mk_baseline M0 F17
     {"syscall_affinity",    4,    0,       0      },  // SET/GET affinity syscalls
     {"tls",                 13,   12,      12     },  // TLS publish/apply + errno cell
+    {"kernel_minimality",    2,    2,       2     },  // #49 WP1 core footprint + no kernel FS
 };
 
 static constexpr size_t k_expected_count_size =
@@ -398,7 +399,7 @@ inline void validate_all_consistency() {
     };
     static constexpr const char *k_specials[] = {
         "ahci_live", "iommu_live", "task_fpu", "task_tcb_log",
-        "block_srv_live", "vfsd_live",
+        "block_srv_live", "vfsd_live", "kernel_minimality",
         nullptr,
     };
     size_t sum_covered = 0;

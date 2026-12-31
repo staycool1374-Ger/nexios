@@ -331,12 +331,16 @@ void register_libc_syscall_tests();
 void register_cross_boundary_tests();
 void register_stress_24h_tests();
 void register_release_build_tests();
+void register_kernel_minimality_tests(); // issue #802 (#49 WP1)
 
 static void run_basic_lib_group() { register_lib_tests(); }
 static void run_basic_atomic_group() { register_atomic_tests(); }
 static void run_configuration_build_group() {
     register_buildsystem_tests();
     register_config_checks_tests();
+}
+static void run_kernel_minimality_group() {
+    register_kernel_minimality_tests();
 }
 static void run_s582_park_group() { register_s582_park_tests(); }
 static void run_lockpark_tripwire_group() {
@@ -715,6 +719,8 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
 
     // -- configuration: build-system + compile-time config sanity --
     {"configuration_build", []() { run_configuration_build_group(); }},
+    // -- #49 WP1 kernel minimality (TF_RELEASE: debug + release) --
+    {"kernel_minimality", []() { run_kernel_minimality_group(); }},
     // -- Phase 6 (issue #303): actual release contract --
     {"release_build", []() { run_release_build_group(); }},
 

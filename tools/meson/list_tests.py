@@ -25,7 +25,7 @@ X86_64_CLASSES = ("core_basic core_sync core_sched core_task core_memory "
                   "core_syscall core_tracing ipc capability proc_elf storage "
                   "servers drivers hal smp smp_multicpu smp_waitpid deadline ui "
                   "logging_debug random bench task_tcb_log task_fpu "
-                  "ahci_live iommu_live testrunner").split()
+                  "ahci_live iommu_live kernel_minimality testrunner").split()
 # aarch64 debug gate (issue #357): verbatim TEST_FULL_CLASSES_aarch64
 # (Makefile:1105) — B1 green aggregates + testrunner. The x86_64 list is
 # NOT a substitute: it omits the six aarch64-only classes below and
@@ -36,12 +36,12 @@ AARCH64_CLASSES = ("core_basic core_sync core_task core_syscall "
                    "storage drivers ui servers task_fpu configuration_build "
                    "task_core process_lifecycle shell_interaction cap_irq "
                    "cap_irq_notify scheduler_o1 scheduler_budget "
-                   "testrunner").split()
+                   "kernel_minimality testrunner").split()
 RISCV64_CLASSES = ("arch_riscv64 scheduler_zombie configuration_build "
                    "memory_vmm memory_page_tables timing_core hal_timer "
                    "irq_early_std storage drivers ui servers task_fpu "
                    "shell_interaction cap_irq cap_irq_notify task_core "
-                   "process_lifecycle hal scheduler_o1 scheduler_budget").split()
+                   "process_lifecycle hal scheduler_o1 scheduler_budget kernel_minimality").split()
 
 
 def policy(arch, cls, key):
