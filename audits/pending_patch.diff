@@ -1,214 +1,53 @@
-diff --git a/docs/specs/scheduler.md b/docs/specs/scheduler.md
-index 9ad2a9647..e933b2aca 100644
---- a/docs/specs/scheduler.md
-+++ b/docs/specs/scheduler.md
-@@ -104,8 +104,8 @@ All "[IMPLEMENTED]" markers are code-verified in the current tree.
- | INV-2 | Single deferred-switch slot; exactly one writer (`switch_to_task`), exactly one applier (ISR epilogue) | binding |
- | INV-3 | ISR epilogue applies the switch gated on nesting depth ≤ 2 | binding |
- | INV-4 | Runnable set derived from `state`; ready queue is a **cache, not authority**. `next_task()` = `peek_highest()` + commit-dequeue | [IMPLEMENTED] |
--| INV-TICK-FLOOR-1 | On a timer tick, `next_task(floor_prio, yield_target)` dispatches a bitmap (FIXED) candidate only when `effective_priority(candidate) >= floor` or `candidate->id == yield_target`, where `floor = effective_priority(current)` only for a RUNNING current with neither an entry `yield_hint` latch nor an explicit `request_yield_any()` / `request_yield_to()` token, and `0` otherwise (non-runnable current, voluntary task-context yield, explicit handoff token). A plain timer tick therefore never lets a lower-priority READY task preempt a RUNNING current; a blocked/READY current or a voluntary yield can always dispatch a lower-priority READY task (#801 liveness regression). Test-only carve-out (`is_test_active()`): a READY harness may resume over a higher-priority fixture worker (BUGS#021/#764; production `is_test_active() == false`). Equal-priority round-robin (`>=`), strictly-higher preemption, EDF preempt/release, the starvation-breaker `breaker_next` pick (which does not zero the floor for other picks), and non-runnable currents keep their semantics; a floor-rejected head is never dequeued (#801) | [IMPLEMENTED] |
--| INV-YIELD-LATCH-1 | `scheduler_need_resched[c]` is the per-CPU task-context reschedule marker written by `Scheduler::reschedule()` (task-context arms and EDF release) and by test helpers (`__atomic_store_n` / `SwSlots::request_yield_to` / `request_yield_any`); `scheduler_yield_target[c]` / `scheduler_yield_any[c]` are explicit lower-priority handoff tokens set atomically under IRQ-off by `SwSlots::request_yield_to(id)` / `request_yield_any()` (test helpers). An entry `yield_hint` latch or explicit token lifts the RMS floor and bypasses the test-active harness guard; plain timer ticks keep both protections. IPI (`sched_ipi_handler`), `quiesce_exit`, on_tick-internal waker stores, and snapshot restore never set or restore these markers. Tick entry snapshots `yield_hint` and loads the explicit tokens without clearing them; a tick-body `reschedule()` (sporadic-server budget exhaustion) is a same-tick transient scrubbed on every RMS exit when entry `yield_hint == false`; the `need_resched` latch is cleared by the timer tick (RMS tail, `consume_need_resched`), the `switch_to_task()` arm-publish clears, and snapshot restore; the explicit `yield_any`/`yield_target` tokens are cleared only by the timer tick RMS tail (`consume_need_resched`) or snapshot restore — never by `switch_to_task()` arm publishes, `clear_pending_switch_atoms()`, or IPI `ap_tick(false,false)`. Cross-arch tick entry snapshot: `on_tick()` AP branch (aarch64/riscv64) and x86_64 APIC AP handler pass all four values (#801) | [IMPLEMENTED] |
-+| INV-TICK-FLOOR-1 | On a timer tick, `next_task(floor_prio, yield_target)` dispatches a bitmap candidate only when `effective_priority(candidate) >= floor` or `candidate->id == yield_target`, where `floor = effective_priority(current)` for a RUNNING current **without `yield_any`**, and `0` for a non-RUNNING current (READY/BLOCKED, incl. a worker woken while still `current_task()`) or an honored `request_yield_any()`. INV-801-TOKEN-1: `request_yield_any()` waives the floor for all bitmap candidates; `request_yield_to(id)` retains the floor and exempts only `id` (bitmap-only; EDF preempt/release at `next_task` :65-77 is unaffected and a token naming an EDF-only task is inert). INV-801-FALLBACK-1: if the floored peek finds no admissible candidate, `next_task()` returns the exact target from `find_task(id)` only if `scheduler_lock_` is held, valid, `!= current_task()`, READY/RUNNING, affine, `in_ready_queue_`, and `sched_policy != EDF`, calling `dequeue_ready()`; floor-rejected heads are never dequeued. A bare `need_resched` / `yield_hint` latch never lifts the floor: a lower-priority READY task can never preempt a RUNNING current via a polling hint (#801). Test-only carve-out (`is_test_active()`): a READY harness may resume over a higher-priority fixture worker (BUGS#021/#764; production `is_test_active() == false`). Equal-priority round-robin (`>=`), strictly-higher preemption, EDF preempt/release, and the starvation-breaker `breaker_next` pick keep their semantics; a READY-current tick has pre-#801 strict-RMS behaviour (accepted residual) | [IMPLEMENTED] |
-+| INV-YIELD-LATCH-1 | `scheduler_need_resched[c]` is the per-CPU task-context reschedule marker written by `Scheduler::reschedule()` (task-context arms and EDF release) and by test helpers (`__atomic_store_n` / `SwSlots::request_yield_to` / `request_yield_any`); `scheduler_yield_target[c]` / `scheduler_yield_any[c]` are explicit lower-priority handoff tokens set atomically under IRQ-off by `SwSlots::request_yield_to(id)` / `request_yield_any()` (test helpers). Only `yield_any` (floor 0) or `yield_target` (target-only exemption) bypasses the floor and the test-active harness guard; `yield_hint` is scrub-gate-only and never lifts either. IPI (`sched_ipi_handler`), `quiesce_exit`, on_tick-internal waker stores, and snapshot restore never set or restore these markers. Tick entry snapshots `yield_hint` and loads the explicit tokens without clearing them; a tick-body `reschedule()` (sporadic-server budget exhaustion) is a same-tick transient scrubbed on every RMS exit when entry `yield_hint == false`; the `need_resched` latch is cleared by the timer tick (RMS tail, `consume_need_resched`), the `switch_to_task()` arm-publish clears, and snapshot restore; the explicit `yield_any`/`yield_target` tokens are cleared only by the timer tick RMS tail (`consume_need_resched`) or snapshot restore — never by `switch_to_task()` arm publishes, `clear_pending_switch_atoms()`, or IPI `ap_tick(false,false)`. Cross-arch tick entry snapshot: `on_tick()` AP branch (aarch64/riscv64) and x86_64 APIC AP handler pass all four values (#801) | [IMPLEMENTED] |
- | INV-4a | `reschedule()` never returns to a still-BLOCKED caller: a BLOCKED caller hlt-waits (timer wakes every tick) until dispatched instead of running on while BLOCKED+dequeued (F1 #545) | [IMPLEMENTED] |
- | INV-4b | A task with `state == BLOCKED` takes **no spinlock**.  The dequeue + BLOCKED marking + (where needed) unlock happen as one atomic IF=0 step; loops gate lock-taking paths on `state != BLOCKED` (F1 #545) | [IMPLEMENTED] |
- | INV-APPLY-1 | An ISR epilogue may apply a deferred switch only when the interrupted context holds no `scheduler_lock_` take (`scheduler_lock_depth_own() == 0` AND `scheduler_lock_held() == false`; both conjuncts required). Fail direction: defer, never apply, never cancel (#582) | [IMPLEMENTED] |
-@@ -373,16 +373,23 @@ immediately.  Dropped switch worst case = one tick of lag.  This removed the
- INV-YIELD-LATCH-1):** `on_tick()` snapshots `need_resched` plus the explicit
- `yield_target` / `yield_any` handoff tokens at ISR entry before any tick-body
- work (aarch64/riscv64 AP ticks via the `on_tick()` AP branch; x86_64 APIC AP
--handler snapshots the same values and calls `ap_tick(y, true, ya, yt)`). Only
--for a RUNNING current on a plain tick (no entry `yield_hint`, no explicit
--`yield_any`/`yield_target` token), `next_task(next_floor, yield_target)` floors
--the bitmap pick at `effective_priority(current)`, denying strictly-lower FIXED
--preemption without dequeuing the rejected head. A non-RUNNING current (e.g. a
--worker woken from a timed RECV while still `current_task()`), a task-context
--`yield_hint` latch from `reschedule()`, or an explicit `request_yield_any()` /
--`request_yield_to()` token yields floor 0 so a lower-priority READY task can
--dispatch — otherwise a blocked/READY current and the harness waiting on it
--deadlock. Under `is_test_active()`, a READY harness bypasses the floor so it
-+handler snapshots the same values and calls `ap_tick(y, true, ya, yt)`). For a RUNNING current **without `yield_any`**,
-+`next_task(next_floor, yield_target)` floors the bitmap pick at
-+`effective_priority(current)`, denying strictly-lower FIXED preemption (even on
-+a bare `need_resched` / `yield_hint` polling latch) without dequeuing the
-+rejected head. A non-RUNNING current (e.g. a worker woken from a timed RECV
-+while still `current_task()`) or `request_yield_any()` yields floor 0 so a
-+lower-priority READY task can dispatch — otherwise a READY/BLOCKED current and
-+the harness waiting on it deadlock. INV-801-TOKEN-1 splits the tokens:
-+`request_yield_any()` waives the floor for all bitmap candidates (no
-+policy-based floor), while `request_yield_to(id)` retains the floor and exempts
-+only `id` among bitmap candidates, with INV-801-FALLBACK-1 resolving that exact
-+target (valid, `!= current`, READY/RUNNING, affine, `in_ready_queue_`, non-EDF,
-+under `scheduler_lock_`) via `dequeue_ready()` when a floored stray head sits
-+above it; EDF preempt/release (:65-77) is unaffected and an EDF-only target is
-+inert. In test builds, lower-priority handoffs MUST use the explicit tokens
-+(prefer `request_yield_to(id)`) and never bare `need_resched`; a READY-current
-+tick has pre-#801 strict-RMS behaviour (accepted residual). Under `is_test_active()`, a READY harness bypasses the floor so it
- can resume over higher-priority fixture workers (BUGS#021/#764); this carve-out
- is absent in certified production builds. EDF preempt/release, the
- starvation-breaker `breaker_next` pick, and non-runnable currents keep their
-diff --git a/src/kernel/task/scheduler.hpp b/src/kernel/task/scheduler.hpp
-index 3bd749e21..16c9d9faf 100644
---- a/src/kernel/task/scheduler.hpp
-+++ b/src/kernel/task/scheduler.hpp
-@@ -1051,10 +1051,10 @@ class Scheduler {
-     /// @brief Checks if a context switch is needed (reschedule flag).
-     /// @return True if a switch is pending.
-     static bool needs_switch() noexcept;
--    /// @brief Selects next task; nonzero floor_prio (#801 INV-TICK-FLOOR-1)
--    ///        rejects lower candidates without dequeue unless id == yield_target_id;
--    ///        RMS passes 0 for voluntary yields / non-RUNNING currents.
--    /// @return Pointer to the next TaskControlBlock, or nullptr if floored.
-+    /// @brief Selects next task (scheduler_lock_ held); nonzero floor_prio
-+    ///        (#801) rejects lower bitmap heads without dequeue except id ==
-+    ///        yield_target_id, with fallback to that exact bitmap target.
-+    /// @return Next TaskControlBlock, or own_idle() if floored with no target.
-     static TaskControlBlock *next_task(uint64_t floor_prio = 0,
-                                        uint64_t yield_target_id = 0) noexcept;
-     /// @brief Sets the current running task.
-@@ -1785,7 +1785,7 @@ struct SwSlots {
-     static bool &need_resched() {
-         return scheduler_need_resched[this_cpu()];
-     }
--    /// @brief Explicit lower handoff tokens (#801); helpers set these.
-+    /// @brief #801 INV-801-TOKEN-1: yield_any waives floor; yield_target exempts only its id (bitmap).
-     static uint64_t &yield_target() {
-         return scheduler_yield_target[this_cpu()];
-     }
-@@ -2137,8 +2137,8 @@ struct SwSlots {
-     ///        PfA-A: stored in the injected TestContext (see set_test_active).
- #endif
- 
--    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1); entry
--    ///        yield_hint/tokens lift the floor; plain ticks keep both guards.
-+    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1):
-+    ///        yield_any / non-RUNNING current lift floor; yield_hint scrubs only.
-     static void rate_monotonic_schedule(bool yield_hint,
-                                         bool consume_need_resched,
-                                         bool yield_any = false,
-diff --git a/src/kernel/task/scheduler_dispatch.cpp b/src/kernel/task/scheduler_dispatch.cpp
-index 76867c5ea..a71707cef 100644
---- a/src/kernel/task/scheduler_dispatch.cpp
-+++ b/src/kernel/task/scheduler_dispatch.cpp
-@@ -37,11 +37,7 @@ bool Scheduler::needs_switch() noexcept {
-     if (current == own_idle())
-         return false;
- 
--    // A blocked/terminated current task must always yield to let a runnable
--    // task take over — otherwise a high-priority task that blocks
--    // (e.g. inside IPC::send_sync) would keep "winning" the priority compare
--    // against lower-priority ready peers and the scheduler would never switch
--    // to them, deadlocking the handshake (kernel hang in the test suite).
-+    // A blocked/terminated current must always yield (INV-801-READY-1).
-     if (current->state != TaskState::READY &&
-         current->state != TaskState::RUNNING)
-         return true;
-@@ -86,13 +82,11 @@ TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
-             rq_own().dequeue_highest();
-             continue;
+diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
+index b7ad68fe0..cb74eab8c 100644
+--- a/docs/specs/microkernel-transition.md
++++ b/docs/specs/microkernel-transition.md
+@@ -1065,7 +1065,11 @@ Each subsection gives: (1) current vs end state and syscall mapping,
+    default until the 2x3 matrix re-runs. INV-PROC-11/12/13 are unchanged.
+    Verdicts are deny-only (INV-PROC-11): after an OK verdict
+    the kernel still runs every existing gate, so a compromised PD can
+-   only reduce availability, never widen authority. The fork hold is
++   only reduce availability, never widen authority. INV-PROC-11-KS (#819):
++   the verdict gates user-process policy only — SIGNAL and non-self-fatal
++   KILL callers that are bare kernel tasks (`!syscall_is_user_task()`)
++   bypass the RPC and run the unchanged mechanism, matching WAITPID and
++   giving identical behaviour under `CONFIG_PROC_MGR=1` and `0`. The fork hold is
+    installed pre-publication (INV-PROC-12): the target resolves by
+    caller-owned pointer since id-table membership is a consequence of
+    publication; hold failure destroys the
+diff --git a/src/kernel/proc/proc_svc.cpp b/src/kernel/proc/proc_svc.cpp
+index 2eec2e2a6..4879352d3 100644
+--- a/src/kernel/proc/proc_svc.cpp
++++ b/src/kernel/proc/proc_svc.cpp
+@@ -707,12 +707,15 @@ uint64_t ProcSvc::kill(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
+          (signal_is_fatal(sig) || !t->has_signal_handler(sig)));
+     if (!self_fatal) {
+ #if CONFIG_PROC_MGR
+-        // Issue #564 F11 Stage B (Q-B2 deny-only, INV-PROC-11): the proxy
++        // Issue #564 F11 Stage B (Q-B2 deny-only, INV-PROC-11); #819
++        // INV-PROC-11-KS: proc-mgr owns only user processes, so kernel-task
++        // callers bypass the verdict (mirrors waitpid at :258). The proxy
+         // supplies deny vs allow only — it never reclassifies fatal vs
+         // handler. Delivery stays pending_signals + the #593 trap-funnel leg
+         // in the invoking client's context below, and the gate is called as
+         // the client (the unchanged parent_id branch decides).
+-        if (proc_verdict_denied(
++        if (syscall_is_user_task() &&
++            proc_verdict_denied(
+                 ask_proc_verdict(ProcMgrOp::KILL, target_pid, sig, 0))) {
+             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
          }
--            // #801: reject lower head without dequeue when floored (plain tick
--            // with a RUNNING current; explicit target exempt).
--
-+            // #801: reject lower head without dequeue; break to target fallback.
-             if (floor_prio != 0 &&
-                 candidate->id != yield_target_id &&
-                 effective_priority(candidate) < floor_prio)
--                return nullptr;
-+                break;
-             kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
-             rq_own().dequeue_highest();
-             kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
-@@ -100,18 +94,25 @@ TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
-         }
+@@ -774,8 +777,11 @@ uint64_t ProcSvc::signal(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
+     auto handler = reinterpret_cast<sighandler_t>(arg1);
+ #if CONFIG_PROC_MGR
+     // Issue #564 F11 Stage B: handler-table decision per-TCB (deny-only);
+-    // installation below is unchanged mechanism.
+-    if (proc_verdict_denied(
++    // #819 INV-PROC-11-KS: kernel-task callers bypass the verdict (proc-mgr
++    // owns only user processes; mirrors waitpid at :258); user-task deny-only
++    // is preserved. Installation below is unchanged mechanism.
++    if (syscall_is_user_task() &&
++        proc_verdict_denied(
+             ask_proc_verdict(ProcMgrOp::SIGNAL, sig, arg1, 0))) {
+         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
      }
- 
-+    // #801: floored head stays queued; retry only the exact target (bitmap).
-+    TaskControlBlock *t =
-+        yield_target_id != 0 ? find_task(yield_target_id) : nullptr;
-+    if (t && TaskControlBlock::is_valid(t) && t != current_task() &&
-+        t->in_ready_queue_ && t->sched_policy != SchedPolicy::EDF &&
-+        (t->state == TaskState::READY || t->state == TaskState::RUNNING) &&
-+        queue_target(*t) == sched_cpu()) {
-+        kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
-+        dequeue_ready(*t);
-+        kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
-+        return t;
-+    }
-     return own_idle();
- }
- 
- TaskControlBlock *Scheduler::next_task_below(uint64_t top) noexcept {
--    // Issue #598 starvation-breaker pick: the LOWEST eligible non-idle
--    // READY level under top (the maximally-waiting victim).  Mirrors
--    // next_task() eligibility exactly (READY/RUNNING, affine to this CPU,
--    // never the current task); ineligible heads are dequeued-dropped like
--    // next_task().  Each iteration unlinks at least one node or clears at
--    // least one stale bitmap bit (dequeue_level clears the bit when its
--    // queue is empty), both finite, so the loop always terminates; the
--    // caller additionally only invokes this once per tick.
-+    // #598: lowest eligible non-idle READY level under top; mirrors next_task
-+    // eligibility, dropping ineligible heads; each iteration unlinks a node
-+    // or clears a bitmap bit, so the loop is finite.
-     while (rq_own().has_ready()) {
-         uint64_t lvl =
-             rq_own().bitmap().lowest_starvable_below(top);
-@@ -130,10 +131,7 @@ TaskControlBlock *Scheduler::next_task_below(uint64_t top) noexcept {
-         }
-         return candidate;
-     }
--    // Unreachable in the firing path (bitmap stable under the held
--    // scheduler_lock_ between the counter block and this call), but the
--    // contract promises nullptr — the caller falls back to the strict pick,
--    // which returns idle on an empty queue anyway (identical outcome).
-+    // Unreachable under held scheduler_lock_; caller falls back to strict pick.
-     return nullptr;
- }
- 
-diff --git a/src/kernel/task/scheduler_tick.cpp b/src/kernel/task/scheduler_tick.cpp
-index b74df5c9d..b617139d5 100644
---- a/src/kernel/task/scheduler_tick.cpp
-+++ b/src/kernel/task/scheduler_tick.cpp
-@@ -1405,10 +1405,9 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
-          current == harness_task_ptr_ &&
-          current->state == TaskState::RUNNING);
-     // #19: EDF urgency overrides harness protection (EDF is bitmap-blind).
--    // #801: an explicit handoff token or a task-context yield_hint overrides
--    // the guard even if the need_resched hint was cleared by a committed arm
--    // publish; plain timer ticks stay protected.
--    if (harness_nonpreempt && !yield_hint && !explicit_yield &&
-+    // #801: an explicit handoff token overrides the guard even if the
-+    // need_resched hint was cleared by a committed arm publish.
-+    if (harness_nonpreempt && !explicit_yield &&
-         edf_preempt_candidate() == nullptr &&
-         !Scheduler::edf_yield_release_armed()) {
-         uint64_t cur_prio = effective_priority(current);
-@@ -1522,12 +1521,13 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
-             starve_ticks_[cpu] = 0;
-         }
-     }
--    // #801 INV-TICK-FLOOR-1: floor the pick at current on a plain timer tick
--    // only (RUNNING, no entry yield_hint, no explicit handoff token); a
--    // non-RUNNING current or voluntary yield must dispatch lower READY tasks.
-+    // #801 INV-TICK-FLOOR-1: floor the pick at current while current is
-+    // RUNNING and no request_yield_any() token is pending (INV-801-TOKEN-1:
-+    // yield_target retains the floor and exempts only its matching id).
-+    // A non-RUNNING current (woken while still current) always yields; a bare
-+    // need_resched hint never authorizes lower-prio FIXED preemption.
-     uint64_t next_floor = 0;
--    if (!yield_hint && !explicit_yield &&
--        current->state == TaskState::RUNNING) {
-+    if (!yield_any && current->state == TaskState::RUNNING) {
-         next_floor = effective_priority(current);
-         // #021/#764: READY harness resumes over fixture workers (test only).
-         if (is_test_active()) {
-@@ -1538,8 +1538,7 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
-         }
-     }
-     auto *next = breaker_next ? breaker_next
--                              : next_task(next_floor,
--                                          explicit_yield ? yield_target : 0);
-+                              : next_task(next_floor, yield_target);
- #if defined(CONFIG_DEBUG_IPC_SCHED)
-     if (all_tasks_.size() == 7) {
-         auto *r6 = Scheduler::find_task(6);
