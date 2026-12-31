@@ -55,8 +55,8 @@
 2026-12-26 10:27:35 scheduler_o1 PASSED: 12 FAILED: 1 TIME: 854ms
 2026-12-26 10:27:39 scheduler_budget PASSED: 9 FAILED: 0 TIME: 555ms
 2026-12-26 10:33:16 scheduler_o1 PASSED: 13 FAILED: 0 TIME: 859ms
-2026-12-31 15:38:00 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1041ms
-2026-12-31 15:38:12 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1032ms
-2026-12-31 15:38:29 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1068ms
 2026-12-31 15:38:41 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1027ms
 2026-12-31 15:38:55 scheduler_dispatch_path PASSED: 8 FAILED: 0 TIME: 1015ms
+2026-12-31 15:52:40 scheduler_dispatch_path PASSED: 0 FAILED: 0 TIME: 2ms
+2026-12-31 15:01:16 scheduler_dispatch_path PASSED: 8 FAILED: 0 TIME: 2522ms
+2026-12-31 15:01:43 scheduler_dispatch_path PASSED: 8 FAILED: 0 TIME: 1598ms
