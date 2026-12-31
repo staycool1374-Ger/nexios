@@ -1405,10 +1405,9 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
          current == harness_task_ptr_ &&
          current->state == TaskState::RUNNING);
     // #19: EDF urgency overrides harness protection (EDF is bitmap-blind).
-    // #801: an explicit handoff token or a task-context yield_hint overrides
-    // the guard even if the need_resched hint was cleared by a committed arm
-    // publish; plain timer ticks stay protected.
-    if (harness_nonpreempt && !yield_hint && !explicit_yield &&
+    // #801: an explicit handoff token overrides the guard even if the
+    // need_resched hint was cleared by a committed arm publish.
+    if (harness_nonpreempt && !explicit_yield &&
         edf_preempt_candidate() == nullptr &&
         !Scheduler::edf_yield_release_armed()) {
         uint64_t cur_prio = effective_priority(current);
@@ -1522,12 +1521,13 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
             starve_ticks_[cpu] = 0;
         }
     }
-    // #801 INV-TICK-FLOOR-1: floor the pick at current on a plain timer tick
-    // only (RUNNING, no entry yield_hint, no explicit handoff token); a
-    // non-RUNNING current or voluntary yield must dispatch lower READY tasks.
+    // #801 INV-TICK-FLOOR-1: floor the pick at current while current is
+    // RUNNING and no request_yield_any() token is pending (INV-801-TOKEN-1:
+    // yield_target retains the floor and exempts only its matching id).
+    // A non-RUNNING current (woken while still current) always yields; a bare
+    // need_resched hint never authorizes lower-prio FIXED preemption.
     uint64_t next_floor = 0;
-    if (!yield_hint && !explicit_yield &&
-        current->state == TaskState::RUNNING) {
+    if (!yield_any && current->state == TaskState::RUNNING) {
         next_floor = effective_priority(current);
         // #021/#764: READY harness resumes over fixture workers (test only).
         if (is_test_active()) {
@@ -1538,8 +1538,7 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
         }
     }
     auto *next = breaker_next ? breaker_next
-                              : next_task(next_floor,
-                                          explicit_yield ? yield_target : 0);
+                              : next_task(next_floor, yield_target);
 #if defined(CONFIG_DEBUG_IPC_SCHED)
     if (all_tasks_.size() == 7) {
         auto *r6 = Scheduler::find_task(6);
