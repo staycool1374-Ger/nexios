@@ -16,17 +16,12 @@
 2026-10-06 11:30:00 scheduler_edf PASSED: 7 FAILED: 0 TIME: 651ms
 2026-10-16 09:08:36 scheduler_hrt PASSED: 4 FAILED: 0 TIME: 8863ms
 2026-10-16 14:07:50 scheduler_hrt PASSED: 4 FAILED: 0 TIME: 10579ms
-2026-10-16 14:47:30 scheduler_dispatch_path PASSED: 4 FAILED: 0 TIME: 291ms
-2026-10-16 16:29:40 scheduler_dispatch_path PASSED: 4 FAILED: 0 TIME: 282ms
-2026-10-17 20:40:47 scheduler_dispatch_path PASSED: 4 FAILED: 0 TIME: 285ms
 2026-10-17 20:40:47 scheduler_starvation PASSED: 3 FAILED: 0 TIME: 270ms
 2026-10-17 21:02:51 scheduler_cpu_load PASSED: 5 FAILED: 0 TIME: 333ms
 2026-10-17 22:49:06 scheduler_atomic PASSED: 6 FAILED: 0 TIME: 415ms
 2026-10-17 22:49:06 scheduler_o1 PASSED: 13 FAILED: 0 TIME: 938ms
 2026-10-17 23:50:00 scheduler_o1 PASSED: 13 FAILED: 0 TIME: 927ms STATUS: 369-T1b
 2026-10-17 23:55:00 scheduler_o1 PASSED: 13 FAILED: 0 TIME: 928ms STATUS: 369-T1c
-2026-10-18 00:25:00 scheduler_dispatch_path PASSED: 4 FAILED: 0 TIME: 284ms STATUS: 369-T3a
-2026-10-18 00:30:00 scheduler_dispatch_path PASSED: 4 FAILED: 0 TIME: 282ms STATUS: 369-T3a-revert-verify
 2026-11-12 10:38:55 scheduler_idle PASSED: 40 FAILED: 0 TIME: 1468ms
 2026-11-12 14:58:38 scheduler_idle PASSED: 40 FAILED: 0 TIME: 1387ms
 2026-11-21 13:01:48 scheduler_starvation PASSED: 3 FAILED: 0 TIME: 306ms
@@ -60,3 +55,8 @@
 2026-12-26 10:27:35 scheduler_o1 PASSED: 12 FAILED: 1 TIME: 854ms
 2026-12-26 10:27:39 scheduler_budget PASSED: 9 FAILED: 0 TIME: 555ms
 2026-12-26 10:33:16 scheduler_o1 PASSED: 13 FAILED: 0 TIME: 859ms
+2026-12-31 15:38:00 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1041ms
+2026-12-31 15:38:12 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1032ms
+2026-12-31 15:38:29 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1068ms
+2026-12-31 15:38:41 scheduler_dispatch_path PASSED: 4 FAILED: 4 TIME: 1027ms
+2026-12-31 15:38:55 scheduler_dispatch_path PASSED: 8 FAILED: 0 TIME: 1015ms
