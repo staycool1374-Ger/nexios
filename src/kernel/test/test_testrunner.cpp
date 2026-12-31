@@ -115,6 +115,7 @@ JARVIS_TEST(harness_priority_ordered_wakeup,
     // Let receiver drain remaining messages
     for (int h = 0; h < 50; ++h) {
         Scheduler::reschedule();
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
     ipc_test_done_ = true;
@@ -199,6 +200,7 @@ JARVIS_TEST(harness_blocked_sender_wakes,
     // drift while keeping the drain-before-break logic.
     for (int h = 0; h < 500; ++h) {
         Scheduler::reschedule();
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
         if (ipc_recv_count_ > IPC_MAX_QUEUE_MSG)
             break;

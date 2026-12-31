@@ -151,7 +151,7 @@ inline void yield_to_task(TaskControlBlock &task) noexcept {
     arch::IrqGuard guard;
     auto *original = Scheduler::current_task();
     Scheduler::set_current(task);
-    __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
+    ::kernel::Scheduler::SwSlots::request_yield_to(task.id);
     Scheduler::set_current(*original);
     // set_current(task) re-enqueued `original` (the harness) into the ready
     // queue because it was RUNNING at the time.  We restored it as current
@@ -231,8 +231,7 @@ inline bool wait_cpu_leaves_current(const TaskControlBlock *task,
     while (Scheduler::is_current_on_any_cpu(task)) {
         if (arch::Timer::ticks() - ticks0 >= tick_budget)
             return false;
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(task->id);
         arch::hlt();
     }
     return true;
@@ -430,8 +429,7 @@ inline void wait_for_termination_safe(TaskControlBlock *task) {
         return;
     while (TaskControlBlock::is_valid(task) &&
            task->state != TaskState::TERMINATED) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(task->id);
         arch::hlt();
     }
 }
@@ -474,8 +472,7 @@ inline bool wait_for_termination_bounded(TaskControlBlock *task,
             Logger::raw_write("\n");
             return false;
         }
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(task->id);
         arch::hlt();
     }
     return true;
@@ -514,8 +511,7 @@ template <typename Pred> inline bool wait_until_yielding(Pred pred, uint64_t tic
         if (arch::Timer::ticks() - ticks0 >= tick_budget) {
             return false;
         }
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 }
