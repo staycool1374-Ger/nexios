@@ -37,11 +37,7 @@ bool Scheduler::needs_switch() noexcept {
     if (current == own_idle())
         return false;
 
-    // A blocked/terminated current task must always yield to let a runnable
-    // task take over — otherwise a high-priority task that blocks
-    // (e.g. inside IPC::send_sync) would keep "winning" the priority compare
-    // against lower-priority ready peers and the scheduler would never switch
-    // to them, deadlocking the handshake (kernel hang in the test suite).
+    // A blocked/terminated current must always yield (INV-801-READY-1).
     if (current->state != TaskState::READY &&
         current->state != TaskState::RUNNING)
         return true;
@@ -86,12 +82,11 @@ TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
             rq_own().dequeue_highest();
             continue;
         }
-            // #801: reject lower head without dequeue (explicit target exempt).
-
+            // #801: reject lower head without dequeue; break to target fallback.
             if (floor_prio != 0 &&
                 candidate->id != yield_target_id &&
                 effective_priority(candidate) < floor_prio)
-                return nullptr;
+                break;
             kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
             rq_own().dequeue_highest();
             kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
@@ -99,18 +94,25 @@ TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
         }
     }
 
+    // #801: floored head stays queued; retry only the exact target (bitmap).
+    TaskControlBlock *t =
+        yield_target_id != 0 ? find_task(yield_target_id) : nullptr;
+    if (t && TaskControlBlock::is_valid(t) && t != current_task() &&
+        t->in_ready_queue_ && t->sched_policy != SchedPolicy::EDF &&
+        (t->state == TaskState::READY || t->state == TaskState::RUNNING) &&
+        queue_target(*t) == sched_cpu()) {
+        kernel::dispatch_step(kernel::SchedDispatchSteps::Select);
+        dequeue_ready(*t);
+        kernel::dispatch_step(kernel::SchedDispatchSteps::Dequeue);
+        return t;
+    }
     return own_idle();
 }
 
 TaskControlBlock *Scheduler::next_task_below(uint64_t top) noexcept {
-    // Issue #598 starvation-breaker pick: the LOWEST eligible non-idle
-    // READY level under top (the maximally-waiting victim).  Mirrors
-    // next_task() eligibility exactly (READY/RUNNING, affine to this CPU,
-    // never the current task); ineligible heads are dequeued-dropped like
-    // next_task().  Each iteration unlinks at least one node or clears at
-    // least one stale bitmap bit (dequeue_level clears the bit when its
-    // queue is empty), both finite, so the loop always terminates; the
-    // caller additionally only invokes this once per tick.
+    // #598: lowest eligible non-idle READY level under top; mirrors next_task
+    // eligibility, dropping ineligible heads; each iteration unlinks a node
+    // or clears a bitmap bit, so the loop is finite.
     while (rq_own().has_ready()) {
         uint64_t lvl =
             rq_own().bitmap().lowest_starvable_below(top);
@@ -129,10 +131,7 @@ TaskControlBlock *Scheduler::next_task_below(uint64_t top) noexcept {
         }
         return candidate;
     }
-    // Unreachable in the firing path (bitmap stable under the held
-    // scheduler_lock_ between the counter block and this call), but the
-    // contract promises nullptr — the caller falls back to the strict pick,
-    // which returns idle on an empty queue anyway (identical outcome).
+    // Unreachable under held scheduler_lock_; caller falls back to strict pick.
     return nullptr;
 }
 

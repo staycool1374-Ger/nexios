@@ -1051,9 +1051,10 @@ class Scheduler {
     /// @brief Checks if a context switch is needed (reschedule flag).
     /// @return True if a switch is pending.
     static bool needs_switch() noexcept;
-    /// @brief Selects next task; nonzero floor_prio (#801) rejects strictly
-    ///        lower bitmap candidates without dequeue unless id == yield_target_id.
-    /// @return Pointer to the next TaskControlBlock, or nullptr if floored.
+    /// @brief Selects next task (scheduler_lock_ held); nonzero floor_prio
+    ///        (#801) rejects lower bitmap heads without dequeue except id ==
+    ///        yield_target_id, with fallback to that exact bitmap target.
+    /// @return Next TaskControlBlock, or own_idle() if floored with no target.
     static TaskControlBlock *next_task(uint64_t floor_prio = 0,
                                        uint64_t yield_target_id = 0) noexcept;
     /// @brief Sets the current running task.
@@ -1784,7 +1785,7 @@ struct SwSlots {
     static bool &need_resched() {
         return scheduler_need_resched[this_cpu()];
     }
-    /// @brief Explicit lower handoff tokens (#801); helpers set these.
+    /// @brief #801 INV-801-TOKEN-1: yield_any waives floor; yield_target exempts only its id (bitmap).
     static uint64_t &yield_target() {
         return scheduler_yield_target[this_cpu()];
     }
@@ -2136,7 +2137,8 @@ struct SwSlots {
     ///        PfA-A: stored in the injected TestContext (see set_test_active).
 #endif
 
-    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1).
+    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1):
+    ///        yield_any / non-RUNNING current lift floor; yield_hint scrubs only.
     static void rate_monotonic_schedule(bool yield_hint,
                                         bool consume_need_resched,
                                         bool yield_any = false,

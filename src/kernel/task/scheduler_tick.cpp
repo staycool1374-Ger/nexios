@@ -1521,14 +1521,13 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
             starve_ticks_[cpu] = 0;
         }
     }
-    // #801 INV-TICK-FLOOR-1: floor bitmap pick at current unless an explicit
-    // request_yield_any() token is pending; request_yield_to() keeps the floor
-    // and exempts only its matching target id in next_task().  EDF, breaker_next
-    // and non-runnable currents keep their semantics.
+    // #801 INV-TICK-FLOOR-1: floor the pick at current while current is
+    // RUNNING and no request_yield_any() token is pending (INV-801-TOKEN-1:
+    // yield_target retains the floor and exempts only its matching id).
+    // A non-RUNNING current (woken while still current) always yields; a bare
+    // need_resched hint never authorizes lower-prio FIXED preemption.
     uint64_t next_floor = 0;
-    if (!yield_any &&
-        (current->state == TaskState::RUNNING ||
-         current->state == TaskState::READY)) {
+    if (!yield_any && current->state == TaskState::RUNNING) {
         next_floor = effective_priority(current);
         // #021/#764: READY harness resumes over fixture workers (test only).
         if (is_test_active()) {
@@ -1539,8 +1538,7 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
         }
     }
     auto *next = breaker_next ? breaker_next
-                              : next_task(next_floor,
-                                          explicit_yield ? yield_target : 0);
+                              : next_task(next_floor, yield_target);
 #if defined(CONFIG_DEBUG_IPC_SCHED)
     if (all_tasks_.size() == 7) {
         auto *r6 = Scheduler::find_task(6);
