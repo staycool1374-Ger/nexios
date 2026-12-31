@@ -47,7 +47,7 @@ lgraep() { grep -a "$@"; }
 # 22 aggregates + 4 standalone specials.  testrunner runs last: its
 # expected-panic test halts the kernel, so it gets its own boot at the
 # end and deterministic log ordering.
-CLASSES="core_basic core_sync core_sched core_task core_memory core_syscall core_tracing ipc capability proc_elf storage servers drivers hal smp smp_multicpu deadline ui logging_debug random bench task_tcb_log task_fpu ahci_live iommu_live kernel_minimality testrunner"
+CLASSES="core_basic core_sync core_sched core_task core_memory core_syscall core_tracing ipc capability proc_elf storage servers drivers hal smp smp_multicpu deadline ui logging_debug random bench task_tcb_log task_fpu ahci_live iommu_live kernel_minimality mm_usermgr testrunner"
 
 # Issue #357: the per-arch gate lists live in tools/meson/list_tests.py
 # (measured rows only) and pass through NEXIOS_TEST_CLASSES; the script

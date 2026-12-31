@@ -332,6 +332,7 @@ void register_cross_boundary_tests();
 void register_stress_24h_tests();
 void register_release_build_tests();
 void register_kernel_minimality_tests(); // issue #802 (#49 WP1)
+void register_mm_usermgr_tests();        // issue #803 (#49 WP2 Stage A)
 
 static void run_basic_lib_group() { register_lib_tests(); }
 static void run_basic_atomic_group() { register_atomic_tests(); }
@@ -342,6 +343,7 @@ static void run_configuration_build_group() {
 static void run_kernel_minimality_group() {
     register_kernel_minimality_tests();
 }
+static void run_mm_usermgr_group() { register_mm_usermgr_tests(); }
 static void run_s582_park_group() { register_s582_park_tests(); }
 static void run_lockpark_tripwire_group() {
     register_s582_park_tripwire_tests();
@@ -721,6 +723,7 @@ static constexpr kernel::test::TestClass g_test_classes[] = {
     {"configuration_build", []() { run_configuration_build_group(); }},
     // -- #49 WP1 kernel minimality (TF_RELEASE: debug + release) --
     {"kernel_minimality", []() { run_kernel_minimality_group(); }},
+    {"mm_usermgr", []() { run_mm_usermgr_group(); }}, // issue #803
     // -- Phase 6 (issue #303): actual release contract --
     {"release_build", []() { run_release_build_group(); }},
 

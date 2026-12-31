@@ -1415,10 +1415,17 @@ bool snapshot_create() {
     // SYS_FRAME_MAP allocates a leaf page inside a per-test ResourceTracker
     // window (PMM +1 residual, then skipped by user-page restore).
     {
-        const uint64_t roles[2] = {
+        const uint64_t roles[3] = {
             vfs_client::get_pid(),
 #if CONFIG_BLOCK_SRV
             block_srv::get_block_srv_pid(),
+#else
+            0,
+#endif
+#if CONFIG_MEM_MGR_SRV
+            // #803: mem-mgr binds lazily too; its map-page FRAME_MAP
+            // allocates the same leaf on BURST_FIRST_OP otherwise.
+            sdf::mem_mgr_srv::get_pid(),
 #else
             0,
 #endif
