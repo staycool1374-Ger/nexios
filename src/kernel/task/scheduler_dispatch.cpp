@@ -86,7 +86,8 @@ TaskControlBlock *Scheduler::next_task(uint64_t floor_prio,
             rq_own().dequeue_highest();
             continue;
         }
-            // #801: reject lower head without dequeue (explicit target exempt).
+            // #801: reject lower head without dequeue when floored (plain tick
+            // with a RUNNING current; explicit target exempt).
 
             if (floor_prio != 0 &&
                 candidate->id != yield_target_id &&

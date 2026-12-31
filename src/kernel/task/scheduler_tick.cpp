@@ -1405,9 +1405,10 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
          current == harness_task_ptr_ &&
          current->state == TaskState::RUNNING);
     // #19: EDF urgency overrides harness protection (EDF is bitmap-blind).
-    // #801: an explicit handoff token overrides the guard even if the
-    // need_resched hint was cleared by a committed arm publish.
-    if (harness_nonpreempt && !explicit_yield &&
+    // #801: an explicit handoff token or a task-context yield_hint overrides
+    // the guard even if the need_resched hint was cleared by a committed arm
+    // publish; plain timer ticks stay protected.
+    if (harness_nonpreempt && !yield_hint && !explicit_yield &&
         edf_preempt_candidate() == nullptr &&
         !Scheduler::edf_yield_release_armed()) {
         uint64_t cur_prio = effective_priority(current);
@@ -1521,14 +1522,12 @@ void Scheduler::rate_monotonic_schedule(bool yield_hint,
             starve_ticks_[cpu] = 0;
         }
     }
-    // #801 INV-TICK-FLOOR-1: floor bitmap pick at current unless an explicit
-    // request_yield_any() token is pending; request_yield_to() keeps the floor
-    // and exempts only its matching target id in next_task().  EDF, breaker_next
-    // and non-runnable currents keep their semantics.
+    // #801 INV-TICK-FLOOR-1: floor the pick at current on a plain timer tick
+    // only (RUNNING, no entry yield_hint, no explicit handoff token); a
+    // non-RUNNING current or voluntary yield must dispatch lower READY tasks.
     uint64_t next_floor = 0;
-    if (!yield_any &&
-        (current->state == TaskState::RUNNING ||
-         current->state == TaskState::READY)) {
+    if (!yield_hint && !explicit_yield &&
+        current->state == TaskState::RUNNING) {
         next_floor = effective_priority(current);
         // #021/#764: READY harness resumes over fixture workers (test only).
         if (is_test_active()) {

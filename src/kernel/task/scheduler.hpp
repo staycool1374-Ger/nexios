@@ -1051,8 +1051,9 @@ class Scheduler {
     /// @brief Checks if a context switch is needed (reschedule flag).
     /// @return True if a switch is pending.
     static bool needs_switch() noexcept;
-    /// @brief Selects next task; nonzero floor_prio (#801) rejects strictly
-    ///        lower bitmap candidates without dequeue unless id == yield_target_id.
+    /// @brief Selects next task; nonzero floor_prio (#801 INV-TICK-FLOOR-1)
+    ///        rejects lower candidates without dequeue unless id == yield_target_id;
+    ///        RMS passes 0 for voluntary yields / non-RUNNING currents.
     /// @return Pointer to the next TaskControlBlock, or nullptr if floored.
     static TaskControlBlock *next_task(uint64_t floor_prio = 0,
                                        uint64_t yield_target_id = 0) noexcept;
@@ -2136,7 +2137,8 @@ struct SwSlots {
     ///        PfA-A: stored in the injected TestContext (see set_test_active).
 #endif
 
-    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1).
+    /// @brief RMS decision (#801 INV-TICK-FLOOR-1 / INV-YIELD-LATCH-1); entry
+    ///        yield_hint/tokens lift the floor; plain ticks keep both guards.
     static void rate_monotonic_schedule(bool yield_hint,
                                         bool consume_need_resched,
                                         bool yield_any = false,
