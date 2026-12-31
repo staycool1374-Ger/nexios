@@ -251,7 +251,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"services_framework",    7,    0,       0      },  // services framework: terminal, cursor, splash, scroll, registry
     {"ui_framebuffer",        1,    0,       0      },  // console PD capture/async queue replacement
     {"path_tracer",          20,    0,       0      },  // PathTracer core primitive + hardware-isolation channels
-    {"scheduler_dispatch_path", 4, 4,      4      },  // dispatch segments (#677: registers fully off-x86)
+    {"scheduler_dispatch_path", 8, 8,      8      },  // dispatch segments (#677: registers fully off-x86) + #801 yield-token pins x4
     {"task_path",             6,    0,       0      },  // task create/cleanup segments + teardown chain
     {"vmm_path",              7,    0,       0      },  // VMM map/rollback segments + injector
 
@@ -339,6 +339,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"syscall_affinity",    4,    0,       0      },  // SET/GET affinity syscalls
     {"tls",                 13,   12,      12     },  // TLS publish/apply + errno cell
     {"kernel_minimality",    2,    2,       2     },  // #49 WP1 core footprint + no kernel FS
+    {"mm_usermgr",          12,   12,      12     },  // #49 WP2A Stage A legs (TF_RELEASE)
 };
 
 static constexpr size_t k_expected_count_size =
@@ -399,7 +400,7 @@ inline void validate_all_consistency() {
     };
     static constexpr const char *k_specials[] = {
         "ahci_live", "iommu_live", "task_fpu", "task_tcb_log",
-        "block_srv_live", "vfsd_live", "kernel_minimality",
+        "block_srv_live", "vfsd_live", "kernel_minimality", "mm_usermgr",
         nullptr,
     };
     size_t sum_covered = 0;

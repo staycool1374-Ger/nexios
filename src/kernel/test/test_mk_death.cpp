@@ -466,8 +466,8 @@ JARVIS_TEST(daemon_cell_stale_heal, "PRE: none | POST: none") {
     uint64_t pid2 = mk_death::scratch_pid_of("qe_mk2");
     while ((pid2 == pid || mk_death::scratch_restarts_of("qe_mk2") == 0) &&
            (arch::Timer::ticks() - retry_start) < HEAL_RETRY_TICKS) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        // (#801) request_yield_any: awaiting supervisor restart; new pid (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
         daemon::restart_stale_daemons();
         pid2 = mk_death::scratch_pid_of("qe_mk2");

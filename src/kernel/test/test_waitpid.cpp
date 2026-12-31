@@ -242,8 +242,7 @@ JARVIS_TEST(waitpid_zombie_over_new_child, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -337,8 +336,7 @@ JARVIS_TEST(waitpid_two_children_sequential_reap, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -550,8 +548,7 @@ JARVIS_TEST(waitpid_missed_wake_consumed_collects, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -746,8 +743,7 @@ JARVIS_TEST(waitpid_released_corpse_collects, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -834,8 +830,7 @@ JARVIS_TEST(waitpid_released_corpse_collects, "PRE: none | POST: none") {
         };
         while (!parent_gone() &&
                arch::Timer::ticks() - t0 < TERM_WAIT_TICKS) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             if (!rescued && rescue_needed()) {
                 Scheduler::set_task_ready(*parent);
@@ -1045,8 +1040,7 @@ JARVIS_TEST(waitpid_reverify_wildcard_collects, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -1205,8 +1199,7 @@ JARVIS_TEST(waitpid_reverify_never_fights_the_wake, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -1251,8 +1244,8 @@ JARVIS_TEST(waitpid_reverify_never_fights_the_wake, "PRE: none | POST: none") {
         };
         while (!both_done() &&
                arch::Timer::ticks() - t0 < 400ULL) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            // (#801) request_yield_any: both_done tracks parent+racer (#801)
+            ::kernel::Scheduler::SwSlots::request_yield_any();
             arch::hlt();
         }
         if (!both_done()) {
@@ -1335,8 +1328,9 @@ JARVIS_TEST(waitpid_publish_order_preserved, "PRE: none | POST: none") {
             constexpr uint64_t CHILD_WAIT_TICKS = 5000ULL;
             while (!done() &&
                    arch::Timer::ticks() - ticks0 < CHILD_WAIT_TICKS) {
-                __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                                 __ATOMIC_RELEASE);
+                if (p != nullptr) {
+                    ::kernel::Scheduler::SwSlots::request_yield_to(p->id);
+                }
                 arch::hlt();
             }
         },
@@ -1377,8 +1371,7 @@ JARVIS_TEST(waitpid_publish_order_preserved, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)
@@ -1552,8 +1545,7 @@ JARVIS_TEST(waitpid_kill_self_wakes_parent, "PRE: none | POST: none") {
             return kernel::test::wait_point_reached(parent);
         };
         while (!dispatched()) {
-            __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                             __ATOMIC_RELEASE);
+            ::kernel::Scheduler::SwSlots::request_yield_to(parent->id);
             arch::hlt();
             ++spins;
             if (arch::Timer::ticks() - ticks0 >= DISPATCH_WAIT_TICKS)

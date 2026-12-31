@@ -1063,8 +1063,7 @@ JARVIS_TEST(loader_runelf_3arg_main_envp, "PRE: none | POST: none") {
             t->state == TaskState::TERMINATED ||
             t->state == TaskState::REAPED)
             break;
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
     JARVIS_ASSERT(TaskControlBlock::is_valid(t));

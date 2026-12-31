@@ -161,6 +161,141 @@ static void test_sched_dispatch_registry_math() {
                                 SchedDispatchSteps::Select));
 }
 
+/// @brief Create + add one queued task at @p prio (null on failure).
+static TaskControlBlock *make_queued_task(uint64_t prio) {
+    TaskControlBlock *t = TaskControlBlock::create(
+        forever_entry, prio, TaskControlBlock::NO_PERIOD);
+    if (t != nullptr) {
+        Scheduler::add_task(*t);
+    }
+    return t;
+}
+
+/// @brief Re-queue the harness if a driven next_task() dropped it as the
+///        current-task candidate (loop dequeues current before breaking).
+static void restore_harness_queue(TaskControlBlock *harness) {
+    if (harness != nullptr && !harness->in_ready_queue_ &&
+        harness->state == TaskState::READY) {
+        Scheduler::set_task_ready(*harness);
+    }
+}
+
+static void test_yield_to_exempts_only_target() {
+    // #801 INV-801-TOKEN-1: request_yield_to(target) keeps the floor for
+    // every other bitmap candidate — the floored stray stays queued while
+    // the exact target is dispatched via the fallback. The real harness
+    // (prio 10) is the current task; a synthetic current in the queue
+    // would itself head the bitmap and mask the stray.
+    TaskControlBlock *harness = Scheduler::current_task();
+    JARVIS_ASSERT(harness != nullptr);
+    const uint64_t floor_prio = Scheduler::effective_priority(harness);
+    JARVIS_ASSERT(floor_prio >= 10);
+    TaskControlBlock *stray = make_queued_task(floor_prio - 5);
+    TaskControlBlock *target = make_queued_task(floor_prio - 8);
+    JARVIS_ASSERT(stray != nullptr && target != nullptr);
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*stray, SchedPolicy::FIXED));
+    JARVIS_ASSERT(Scheduler::set_sched_policy(*target, SchedPolicy::FIXED));
+    TaskControlBlock *picked = nullptr;
+    bool stray_queued = false;
+    {
+        arch::IrqGuard guard{};
+        picked = Scheduler::next_task(floor_prio, target->id);
+        stray_queued = stray->in_ready_queue_ &&
+                       stray->state == TaskState::READY;
+    }
+    const bool ok = (picked == target) && stray_queued;
+    restore_harness_queue(harness);
+    restore_dispatch_candidate(picked);
+    terminate_and_drain(*stray);
+    terminate_and_drain(*target);
+    JARVIS_ASSERT(ok);
+}
+
+static void test_yield_to_fallback_when_head_floored() {
+    // #801 INV-801-FALLBACK-1: with several floored heads above the target,
+    // next_task() returns the exact target and leaves every head queued.
+    TaskControlBlock *harness = Scheduler::current_task();
+    JARVIS_ASSERT(harness != nullptr);
+    const uint64_t floor_prio = Scheduler::effective_priority(harness);
+    JARVIS_ASSERT(floor_prio >= 10);
+    TaskControlBlock *head1 = make_queued_task(floor_prio - 4);
+    TaskControlBlock *head2 = make_queued_task(floor_prio - 5);
+    TaskControlBlock *target = make_queued_task(floor_prio - 8);
+    JARVIS_ASSERT(head1 != nullptr && head2 != nullptr &&
+                  target != nullptr);
+    TaskControlBlock *picked = nullptr;
+    bool heads_queued = false;
+    {
+        arch::IrqGuard guard{};
+        picked = Scheduler::next_task(floor_prio, target->id);
+        heads_queued = head1->in_ready_queue_ && head2->in_ready_queue_;
+    }
+    const bool ok = (picked == target) && heads_queued;
+    restore_harness_queue(harness);
+    restore_dispatch_candidate(picked);
+    terminate_and_drain(*head1);
+    terminate_and_drain(*head2);
+    terminate_and_drain(*target);
+    JARVIS_ASSERT(ok);
+}
+
+static void test_yield_any_zeroes_floor() {
+    // #801: a pending request_yield_any() makes the tick pass floor 0
+    // (scheduler_tick.cpp INV-TICK-FLOOR-1), so the highest bitmap head —
+    // here below the current prio — is dispatched.
+    TaskControlBlock *harness = Scheduler::current_task();
+    JARVIS_ASSERT(harness != nullptr);
+    const uint64_t floor_prio = Scheduler::effective_priority(harness);
+    JARVIS_ASSERT(floor_prio >= 10);
+    TaskControlBlock *stray = make_queued_task(floor_prio - 5);
+    JARVIS_ASSERT(stray != nullptr);
+    TaskControlBlock *picked = nullptr;
+    {
+        arch::IrqGuard guard{};
+        picked = Scheduler::next_task(0, 0);
+    }
+    const bool ok = (picked == stray);
+    restore_harness_queue(harness);
+    restore_dispatch_candidate(picked);
+    terminate_and_drain(*stray);
+    JARVIS_ASSERT(ok);
+}
+
+static void test_yield_token_survives_unconsumed_tick() {
+    // #801 INV-YIELD-LATCH-1: the handoff token is cleared only at the RMS
+    // tail (consume_need_resched); a bare next_task() pick must not eat it.
+    TaskControlBlock *harness = Scheduler::current_task();
+    JARVIS_ASSERT(harness != nullptr);
+    const uint64_t floor_prio = Scheduler::effective_priority(harness);
+    JARVIS_ASSERT(floor_prio >= 10);
+    TaskControlBlock *target = make_queued_task(floor_prio - 8);
+    JARVIS_ASSERT(target != nullptr);
+    bool survived = false;
+    bool cleared = false;
+    TaskControlBlock *picked = nullptr;
+    {
+        arch::IrqGuard guard{};
+        Scheduler::SwSlots::request_yield_to(target->id);
+        picked = Scheduler::next_task(floor_prio, target->id);
+        survived = Scheduler::SwSlots::yield_target() == target->id &&
+                   Scheduler::SwSlots::need_resched();
+        // RMS-tail consume (scheduler_tick.cpp): the only clearing site.
+        __atomic_store_n(&Scheduler::SwSlots::need_resched(), false,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::yield_any(), false,
+                         __ATOMIC_RELEASE);
+        __atomic_store_n(&Scheduler::SwSlots::yield_target(), 0ULL,
+                         __ATOMIC_RELEASE);
+        cleared = !Scheduler::SwSlots::need_resched() &&
+                  Scheduler::SwSlots::yield_target() == 0;
+    }
+    const bool ok = (picked == target) && survived && cleared;
+    restore_harness_queue(harness);
+    restore_dispatch_candidate(picked);
+    terminate_and_drain(*target);
+    JARVIS_ASSERT(ok);
+}
+
 } // namespace
 
 void register_sched_dispatch_path_tests() {
@@ -168,4 +303,8 @@ void register_sched_dispatch_path_tests() {
     JARVIS_REGISTER_TEST(sched_dispatch_select_segment);
     JARVIS_REGISTER_TEST(sched_dispatch_skip_detected);
     JARVIS_REGISTER_TEST(sched_dispatch_registry_math);
+    JARVIS_REGISTER_TEST(yield_to_exempts_only_target);
+    JARVIS_REGISTER_TEST(yield_to_fallback_when_head_floored);
+    JARVIS_REGISTER_TEST(yield_any_zeroes_floor);
+    JARVIS_REGISTER_TEST(yield_token_survives_unconsumed_tick);
 }

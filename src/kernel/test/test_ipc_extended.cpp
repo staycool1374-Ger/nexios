@@ -978,8 +978,7 @@ JARVIS_TEST(ipc_send_sync_reply_buffer, "PRE: none | POST: none") {
                 reply.data[b] = static_cast<uint8_t>(0xA0 + b);
             replied = IPC::send(msg.sender_id, reply);
         }
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
     JARVIS_ASSERT(replied);
@@ -989,8 +988,7 @@ JARVIS_TEST(ipc_send_sync_reply_buffer, "PRE: none | POST: none") {
             t->state == TaskState::TERMINATED ||
             t->state == TaskState::REAPED)
             break;
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
     JARVIS_ASSERT(TaskControlBlock::is_valid(t));
@@ -1040,8 +1038,7 @@ JARVIS_TEST(ipc_send_sync_user_trap_arms_direct_switch,
                 reply.data[b] = static_cast<uint8_t>(0xA0 + b);
             replied = IPC::send(msg.sender_id, reply);
         }
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
     JARVIS_ASSERT(replied);
@@ -1050,8 +1047,7 @@ JARVIS_TEST(ipc_send_sync_user_trap_arms_direct_switch,
             t->state == TaskState::TERMINATED ||
             t->state == TaskState::REAPED)
             break;
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
     JARVIS_ASSERT(TaskControlBlock::is_valid(t));

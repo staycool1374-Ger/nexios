@@ -372,7 +372,8 @@ JARVIS_TEST(scheduler_hrt_ipc_wake_latency, "PRE: none | POST: none") {
     uint64_t start = arch::Timer::ticks();
     while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) == 0 &&
            (arch::Timer::ticks() - start) < k_drive_cap_ticks) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
+        // (#801) request_yield_any: driving receiver+hammer+measurer (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 
@@ -404,6 +405,7 @@ JARVIS_TEST(scheduler_hrt_semaphore_wake_latency,
             "PRE: none | POST: none") {
     reset_latency_stats();
     static uint64_t g_acked = 0;
+    static uint64_t g_woken_id = 0; // #801: fn-ptr entry cannot capture
     static uint64_t g_recv_time = 0;
     __atomic_store_n(&g_acked, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_recv_time, 0, __ATOMIC_RELEASE);
@@ -435,6 +437,7 @@ JARVIS_TEST(scheduler_hrt_semaphore_wake_latency,
     JARVIS_ASSERT(woken != nullptr);
     JARVIS_ASSERT(Scheduler::set_sched_policy(*woken, SchedPolicy::FIXED));
     woken->user_data = &g_gate;
+    g_woken_id = woken->id;
 
     auto *measurer = TaskControlBlock::create(
         []() {
@@ -447,8 +450,8 @@ JARVIS_TEST(scheduler_hrt_semaphore_wake_latency,
                 uint64_t deadline = arch::Timer::ticks() + k_ack_wait_ticks;
                 while (__atomic_load_n(&g_acked, __ATOMIC_ACQUIRE) <= i &&
                        arch::Timer::ticks() < deadline) {
-                    __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                                     __ATOMIC_RELEASE);
+                    ::kernel::Scheduler::SwSlots::request_yield_to(
+                        g_woken_id);
                     arch::hlt();
                 }
                 if (__atomic_load_n(&g_acked, __ATOMIC_ACQUIRE) <= i) {
@@ -504,7 +507,8 @@ JARVIS_TEST(scheduler_hrt_semaphore_wake_latency,
     uint64_t start = arch::Timer::ticks();
     while (__atomic_load_n(&g_done, __ATOMIC_ACQUIRE) == 0 &&
            (arch::Timer::ticks() - start) < k_drive_cap_ticks) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
+        // (#801) request_yield_any: driving measurer+hammer to completion (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 
@@ -565,8 +569,8 @@ JARVIS_TEST(scheduler_hrt_release_jitter, "PRE: none | POST: none") {
                     __atomic_add_fetch(&g_jit_fail, 1, __ATOMIC_RELAXED);
                 uint64_t deadline = arch::Timer::ticks() + 3;
                 while (arch::Timer::ticks() < deadline) {
-                    __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                                     __ATOMIC_RELEASE);
+                    // (#801) request_yield_any: periodic yields ticks; measurer runs too (#801)
+                    ::kernel::Scheduler::SwSlots::request_yield_any();
                     arch::hlt();
                 }
             }
@@ -583,7 +587,8 @@ JARVIS_TEST(scheduler_hrt_release_jitter, "PRE: none | POST: none") {
     uint64_t start = arch::Timer::ticks();
     while (__atomic_load_n(&g_done_jit, __ATOMIC_ACQUIRE) == 0 &&
            (arch::Timer::ticks() - start) < k_drive_cap_ticks) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
+        // (#801) request_yield_any: driving measurer+periodic to completion (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 

@@ -173,8 +173,7 @@ void spin_probe(TaskControlBlock *t, int bound = 20000) {
             break;
         if ((i % 2000) == 0)
             Logger::info("guard-e2e: waiting for probe, iter=%d", i);
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
 }
@@ -235,8 +234,7 @@ JARVIS_TEST(aarch64_elf_guard_abort_e2e_halt, "PRE: none | POST: none") {
             Logger::info("guard-e2e-halt: iter=%d halt=%lu state=%u", i,
                          kernel::debug::test_crash_halt_count(),
                          static_cast<unsigned>(t->state));
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        ::kernel::Scheduler::SwSlots::request_yield_to(t->id);
         arch::hlt();
     }
     stack_overflow_hook_set_force_false(false);

@@ -115,8 +115,7 @@ void tcb_wait_settled(TaskControlBlock *target) {
          i < 1000 && target->state != TaskState::TERMINATED &&
          target->state != TaskState::BLOCKED;
          ++i) {
-        __atomic_store_n(&kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELAXED);
+        ::kernel::Scheduler::SwSlots::request_yield_to(target->id);
         arch::hlt();
         ++g_tcb_wait_spins;
     }

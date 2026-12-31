@@ -680,8 +680,8 @@ template <typename Pred> bool wait_until(Pred pred, uint64_t budget_ticks) {
     while (!pred()) {
         if (arch::Timer::ticks() >= deadline)
             return false;
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        // (#801) request_yield_any: wait_until predicate; peer varies (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
     return true;

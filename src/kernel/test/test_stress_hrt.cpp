@@ -320,7 +320,8 @@ JARVIS_TEST(stress_hrt_ipc_latency_hard_bound, "PRE: none | POST: none") {
     uint64_t start = arch::Timer::ticks();
     while (__atomic_load_n(&g_rt_done, __ATOMIC_ACQUIRE) == 0 &&
            (arch::Timer::ticks() - start) < 30000) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true, __ATOMIC_RELEASE);
+        // (#801) request_yield_any: hammer+rt must both run under load (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 

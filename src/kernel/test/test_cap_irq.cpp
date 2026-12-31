@@ -135,14 +135,14 @@ void irq_waiter_entry_cfg() {
 }
 
 /// @brief Busy-wait that yields to the scheduler exactly like
-///        wait_for_termination_safe: re-arms scheduler_need_resched and
+///        wait_for_termination_safe: re-arms an explicit yield token (#801)
 ///        hlts, so the timer ISR can dispatch the cooperating peer task.
 ///        Deterministic under the deferred-switch model (an arch::pause()
 ///        spin does not reliably yield to a higher-priority peer).
 template <typename Pred> inline void yield_wait_until(Pred cond) {
     while (!cond()) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        // (#801) request_yield_any: drive_until predicate; peer varies (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 }

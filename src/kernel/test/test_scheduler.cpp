@@ -82,8 +82,9 @@ void scheduler_waitpid_child_entry() {
     constexpr uint64_t CHILD_WAIT_TICKS = 400ULL;
     while (!parent_blocked() &&
            arch::Timer::ticks() - ticks0 < CHILD_WAIT_TICKS) {
-        __atomic_store_n(&Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        if (p != nullptr) {
+            ::kernel::Scheduler::SwSlots::request_yield_to(p->id);
+        }
         arch::hlt();
     }
     Scheduler::terminate(*Scheduler::current_task(),

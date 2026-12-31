@@ -110,8 +110,8 @@ TaskControlBlock *load_pager_probe() {
 /// @brief Drives the scheduler until @p cond (a lambda) is true or bounded.
 template <typename F> void drive_until(F cond, int limit = 10000) {
     for (int i = 0; i < limit && !cond(); ++i) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        // (#801) request_yield_any: wait_until predicate; peer varies (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 }

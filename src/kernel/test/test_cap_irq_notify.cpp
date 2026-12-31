@@ -69,8 +69,8 @@ uint64_t g_notify_val = 0;
 ///        hlts, so the timer ISR can dispatch the cooperating peer task.
 template <typename Pred> inline void yield_wait_until(Pred cond) {
     while (!cond()) {
-        __atomic_store_n(&::kernel::Scheduler::SwSlots::need_resched(), true,
-                         __ATOMIC_RELEASE);
+        // (#801) request_yield_any: drive_until predicate; peer varies (#801)
+        ::kernel::Scheduler::SwSlots::request_yield_any();
         arch::hlt();
     }
 }
