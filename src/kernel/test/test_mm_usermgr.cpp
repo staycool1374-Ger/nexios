@@ -40,10 +40,18 @@
 #include <kernel/memory/address.hpp>
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/untyped_handover.hpp>
+#include <kernel/memory/mem_mgr_return.hpp>
+#include <kernel/cap/cap.hpp>
+#include <kernel/cap/cap_types.hpp>
+#include <kernel/cap/untyped.hpp>
+#include <kernel/syscall/syscall.hpp>
+#include <kernel/syscall/syscall_errors.hpp>
 #include <kernel/task/boot_sdf.hpp>
+#include <kernel/task/task.hpp>
 #include <kernel/arch/hal/timer.hpp>
 #include <kernel/task/scheduler.hpp>
 #include <kernel/test/test_isolate.hpp>
+#include <kernel/test/test_sched_helpers.hpp>
 
 using namespace kernel;
 
@@ -125,6 +133,19 @@ void test_mm_usermgr_arch_parity() {
     static_assert(sdf::kMemMgrRowMaxCaps + sdf::kMemMgrReservedSlots ==
                       CONFIG_CSLOT_COUNT,
                   "row budget must partition the CSpace");
+    // #811 B1 Q-4=B v2 gift-ring wire invariants (identical on every arch).
+    static_assert(sdf::kMemMapMagic == 0x4D454D52u, "v2 map magic");
+    static_assert(sizeof(sdf::MemGiftDesc) == 24, "MemGiftDesc must be 24 B");
+    static_assert(sizeof(sdf::MemMapPage) == 2408, "MemMapPage v2 wire size");
+    static_assert(__builtin_offsetof(sdf::MemMapPage, gift_head) == 2104,
+                  "v2 gift_head offset");
+    static_assert(__builtin_offsetof(sdf::MemMapPage, gift_tail) == 2108,
+                  "v2 gift_tail offset");
+    static_assert(__builtin_offsetof(sdf::MemMapPage, gift_count) == 2112,
+                  "v2 gift_count offset");
+    static_assert(__builtin_offsetof(sdf::MemMapPage, gifts) == 2120,
+                  "v2 gifts offset");
+    static_assert(sdf::kMemMapPageGiftCap == 12, "4 return + 8 donation");
     JARVIS_ASSERT(CONFIG_MEM_MGR_MAX_RUNS >= 1 &&
                   CONFIG_MEM_MGR_MAX_RUNS <= 32);
     JARVIS_ASSERT_EQ(16ULL, sdf::kMemMgrClientCapBudget);
@@ -394,6 +415,330 @@ void test_mm_usermgr_no_brk() {
     JARVIS_TEST_PASS();
 }
 
+// ---- #811 B1 (Q-4=B): UNTYPED_RETURN 111 + v2 gift ring ----
+
+TaskControlBlock *b1_syscall_task(void (*entry)()) {
+    // ON builds with mem-mgr bootstrap take a large contiguous PMM reserve,
+    // so snapshot_create() can fail (isolation disabled): make each B1 leg
+    // self-quiescing instead of relying on snapshot_restore() between legs.
+    mem_mgr_return::snapshot_reset();
+    auto *t = TaskControlBlock::create(entry, 11, 10);
+    if (t == nullptr)
+        return nullptr;
+    Scheduler::add_task(*t);
+    Scheduler::reschedule();
+    kernel::test::wait_for_termination_safe(t);
+    return t;
+}
+
+void b1_release_task(TaskControlBlock *t) {
+    if (t == nullptr)
+        return;
+    kernel::test::terminate_if_live(t);
+    Scheduler::drain_zombie_list();
+}
+
+struct B1Result {
+    uint64_t ret = 0;
+    uint64_t handle = 0;
+    uint64_t client_id = 0;
+    uint32_t slot = 0xFFFFFFFFu;
+    uint32_t gen = 0;
+    uint32_t pending = 0;
+    bool cap_intact = false;
+    bool ran = false;
+    bool deny_ran = false;
+};
+B1Result g_b1;
+uint64_t g_b1_flags_ret = 0;
+
+#if CONFIG_MEM_MGR_SRV
+const untyped_handover::HandoverRun *b1_handover_run() {
+    if (untyped_handover::status().runs_total == 0)
+        return nullptr;
+    const auto *run = untyped_handover::region(0);
+    if (run == nullptr || run->obj == nullptr || run->pages == 0)
+        return nullptr;
+    return run;
+}
+
+const sdf::MemMapPage *b1_map_page() {
+    uint64_t phys = 0;
+    uint64_t pages = 0;
+    if (!sdf::sdf_role_frame(sdf::PdRole::MEM_MGR, 0, phys, pages) ||
+        phys == 0 || pages != 1)
+        return nullptr;
+    return reinterpret_cast<const sdf::MemMapPage *>(arch::HHDM_OFFSET + phys);
+}
+
+/// @brief Install @p n distinct handles to the same handover-origin Untyped
+///        into the task's CSpace, then call UNTYPED_RETURN on each.
+void b1_gift_n(uint32_t n) {
+    auto *cur = Scheduler::current_task();
+    cur->ensure_cspace();
+    cap::CNode *cs = cur->get_cspace();
+    const auto *run = b1_handover_run();
+    g_b1.client_id = cur->id;
+    if (cs == nullptr || run == nullptr)
+        return;
+    uint64_t handles[CONFIG_MEM_MGR_RETURN_SLOTS + 1] = {};
+    uint32_t slots[CONFIG_MEM_MGR_RETURN_SLOTS + 1] = {};
+    uint32_t gens[CONFIG_MEM_MGR_RETURN_SLOTS + 1] = {};
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t gen = 0;
+        const int idx = cs->install(
+            run->obj, cap::CapType::Untyped,
+            cap::CapRights::READ | cap::CapRights::WRITE, &gen);
+        if (idx < 0)
+            break;
+        slots[i] = static_cast<uint32_t>(idx);
+        gens[i] = gen;
+        handles[i] = cap::encode_user_handle(cs->cspace_id, idx, gen);
+    }
+    for (uint32_t i = 0; i < n && handles[i] != 0; ++i) {
+        g_b1.slot = slots[i];
+        g_b1.gen = gens[i];
+        g_b1.handle = handles[i];
+        g_b1.ret = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN),
+            handles[i], 0, 0, 0, nullptr);
+        g_b1.cap_intact =
+            (cs->peek(slots[i], cap::CapType::Untyped) == run->obj);
+        g_b1.ran = true;
+    }
+    g_b1.pending = mem_mgr_return::pending_count();
+    for (uint32_t i = 0; i < n; ++i) {
+        if (handles[i] != 0)
+            cs->remove(slots[i]);
+    }
+}
+#endif // CONFIG_MEM_MGR_SRV
+
+void test_mm_usermgr_untyped_return_install() {
+    g_b1 = B1Result{};
+#if CONFIG_MEM_MGR_SRV
+    auto *t = b1_syscall_task([]() { b1_gift_n(1); });
+    JARVIS_ASSERT(t != nullptr);
+    if (b1_handover_run() != nullptr && b1_map_page() != nullptr) {
+        JARVIS_ASSERT(g_b1.ran);
+        uint32_t slot = 0;
+        uint64_t seq = 0;
+        uint16_t gen = 0;
+        mem_mgr_return::unpack_receipt(g_b1.ret, slot, seq, gen);
+        JARVIS_ASSERT(slot < CONFIG_MEM_MGR_RETURN_SLOTS);
+        JARVIS_ASSERT_EQ(1ULL, seq);
+        JARVIS_ASSERT_EQ(static_cast<uint64_t>(g_b1.gen),
+                         static_cast<uint64_t>(gen));
+        JARVIS_ASSERT_EQ(mem_mgr_return::pack_receipt(slot, seq, gen),
+                         g_b1.ret);
+        JARVIS_ASSERT(g_b1.cap_intact);
+        JARVIS_ASSERT_EQ(1U, g_b1.pending);
+        const sdf::MemMapPage *page = b1_map_page();
+        const sdf::MemGiftDesc &desc =
+            page->gifts[(page->gift_tail - 1U) % sdf::kMemMapPageGiftCap];
+        JARVIS_ASSERT_EQ(1U, page->gift_count);
+        JARVIS_ASSERT_EQ(g_b1.ret, desc.receipt);
+        JARVIS_ASSERT_EQ(g_b1.handle, desc.handle);
+        JARVIS_ASSERT_EQ(0U, desc.origin);
+        JARVIS_ASSERT_EQ(g_b1.client_id, desc.client_id);
+    }
+    b1_release_task(t);
+#else
+    // OFF build: the syscall handler is live, but no handover ring exists.
+    auto *t = b1_syscall_task([]() {
+        g_b1.ret = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN), ~0ULL, 0, 0,
+            0, nullptr);
+        g_b1.ran = true;
+    });
+    JARVIS_ASSERT(t != nullptr);
+    JARVIS_ASSERT(g_b1.ran);
+    JARVIS_ASSERT_EQ(cap::MEM_RETURN_BAD_HANDLE, g_b1.ret);
+    JARVIS_ASSERT_EQ(0U, mem_mgr_return::pending_count());
+    b1_release_task(t);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+void test_mm_usermgr_untyped_return_deny() {
+    g_b1 = B1Result{};
+    g_b1_flags_ret = 0;
+    mem_mgr_return::snapshot_reset();
+    auto *t = b1_syscall_task([]() {
+        g_b1.ret = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN), ~0ULL, 0, 0,
+            0, nullptr);
+        g_b1_flags_ret = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN), ~0ULL, 1, 0,
+            0, nullptr);
+        g_b1.ran = true;
+#if CONFIG_MEM_MGR_SRV
+        // Handover-origin provenance is address-based (is_handover_origin):
+        // a duplicate handle already named by an active receipt slot must be
+        // denied with NOT_OWNED while the caller's cap stays intact.
+        auto *cur = Scheduler::current_task();
+        cur->ensure_cspace();
+        cap::CNode *cs = cur->get_cspace();
+        const auto *run = b1_handover_run();
+        if (cs != nullptr && run != nullptr) {
+            uint32_t gen = 0;
+            const int idx = cs->install(
+                run->obj, cap::CapType::Untyped,
+                cap::CapRights::READ | cap::CapRights::WRITE, &gen);
+            if (idx >= 0) {
+                const uint64_t h = cap::encode_user_handle(
+                    cs->cspace_id, idx, gen);
+                g_b1.ret = Syscall::handle(
+                    static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN), h,
+                    0, 0, 0, nullptr);
+                g_b1.handle = Syscall::handle(
+                    static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN), h,
+                    0, 0, 0, nullptr);
+                g_b1.cap_intact =
+                    (cs->peek(static_cast<uint32_t>(idx),
+                              cap::CapType::Untyped) == run->obj);
+                g_b1.pending = mem_mgr_return::pending_count();
+                g_b1.deny_ran = true;
+                cs->remove(static_cast<uint32_t>(idx));
+            }
+        }
+#endif
+    });
+    JARVIS_ASSERT(t != nullptr);
+    JARVIS_ASSERT(g_b1.ran);
+#if CONFIG_MEM_MGR_SRV
+    JARVIS_ASSERT(g_b1.deny_ran);
+    JARVIS_ASSERT(g_b1.deny_ran);
+    // First call installed one gift; the duplicate-handle call was denied
+    // with NOT_OWNED, the cap intact and no second gift published.
+    uint32_t rslot = 0;
+    uint64_t rseq = 0;
+    uint16_t rgen = 0;
+    mem_mgr_return::unpack_receipt(g_b1.ret, rslot, rseq, rgen);
+    JARVIS_ASSERT(rslot < CONFIG_MEM_MGR_RETURN_SLOTS && rseq >= 1);
+    JARVIS_ASSERT_EQ(cap::MEM_RETURN_NOT_OWNED, g_b1.handle);
+    JARVIS_ASSERT(g_b1.cap_intact);
+    JARVIS_ASSERT_FMT(g_b1.pending == 1U,
+                      "pending gifts after double-handle deny = %u",
+                      g_b1.pending);
+#else
+    JARVIS_ASSERT_EQ(cap::MEM_RETURN_BAD_HANDLE, g_b1.ret);
+    JARVIS_ASSERT_EQ(0U, mem_mgr_return::pending_count());
+#endif
+    JARVIS_ASSERT_EQ(errors::SYS_ERR_GENERIC_FAIL, g_b1_flags_ret);
+    b1_release_task(t);
+    JARVIS_TEST_PASS();
+}
+
+void test_mm_usermgr_return_slot_full() {
+#if CONFIG_MEM_MGR_SRV
+    const uint64_t pages_before = untyped_handover::status().pages_handed;
+    g_b1 = B1Result{};
+    auto *t = b1_syscall_task([]() { b1_gift_n(CONFIG_MEM_MGR_RETURN_SLOTS + 1); });
+    JARVIS_ASSERT(t != nullptr);
+    if (b1_handover_run() != nullptr && b1_map_page() != nullptr) {
+        JARVIS_ASSERT(g_b1.ran);
+        // First CONFIG_MEM_MGR_RETURN_SLOTS gifts succeed; the (N+1)-th
+        // hits receipt-slot exhaustion without moving any frame.
+        JARVIS_ASSERT_EQ(cap::MEM_RETURN_SLOT_FULL, g_b1.ret);
+        JARVIS_ASSERT(g_b1.cap_intact);
+        JARVIS_ASSERT_EQ(CONFIG_MEM_MGR_RETURN_SLOTS, g_b1.pending);
+        const sdf::MemMapPage *page = b1_map_page();
+        JARVIS_ASSERT_EQ(static_cast<uint32_t>(CONFIG_MEM_MGR_RETURN_SLOTS),
+                         page->gift_count);
+        JARVIS_ASSERT_EQ(pages_before,
+                         untyped_handover::status().pages_handed);
+        JARVIS_ASSERT_EQ(b1_handover_run()->phys, b1_handover_run()->obj->phys);
+    }
+    b1_release_task(t);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+/// @brief Mandatory QE wiring check: snapshot_restore() drains the v2 ring,
+///        releases strong donation refs and clears claim cells (rt delta 0).
+void test_mm_usermgr_snapshot_quiesce() {
+#if CONFIG_MEM_MGR_SRV
+    const auto *run = b1_handover_run();
+    if (run != nullptr && b1_map_page() != nullptr) {
+        g_b1 = B1Result{};
+        auto *t = b1_syscall_task([]() {
+            auto *cur = Scheduler::current_task();
+            cur->ensure_cspace();
+            cap::CNode *cs = cur->get_cspace();
+            const auto *r = b1_handover_run();
+            if (cs == nullptr || r == nullptr)
+                return;
+            uint32_t gen = 0;
+            const int idx = cs->install(
+                r->obj, cap::CapType::Untyped,
+                cap::CapRights::READ | cap::CapRights::WRITE, &gen);
+            if (idx < 0)
+                return;
+            const uint64_t h = cap::encode_user_handle(cs->cspace_id, idx, gen);
+            uint64_t receipt = 0;
+            // origin=1 exercises the strong-ref donation ring.
+            g_b1.ret = static_cast<uint64_t>(mem_mgr_return::install_gift(
+                *cs, h, *r->obj, 1U, cur->id, receipt));
+            g_b1.ran = true;
+            g_b1.pending = mem_mgr_return::pending_count();
+            cs->remove(static_cast<uint32_t>(idx));
+        });
+        JARVIS_ASSERT(t != nullptr);
+        JARVIS_ASSERT(g_b1.ran);
+        JARVIS_ASSERT_FMT(g_b1.ret == 0ULL,
+                          "install_gift(origin=1) status = %lx", g_b1.ret);
+        JARVIS_ASSERT_EQ(1U, g_b1.pending);
+        // Explicit quiesce; harness snapshot_restore() also invokes it.
+        mem_mgr_return::snapshot_reset();
+        const sdf::MemMapPage *page = b1_map_page();
+        JARVIS_ASSERT_EQ(0U, mem_mgr_return::pending_count());
+        JARVIS_ASSERT_EQ(0U, page->gift_head);
+        JARVIS_ASSERT_EQ(0U, page->gift_tail);
+        JARVIS_ASSERT_EQ(0U, page->gift_count);
+        b1_release_task(t);
+    }
+#endif
+    mem_mgr_return::snapshot_reset();
+    JARVIS_ASSERT_EQ(0U, mem_mgr_return::pending_count());
+    JARVIS_TEST_PASS();
+}
+
+void test_mm_usermgr_abi_surface() {
+    static_assert(static_cast<uint64_t>(SyscallNumber::FRAME_CREATE) == 63ULL,
+                  "slot 63 FRAME_CREATE (retires at C1, #811)");
+    static_assert(static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN) ==
+                      111ULL,
+                  "slot 111 UNTYPED_RETURN (#811)");
+    static_assert(static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL) == 112ULL,
+                  "NEXIOS_ABI 1.1 surface bound");
+    static_assert(sdf::kMemMapMagic == 0x4D454D52u, "Q-4=B v2 magic");
+    static_assert(sizeof(sdf::MemGiftDesc) == 24, "v2 descriptor size");
+    static_assert(sizeof(sdf::MemMapPage) == 2408, "v2 map page size");
+    static_assert(CONFIG_MEM_MGR_RETURN_SLOTS == 4 &&
+                      CONFIG_MEM_MGR_DONATION_RING == 8,
+                  "v2 gift ring capacity 4+8");
+    g_b1 = B1Result{};
+    auto *t = b1_syscall_task([]() {
+        g_b1.ret = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::ABI_VERSION), 0, 0, 0, 0,
+            nullptr);
+        g_b1.handle = Syscall::handle(
+            static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN), ~0ULL, 0, 0,
+            0, nullptr);
+        g_b1.ran = true;
+    });
+    JARVIS_ASSERT(t != nullptr);
+    JARVIS_ASSERT(g_b1.ran);
+    JARVIS_ASSERT_FMT(g_b1.ret == 0x10001ULL,
+                      "ABI_VERSION returned %lx, want 0x10001", g_b1.ret);
+    // Typed MEM_RETURN_BAD_HANDLE proves slot 111 is sys_untyped_return,
+    // not the fail-closed sys_unimplemented handler.
+    JARVIS_ASSERT_EQ(cap::MEM_RETURN_BAD_HANDLE, g_b1.handle);
+    b1_release_task(t);
+    JARVIS_TEST_PASS();
+}
+
 } // namespace
 
 void register_mm_usermgr_tests() {
@@ -421,5 +766,16 @@ void register_mm_usermgr_tests() {
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_alloc_no_pmm_delta,
                                kernel::test::TF_RELEASE);
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_no_brk,
+                               kernel::test::TF_RELEASE);
+    // #811 B1 (Q-4=B) kernel reclaim transport legs.
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_untyped_return_install,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_untyped_return_deny,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_return_slot_full,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_snapshot_quiesce,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_abi_surface,
                                kernel::test::TF_RELEASE);
 }

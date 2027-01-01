@@ -70,6 +70,41 @@ def layout(fields):
     return total, offsets
 
 
+def page_layout(text, macros):
+    """Compute MemMapPage v2 field offsets including fixed-size arrays."""
+    body = re.search(r"struct\s+MemMapPage\s*\{(.*?)\n\};", text, re.S)
+    if not body:
+        return None
+    sizes = dict(TYPE_SIZE)
+    sizes["MemMapEntry"] = sizes["struct MemMapEntry"] = 32
+    sizes["MemGiftDesc"] = sizes["struct MemGiftDesc"] = 24
+    pattern = (r"\b(uint8_t|int8_t|uint16_t|int16_t|uint32_t|int32_t|"
+               r"uint64_t|int64_t|struct\s+MemMapEntry|MemMapEntry|"
+               r"struct\s+MemGiftDesc|MemGiftDesc)\s+(\w+)"
+               r"\s*(?:\[([^\]]+)\])?\s*(?:=\s*[^;]+)?\s*;")
+    off = 0
+    max_align = 1
+    offsets = {}
+    for typ, name, count in re.findall(pattern, body.group(1)):
+        key = " ".join(typ.split())
+        if key not in sizes:
+            continue
+        size = sizes[key]
+        align = min(size, 8)
+        max_align = max(max_align, align)
+        off = (off + align - 1) // align * align
+        offsets[name] = off
+        elems = 1
+        if count:
+            count = count.strip()
+            elems = macros.get(count, int(count) if count.isdigit() else None)
+            if elems is None:
+                return None
+        off += size * elems
+    total = (off + max_align - 1) // max_align * max_align
+    return total, offsets
+
+
 def main():
     failures = []
     hpp = KERNEL_HPP.read_text()
@@ -164,14 +199,44 @@ def main():
             failures.append("kind %s mismatch: kernel=%d pd=%r"
                             % (name, val, u_kinds.get(name)))
 
-    # Map magic/stride and badge pins.
-    if kernel_value(hpp, "kMemMapMagic") != "0x4D454D51u":
+    # Map magic/stride and badge pins (Q-4=B v2 magic: 0x4D454D52).
+    if kernel_value(hpp, "kMemMapMagic") != "0x4D454D52u":
         failures.append("kMemMapMagic pin mismatch")
-    if "MEM_MAP_MAGIC 0x4D454D51UL" not in pd_c:
+    if "MEM_MAP_MAGIC 0x4D454D52UL" not in pd_c:
         failures.append("PD MEM_MAP_MAGIC pin mismatch")
     if kernel_value(hpp, "kMemMgrDoorbellBadge") != "0x4D01u" or \
             kernel_value(hpp, "kMemMgrPressureBadge") != "0x4D02u":
         failures.append("mem-mgr endpoint badge pin mismatch")
+
+    # Q-4=B v2 gift-ring wire pins (kernel header vs userspace PD).
+    if "sizeof(MemGiftDesc) == 24" not in hpp:
+        failures.append("kernel sizeof(MemGiftDesc) == 24 pin missing")
+    if [n for _, n in (struct_fields(hpp, "MemGiftDesc") or [])] != \
+            [n for _, n in (struct_fields(pd_c, "MemGiftDesc") or [])]:
+        failures.append("MemGiftDesc field order mismatch")
+    g_size, _ = layout(struct_fields(hpp, "MemGiftDesc") or [])
+    if g_size != 24:
+        failures.append("MemGiftDesc layout size %d != 24" % g_size)
+    macros = {"CONFIG_MEM_HANDOVER_MAX_RUNS": 64,
+              "MEM_MGR_MAX_ENTRIES": 64,
+              "CONFIG_MEM_MGR_RETURN_SLOTS": 4,
+              "CONFIG_MEM_MGR_DONATION_RING": 8,
+              "kMemMapPageGiftCap": 12}
+    want_page = {"gift_head": 2104, "gift_tail": 2108,
+                 "gift_count": 2112, "gifts": 2120}
+    for label, text in (("kernel", hpp), ("PD", pd_c)):
+        res = page_layout(text, macros)
+        if not res:
+            failures.append("%s MemMapPage v2 layout not parsed" % label)
+            continue
+        size, offs = res
+        for field, want in want_page.items():
+            if offs.get(field) != want:
+                failures.append("%s MemMapPage.%s offset %r != %d"
+                                % (label, field, offs.get(field), want))
+        if size != 2408 or size > 4096:
+            failures.append("%s MemMapPage size %d != 2408 (<= 4096)"
+                            % (label, size))
 
     if failures:
         for line in failures:

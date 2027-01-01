@@ -69,6 +69,7 @@
 #include <kernel/cap/carve_binding.hpp>
 #include <kernel/cap/frame_foreign_map.hpp>
 #include <kernel/proc/proc_tcb_caps.hpp>
+#include <kernel/memory/mem_mgr_return.hpp>
 #include <kernel/cap/frame_map.hpp>
 #include <kernel/ipc/death_notify.hpp>
 #include <kernel/memory/mem_pressure.hpp>
@@ -2416,6 +2417,10 @@ bool snapshot_restore(const char *test_name) {
     // MemPool objects rewound below, so drop the index HERE with the
     // other registries (contract: wrappers already gone at rewind).
     kernel::proc::proc_tcb_caps::snapshot_reset();
+    // #811 B1: drain the Q-4=B v2 gift ring, release strong refs and clear
+    // claim cells before the MemPool refcount rewind (same pin-release
+    // ordering as the cap registries above).
+    kernel::mem_mgr_return::snapshot_reset();
     // Issue #640: the R-MEM supervisor slot is a stored claim outside
     // the snapshot; the M5 boot supervisor registers once, so an un-reset
     // slot fail-closes every later register_supervisor() while the

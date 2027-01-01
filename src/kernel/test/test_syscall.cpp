@@ -1045,7 +1045,7 @@ JARVIS_TEST(syscall_error_string_maps, "PRE: none | POST: none") {
 //           their 0.1 start values; any bump updates header and test.
 // Input: Static enum asserts for the band boundaries (literals cite
 //        syscall.h lines); dispatched task calls Syscall::handle(84).
-// Expect: All mirror pairs equal; version == 0x10000; MAX_SYSCALL > 79
+// Expect: All mirror pairs equal; version == 0x10001; MAX_SYSCALL > 79
 //         (table grew past the frozen band — SYS_MAX drift is issue
 //         material, not pinned here); retired slot 36 -> -38 (ENOSYS).
 // Depends: SyscallNumber, Syscall::sys_abi_version.
@@ -1095,7 +1095,9 @@ JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(108ULL, static_cast<uint64_t>(SyscallNumber::SC_BIND));
     JARVIS_ASSERT_EQ(109ULL, static_cast<uint64_t>(SyscallNumber::SC_UNBIND));
     JARVIS_ASSERT_EQ(110ULL, static_cast<uint64_t>(SyscallNumber::SC_DONATE));
-    JARVIS_ASSERT_EQ(111ULL, static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
+    JARVIS_ASSERT_EQ(111ULL,
+                     static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN));
+    JARVIS_ASSERT_EQ(112ULL, static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_ASSERT(static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL) > 79ULL);
     auto *t = run_syscall_task([]() {
         g_ver = Syscall::handle(
@@ -1104,8 +1106,8 @@ JARVIS_TEST(syscall_abi_surface_mirror_and_version, "PRE: none | POST: none") {
         g_pause_ret = Syscall::handle(36, 0, 0, 0, 0, nullptr);
     });
     JARVIS_ASSERT(t != nullptr);
-    JARVIS_ASSERT_FMT(g_ver == 0x10000ULL,
-                      "ABI_VERSION returned %lx, want 0x10000", g_ver);
+    JARVIS_ASSERT_FMT(g_ver == 0x10001ULL,
+                      "ABI_VERSION returned %lx, want 0x10001", g_ver);
     // F20 (#572): retired PAUSE slot 36 fails closed with Linux ENOSYS.
     JARVIS_ASSERT_FMT(g_pause_ret == static_cast<uint64_t>(-38),
                       "PAUSE(36) returned %lx, want -38 (ENOSYS)",
@@ -1167,7 +1169,8 @@ constexpr uint64_t k_abi_surface[] = {
     abi_num(SN::THREAD_WRAP), abi_num(SN::REPLY_RECV), abi_num(SN::CAP_DELETE), abi_num(SN::TCB_CONFIGURE),
     abi_num(SN::TCB_SUSPEND), abi_num(SN::TCB_RESUME), abi_num(SN::VSPACE_MAP), abi_num(SN::VSPACE_FRAME_MAP),
     abi_num(SN::VSPACE_ACTIVATE), abi_num(SN::MEM_PRESSURE_WATCH), abi_num(SN::MEM_PRESSURE_RECV), abi_num(SN::HEALTH_STATUS),
-    abi_num(SN::SC_BIND), abi_num(SN::SC_UNBIND), abi_num(SN::SC_DONATE), abi_num(SN::MAX_SYSCALL),
+    abi_num(SN::SC_BIND), abi_num(SN::SC_UNBIND), abi_num(SN::SC_DONATE),
+    abi_num(SN::UNTYPED_RETURN), abi_num(SN::MAX_SYSCALL),
 };
 
 constexpr size_t k_abi_surface_count =
@@ -1185,8 +1188,11 @@ constexpr uint64_t abi_surface_checksum() {
     return hash;
 }
 
-// Recorded 2026-12-23 with NEXIOS_ABI 1.0 (MAX_SYSCALL = 111).
-constexpr uint64_t k_recorded_abi_surface_checksum = 0x9e4a4e4b06727425ULL;
+// User ABI changelog (#746):
+//   2026-12-23  v1.0  MAX_SYSCALL = 111 (frozen surface 0..110 + sentinel)
+//   2027-01-01  v1.1  +111 UNTYPED_RETURN (#811 Stage B), MAX_SYSCALL = 112
+// Recorded 2027-01-01 with NEXIOS_ABI 1.1 (MAX_SYSCALL = 112).
+constexpr uint64_t k_recorded_abi_surface_checksum = 0xabf76eebd7bc90f5ULL;
 
 static_assert(abi_surface_checksum() == k_recorded_abi_surface_checksum,
               "user ABI surface changed: bump NEXIOS_ABI_* in "
@@ -1196,7 +1202,7 @@ static_assert(abi_surface_checksum() == k_recorded_abi_surface_checksum,
 
 // Mirrors src/libc/syscall.h:431-432 (see note above).
 constexpr uint64_t k_abi_major_mirror = 1;
-constexpr uint64_t k_abi_minor_mirror = 0;
+constexpr uint64_t k_abi_minor_mirror = 1;
 constexpr uint64_t k_abi_version_mirror =
     (k_abi_major_mirror << 16) | k_abi_minor_mirror;
 
@@ -1205,13 +1211,13 @@ constexpr uint64_t k_abi_version_mirror =
 // Runmode: kernel
 // Testidea: The ABI_VERSION query agrees with the version macros and with
 //           the recorded user-ABI surface (issue #746): handler value ==
-//           (NEXIOS_ABI_MAJOR << 16) | NEXIOS_ABI_MINOR == 0x10000, the
+//           (NEXIOS_ABI_MAJOR << 16) | NEXIOS_ABI_MINOR == 0x10001, the
 //           syscall number matches the libc SYS_ABI_VERSION slot, the
 //           surface is contiguous 0..MAX_SYSCALL-1, and the query ignores
 //           its arguments (constant, allocation-free return).
 // Input: Dispatched task calls Syscall::handle(ABI_VERSION) with zero and
 //        with garbage args; compile-time surface checksum above.
-// Expect: Both calls return 0x10000 == macro mirror; every recorded
+// Expect: Both calls return 0x10001 == macro mirror; every recorded
 //         surface entry equals its index; MAX_SYSCALL is the sentinel.
 // Depends: SyscallNumber, Syscall::sys_abi_version, issue #746 record.
 JARVIS_TEST(syscall_abi_version_macro_agreement, "PRE: none | POST: none") {
@@ -1232,8 +1238,8 @@ JARVIS_TEST(syscall_abi_version_macro_agreement, "PRE: none | POST: none") {
                      static_cast<uint64_t>(SyscallNumber::ABI_VERSION));
     // Handler == macro mirror (src/libc/syscall.h NEXIOS_ABI_*).
     JARVIS_ASSERT_EQ(k_abi_version_mirror, g_abi_zero);
-    // Documented v1.0 value; any bump updates the mirror + this pin.
-    JARVIS_ASSERT_EQ(0x10000ULL, g_abi_zero);
+    // Documented v1.1 value; any bump updates the mirror + this pin.
+    JARVIS_ASSERT_EQ(0x10001ULL, g_abi_zero);
     // Pure query: args/regs are ignored, same constant back.
     JARVIS_ASSERT_EQ(g_abi_zero, g_abi_garbage);
     // Surface record is the contiguous user band 0..MAX_SYSCALL-1 plus the

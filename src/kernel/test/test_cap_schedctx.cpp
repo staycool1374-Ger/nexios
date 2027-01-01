@@ -142,7 +142,7 @@ JARVIS_TEST(cap_schedctx_birth_metadata_roundtrip,
 // Testidea: N7-N9 syscall numbers and error mapping are stable; malformed
 //           SC_BIND/SC_UNBIND/SC_DONATE calls return typed errors.
 // Input: Syscall::handle with number 108/109/110 and invalid arguments.
-// Expect: MAX_SYSCALL == 111; no kernel panic; known typed error numbers.
+// Expect: MAX_SYSCALL == 112; no kernel panic; known typed error numbers.
 // Depends: SyscallNumber, sys_sc_bind/unbind/donate
 JARVIS_TEST(cap_schedctx_syscall_surface,
             "PRE: none | POST: none") {
@@ -153,6 +153,8 @@ JARVIS_TEST(cap_schedctx_syscall_surface,
     JARVIS_ASSERT_EQ(110ULL,
                      static_cast<uint64_t>(SyscallNumber::SC_DONATE));
     JARVIS_ASSERT_EQ(111ULL,
+                     static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN));
+    JARVIS_ASSERT_EQ(112ULL,
                      static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     // SC_BIND with (arg2 != 0) != (arg3 != 0) -> INVALID_ARGS (1301).
     const uint64_t rc = Syscall::handle(

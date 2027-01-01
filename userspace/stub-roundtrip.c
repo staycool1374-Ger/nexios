@@ -18,7 +18,7 @@
 #define PROBE_EINVAL 22
 // Clock id 1 (MONOTONIC), matching the test_posix_time timer_create use.
 #define PROBE_CLOCK_MONOTONIC 1
-#define PROBE_ABI_EXPECTED 0x10000
+#define PROBE_ABI_EXPECTED 0x10001
 #define PROBE_SENTINEL 0xA5A5A5A5A5A5A5A5ULL
 
 int main(void) {

@@ -2114,14 +2114,14 @@ JARVIS_TEST(tcb_config_unsupported_and_bad_mask, "PRE: none | POST: none") {
 
 // Runmode: kernel
 // Testidea: F4 syscall surface — 99/100/101 dispatch through
-//        Syscall::handle; MAX_SYSCALL == 111 with #190 SchedContext
-//        syscalls 108-110; 111 rejected past-MAX; ABI unchanged.
-// Input: handle(99/100/101, ...) reachable; MAX pin; 111 probe.
-// Expect: Dispatch works with typed codes; MAX == 111; 111 ->
-//        GENERIC_FAIL; ABI 0x10000.
+//        Syscall::handle; MAX_SYSCALL == 112 with #190 SchedContext
+//        syscalls 108-110, #811 UNTYPED_RETURN 111; 112 rejected past-MAX.
+// Input: handle(99/100/101, ...) reachable; MAX pin; 112 probe.
+// Expect: Dispatch works with typed codes; MAX == 112; 112 ->
+//        GENERIC_FAIL; ABI 0x10001.
 // Depends: syscall table wiring, ABI_VERSION stability
 // Pseudocode: call 99/100/101 (typed outcomes, no crash); assert
-// MAX == 111; call 111 (GENERIC_FAIL); ABI_VERSION == 0x10000.
+// MAX == 112; call 112 (GENERIC_FAIL); ABI_VERSION == 0x10001.
 JARVIS_TEST(sys_tcb_surface_and_numbering, "PRE: none | POST: none") {
     static uint64_t g_99 = 0;
     static uint64_t g_100 = 0;
@@ -2159,8 +2159,10 @@ JARVIS_TEST(sys_tcb_surface_and_numbering, "PRE: none | POST: none") {
     JARVIS_ASSERT_EQ(tcb_err(2), g_100);
     JARVIS_ASSERT_EQ(tcb_err(2), g_101);
     JARVIS_ASSERT_EQ(static_cast<uint64_t>(-1), g_102);
-    JARVIS_ASSERT_EQ(0x10000ULL, g_abi);
+    JARVIS_ASSERT_EQ(0x10001ULL, g_abi);
     JARVIS_ASSERT_EQ(111ULL,
+                     static_cast<uint64_t>(SyscallNumber::UNTYPED_RETURN));
+    JARVIS_ASSERT_EQ(112ULL,
                      static_cast<uint64_t>(SyscallNumber::MAX_SYSCALL));
     JARVIS_TEST_PASS();
 }

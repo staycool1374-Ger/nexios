@@ -339,7 +339,7 @@ static constexpr ExpectedCounts k_expected_counts[] = {
     {"syscall_affinity",    4,    0,       0      },  // SET/GET affinity syscalls
     {"tls",                 13,   12,      12     },  // TLS publish/apply + errno cell
     {"kernel_minimality",    2,    2,       2     },  // #49 WP1 core footprint + no kernel FS
-    {"mm_usermgr",          12,   12,      12     },  // #49 WP2A Stage A legs (TF_RELEASE)
+    {"mm_usermgr",          17,   17,      17     },  // #49 WP2A Stage A + #811 B1 v2 gift ring legs (TF_RELEASE)
 };
 
 static constexpr size_t k_expected_count_size =
