@@ -1,6 +1,6 @@
 # PLAN: #811 WP2 Stage B+C — mem-mgr reclaim flip (UNTYPED_RETURN 111 / FREE / death donation) + creation flip (retype-only, FRAME_CREATE retirement)
 
-**Revision:** r5 · **Issue:** #811 (milestone v0.6.1) · **Branch:** `main` @ `b9dec9071` (verified from `.git/refs/heads/main`)
+**Revision:** r5 · **Issue:** #811 (milestone v0.6.1) · **Branch:** `main` @ `ea3cb6bc8` (verified from `.git/refs/heads/main`)
 **Audit history:** r1 REJECTED — `audits/report-20261231T160246Z-plan-811-wp2-stage-bc.md` (`audits/rejected_plan.diff` applied verbatim); r2 REJECTED — `audits/report-20261231T162257Z-plan-811-wp2-stage-bc-r2.md` (`audits/rejected_plan_r2.diff` applied verbatim); r3 **APPROVED (BLOCKED ON OWNER DECISION Q-4, Q-5)** — `audits/report-20261231T162447Z-plan-811-wp2-stage-bc-r3.md`; r4 REJECTED on Q-4=B v2-tail gaps — `audits/report-20270101T122709Z-plan-811-wp2-stage-bc-r4.md`; r5 REJECTED on `boot_sdf.hpp` exact-budget consistency — `audits/report-20270101T123247Z-plan-811-wp2-stage-bc-r5.md` (fixed in this rewrite).
 
 **STATUS: OWNER DECISIONS RESOLVED (2027-01-01, #811 comment 8280913177) — READY FOR B1 IMPLEMENTATION.**
@@ -83,7 +83,7 @@ Baseline pins: `POST_DELETION_FILES 506`, `POST_DELETION_LINES 145731`, `ALLOWAN
 | `src/kernel/elf/elf_loader.cpp` | 1993 / 1993 | 8 | 2001 | §5.5.1 grant request (Stage C1) |
 | `src/kernel/cap/cap_types.hpp` | 194 / 194 | 4 | 198 | `MEM_RETURN_{OK,NOT_OWNED,BAD_HANDLE,SLOT_FULL}` return codes |
 | `src/kernel/cap/untyped.cpp` | 384 / 384 | 16 | 400 | `retype(…, uint64_t *child_handle)` (§5.6) |
-| `src/kernel/ipc/death_notify.cpp` | 328 / 328 | 6 | 334 | death-origin record tagging (Option B descriptor-ring origin bit) |
+| `src/kernel/ipc/death_notify.cpp` | 328 / 328 | 6 | 334 | allowance-only ceiling under Q-4=B; file expected untouched (origin tag lives in `MemGiftDesc.origin`) |
 
 Σ(B) = 41+8+22+24+14+12+6+8+16+8+8+4+16+6 = **193**
 
@@ -143,7 +143,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 - `src/kernel/syscall/syscall_handlers_misc.cpp` — 44–46 composed-client dispatch, kernel arm preserved (delta 30).
 - `src/kernel/elf/{elf_loader,elf,elf_shared}.cpp`, `src/kernel/memory/{vmm,vmm_cap}.cpp`, `src/kernel/task/task.cpp` — §5.5.1 grant migration.
 - `src/kernel/proc/proc_fork_carve.cpp`, `src/kernel/proc/proc_svc.cpp` — proc-mgr app CSpace/CNode composition (app reachability); `proc_svc.cpp` is a caller, never a host.
-- `src/kernel/ipc/death_notify.cpp` — death-origin tagging (Option B origin bit); `src/kernel/ipc/ipc.cpp` untouched (no kernel-origin send).
+- `src/kernel/ipc/death_notify.cpp` — allowance-only ceiling under Q-4=B (expected untouched; origin tag lives in `MemGiftDesc.origin`); `src/kernel/ipc/ipc.cpp` untouched (no kernel-origin send).
 - `userspace/mem-mgr-pd.c` — Stage-B tables/state machine, carrier drain (per Q-4), dry pulses, app-client path, `MEMMGR_NO_SBRK`.
 - `tools/meson/footprint-manifest.txt`, `tools/meson/check_footprint.py` — the rows and the five pins of §FOOTPRINT ACCOUNTING.
 - `tools/meson/release-profile.tsv` — flip rows 30/31/32 in place; **one** new row for `CONFIG_MEM_MGR_APPS` with target `1`, added in B1 with the knob (step 1) and removed with the knob at C2.
@@ -245,7 +245,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 - **Stage C legs:** `mm_usermgr_retype_only` (no `PMM::alloc_*` on any composed client path), `mem_mgr_static_pools_leg` (all 14 PMM entry points deny post-freeze, `CONFIG_STATIC_POOLS_ONLY=1`), `mm_usermgr_app_reachability` (composed app task reaches ALLOC/FRAME_MAP/44–46; uncomposed keeps the kernel arm, INV-811-11), `mk_inv_static_bounds`, `mk_retype_target_types`, and an extension of the existing `mk_inv_no_kernel_alloc` (`test_mem_handover.cpp:663`) to the reclaim/death path.
 - **ABI golden (Q-3, same cycle):** QE regenerates the recorded surface at `src/kernel/test/test_syscall.cpp:1188-1201` (`k_abi_minor_mirror 0 → 1`, header line "Recorded … with NEXIOS_ABI 1.1 (MAX_SYSCALL = 112)") and adds the #746 changelog row; DEV does not edit that file.
 - **Existing classes to run per increment:** `mm_usermgr` (primary), `core_syscall` (syscall/ABI surface), `capability` (CNode/`CAP_RETYPE`), `ipc` (death notify + queue), `core_memory` (PMM/VMM), `proc_elf` (ELF loader), `core_task` (scheduler funnel), `servers`, `testrunner`.
-- **[r4, Q-4=B] B1 wire-parity pin (QE-owned):** `tools/meson/tests/test_mem_mgr_wire_parity.py` pins `kMemMapMagic == 0x4D454D52u` and `MEM_MAP_MAGIC == 0x4D454D52u`, `sizeof(MemGiftDesc) == 24`, `offsetof(MemMapPage, gifts)`, `sizeof(MemMapPage) <= 4096`, and `gift_count <= kMemMapPageGiftCap`; DEV hands the v2 layout to QE in the B1 handoff and does not edit that test file.
+- **[r4, Q-4=B] B1 wire-parity pin (QE-owned):** `tools/meson/tests/test_mem_mgr_wire_parity.py` pins both literal suffixes `kMemMapMagic 0x4D454D52u` and `MEM_MAP_MAGIC 0x4D454D52UL`, `sizeof(MemGiftDesc) == 24`, `offsetof(MemMapPage, gift_head) == 2104`, `gift_tail == 2108`, `gift_count == 2112`, `gifts == 2120`, `sizeof(MemMapPage) == 2408 <= 4096`; `gift_count <= kMemMapPageGiftCap` belongs in the kernel test leg (`mm_usermgr_untyped_return_install`). DEV hands the v2 layout to QE in the B1 handoff and does not edit that test file.
 - **Tool gates:** `check-config.py` × 3 arches × 2 builds incl. `--release-profile`; `check_footprint.py`; `tools/meson/tests/test_mem_mgr_wire_parity.py`, `test_release_profile_gate.py`, `test_flag_parity.py`, `test_footprint_gate.py`.
 - **History rows:** one auto row per class run (`python3 tools/meson/test_history.py`, done by `qemu_test.py`).
 - **SIL 3 process:** plan audit APPROVED before any code → per-increment code audit on `git diff main -- <files> > audits/pending_patch.diff` → 2×3 matrix before the release-profile flip.
