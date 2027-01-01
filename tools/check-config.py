@@ -362,6 +362,21 @@ def validate(cfg: dict[str, int]):
              cfg.get("CONFIG_MEM_MGR_MAX_REGIONS", 48), 1)
     check_ge("CONFIG_MEM_MGR_MAX_GRANTS",
              cfg.get("CONFIG_MEM_MGR_MAX_GRANTS", 64), 1)
+    for k, default in (("CONFIG_MEM_MGR_MAX_HOLES", 4),
+                       ("CONFIG_MEM_MGR_RETURN_SLOTS", 4),
+                       ("CONFIG_MEM_MGR_MAX_QUARANTINE", 4),
+                       ("CONFIG_MEM_MGR_DONATION_RING", 8),
+                       ("CONFIG_MEM_MGR_UNCLAIMED", 4)):
+        check_range(k, cfg.get(k, default), 1, 8,
+                    "mem-mgr §6.1 bounded static table")
+    check_bool("CONFIG_MEM_MGR_APPS", cfg.get("CONFIG_MEM_MGR_APPS", 0))
+    if cfg.get("CONFIG_MEM_MGR_APPS", 0) and not cfg.get("CONFIG_MEM_MGR_SRV", 0):
+        E("CONFIG_MEM_MGR_APPS=1 requires CONFIG_MEM_MGR_SRV=1")
+    if (cfg.get("CONFIG_MEM_MGR_MAX_CLIENT_CNODES", 16) + 3 + 32 +
+            cfg.get("CONFIG_MEM_MGR_MAX_HOLES", 4) +
+            cfg.get("CONFIG_MEM_MGR_RETURN_SLOTS", 4) + 1 + 1 + 3 >
+            cfg.get("CONFIG_CSLOT_COUNT", 64)):
+        E("CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 symbolic 64-slot identity")
     check_ge("CONFIG_MEM_HANDOVER_MAX_RUNS",
              cfg.get("CONFIG_MEM_HANDOVER_MAX_RUNS", 64), 1)
     check_ge("CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES",

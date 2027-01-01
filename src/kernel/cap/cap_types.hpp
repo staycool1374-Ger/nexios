@@ -190,5 +190,9 @@ inline uint64_t encode_user_handle(uint32_t cspace_id, int idx,
 constexpr bool slot_index_valid(uint32_t idx) noexcept {
     return idx < static_cast<uint32_t>(CONFIG_CSLOT_COUNT);
 }
+enum MemReturnError : uint64_t { // #811 UNTYPED_RETURN sentinels (§8.3 gate 5)
+    MEM_RETURN_OK = 0, MEM_RETURN_NOT_OWNED = ~1ULL,
+    MEM_RETURN_BAD_HANDLE = ~2ULL, MEM_RETURN_SLOT_FULL = ~3ULL,
+};
 
 } // namespace kernel::cap

@@ -1,53 +1,921 @@
-diff --git a/docs/specs/microkernel-transition.md b/docs/specs/microkernel-transition.md
-index b7ad68fe0..cb74eab8c 100644
---- a/docs/specs/microkernel-transition.md
-+++ b/docs/specs/microkernel-transition.md
-@@ -1065,7 +1065,11 @@ Each subsection gives: (1) current vs end state and syscall mapping,
-    default until the 2x3 matrix re-runs. INV-PROC-11/12/13 are unchanged.
-    Verdicts are deny-only (INV-PROC-11): after an OK verdict
-    the kernel still runs every existing gate, so a compromised PD can
--   only reduce availability, never widen authority. The fork hold is
-+   only reduce availability, never widen authority. INV-PROC-11-KS (#819):
-+   the verdict gates user-process policy only — SIGNAL and non-self-fatal
-+   KILL callers that are bare kernel tasks (`!syscall_is_user_task()`)
-+   bypass the RPC and run the unchanged mechanism, matching WAITPID and
-+   giving identical behaviour under `CONFIG_PROC_MGR=1` and `0`. The fork hold is
-    installed pre-publication (INV-PROC-12): the target resolves by
-    caller-owned pointer since id-table membership is a consequence of
-    publication; hold failure destroys the
-diff --git a/src/kernel/proc/proc_svc.cpp b/src/kernel/proc/proc_svc.cpp
-index 2eec2e2a6..4879352d3 100644
---- a/src/kernel/proc/proc_svc.cpp
-+++ b/src/kernel/proc/proc_svc.cpp
-@@ -707,12 +707,15 @@ uint64_t ProcSvc::kill(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
-          (signal_is_fatal(sig) || !t->has_signal_handler(sig)));
-     if (!self_fatal) {
- #if CONFIG_PROC_MGR
--        // Issue #564 F11 Stage B (Q-B2 deny-only, INV-PROC-11): the proxy
-+        // Issue #564 F11 Stage B (Q-B2 deny-only, INV-PROC-11); #819
-+        // INV-PROC-11-KS: proc-mgr owns only user processes, so kernel-task
-+        // callers bypass the verdict (mirrors waitpid at :258). The proxy
-         // supplies deny vs allow only — it never reclassifies fatal vs
-         // handler. Delivery stays pending_signals + the #593 trap-funnel leg
-         // in the invoking client's context below, and the gate is called as
-         // the client (the unchanged parent_id branch decides).
--        if (proc_verdict_denied(
-+        if (syscall_is_user_task() &&
-+            proc_verdict_denied(
-                 ask_proc_verdict(ProcMgrOp::KILL, target_pid, sig, 0))) {
-             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
-         }
-@@ -774,8 +777,11 @@ uint64_t ProcSvc::signal(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
-     auto handler = reinterpret_cast<sighandler_t>(arg1);
- #if CONFIG_PROC_MGR
-     // Issue #564 F11 Stage B: handler-table decision per-TCB (deny-only);
--    // installation below is unchanged mechanism.
--    if (proc_verdict_denied(
-+    // #819 INV-PROC-11-KS: kernel-task callers bypass the verdict (proc-mgr
-+    // owns only user processes; mirrors waitpid at :258); user-task deny-only
-+    // is preserved. Installation below is unchanged mechanism.
-+    if (syscall_is_user_task() &&
-+        proc_verdict_denied(
-             ask_proc_verdict(ProcMgrOp::SIGNAL, sig, arg1, 0))) {
-         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+diff --git a/src/kernel/cap/cap_types.hpp b/src/kernel/cap/cap_types.hpp
+index 7c79460a8..78e5c49fc 100644
+--- a/src/kernel/cap/cap_types.hpp
++++ b/src/kernel/cap/cap_types.hpp
+@@ -190,5 +190,9 @@ inline uint64_t encode_user_handle(uint32_t cspace_id, int idx,
+ constexpr bool slot_index_valid(uint32_t idx) noexcept {
+     return idx < static_cast<uint32_t>(CONFIG_CSLOT_COUNT);
+ }
++enum MemReturnError : uint64_t { // #811 UNTYPED_RETURN sentinels (§8.3 gate 5)
++    MEM_RETURN_OK = 0, MEM_RETURN_NOT_OWNED = ~1ULL,
++    MEM_RETURN_BAD_HANDLE = ~2ULL, MEM_RETURN_SLOT_FULL = ~3ULL,
++};
+ 
+ } // namespace kernel::cap
+diff --git a/src/kernel/memory/mem_mgr_return.cpp b/src/kernel/memory/mem_mgr_return.cpp
+new file mode 100644
+index 000000000..c20218d1a
+--- /dev/null
++++ b/src/kernel/memory/mem_mgr_return.cpp
+@@ -0,0 +1,297 @@
++/// @file kernel/memory/mem_mgr_return.cpp
++/// @brief Mem-mgr reclaim transport (#811, Q-4=B): static return-slot
++///        registry, handover-origin provenance, and kernel writes to the
++///        `MemMapPage` v2 gift tail.  Every operation is reclaim-path safe:
++///        no allocation, no PMM call, no logging, no blocking.
++#include <kernel/memory/mem_mgr_return.hpp>
++
++#include <kernel/cap/cap.hpp>
++#include <kernel/cap/untyped.hpp>
++#include <kernel/memory/untyped_handover.hpp>
++#include <kernel/sync/spinlock.hpp>
++#include <kernel/sync/spinlock_guard.hpp>
++#include <kernel/task/scheduler.hpp>
++#include <kernel/task/task.hpp>
++
++namespace kernel::mem_mgr_return {
++namespace {
++
++/// @brief Unranked leaf lock: taken only under the caller's IrqGuard or
++///        syscall task context, never holds another lock while acquired
++///        (INV-811-1/2 order).  Invisible to the rank-order diagnostic.
++sync::SpinLock g_ring_lock{};
++sdf::MemMapPage *g_map_page = nullptr;
++uint64_t g_seq = 0;
++bool g_doorbell_pending = false;
++
++struct SlotRec {
++    uint64_t receipt = 0;
++    uint64_t handle = 0;
++    uint32_t origin = 0;
++};
++SlotRec g_slots[CONFIG_MEM_MGR_RETURN_SLOTS] = {};
++
++/// @brief Strong reference to a donated Untyped until PD drain (INV-811-1).
++struct DonationRef {
++    cap::UntypedMem *obj = nullptr;
++    uint64_t handle = 0;
++    uint16_t gen = 0;
++};
++DonationRef g_donations[CONFIG_MEM_MGR_DONATION_RING] = {};
++
++/// @brief Self-claim cell keyed by (TCB pointer, generation) so a split
++///        removal path donates at most once per TCB generation.  Bounded
++///        16-entry ring: generations are monotonic, so evicting the oldest
++///        cell can never revive an older generation (INV-811-2(b)).
++struct ClaimRec {
++    TaskControlBlock *task = nullptr;
++    uint32_t generation = 0;
++};
++constexpr uint32_t kClaimRing = 16;
++ClaimRec g_claims[kClaimRing] = {};
++uint32_t g_claim_cursor = 0;
++
++/// @brief Bounded ancestor walk: true iff @p obj's physical range lies
++///        inside a boot-handover region (design §3.3 provenance).
++bool is_handover_origin(const cap::UntypedMem &obj) noexcept {
++    if (obj.phys == 0 || obj.size == 0 ||
++        obj.size > static_cast<size_t>(~static_cast<uint64_t>(0) - obj.phys)) {
++        return false;
++    }
++    const uint64_t end = obj.phys + static_cast<uint64_t>(obj.size);
++    const uint32_t runs = untyped_handover::status().runs_total;
++    const uint32_t limit =
++        runs < CONFIG_MEM_HANDOVER_MAX_RUNS ? runs : CONFIG_MEM_HANDOVER_MAX_RUNS;
++    for (uint32_t i = 0; i < limit; ++i) {
++        const auto *run = untyped_handover::region(i);
++        if (run == nullptr || run->pages == 0) {
++            continue;
++        }
++        const uint64_t base = run->phys;
++        const uint64_t top = base + run->pages * arch::PAGE_SIZE;
++        if (obj.phys >= base && end <= top) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/// @brief True iff @p handle is already present in an active receipt slot,
++///        strong-ref donation or published (undrained) v2 descriptor.
++bool is_duplicate_handle(uint64_t handle) noexcept {
++    for (const auto &slot : g_slots) {
++        if (slot.receipt != 0 && slot.handle == handle) {
++            return true;
++        }
++    }
++    for (const auto &ref : g_donations) {
++        if (ref.obj != nullptr && ref.handle == handle) {
++            return true;
++        }
++    }
++    sdf::MemMapPage *page = g_map_page;
++    if (page != nullptr) {
++        const uint32_t count =
++            __atomic_load_n(&page->gift_count, __ATOMIC_ACQUIRE);
++        if (count > sdf::kMemMapPageGiftCap) {
++            return true;
++        }
++        for (uint32_t i = 0; i < count; ++i) {
++            if (page->gifts[(page->gift_head + i) %
++                            sdf::kMemMapPageGiftCap]
++                    .handle == handle) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++/// @brief Reserve one receipt slot and publish one v2 descriptor (lock held).
++Status install_gift_locked(uint64_t handle, cap::CNode &cspace,
++                           cap::UntypedMem &obj, uint32_t origin,
++                           uint32_t client_id, uint64_t &receipt_out) noexcept {
++    sdf::MemMapPage *page = g_map_page;
++    if (page == nullptr) {
++        return Status::STALE;
++    }
++    const uint32_t count =
++        __atomic_load_n(&page->gift_count, __ATOMIC_ACQUIRE);
++    if (count >= sdf::kMemMapPageGiftCap) {
++        return Status::SLOT_FULL;
++    }
++    uint32_t idx = CONFIG_MEM_MGR_RETURN_SLOTS;
++    for (uint32_t i = 0; i < CONFIG_MEM_MGR_RETURN_SLOTS; ++i) {
++        if (g_slots[i].receipt == 0) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx >= CONFIG_MEM_MGR_RETURN_SLOTS) {
++        return Status::SLOT_FULL;
++    }
++    if (!is_handover_origin(obj) || is_duplicate_handle(handle)) {
++        return Status::NOT_OWNED;
++    }
++    const uint16_t gen =
++        static_cast<uint16_t>(cspace.slot_gen(cap::handle_slot(handle)));
++    const uint64_t receipt = pack_receipt(idx, ++g_seq, gen);
++    g_slots[idx].receipt = receipt;
++    g_slots[idx].handle = handle;
++    g_slots[idx].origin = origin;
++    sdf::MemGiftDesc &desc = page->gifts[page->gift_tail %
++                                         sdf::kMemMapPageGiftCap];
++    desc.receipt = receipt;
++    desc.handle = handle;
++    desc.origin = origin;
++    desc.client_id = client_id;
++    __atomic_store_n(&page->gift_tail, page->gift_tail + 1U,
++                     __ATOMIC_RELEASE);
++    __atomic_store_n(&page->gift_count, count + 1U, __ATOMIC_RELEASE);
++    __atomic_store_n(&g_doorbell_pending, true, __ATOMIC_RELEASE);
++    receipt_out = receipt;
++    return Status::OK;
++}
++
++/// @brief Self-claim per TCB generation under g_ring_lock (lock held).
++bool claim_death_locked(TaskControlBlock &dead) noexcept {
++    for (const auto &cell : g_claims) {
++        if (cell.task == &dead && cell.generation == dead.generation) {
++            return false;
++        }
++    }
++    ClaimRec &cell = g_claims[g_claim_cursor % kClaimRing];
++    cell.task = &dead;
++    cell.generation = dead.generation;
++    ++g_claim_cursor;
++    return true;
++}
++
++} // namespace
++
++void init(sdf::MemMapPage *page, cap::CNode *manager_cspace) noexcept {
++    (void)manager_cspace; // B2 uses the manager CSpace for receipt folding.
++    SpinLockGuard guard(g_ring_lock);
++    g_map_page = page;
++}
++
++Status install_gift(cap::CNode &cspace, uint64_t handle, cap::UntypedMem &obj,
++                    uint32_t origin, uint32_t client_id,
++                    uint64_t &receipt_out) noexcept {
++    KernelObject *found = cap::lookup(&cspace, handle, cap::CapType::Untyped,
++                                      cap::CapRights::WRITE);
++    if (found == nullptr || found != static_cast<KernelObject *>(&obj)) {
++        return Status::BAD_HANDLE;
++    }
++    SpinLockGuard guard(g_ring_lock);
++    const Status st = install_gift_locked(handle, cspace, obj, origin,
++                                          client_id, receipt_out);
++    if (st == Status::OK && origin == 1U) {
++        for (auto &ref : g_donations) {
++            if (ref.obj == nullptr && obj.acquire()) {
++                ref.obj = &obj;
++                ref.handle = handle;
++                ref.gen = static_cast<uint16_t>(
++                    cspace.slot_gen(cap::handle_slot(handle)));
++                break;
++            }
++        }
++    }
++    return st;
++}
++
++void flush_doorbell() noexcept {
++    if (!__atomic_load_n(&g_doorbell_pending, __ATOMIC_ACQUIRE)) {
++        return;
++    }
++    auto *mem_mgr = Scheduler::find_task(sdf::mem_mgr_srv::get_pid());
++    if (mem_mgr == nullptr || mem_mgr->magic != TaskControlBlock::TCB_MAGIC ||
++        mem_mgr->state == TaskState::TERMINATED ||
++        mem_mgr->state == TaskState::REAPED) {
++        return;
++    }
++    __atomic_store_n(&g_doorbell_pending, false, __ATOMIC_RELEASE);
++    mem_mgr->notify.notify(sdf::kMemMgrDoorbellPulse);
++}
++
++Status donate_on_death(TaskControlBlock &dead) noexcept {
++    cap::CNode *space = dead.get_cspace();
++    if (space == nullptr) {
++        return Status::OK;
++    }
++    Status worst = Status::OK;
++    {
++        SpinLockGuard guard(g_ring_lock);
++        if (!claim_death_locked(dead)) {
++            return Status::OK;
++        }
++        for (uint32_t i = 0; i < CONFIG_CSLOT_COUNT; ++i) {
++            auto *obj = space->peek(i, cap::CapType::Untyped);
++            if (obj == nullptr) {
++                continue;
++            }
++            auto *ut = static_cast<cap::UntypedMem *>(obj);
++            const uint64_t handle = cap::encode_user_handle(
++                space->cspace_id, static_cast<int>(i), space->slot_gen(i));
++            if (!is_handover_origin(*ut) || is_duplicate_handle(handle)) {
++                continue;
++            }
++            uint64_t receipt = 0;
++            Status st = install_gift_locked(
++                handle, *space, *ut, 1U, static_cast<uint32_t>(dead.id),
++                receipt);
++            if (st == Status::SLOT_FULL) {
++                worst = Status::SLOT_FULL;
++                break;
++            }
++            if (st == Status::OK) {
++                for (auto &ref : g_donations) {
++                    if (ref.obj == nullptr && ut->acquire()) {
++                        ref.obj = ut;
++                        ref.handle = handle;
++                        ref.gen =
++                            static_cast<uint16_t>(space->slot_gen(i));
++                        break;
++                    }
++                }
++            }
++        }
++    }
++    flush_doorbell();
++    return worst;
++}
++
++uint32_t pending_count() noexcept {
++    SpinLockGuard guard(g_ring_lock);
++    sdf::MemMapPage *page = g_map_page;
++    if (page == nullptr) {
++        return 0;
++    }
++    return __atomic_load_n(&page->gift_count, __ATOMIC_ACQUIRE);
++}
++
++void snapshot_reset() noexcept {
++    SpinLockGuard guard(g_ring_lock);
++    for (auto &slot : g_slots) {
++        slot = SlotRec{};
++    }
++    for (auto &ref : g_donations) {
++        if (ref.obj != nullptr) {
++            ref.obj->release();
++        }
++        ref = DonationRef{};
++    }
++    g_seq = 0;
++    g_claim_cursor = 0;
++    for (auto &cell : g_claims) {
++        cell = ClaimRec{};
++    }
++    __atomic_store_n(&g_doorbell_pending, false, __ATOMIC_RELEASE);
++    if (g_map_page != nullptr) {
++        __atomic_store_n(&g_map_page->gift_head, 0U, __ATOMIC_RELEASE);
++        __atomic_store_n(&g_map_page->gift_tail, 0U, __ATOMIC_RELEASE);
++        __atomic_store_n(&g_map_page->gift_count, 0U, __ATOMIC_RELEASE);
++    }
++}
++
++} // namespace kernel::mem_mgr_return
+diff --git a/src/kernel/memory/mem_mgr_return.hpp b/src/kernel/memory/mem_mgr_return.hpp
+new file mode 100644
+index 000000000..6adc90c13
+--- /dev/null
++++ b/src/kernel/memory/mem_mgr_return.hpp
+@@ -0,0 +1,71 @@
++/// @file kernel/memory/mem_mgr_return.hpp
++/// @brief Mem-mgr reclaim transport (#811, Q-4=B): static receipt slot
++///        registry, packed receipts, provenance walk and `MemMapPage` v2
++///        gift-ring writes.  Static storage only; no heap, ever.
++#pragma once
++
++#include <kernel/task/boot_sdf.hpp>
++#include <types.hpp>
++
++namespace kernel {
++
++struct TaskControlBlock;
++namespace cap {
++class CNode;
++class UntypedMem;
++} // namespace cap
++
++namespace mem_mgr_return {
++
++/// @brief Typed reclaim result (design §3.3 / §8.3 gate 5).
++enum class Status : uint8_t {
++    OK = 0,
++    NOT_OWNED = 1,
++    BAD_HANDLE = 2,
++    SLOT_FULL = 3,
++    STALE = 4,
++};
++
++/// @brief Pack a receipt as `slot:8 | seq:40 | gen:16` (design §3.3).
++constexpr uint64_t pack_receipt(uint32_t slot, uint64_t seq,
++                                uint16_t gen) noexcept {
++    return (static_cast<uint64_t>(slot & 0xFFu)) |
++           ((seq & 0xFFFFFFFFFFULL) << 8) |
++           (static_cast<uint64_t>(gen) << 48);
++}
++
++/// @brief Unpack a receipt into its three bounded fields.
++inline void unpack_receipt(uint64_t receipt, uint32_t &slot, uint64_t &seq,
++                           uint16_t &gen) noexcept {
++    slot = static_cast<uint32_t>(receipt & 0xFFu);
++    seq = (receipt >> 8) & 0xFFFFFFFFFFULL;
++    gen = static_cast<uint16_t>(receipt >> 48);
++}
++
++/// @brief Bind the v2 map page and manager CSpace inside composition's
++///        IrqGuard; idempotent, no allocation.
++void init(sdf::MemMapPage *page, cap::CNode *manager_cspace) noexcept;
++
++/// @brief Install one handover-origin gift from @p obj into the v2 ring,
++///        publish with RELEASE on gift_tail and arm the doorbell.
++/// @return OK, BAD_HANDLE, NOT_OWNED or SLOT_FULL (frames retained).
++Status install_gift(cap::CNode &cspace, uint64_t handle, cap::UntypedMem &obj,
++                    uint32_t origin, uint32_t client_id,
++                    uint64_t &receipt_out) noexcept;
++
++/// @brief Pulse the armed doorbell via the manager TCB's sync::Notify
++///        (safe in task and IRQ-off contexts; no IPC queue item).
++void flush_doorbell() noexcept;
++
++/// @brief Self-claiming death donation for @p dead (one hook in
++///        latch_task_death); ring-full retains frames with SLOT_FULL.
++Status donate_on_death(TaskControlBlock &dead) noexcept;
++
++/// @brief Count of undrained descriptors in the v2 ring.
++uint32_t pending_count() noexcept;
++
++/// @brief Release all strong refs and reset ring counters (test isolate).
++void snapshot_reset() noexcept;
++
++} // namespace mem_mgr_return
++} // namespace kernel
+diff --git a/src/kernel/nexios_config.h b/src/kernel/nexios_config.h
+index a5b4b85db..1305123c2 100644
+--- a/src/kernel/nexios_config.h
++++ b/src/kernel/nexios_config.h
+@@ -329,6 +329,30 @@
+ #ifndef CONFIG_MEM_MGR_MAX_GRANTS
+ #define CONFIG_MEM_MGR_MAX_GRANTS 64
+ #endif
++/// Max hole descriptors tracked by the mem-mgr PD (WP2 Stage B).
++#ifndef CONFIG_MEM_MGR_MAX_HOLES
++#define CONFIG_MEM_MGR_MAX_HOLES 4
++#endif
++/// Static return-slot ring capacity (kernel gift / PD receipt).
++#ifndef CONFIG_MEM_MGR_RETURN_SLOTS
++#define CONFIG_MEM_MGR_RETURN_SLOTS 4
++#endif
++/// Max quarantined regions awaiting dry pulse (WP2 Stage B).
++#ifndef CONFIG_MEM_MGR_MAX_QUARANTINE
++#define CONFIG_MEM_MGR_MAX_QUARANTINE 4
++#endif
++/// Max strong-ref death-donation slots (cap 8, INV-811-10).
++#ifndef CONFIG_MEM_MGR_DONATION_RING
++#define CONFIG_MEM_MGR_DONATION_RING 8
++#endif
++/// Max unclaimed gifts pending PD drain (WP2 Stage B).
++#ifndef CONFIG_MEM_MGR_UNCLAIMED
++#define CONFIG_MEM_MGR_UNCLAIMED 4
++#endif
++/// Master switch for composed-app mem-mgr reachability (WP2 Stage B/C).
++#ifndef CONFIG_MEM_MGR_APPS
++#define CONFIG_MEM_MGR_APPS 0
++#endif
+ /// Max free runs the handover registry tracks; surplus stays retained.
+ #ifndef CONFIG_MEM_HANDOVER_MAX_RUNS
+ #define CONFIG_MEM_HANDOVER_MAX_RUNS 64
+@@ -1753,8 +1777,9 @@ extern "C" void panic(const char *msg);
+ #error "CONFIG_MEM_MGR_MAX_CLIENTS must be >= 1 (default 16)"
+ #endif
+ #if CONFIG_MEM_MGR_MAX_CLIENT_CNODES < 1 || CONFIG_MEM_MGR_MAX_CLIENT_CNODES > 16 || \
+-    CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 45 > CONFIG_CSLOT_COUNT
+-#error "CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 row budget 19+45<=CSLOT"
++    CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 32 + CONFIG_MEM_MGR_MAX_HOLES + \
++        CONFIG_MEM_MGR_RETURN_SLOTS + 1 + 1 + 3 > CONFIG_CSLOT_COUNT
++#error "CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 symbolic 64-slot identity"
+ #endif
+ #if CONFIG_MEM_MGR_MAX_RUNS < 1 || CONFIG_MEM_MGR_MAX_RUNS > 32
+ #error "CONFIG_MEM_MGR_MAX_RUNS must be in [1,32]; mem-mgr §6.1 run cap"
+@@ -1765,6 +1790,22 @@ extern "C" void panic(const char *msg);
+ #if CONFIG_MEM_MGR_MAX_REGIONS < 1 || CONFIG_MEM_MGR_MAX_GRANTS < 1
+ #error "CONFIG_MEM_MGR_MAX_REGIONS/GRANTS must be >= 1 (defaults 48/64)"
+ #endif
++#if CONFIG_MEM_MGR_MAX_HOLES < 1 || CONFIG_MEM_MGR_MAX_HOLES > 8 || \
++    CONFIG_MEM_MGR_MAX_QUARANTINE < 1 || CONFIG_MEM_MGR_MAX_QUARANTINE > 8
++#error "MAX_HOLES / MAX_QUARANTINE must be in [1,8] (defaults 4/4)"
++#endif
++#if CONFIG_MEM_MGR_RETURN_SLOTS < 1 || CONFIG_MEM_MGR_RETURN_SLOTS > 8 || \
++    CONFIG_MEM_MGR_UNCLAIMED < 1 || CONFIG_MEM_MGR_UNCLAIMED > 8
++#error "RETURN_SLOTS / UNCLAIMED must be in [1,8] (defaults 4/4)"
++#endif
++#if CONFIG_MEM_MGR_DONATION_RING < 1 || CONFIG_MEM_MGR_DONATION_RING > 8
++#error "CONFIG_MEM_MGR_DONATION_RING must be in [1,8] (default 8, INV-811-10)"
++#endif
++#if CONFIG_MEM_MGR_APPS != 0 && CONFIG_MEM_MGR_APPS != 1
++#error "CONFIG_MEM_MGR_APPS must be 0 or 1 (default 0)"
++#elif CONFIG_MEM_MGR_APPS && !CONFIG_MEM_MGR_SRV
++#error "CONFIG_MEM_MGR_APPS=1 requires CONFIG_MEM_MGR_SRV=1"
++#endif
+ #if CONFIG_MEM_HANDOVER_MAX_RUNS < 1
+ #error "CONFIG_MEM_HANDOVER_MAX_RUNS must be >= 1 (default 64)"
+ #endif
+diff --git a/src/kernel/syscall/syscall.hpp b/src/kernel/syscall/syscall.hpp
+index cedf2d677..1448c4ec2 100644
+--- a/src/kernel/syscall/syscall.hpp
++++ b/src/kernel/syscall/syscall.hpp
+@@ -151,7 +151,8 @@ enum class SyscallNumber : uint8_t {
+     SC_BIND = 108,       ///< N7 bind/configure a SchedContext to a TcbCap target (M13 #190)
+     SC_UNBIND = 109,     ///< N8 unbind a SchedContext from a passive TcbCap target (M13 #190)
+     SC_DONATE = 110,     ///< N9 explicit-loan a SchedContext to a passive TcbCap target (M13 #190)
+-    MAX_SYSCALL = 111,
++    UNTYPED_RETURN = 111, ///< #811 Stage B: handover-origin Untyped → gift + receipt
++    MAX_SYSCALL = 112,
+ };
+ 
+ /// @brief Folds a list of FAST syscall numbers into a single bitmask
+@@ -510,6 +511,8 @@ class Syscall {
+                                   uint64_t *);
+     static uint64_t sys_sc_donate(uint64_t, uint64_t, uint64_t, uint64_t,
+                                   uint64_t *);
++    static uint64_t sys_untyped_return(uint64_t, uint64_t, uint64_t,
++                                       uint64_t, uint64_t *); // #811 Stage B
+     static uint64_t sys_clock_gettime(uint64_t, uint64_t, uint64_t, uint64_t,
+                                       uint64_t *);
+     static uint64_t sys_nanosleep(uint64_t, uint64_t, uint64_t, uint64_t,
+@@ -644,6 +647,7 @@ class Syscall {
+             &Syscall::sys_sc_bind,       // 108 SC_BIND (M13 #190)
+             &Syscall::sys_sc_unbind,     // 109 SC_UNBIND (M13 #190)
+             &Syscall::sys_sc_donate,     // 110 SC_DONATE (M13 #190)
++            &Syscall::sys_untyped_return, // 111 UNTYPED_RETURN (#811 Stage B)
+     };
+     static_assert(syscall_table_[105] == &Syscall::sys_mem_pressure_watch,
+                   "slot 105 must serve MEM_PRESSURE_WATCH (issue #575)");
+@@ -657,6 +661,10 @@ class Syscall {
+                   "slot 109 must serve SC_UNBIND (M13 #190)");
+     static_assert(syscall_table_[110] == &Syscall::sys_sc_donate,
+                   "slot 110 must serve SC_DONATE (M13 #190)");
++    static_assert(syscall_table_[63] == &Syscall::sys_frame_create,
++                  "slot 63 FRAME_CREATE retires to sys_unimplemented at C1 (#811)");
++    static_assert(syscall_table_[111] == &Syscall::sys_untyped_return,
++                  "slot 111 must serve UNTYPED_RETURN (#811 Stage B)");
+ };
+ 
+ } // namespace kernel
+diff --git a/src/kernel/syscall/syscall_handlers_untyped.cpp b/src/kernel/syscall/syscall_handlers_untyped.cpp
+new file mode 100644
+index 000000000..f7964bfc0
+--- /dev/null
++++ b/src/kernel/syscall/syscall_handlers_untyped.cpp
+@@ -0,0 +1,68 @@
++/*
++ * NexIOS RTOS — Capability-Based Access Control (CSpace)
++ * Copyright (C) 2026 Arnold Hasshold
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it is useful but WITHOUT
++ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
++ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
++ * for more details.
++ */
++
++/// @file syscall_handlers_untyped.cpp
++/// @brief SYS_UNTYPED_RETURN (111, #811 Stage B): caller-owned
++///        handover-origin Untyped → static return slot + Q-4=B v2
++///        descriptor-ring gift + doorbell, packed receipt returned.
++
++#include <kernel/syscall/syscall.hpp>
++#include <kernel/syscall/syscall_errors.hpp>
++#include <kernel/task/scheduler.hpp>
++#include <kernel/task/task.hpp>
++#include <kernel/cap/cap.hpp>
++#include <kernel/cap/cap_types.hpp>
++#include <kernel/cap/untyped.hpp>
++#include <kernel/memory/mem_mgr_return.hpp>
++
++namespace kernel {
++
++cap::CNode *current_cspace();
++
++uint64_t Syscall::sys_untyped_return(uint64_t handle, uint64_t flags,
++                                     uint64_t, uint64_t, uint64_t *) {
++    if (flags != 0) {
++        return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
++    }
++    auto *cur = Scheduler::current_task();
++    cap::CNode *cspace = current_cspace();
++    if (cur == nullptr || cspace == nullptr) {
++        return cap::MEM_RETURN_BAD_HANDLE;
++    }
++    KernelObject *obj = cap::lookup(cspace, handle, cap::CapType::Untyped,
++                                    cap::CapRights::WRITE);
++    if (obj == nullptr) {
++        return cap::MEM_RETURN_BAD_HANDLE;
++    }
++    auto *ut = static_cast<cap::UntypedMem *>(obj);
++    uint64_t receipt = 0;
++    const auto status = mem_mgr_return::install_gift(
++        *cspace, handle, *ut, 0U, cur->id, receipt);
++    switch (status) {
++    case mem_mgr_return::Status::OK:
++        mem_mgr_return::flush_doorbell();
++        return receipt;
++    case mem_mgr_return::Status::BAD_HANDLE:
++        return cap::MEM_RETURN_BAD_HANDLE;
++    case mem_mgr_return::Status::NOT_OWNED:
++        return cap::MEM_RETURN_NOT_OWNED;
++    case mem_mgr_return::Status::SLOT_FULL:
++    case mem_mgr_return::Status::STALE:
++        return cap::MEM_RETURN_SLOT_FULL;
++    }
++    return cap::MEM_RETURN_BAD_HANDLE;
++}
++
++} // namespace kernel
+diff --git a/src/kernel/task/boot_sdf.hpp b/src/kernel/task/boot_sdf.hpp
+index 18026b6c2..5efd90a1d 100644
+--- a/src/kernel/task/boot_sdf.hpp
++++ b/src/kernel/task/boot_sdf.hpp
+@@ -178,8 +178,8 @@ inline constexpr uint64_t kMemMgrClientCapBudget = 16;
+ inline constexpr uint64_t kMemMgrRowMaxCaps =
+     kMemMgrFixedCaps + kMemMgrClientCapBudget;
+ inline constexpr uint64_t kMemMgrRegionRemainderSlots = 32;
+-inline constexpr uint64_t kMemMgrHoleRemainderSlots = 4;
+-inline constexpr uint64_t kMemMgrClientReturnSlots = 4;
++inline constexpr uint64_t kMemMgrHoleRemainderSlots = CONFIG_MEM_MGR_MAX_HOLES;
++inline constexpr uint64_t kMemMgrClientReturnSlots = CONFIG_MEM_MGR_RETURN_SLOTS;
+ inline constexpr uint64_t kMemMgrDeathReturnSlots = 1;
+ inline constexpr uint64_t kMemMgrBindEndpointSlots = 1;
+ inline constexpr uint64_t kMemMgrTransientSlots = 3;
+@@ -187,9 +187,10 @@ inline constexpr uint64_t kMemMgrReservedSlots =
+     kMemMgrRegionRemainderSlots + kMemMgrHoleRemainderSlots +
+     kMemMgrClientReturnSlots + kMemMgrDeathReturnSlots +
+     kMemMgrBindEndpointSlots + kMemMgrTransientSlots;
+-static_assert(kMemMgrRowMaxCaps == 19 && kMemMgrReservedSlots == 45 &&
+-                  kMemMgrRowMaxCaps + kMemMgrReservedSlots == CONFIG_CSLOT_COUNT,
+-              "mem-mgr §6.1 budget: 19 row caps + 45 reserved == 64 CSlots");
++static_assert(kMemMgrRowMaxCaps + kMemMgrReservedSlots == CONFIG_CSLOT_COUNT,
++              "mem-mgr §6.1 symbolic 64-CSlot identity");
++static_assert(CONFIG_MEM_MGR_DONATION_RING <= 8,
++              "mem-mgr §7.4 donation ring cap 8 (INV-811-10)");
+ static_assert(CONFIG_MEM_MGR_MAX_RUNS <= 32 &&
+                   CONFIG_MEM_MGR_MAX_CLIENT_CNODES <= kMemMgrClientCapBudget,
+               "mem-mgr §6.1 config bounds");
+@@ -253,6 +254,16 @@ struct MemMapEntry {
+     uint32_t gen = 0;
+ };
+ static_assert(sizeof(MemMapEntry) == 32, "MemMapEntry must be 32 B");
++/// @brief Q-4=B kernel-origin gift descriptor in the v2 map-page tail.
++struct MemGiftDesc {
++    uint64_t receipt = 0;   ///< packed slot:8 | seq:40 | gen:16 (§3.3)
++    uint64_t handle = 0;    ///< manager's returned Untyped handle
++    uint32_t origin = 0;    ///< 0 = client return, 1 = death donation
++    uint32_t client_id = 0; ///< originating client PID (0 for death)
++};
++static_assert(sizeof(MemGiftDesc) == 24, "MemGiftDesc must be 24 B");
++inline constexpr uint32_t kMemMapPageGiftCap =
++    CONFIG_MEM_MGR_RETURN_SLOTS + CONFIG_MEM_MGR_DONATION_RING;
+ struct MemMapPage {
+     uint32_t magic = 0;
+     uint32_t runs_total = 0;
+@@ -264,8 +275,12 @@ struct MemMapPage {
+     uint32_t return_doorbell_slot = 0;
+     uint32_t entry_stride = 0;
+     MemMapEntry entries[CONFIG_MEM_HANDOVER_MAX_RUNS] = {};
++    uint32_t gift_head = 0;
++    uint32_t gift_tail = 0;
++    uint32_t gift_count = 0;
++    MemGiftDesc gifts[kMemMapPageGiftCap] = {};
+ };
+-inline constexpr uint32_t kMemMapMagic = 0x4D454D51u; ///< 'MEMP' | v1
++inline constexpr uint32_t kMemMapMagic = 0x4D454D52u; ///< 'MEMP' | v2
+ static_assert(sizeof(MemMapPage) <= CONFIG_PAGE_SIZE,
+               "MemMapPage must fit one page");
+ 
+diff --git a/src/kernel/task/scheduler_terminate.cpp b/src/kernel/task/scheduler_terminate.cpp
+index a13d9296c..7848fb3a4 100644
+--- a/src/kernel/task/scheduler_terminate.cpp
++++ b/src/kernel/task/scheduler_terminate.cpp
+@@ -29,6 +29,7 @@
+ #include <kernel/task/scheduler_lock_guard.hpp>  // scheduler_lock_depth_own
+ #include <kernel/daemon/daemon_mgr.hpp>
+ #include <kernel/ipc/death_notify.hpp>           // M1/F6 death latch
++#include <kernel/memory/mem_mgr_return.hpp>      // #811 B1 death donation
+ #include <kernel/ipc/ipc.hpp>                    // M1/F7 waiter drains
+ #include <kernel/proc/proc_tcb_caps.hpp>         // F11 proc-mgr hold funnel release
+ #include <assert.hpp>                              // issue #369 T1b ENSURE
+@@ -152,8 +153,9 @@ void Scheduler::publish_task_death(TaskControlBlock &dead,
+ ///        carries DeathCause::None), then the registry latch under this
+ ///        helper's own IrqGuard (same shape as publish_task_death; no
+ ///        reliance on caller IF=0 — cleanup/destroy call sites have no
+-///        function-scope guard).  Leaf-only: no poke, no readiness change,
+-///        callable while holding scheduler_lock_.
++///        function-scope guard).  Leaf-only: no poke, callable while holding
++///        scheduler_lock_; #811 B1 adds the bounded self-claiming mem-mgr
++///        death donation inside this single latch site.
+ void Scheduler::latch_task_death(TaskControlBlock &dead,
+                                   ipc::DeathCause cause,
+                                   ipc::DeathNotify::DeathPokes &out) noexcept {
+@@ -162,6 +164,11 @@ void Scheduler::latch_task_death(TaskControlBlock &dead,
+     Scheduler::note_death_cause(dead, cause);
+     arch::IrqGuard irq_guard{};
+     ipc::DeathNotify::latch_death(dead, out);
++#if CONFIG_MEM_MGR_SRV
++    // #811 B1: self-claiming donation in the single latch site (covers fused
++    // and split removal paths, including pre-recorded-cause watchdog kills).
++    (void)kernel::mem_mgr_return::donate_on_death(dead);
++#endif
+ }
+ 
+ /// @brief Deliver the death waiters for @p dead (phase 2 of 2, issue #665).
+diff --git a/src/kernel/task/taskdefs.cpp b/src/kernel/task/taskdefs.cpp
+index 3167f4635..ce35a2d04 100644
+--- a/src/kernel/task/taskdefs.cpp
++++ b/src/kernel/task/taskdefs.cpp
+@@ -54,6 +54,7 @@
+ #include <kernel/memory/pmm.hpp>
+ #include <kernel/memory/vmm.hpp>
+ #include <kernel/memory/untyped_handover.hpp>
++#include <kernel/memory/mem_mgr_return.hpp>
+ #if defined(CONFIG_ARCH_X86_64)
+ #include <kernel/arch/x86_64/hal/smp.hpp>
+ #endif
+@@ -1126,6 +1127,19 @@ void reboot_from_table() {
+ #endif
+ #if CONFIG_MEM_MGR_SRV
+         (void)kernel::sdf::mem_mgr_boot::handover_to_mem_mgr();
++        // #811 B1 (Q-4=B): bind v2 map page + manager CSpace, no allocation.
++        uint64_t map_phys = 0;
++        uint64_t map_pages = 0;
++        if (kernel::sdf::sdf_role_frame(kernel::sdf::PdRole::MEM_MGR, 0,
++                                        map_phys, map_pages) &&
++            map_phys != 0 && map_pages == 1) {
++            auto *map = reinterpret_cast<kernel::sdf::MemMapPage *>(
++                arch::HHDM_OFFSET + map_phys);
++            auto *mgr =
++                Scheduler::find_task(kernel::sdf::mem_mgr_srv::get_pid());
++            kernel::mem_mgr_return::init(
++                map, mgr ? mgr->get_cspace() : nullptr);
++        }
+ #endif
      }
+ #if defined(CONFIG_ARCH_X86_64)
+diff --git a/src/libc/syscall.h b/src/libc/syscall.h
+index 5665999b5..4eb1c59f9 100644
+--- a/src/libc/syscall.h
++++ b/src/libc/syscall.h
+@@ -429,8 +429,9 @@ static inline long sys_vspace_activate(unsigned long vspace_handle,
+ // (health test hook, issue #712); 108-110 are SC_BIND/SC_UNBIND/SC_DONATE
+ // (M13 #190).
+ #define NEXIOS_ABI_MAJOR 1
+-#define NEXIOS_ABI_MINOR 0
+-#define SYS_MAX          111
++#define NEXIOS_ABI_MINOR 1
++#define SYS_MAX          112
++#define SYS_UNTYPED_RETURN 111
+ 
+ // SDK internal versioning macros live in sdk_version.h (spec §14,
+ // issue #171) so kernel test TUs can consume them without libc types.
+diff --git a/tools/check-config.py b/tools/check-config.py
+index 04f0c7628..dee68c029 100755
+--- a/tools/check-config.py
++++ b/tools/check-config.py
+@@ -362,6 +362,21 @@ def validate(cfg: dict[str, int]):
+              cfg.get("CONFIG_MEM_MGR_MAX_REGIONS", 48), 1)
+     check_ge("CONFIG_MEM_MGR_MAX_GRANTS",
+              cfg.get("CONFIG_MEM_MGR_MAX_GRANTS", 64), 1)
++    for k, default in (("CONFIG_MEM_MGR_MAX_HOLES", 4),
++                       ("CONFIG_MEM_MGR_RETURN_SLOTS", 4),
++                       ("CONFIG_MEM_MGR_MAX_QUARANTINE", 4),
++                       ("CONFIG_MEM_MGR_DONATION_RING", 8),
++                       ("CONFIG_MEM_MGR_UNCLAIMED", 4)):
++        check_range(k, cfg.get(k, default), 1, 8,
++                    "mem-mgr §6.1 bounded static table")
++    check_bool("CONFIG_MEM_MGR_APPS", cfg.get("CONFIG_MEM_MGR_APPS", 0))
++    if cfg.get("CONFIG_MEM_MGR_APPS", 0) and not cfg.get("CONFIG_MEM_MGR_SRV", 0):
++        E("CONFIG_MEM_MGR_APPS=1 requires CONFIG_MEM_MGR_SRV=1")
++    if (cfg.get("CONFIG_MEM_MGR_MAX_CLIENT_CNODES", 16) + 3 + 32 +
++            cfg.get("CONFIG_MEM_MGR_MAX_HOLES", 4) +
++            cfg.get("CONFIG_MEM_MGR_RETURN_SLOTS", 4) + 1 + 1 + 3 >
++            cfg.get("CONFIG_CSLOT_COUNT", 64)):
++        E("CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 symbolic 64-slot identity")
+     check_ge("CONFIG_MEM_HANDOVER_MAX_RUNS",
+              cfg.get("CONFIG_MEM_HANDOVER_MAX_RUNS", 64), 1)
+     check_ge("CONFIG_MEM_HANDOVER_KERNEL_RESERVE_PAGES",
+diff --git a/tools/meson/check_footprint.py b/tools/meson/check_footprint.py
+index c5d035a1b..4bfa43007 100644
+--- a/tools/meson/check_footprint.py
++++ b/tools/meson/check_footprint.py
+@@ -39,11 +39,11 @@ BASELINE_FILES = 573
+ BASELINE_LINES = 168480
+ DELETED_FILES = 73
+ DELETED_LINES = 22749
+-POST_DELETION_FILES = 506
++POST_DELETION_FILES = 509
+ POST_DELETION_LINES = 145731
+-ALLOWANCE_LINES = 9350
+-TOTAL_CEILING = 155081
+-CANONICAL_CPP = 155
++ALLOWANCE_LINES = 9875
++TOTAL_CEILING = 155606
++CANONICAL_CPP = 157
+ EXPECTED_DELTAS = {
+     "src/kernel/ipc/ipc.cpp": 5800,
+     "src/kernel/ipc/pd_registry.cpp": 450,
+@@ -52,6 +52,16 @@ EXPECTED_DELTAS = {
+     "src/kernel/task/boot_sdf.cpp": 300,
+     "src/kernel/log/console_tx.cpp": 200,
+     "src/kernel/arch/boot_discovery.cpp": 350,
++    # #811 B1 — named deltas (+525)
++    "src/kernel/cap/cap_types.hpp": 4,
++    "src/kernel/memory/mem_mgr_return.cpp": 297,
++    "src/kernel/memory/mem_mgr_return.hpp": 71,
++    "src/kernel/nexios_config.h": 41,
++    "src/kernel/syscall/syscall.hpp": 8,
++    "src/kernel/syscall/syscall_handlers_untyped.cpp": 68,
++    "src/kernel/task/boot_sdf.hpp": 15,
++    "src/kernel/task/scheduler_terminate.cpp": 7,
++    "src/kernel/task/taskdefs.cpp": 14,
+ }
+ OTHER_POOL_CEILING = 650
+ 
+diff --git a/tools/meson/footprint-manifest.txt b/tools/meson/footprint-manifest.txt
+index f5e8256bc..97e6f9a8e 100644
+--- a/tools/meson/footprint-manifest.txt
++++ b/tools/meson/footprint-manifest.txt
+@@ -2,7 +2,7 @@
+ # Format: <path> <baseline_lines> <approved_delta> <absolute_ceiling>
+ # Scope: src/kernel/** (excluding src/kernel/test/**), src/services/**, src/programs/**
+ # Generated baseline: 573 files / 168480 lines; deleted: 73 files / 22749 lines;
+-# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9350; ceiling: 155081 lines.
++# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9875; ceiling: 155606 lines (#811 B1: +525 named).
+ src/kernel/arch/aarch64/ap_entry.S 146 0 146
+ src/kernel/arch/aarch64/boot.S 356 0 356
+ src/kernel/arch/aarch64/early_init.cpp 111 0 111
+@@ -166,7 +166,7 @@ src/kernel/cap/cap.hpp 298 0 298
+ src/kernel/cap/cap_broker.cpp 589 0 589
+ src/kernel/cap/cap_broker.hpp 200 0 200
+ src/kernel/cap/cap_errors.hpp 76 0 76
+-src/kernel/cap/cap_types.hpp 194 0 194
++src/kernel/cap/cap_types.hpp 194 4 198
+ src/kernel/cap/carve_binding.cpp 583 0 583
+ src/kernel/cap/carve_binding.hpp 201 0 201
+ src/kernel/cap/carved_object.cpp 126 0 126
+@@ -293,6 +293,8 @@ src/kernel/memory/integrity.hpp 70 0 70
+ src/kernel/memory/kernel_object.hpp 179 0 179
+ src/kernel/memory/markers.cpp 92 0 92
+ src/kernel/memory/mem_handover_errors.hpp 64 0 64
++src/kernel/memory/mem_mgr_return.cpp 0 297 297
++src/kernel/memory/mem_mgr_return.hpp 0 71 71
+ src/kernel/memory/mem_pressure.cpp 98 0 98
+ src/kernel/memory/mem_pressure.hpp 64 0 64
+ src/kernel/memory/mem_pressure_notify.cpp 161 0 161
+@@ -328,7 +330,7 @@ src/kernel/net/ipv4.hpp 96 0 96
+ src/kernel/net/net.cpp 440 0 440
+ src/kernel/net/net.hpp 110 0 110
+ src/kernel/net/udp.hpp 36 0 36
+-src/kernel/nexios_config.h 2586 0 2586
++src/kernel/nexios_config.h 2586 41 2627
+ src/kernel/proc/proc_errors.hpp 71 0 71
+ src/kernel/proc/proc_fork_carve.cpp 710 0 710
+ src/kernel/proc/proc_fork_carve.hpp 46 0 46
+@@ -375,7 +377,7 @@ src/kernel/sync/sync_srv.cpp 550 0 550
+ src/kernel/sync/sync_srv.hpp 131 0 131
+ src/kernel/sync/waiter_tag.hpp 67 0 67
+ src/kernel/syscall/syscall.cpp 240 0 240
+-src/kernel/syscall/syscall.hpp 662 0 662
++src/kernel/syscall/syscall.hpp 662 8 670
+ src/kernel/syscall/syscall_entry.asm 82 0 82
+ src/kernel/syscall/syscall_errors.hpp 270 0 270
+ src/kernel/syscall/syscall_handlers_cap.cpp 214 0 214
+@@ -398,6 +400,7 @@ src/kernel/syscall/syscall_handlers_sync.cpp 135 0 135
+ src/kernel/syscall/syscall_handlers_tcb.cpp 300 0 300
+ src/kernel/syscall/syscall_handlers_thread.cpp 610 0 610
+ src/kernel/syscall/syscall_handlers_tls.cpp 70 0 70
++src/kernel/syscall/syscall_handlers_untyped.cpp 0 68 68
+ src/kernel/syscall/syscall_handlers_vspace.cpp 368 0 368
+ src/kernel/syscall/syscall_handlers_watchdog.cpp 163 2 165
+ src/kernel/syscall/syscall_helpers.hpp 73 0 73
+@@ -406,7 +409,7 @@ src/kernel/task/admission_selftest.hpp 41 0 41
+ src/kernel/task/all_tasks_registry.cpp 266 0 266
+ src/kernel/task/all_tasks_registry.hpp 98 0 98
+ src/kernel/task/boot_sdf.cpp 1493 300 1793
+-src/kernel/task/boot_sdf.hpp 433 0 433
++src/kernel/task/boot_sdf.hpp 433 15 448
+ src/kernel/task/deadline_list.cpp 114 0 114
+ src/kernel/task/deadline_list.hpp 57 0 57
+ src/kernel/task/dmesg_task.cpp 56 0 56
+@@ -463,7 +466,7 @@ src/kernel/task/scheduler_snapshot_internal.hpp 21 0 21
+ src/kernel/task/scheduler_suspend.cpp 610 0 610
+ src/kernel/task/scheduler_switch.cpp 1586 0 1586
+ src/kernel/task/scheduler_switch_internal.hpp 108 0 108
+-src/kernel/task/scheduler_terminate.cpp 640 0 640
++src/kernel/task/scheduler_terminate.cpp 640 7 647
+ src/kernel/task/scheduler_tick.cpp 2010 0 2010
+ src/kernel/task/scheduler_tick_internal.hpp 13 0 13
+ src/kernel/task/scheduler_watchdog.cpp 562 7 569
+@@ -478,7 +481,7 @@ src/kernel/task/task_fwd.hpp 17 0 17
+ src/kernel/task/task_path.hpp 190 0 190
+ src/kernel/task/task_queue.cpp 270 0 270
+ src/kernel/task/task_queue.hpp 92 0 92
+-src/kernel/task/taskdefs.cpp 1201 0 1201
++src/kernel/task/taskdefs.cpp 1201 14 1215
+ src/kernel/task/taskdefs.hpp 111 0 111
+ src/kernel/task/tcb_control.cpp 220 0 220
+ src/kernel/task/tcb_control.hpp 116 0 116
+diff --git a/tools/meson/release-profile.tsv b/tools/meson/release-profile.tsv
+index 96dc9ebfc..8d4760739 100644
+--- a/tools/meson/release-profile.tsv
++++ b/tools/meson/release-profile.tsv
+@@ -27,6 +27,7 @@ shm|CONFIG_SHM_MGR_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault she
+ entropy|CONFIG_ENTROPY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+ sched|CONFIG_SCHED_POLICY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+ log|CONFIG_LOG_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
++memory|CONFIG_MEM_MGR_APPS|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|retained kernel ALLOC/FRAME_MAP fallback for uncomposed app tasks (design §5.3 residual 2)|pending:WP2
+ memory|CONFIG_MEM_MGR_BOOTSTRAP|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|boot handover + fixed pools|pending:WP2
+ memory|CONFIG_STATIC_POOLS_ONLY|any|0|0|1|PENDING:WP2|WP2|-|-|post-freeze PMM deny|pending:WP2
+ memory|CONFIG_MEM_MGR_SRV|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|handover target + MemRpc serve (ALLOC/STATS; FREE unsupported)|pending:WP2
+diff --git a/userspace/mem-mgr-pd.c b/userspace/mem-mgr-pd.c
+index 494609401..cc9ecd937 100644
+--- a/userspace/mem-mgr-pd.c
++++ b/userspace/mem-mgr-pd.c
+@@ -27,7 +27,7 @@
+ #define MEM_MGR_CLIENT_BUDGET_PAGES 64U
+ #define MEM_MGR_PAGE_SIZE 4096ULL
+ #define MEM_MGR_ENTRY_STRIDE 32U
+-#define MEM_MAP_MAGIC 0x4D454D51UL
++#define MEM_MAP_MAGIC 0x4D454D52UL
+ 
+ #define MEM_OP_BIND 0
+ #define MEM_OP_ALLOC 1
+@@ -94,6 +94,13 @@ struct MemMapEntry {
+     uint32_t gen;
+ };
+ 
++struct MemGiftDesc {
++    uint64_t receipt;
++    uint64_t handle;
++    uint32_t origin;
++    uint32_t client_id;
++};
++
+ struct MemMapPage {
+     uint32_t magic;
+     uint32_t runs_total;
+@@ -105,6 +112,10 @@ struct MemMapPage {
+     uint32_t return_doorbell_slot;
+     uint32_t entry_stride;
+     struct MemMapEntry entries[MEM_MGR_MAX_ENTRIES];
++    uint32_t gift_head;
++    uint32_t gift_tail;
++    uint32_t gift_count;
++    struct MemGiftDesc gifts[12];
+ };
+ 
+ struct RegionRec {

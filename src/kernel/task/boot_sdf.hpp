@@ -178,8 +178,8 @@ inline constexpr uint64_t kMemMgrClientCapBudget = 16;
 inline constexpr uint64_t kMemMgrRowMaxCaps =
     kMemMgrFixedCaps + kMemMgrClientCapBudget;
 inline constexpr uint64_t kMemMgrRegionRemainderSlots = 32;
-inline constexpr uint64_t kMemMgrHoleRemainderSlots = 4;
-inline constexpr uint64_t kMemMgrClientReturnSlots = 4;
+inline constexpr uint64_t kMemMgrHoleRemainderSlots = CONFIG_MEM_MGR_MAX_HOLES;
+inline constexpr uint64_t kMemMgrClientReturnSlots = CONFIG_MEM_MGR_RETURN_SLOTS;
 inline constexpr uint64_t kMemMgrDeathReturnSlots = 1;
 inline constexpr uint64_t kMemMgrBindEndpointSlots = 1;
 inline constexpr uint64_t kMemMgrTransientSlots = 3;
@@ -187,9 +187,10 @@ inline constexpr uint64_t kMemMgrReservedSlots =
     kMemMgrRegionRemainderSlots + kMemMgrHoleRemainderSlots +
     kMemMgrClientReturnSlots + kMemMgrDeathReturnSlots +
     kMemMgrBindEndpointSlots + kMemMgrTransientSlots;
-static_assert(kMemMgrRowMaxCaps == 19 && kMemMgrReservedSlots == 45 &&
-                  kMemMgrRowMaxCaps + kMemMgrReservedSlots == CONFIG_CSLOT_COUNT,
-              "mem-mgr §6.1 budget: 19 row caps + 45 reserved == 64 CSlots");
+static_assert(kMemMgrRowMaxCaps + kMemMgrReservedSlots == CONFIG_CSLOT_COUNT,
+              "mem-mgr §6.1 symbolic 64-CSlot identity");
+static_assert(CONFIG_MEM_MGR_DONATION_RING <= 8,
+              "mem-mgr §7.4 donation ring cap 8 (INV-811-10)");
 static_assert(CONFIG_MEM_MGR_MAX_RUNS <= 32 &&
                   CONFIG_MEM_MGR_MAX_CLIENT_CNODES <= kMemMgrClientCapBudget,
               "mem-mgr §6.1 config bounds");
@@ -253,6 +254,16 @@ struct MemMapEntry {
     uint32_t gen = 0;
 };
 static_assert(sizeof(MemMapEntry) == 32, "MemMapEntry must be 32 B");
+/// @brief Q-4=B kernel-origin gift descriptor in the v2 map-page tail.
+struct MemGiftDesc {
+    uint64_t receipt = 0;   ///< packed slot:8 | seq:40 | gen:16 (§3.3)
+    uint64_t handle = 0;    ///< manager's returned Untyped handle
+    uint32_t origin = 0;    ///< 0 = client return, 1 = death donation
+    uint32_t client_id = 0; ///< originating client PID (0 for death)
+};
+static_assert(sizeof(MemGiftDesc) == 24, "MemGiftDesc must be 24 B");
+inline constexpr uint32_t kMemMapPageGiftCap =
+    CONFIG_MEM_MGR_RETURN_SLOTS + CONFIG_MEM_MGR_DONATION_RING;
 struct MemMapPage {
     uint32_t magic = 0;
     uint32_t runs_total = 0;
@@ -264,8 +275,12 @@ struct MemMapPage {
     uint32_t return_doorbell_slot = 0;
     uint32_t entry_stride = 0;
     MemMapEntry entries[CONFIG_MEM_HANDOVER_MAX_RUNS] = {};
+    uint32_t gift_head = 0;
+    uint32_t gift_tail = 0;
+    uint32_t gift_count = 0;
+    MemGiftDesc gifts[kMemMapPageGiftCap] = {};
 };
-inline constexpr uint32_t kMemMapMagic = 0x4D454D51u; ///< 'MEMP' | v1
+inline constexpr uint32_t kMemMapMagic = 0x4D454D52u; ///< 'MEMP' | v2
 static_assert(sizeof(MemMapPage) <= CONFIG_PAGE_SIZE,
               "MemMapPage must fit one page");
 

@@ -329,6 +329,30 @@
 #ifndef CONFIG_MEM_MGR_MAX_GRANTS
 #define CONFIG_MEM_MGR_MAX_GRANTS 64
 #endif
+/// Max hole descriptors tracked by the mem-mgr PD (WP2 Stage B).
+#ifndef CONFIG_MEM_MGR_MAX_HOLES
+#define CONFIG_MEM_MGR_MAX_HOLES 4
+#endif
+/// Static return-slot ring capacity (kernel gift / PD receipt).
+#ifndef CONFIG_MEM_MGR_RETURN_SLOTS
+#define CONFIG_MEM_MGR_RETURN_SLOTS 4
+#endif
+/// Max quarantined regions awaiting dry pulse (WP2 Stage B).
+#ifndef CONFIG_MEM_MGR_MAX_QUARANTINE
+#define CONFIG_MEM_MGR_MAX_QUARANTINE 4
+#endif
+/// Max strong-ref death-donation slots (cap 8, INV-811-10).
+#ifndef CONFIG_MEM_MGR_DONATION_RING
+#define CONFIG_MEM_MGR_DONATION_RING 8
+#endif
+/// Max unclaimed gifts pending PD drain (WP2 Stage B).
+#ifndef CONFIG_MEM_MGR_UNCLAIMED
+#define CONFIG_MEM_MGR_UNCLAIMED 4
+#endif
+/// Master switch for composed-app mem-mgr reachability (WP2 Stage B/C).
+#ifndef CONFIG_MEM_MGR_APPS
+#define CONFIG_MEM_MGR_APPS 0
+#endif
 /// Max free runs the handover registry tracks; surplus stays retained.
 #ifndef CONFIG_MEM_HANDOVER_MAX_RUNS
 #define CONFIG_MEM_HANDOVER_MAX_RUNS 64
@@ -1753,8 +1777,9 @@ extern "C" void panic(const char *msg);
 #error "CONFIG_MEM_MGR_MAX_CLIENTS must be >= 1 (default 16)"
 #endif
 #if CONFIG_MEM_MGR_MAX_CLIENT_CNODES < 1 || CONFIG_MEM_MGR_MAX_CLIENT_CNODES > 16 || \
-    CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 45 > CONFIG_CSLOT_COUNT
-#error "CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 row budget 19+45<=CSLOT"
+    CONFIG_MEM_MGR_MAX_CLIENT_CNODES + 3 + 32 + CONFIG_MEM_MGR_MAX_HOLES + \
+        CONFIG_MEM_MGR_RETURN_SLOTS + 1 + 1 + 3 > CONFIG_CSLOT_COUNT
+#error "CONFIG_MEM_MGR_MAX_CLIENT_CNODES must fit mem-mgr §6.1 symbolic 64-slot identity"
 #endif
 #if CONFIG_MEM_MGR_MAX_RUNS < 1 || CONFIG_MEM_MGR_MAX_RUNS > 32
 #error "CONFIG_MEM_MGR_MAX_RUNS must be in [1,32]; mem-mgr §6.1 run cap"
@@ -1764,6 +1789,22 @@ extern "C" void panic(const char *msg);
 #endif
 #if CONFIG_MEM_MGR_MAX_REGIONS < 1 || CONFIG_MEM_MGR_MAX_GRANTS < 1
 #error "CONFIG_MEM_MGR_MAX_REGIONS/GRANTS must be >= 1 (defaults 48/64)"
+#endif
+#if CONFIG_MEM_MGR_MAX_HOLES < 1 || CONFIG_MEM_MGR_MAX_HOLES > 8 || \
+    CONFIG_MEM_MGR_MAX_QUARANTINE < 1 || CONFIG_MEM_MGR_MAX_QUARANTINE > 8
+#error "MAX_HOLES / MAX_QUARANTINE must be in [1,8] (defaults 4/4)"
+#endif
+#if CONFIG_MEM_MGR_RETURN_SLOTS < 1 || CONFIG_MEM_MGR_RETURN_SLOTS > 8 || \
+    CONFIG_MEM_MGR_UNCLAIMED < 1 || CONFIG_MEM_MGR_UNCLAIMED > 8
+#error "RETURN_SLOTS / UNCLAIMED must be in [1,8] (defaults 4/4)"
+#endif
+#if CONFIG_MEM_MGR_DONATION_RING < 1 || CONFIG_MEM_MGR_DONATION_RING > 8
+#error "CONFIG_MEM_MGR_DONATION_RING must be in [1,8] (default 8, INV-811-10)"
+#endif
+#if CONFIG_MEM_MGR_APPS != 0 && CONFIG_MEM_MGR_APPS != 1
+#error "CONFIG_MEM_MGR_APPS must be 0 or 1 (default 0)"
+#elif CONFIG_MEM_MGR_APPS && !CONFIG_MEM_MGR_SRV
+#error "CONFIG_MEM_MGR_APPS=1 requires CONFIG_MEM_MGR_SRV=1"
 #endif
 #if CONFIG_MEM_HANDOVER_MAX_RUNS < 1
 #error "CONFIG_MEM_HANDOVER_MAX_RUNS must be >= 1 (default 64)"

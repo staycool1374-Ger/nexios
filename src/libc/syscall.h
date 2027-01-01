@@ -429,8 +429,9 @@ static inline long sys_vspace_activate(unsigned long vspace_handle,
 // (health test hook, issue #712); 108-110 are SC_BIND/SC_UNBIND/SC_DONATE
 // (M13 #190).
 #define NEXIOS_ABI_MAJOR 1
-#define NEXIOS_ABI_MINOR 0
-#define SYS_MAX          111
+#define NEXIOS_ABI_MINOR 1
+#define SYS_MAX          112
+#define SYS_UNTYPED_RETURN 111
 
 // SDK internal versioning macros live in sdk_version.h (spec §14,
 // issue #171) so kernel test TUs can consume them without libc types.

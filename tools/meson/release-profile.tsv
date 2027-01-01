@@ -27,6 +27,7 @@ shm|CONFIG_SHM_MGR_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault she
 entropy|CONFIG_ENTROPY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
 sched|CONFIG_SCHED_POLICY_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
 log|CONFIG_LOG_SRV_FAULT_INJECT|any|0|0|0|TEST_ONLY|WP1|-|-|debug-only fault shell command|test-only
+memory|CONFIG_MEM_MGR_APPS|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|retained kernel ALLOC/FRAME_MAP fallback for uncomposed app tasks (design §5.3 residual 2)|pending:WP2
 memory|CONFIG_MEM_MGR_BOOTSTRAP|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|boot handover + fixed pools|pending:WP2
 memory|CONFIG_STATIC_POOLS_ONLY|any|0|0|1|PENDING:WP2|WP2|-|-|post-freeze PMM deny|pending:WP2
 memory|CONFIG_MEM_MGR_SRV|any|0|0|1|PENDING:WP2|WP2|PdRole::MEM_MGR|userspace/mem-mgr-pd.c|handover target + MemRpc serve (ALLOC/STATS; FREE unsupported)|pending:WP2

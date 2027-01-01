@@ -54,6 +54,7 @@
 #include <kernel/memory/pmm.hpp>
 #include <kernel/memory/vmm.hpp>
 #include <kernel/memory/untyped_handover.hpp>
+#include <kernel/memory/mem_mgr_return.hpp>
 #if defined(CONFIG_ARCH_X86_64)
 #include <kernel/arch/x86_64/hal/smp.hpp>
 #endif
@@ -1126,6 +1127,19 @@ void reboot_from_table() {
 #endif
 #if CONFIG_MEM_MGR_SRV
         (void)kernel::sdf::mem_mgr_boot::handover_to_mem_mgr();
+        // #811 B1 (Q-4=B): bind v2 map page + manager CSpace, no allocation.
+        uint64_t map_phys = 0;
+        uint64_t map_pages = 0;
+        if (kernel::sdf::sdf_role_frame(kernel::sdf::PdRole::MEM_MGR, 0,
+                                        map_phys, map_pages) &&
+            map_phys != 0 && map_pages == 1) {
+            auto *map = reinterpret_cast<kernel::sdf::MemMapPage *>(
+                arch::HHDM_OFFSET + map_phys);
+            auto *mgr =
+                Scheduler::find_task(kernel::sdf::mem_mgr_srv::get_pid());
+            kernel::mem_mgr_return::init(
+                map, mgr ? mgr->get_cspace() : nullptr);
+        }
 #endif
     }
 #if defined(CONFIG_ARCH_X86_64)

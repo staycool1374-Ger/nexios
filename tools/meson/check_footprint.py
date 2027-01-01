@@ -39,11 +39,11 @@ BASELINE_FILES = 573
 BASELINE_LINES = 168480
 DELETED_FILES = 73
 DELETED_LINES = 22749
-POST_DELETION_FILES = 506
+POST_DELETION_FILES = 509
 POST_DELETION_LINES = 145731
-ALLOWANCE_LINES = 9350
-TOTAL_CEILING = 155081
-CANONICAL_CPP = 155
+ALLOWANCE_LINES = 9875
+TOTAL_CEILING = 155606
+CANONICAL_CPP = 157
 EXPECTED_DELTAS = {
     "src/kernel/ipc/ipc.cpp": 5800,
     "src/kernel/ipc/pd_registry.cpp": 450,
@@ -52,6 +52,16 @@ EXPECTED_DELTAS = {
     "src/kernel/task/boot_sdf.cpp": 300,
     "src/kernel/log/console_tx.cpp": 200,
     "src/kernel/arch/boot_discovery.cpp": 350,
+    # #811 B1 — named deltas (+525)
+    "src/kernel/cap/cap_types.hpp": 4,
+    "src/kernel/memory/mem_mgr_return.cpp": 297,
+    "src/kernel/memory/mem_mgr_return.hpp": 71,
+    "src/kernel/nexios_config.h": 41,
+    "src/kernel/syscall/syscall.hpp": 8,
+    "src/kernel/syscall/syscall_handlers_untyped.cpp": 68,
+    "src/kernel/task/boot_sdf.hpp": 15,
+    "src/kernel/task/scheduler_terminate.cpp": 7,
+    "src/kernel/task/taskdefs.cpp": 14,
 }
 OTHER_POOL_CEILING = 650
 

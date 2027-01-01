@@ -27,7 +27,7 @@
 #define MEM_MGR_CLIENT_BUDGET_PAGES 64U
 #define MEM_MGR_PAGE_SIZE 4096ULL
 #define MEM_MGR_ENTRY_STRIDE 32U
-#define MEM_MAP_MAGIC 0x4D454D51UL
+#define MEM_MAP_MAGIC 0x4D454D52UL
 
 #define MEM_OP_BIND 0
 #define MEM_OP_ALLOC 1
@@ -94,6 +94,13 @@ struct MemMapEntry {
     uint32_t gen;
 };
 
+struct MemGiftDesc {
+    uint64_t receipt;
+    uint64_t handle;
+    uint32_t origin;
+    uint32_t client_id;
+};
+
 struct MemMapPage {
     uint32_t magic;
     uint32_t runs_total;
@@ -105,6 +112,10 @@ struct MemMapPage {
     uint32_t return_doorbell_slot;
     uint32_t entry_stride;
     struct MemMapEntry entries[MEM_MGR_MAX_ENTRIES];
+    uint32_t gift_head;
+    uint32_t gift_tail;
+    uint32_t gift_count;
+    struct MemGiftDesc gifts[12];
 };
 
 struct RegionRec {

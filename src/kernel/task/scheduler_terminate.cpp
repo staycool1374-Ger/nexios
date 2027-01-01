@@ -29,6 +29,7 @@
 #include <kernel/task/scheduler_lock_guard.hpp>  // scheduler_lock_depth_own
 #include <kernel/daemon/daemon_mgr.hpp>
 #include <kernel/ipc/death_notify.hpp>           // M1/F6 death latch
+#include <kernel/memory/mem_mgr_return.hpp>      // #811 B1 death donation
 #include <kernel/ipc/ipc.hpp>                    // M1/F7 waiter drains
 #include <kernel/proc/proc_tcb_caps.hpp>         // F11 proc-mgr hold funnel release
 #include <assert.hpp>                              // issue #369 T1b ENSURE
@@ -152,8 +153,9 @@ void Scheduler::publish_task_death(TaskControlBlock &dead,
 ///        carries DeathCause::None), then the registry latch under this
 ///        helper's own IrqGuard (same shape as publish_task_death; no
 ///        reliance on caller IF=0 — cleanup/destroy call sites have no
-///        function-scope guard).  Leaf-only: no poke, no readiness change,
-///        callable while holding scheduler_lock_.
+///        function-scope guard).  Leaf-only: no poke, callable while holding
+///        scheduler_lock_; #811 B1 adds the bounded self-claiming mem-mgr
+///        death donation inside this single latch site.
 void Scheduler::latch_task_death(TaskControlBlock &dead,
                                   ipc::DeathCause cause,
                                   ipc::DeathNotify::DeathPokes &out) noexcept {
@@ -162,6 +164,11 @@ void Scheduler::latch_task_death(TaskControlBlock &dead,
     Scheduler::note_death_cause(dead, cause);
     arch::IrqGuard irq_guard{};
     ipc::DeathNotify::latch_death(dead, out);
+#if CONFIG_MEM_MGR_SRV
+    // #811 B1: self-claiming donation in the single latch site (covers fused
+    // and split removal paths, including pre-recorded-cause watchdog kills).
+    (void)kernel::mem_mgr_return::donate_on_death(dead);
+#endif
 }
 
 /// @brief Deliver the death waiters for @p dead (phase 2 of 2, issue #665).

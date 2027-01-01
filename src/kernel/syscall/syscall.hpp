@@ -151,7 +151,8 @@ enum class SyscallNumber : uint8_t {
     SC_BIND = 108,       ///< N7 bind/configure a SchedContext to a TcbCap target (M13 #190)
     SC_UNBIND = 109,     ///< N8 unbind a SchedContext from a passive TcbCap target (M13 #190)
     SC_DONATE = 110,     ///< N9 explicit-loan a SchedContext to a passive TcbCap target (M13 #190)
-    MAX_SYSCALL = 111,
+    UNTYPED_RETURN = 111, ///< #811 Stage B: handover-origin Untyped → gift + receipt
+    MAX_SYSCALL = 112,
 };
 
 /// @brief Folds a list of FAST syscall numbers into a single bitmask
@@ -510,6 +511,8 @@ class Syscall {
                                   uint64_t *);
     static uint64_t sys_sc_donate(uint64_t, uint64_t, uint64_t, uint64_t,
                                   uint64_t *);
+    static uint64_t sys_untyped_return(uint64_t, uint64_t, uint64_t,
+                                       uint64_t, uint64_t *); // #811 Stage B
     static uint64_t sys_clock_gettime(uint64_t, uint64_t, uint64_t, uint64_t,
                                       uint64_t *);
     static uint64_t sys_nanosleep(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -644,6 +647,7 @@ class Syscall {
             &Syscall::sys_sc_bind,       // 108 SC_BIND (M13 #190)
             &Syscall::sys_sc_unbind,     // 109 SC_UNBIND (M13 #190)
             &Syscall::sys_sc_donate,     // 110 SC_DONATE (M13 #190)
+            &Syscall::sys_untyped_return, // 111 UNTYPED_RETURN (#811 Stage B)
     };
     static_assert(syscall_table_[105] == &Syscall::sys_mem_pressure_watch,
                   "slot 105 must serve MEM_PRESSURE_WATCH (issue #575)");
@@ -657,6 +661,10 @@ class Syscall {
                   "slot 109 must serve SC_UNBIND (M13 #190)");
     static_assert(syscall_table_[110] == &Syscall::sys_sc_donate,
                   "slot 110 must serve SC_DONATE (M13 #190)");
+    static_assert(syscall_table_[63] == &Syscall::sys_frame_create,
+                  "slot 63 FRAME_CREATE retires to sys_unimplemented at C1 (#811)");
+    static_assert(syscall_table_[111] == &Syscall::sys_untyped_return,
+                  "slot 111 must serve UNTYPED_RETURN (#811 Stage B)");
 };
 
 } // namespace kernel

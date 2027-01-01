@@ -2,7 +2,7 @@
 # Format: <path> <baseline_lines> <approved_delta> <absolute_ceiling>
 # Scope: src/kernel/** (excluding src/kernel/test/**), src/services/**, src/programs/**
 # Generated baseline: 573 files / 168480 lines; deleted: 73 files / 22749 lines;
-# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9350; ceiling: 155081 lines.
+# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9875; ceiling: 155606 lines (#811 B1: +525 named).
 src/kernel/arch/aarch64/ap_entry.S 146 0 146
 src/kernel/arch/aarch64/boot.S 356 0 356
 src/kernel/arch/aarch64/early_init.cpp 111 0 111
@@ -166,7 +166,7 @@ src/kernel/cap/cap.hpp 298 0 298
 src/kernel/cap/cap_broker.cpp 589 0 589
 src/kernel/cap/cap_broker.hpp 200 0 200
 src/kernel/cap/cap_errors.hpp 76 0 76
-src/kernel/cap/cap_types.hpp 194 0 194
+src/kernel/cap/cap_types.hpp 194 4 198
 src/kernel/cap/carve_binding.cpp 583 0 583
 src/kernel/cap/carve_binding.hpp 201 0 201
 src/kernel/cap/carved_object.cpp 126 0 126
@@ -293,6 +293,8 @@ src/kernel/memory/integrity.hpp 70 0 70
 src/kernel/memory/kernel_object.hpp 179 0 179
 src/kernel/memory/markers.cpp 92 0 92
 src/kernel/memory/mem_handover_errors.hpp 64 0 64
+src/kernel/memory/mem_mgr_return.cpp 0 297 297
+src/kernel/memory/mem_mgr_return.hpp 0 71 71
 src/kernel/memory/mem_pressure.cpp 98 0 98
 src/kernel/memory/mem_pressure.hpp 64 0 64
 src/kernel/memory/mem_pressure_notify.cpp 161 0 161
@@ -328,7 +330,7 @@ src/kernel/net/ipv4.hpp 96 0 96
 src/kernel/net/net.cpp 440 0 440
 src/kernel/net/net.hpp 110 0 110
 src/kernel/net/udp.hpp 36 0 36
-src/kernel/nexios_config.h 2586 0 2586
+src/kernel/nexios_config.h 2586 41 2627
 src/kernel/proc/proc_errors.hpp 71 0 71
 src/kernel/proc/proc_fork_carve.cpp 710 0 710
 src/kernel/proc/proc_fork_carve.hpp 46 0 46
@@ -375,7 +377,7 @@ src/kernel/sync/sync_srv.cpp 550 0 550
 src/kernel/sync/sync_srv.hpp 131 0 131
 src/kernel/sync/waiter_tag.hpp 67 0 67
 src/kernel/syscall/syscall.cpp 240 0 240
-src/kernel/syscall/syscall.hpp 662 0 662
+src/kernel/syscall/syscall.hpp 662 8 670
 src/kernel/syscall/syscall_entry.asm 82 0 82
 src/kernel/syscall/syscall_errors.hpp 270 0 270
 src/kernel/syscall/syscall_handlers_cap.cpp 214 0 214
@@ -398,6 +400,7 @@ src/kernel/syscall/syscall_handlers_sync.cpp 135 0 135
 src/kernel/syscall/syscall_handlers_tcb.cpp 300 0 300
 src/kernel/syscall/syscall_handlers_thread.cpp 610 0 610
 src/kernel/syscall/syscall_handlers_tls.cpp 70 0 70
+src/kernel/syscall/syscall_handlers_untyped.cpp 0 68 68
 src/kernel/syscall/syscall_handlers_vspace.cpp 368 0 368
 src/kernel/syscall/syscall_handlers_watchdog.cpp 163 2 165
 src/kernel/syscall/syscall_helpers.hpp 73 0 73
@@ -406,7 +409,7 @@ src/kernel/task/admission_selftest.hpp 41 0 41
 src/kernel/task/all_tasks_registry.cpp 266 0 266
 src/kernel/task/all_tasks_registry.hpp 98 0 98
 src/kernel/task/boot_sdf.cpp 1493 300 1793
-src/kernel/task/boot_sdf.hpp 433 0 433
+src/kernel/task/boot_sdf.hpp 433 15 448
 src/kernel/task/deadline_list.cpp 114 0 114
 src/kernel/task/deadline_list.hpp 57 0 57
 src/kernel/task/dmesg_task.cpp 56 0 56
@@ -463,7 +466,7 @@ src/kernel/task/scheduler_snapshot_internal.hpp 21 0 21
 src/kernel/task/scheduler_suspend.cpp 610 0 610
 src/kernel/task/scheduler_switch.cpp 1586 0 1586
 src/kernel/task/scheduler_switch_internal.hpp 108 0 108
-src/kernel/task/scheduler_terminate.cpp 640 0 640
+src/kernel/task/scheduler_terminate.cpp 640 7 647
 src/kernel/task/scheduler_tick.cpp 2010 0 2010
 src/kernel/task/scheduler_tick_internal.hpp 13 0 13
 src/kernel/task/scheduler_watchdog.cpp 562 7 569
@@ -478,7 +481,7 @@ src/kernel/task/task_fwd.hpp 17 0 17
 src/kernel/task/task_path.hpp 190 0 190
 src/kernel/task/task_queue.cpp 270 0 270
 src/kernel/task/task_queue.hpp 92 0 92
-src/kernel/task/taskdefs.cpp 1201 0 1201
+src/kernel/task/taskdefs.cpp 1201 14 1215
 src/kernel/task/taskdefs.hpp 111 0 111
 src/kernel/task/tcb_control.cpp 220 0 220
 src/kernel/task/tcb_control.hpp 116 0 116
