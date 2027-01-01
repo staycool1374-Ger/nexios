@@ -1,10 +1,12 @@
 # PLAN: #811 WP2 Stage B+C — mem-mgr reclaim flip (UNTYPED_RETURN 111 / FREE / death donation) + creation flip (retype-only, FRAME_CREATE retirement)
 
-**Revision:** r3 · **Issue:** #811 (milestone v0.6.1) · **Branch:** `main` @ `833961992` (verified from `.git/refs/heads/main`)
-**Audit history:** r1 REJECTED — `audits/report-20261231T160246Z-plan-811-wp2-stage-bc.md` (`audits/rejected_plan.diff` applied verbatim); r2 REJECTED — `audits/report-20261231T162257Z-plan-811-wp2-stage-bc-r2.md` (`audits/rejected_plan_r2.diff` applied verbatim); r3 **APPROVED (BLOCKED ON OWNER DECISION Q-4, Q-5)** — `audits/report-20261231T162447Z-plan-811-wp2-stage-bc-r3.md`.
+**Revision:** r5 · **Issue:** #811 (milestone v0.6.1) · **Branch:** `main` @ `b9dec9071` (verified from `.git/refs/heads/main`)
+**Audit history:** r1 REJECTED — `audits/report-20261231T160246Z-plan-811-wp2-stage-bc.md` (`audits/rejected_plan.diff` applied verbatim); r2 REJECTED — `audits/report-20261231T162257Z-plan-811-wp2-stage-bc-r2.md` (`audits/rejected_plan_r2.diff` applied verbatim); r3 **APPROVED (BLOCKED ON OWNER DECISION Q-4, Q-5)** — `audits/report-20261231T162447Z-plan-811-wp2-stage-bc-r3.md`; r4 REJECTED on Q-4=B v2-tail gaps — `audits/report-20270101T122709Z-plan-811-wp2-stage-bc-r4.md`; r5 REJECTED on `boot_sdf.hpp` exact-budget consistency — `audits/report-20270101T123247Z-plan-811-wp2-stage-bc-r5.md` (fixed in this rewrite).
 
-**STATUS: BLOCKED ON OWNER DECISION (Q-4, Q-5).** No production code may be written, no branch work started, no test stub committed and no code audit requested until the owner answers **Q-4** (kernel-origin gift / death-origin carrier) and **Q-5** (cycle/issue scope). Every other item is fully specified and actionable the moment those two answers land.
-**Owner-blocking:** Q-4, Q-5. **Resolved this revision (no owner action):** Q-1, Q-2, Q-3, Q-6 + all factual/safety defects (REVISION LOG).
+**STATUS: OWNER DECISIONS RESOLVED (2027-01-01, #811 comment 8280913177) — READY FOR B1 IMPLEMENTATION.**
+- **Q-4 = Option B:** read-only descriptor ring in the reserved `MemMapPage` v2 tail + existing `Notify` doorbell pulse (keeps §8.3 gate 4 IPC-queue delta literally 0, preserves §7.4 / gate-6 event-driven retry, no new kernel-origin send primitive; `MemMapPage` v2 wire bump + QE wire-parity pin in B1).
+- **Q-5 = Option B:** staged audited increments B1 → B2/B3 → B4 → C1 → C2 inside #811, each with its own code audit and 3-arch gate, profile rows `PENDING:WP2` until C2; #811 DoD unchanged and delivered in full.
+**Owner-blocking:** none. **Resolved:** Q-1…Q-6 + all r1/r2 factual/safety defects (REVISION LOG).
 **Normative design:** `audits/design-193-memmgr.md` §2, §3.3, §3.4, §4, §5.2–§5.6, §6, §6.1, §7.3, §7.4, §8.3, §9.
 **Stage-A contract (landed) + its recorded deviations:** `docs/specs/mem-mgr.md` §2–§5 (errors/wire structs live in `src/kernel/task/boot_sdf.hpp`, pinned by `tools/meson/tests/test_mem_mgr_wire_parity.py`).
 
@@ -19,7 +21,8 @@
 7. **F-5 slot arithmetic** — two separate budgets (CSpace slot table vs Untyped live bound); quarantine / unclaimed / donation ring are **not** CNode slots and are never folded into the 45 summands.
 8. **F-10/F-11 creation path** — `FRAME_CREATE` (63) retires to `sys_unimplemented` permanently (not knob-gated); BRK/rlimits are **not** freeze-denied under `CONFIG_MEM_MGR_APPS=0`.
 9. **F-14 gate command** — the invalid `qemu_test.py -Dconfig_defs` form is replaced by the canonical two-step (`meson setup ... -Dconfig_defs=...` then `qemu_test.py --builddir`); certified legs come from header defaults only.
-10. **Q-1/Q-2/Q-3/Q-6 resolved**; **Q-4/Q-5 restated as owner decision blocks** (see OPEN QUESTIONS).
+10. **Q-1/Q-2/Q-3/Q-6 resolved**; **Q-4/Q-5 owner-decided 2027-01-01** (option B for both, #811 comment 8280913177; see OPEN QUESTIONS).
+11. **[r4/r5, Q-4=B audit fixes]** step 5a defines the `MemMapPage` v2 gift tail (`MemGiftDesc` 24 B, `gift_head`/`gift_tail`/`gift_count`/`gifts[kMemMapPageGiftCap]`, ≤4096 B, offsets 2104/2108/2112/2120, sizeof 2408), the `0x4D454D52` magic bump (`0x4D454D52u` in `boot_sdf.hpp:268`, `0x4D454D52UL` in `userspace/mem-mgr-pd.c:30`), and the QE `test_mem_mgr_wire_parity.py` pin item (both literal suffixes; `gift_count <= cap` belongs in the kernel test leg); `boot_sdf.hpp` delta 8→22 (exact +14: constexpr 2 + struct 7 + assert 1 + tail 4; inline magic comment 0), Σ(B) 179→193, Σ=943, `ALLOWANCE_LINES` 10293, `TOTAL_CEILING` 156024. `death_notify.cpp` delta 6 is an **allowance-only ceiling** under Q-4=B (origin tag lives in `MemGiftDesc.origin`; `DeathNotify::latch_death` unchanged).
 
 ## RETRIEVAL DISPOSITIONS (mandatory, recorded before the first source read)
 
@@ -69,7 +72,7 @@ Baseline pins: `POST_DELETION_FILES 506`, `POST_DELETION_LINES 145731`, `ALLOWAN
 |---|---|---|---|---|
 | `src/kernel/nexios_config.h` | 2586 / 2586 | 41 | 2627 | 6 knob blocks × 4 lines (24) + 7 `#if`/`#error` pairs (14) + the symbolic CSpace identity check (3) |
 | `src/kernel/syscall/syscall.hpp` | 662 / 662 | 8 | 670 | enum `UNTYPED_RETURN = 111` (1) + handler decl (2) + table row (1) + 2 slot `static_assert` pairs (4) |
-| `src/kernel/task/boot_sdf.hpp` | 433 / 433 | 8 | 441 | knob-driven reserved-slot terms + rewritten identity `static_assert` (4→6 lines) + `static_assert(CONFIG_MEM_MGR_DONATION_RING <= 8)` (2) |
+| `src/kernel/task/boot_sdf.hpp` | 433 / 433 | 22 | 455 | knob-driven reserved-slot terms + rewritten identity `static_assert` (4→6) + `static_assert(CONFIG_MEM_MGR_DONATION_RING <= 8)` (2) **[r4, Q-4=B, +14 exact]** = `kMemMapPageGiftCap` constexpr (2, wraps at ColumnLimit 80) + `MemGiftDesc` struct (7) + `static_assert(sizeof(MemGiftDesc)==24)` (1) + v2 `MemMapPage` tail fields `gift_head`/`gift_tail`/`gift_count`/`gifts[]` (4); `kMemMapMagic` v2 comment is an inline edit of `:268` (0 added lines); `static_assert(sizeof(MemMapPage) <= CONFIG_PAGE_SIZE)` retained unchanged |
 | `src/kernel/task/boot_sdf.cpp` | 1793 / 1793 | **+24** (delta 300 → **324**) | 1817 | 2 `PENDING` rows (hole / return slot) + donation-ring row + compose-time `CAP_RETYPE` map + slot-walk fix |
 | `src/kernel/task/taskdefs.cpp` | 1201 / 1201 | 14 | 1215 | return-slot table bind inside the existing `IrqGuard` + 1 `PENDING` row + death-donation arm |
 | `src/kernel/task/scheduler_terminate.cpp` | 640 / 640 | 12 | 652 | the single self-claiming `donate_on_death` hook inside `latch_task_death` (7) + `note_death_cause` → `bool` (3, diagnostic only — **not** the donation gate) + comment (2) |
@@ -80,9 +83,9 @@ Baseline pins: `POST_DELETION_FILES 506`, `POST_DELETION_LINES 145731`, `ALLOWAN
 | `src/kernel/elf/elf_loader.cpp` | 1993 / 1993 | 8 | 2001 | §5.5.1 grant request (Stage C1) |
 | `src/kernel/cap/cap_types.hpp` | 194 / 194 | 4 | 198 | `MEM_RETURN_{OK,NOT_OWNED,BAD_HANDLE,SLOT_FULL}` return codes |
 | `src/kernel/cap/untyped.cpp` | 384 / 384 | 16 | 400 | `retype(…, uint64_t *child_handle)` (§5.6) |
-| `src/kernel/ipc/death_notify.cpp` | 328 / 328 | 6 | 334 | death-origin record tagging (carrier per Q-4) |
+| `src/kernel/ipc/death_notify.cpp` | 328 / 328 | 6 | 334 | death-origin record tagging (Option B descriptor-ring origin bit) |
 
-Σ(B) = 41+8+8+24+14+12+6+8+16+8+8+4+16+6 = **179**
+Σ(B) = 41+8+22+24+14+12+6+8+16+8+8+4+16+6 = **193**
 
 ### C. Stage C files that grow — named `EXPECTED_DELTAS` rows
 | file | live / ceiling now | delta | new ceiling | pays for |
@@ -104,16 +107,16 @@ Baseline pins: `POST_DELETION_FILES 506`, `POST_DELETION_LINES 145731`, `ALLOWAN
 |---|---|---|
 | `src/kernel/cap/cap.cpp` | 1786 / 1863 | ≤ 77 (CAP_RETYPE arg3 + CSpace bound) |
 | `src/kernel/ipc/pd_registry.cpp` | 771 / 833 | ≤ 20 (accessors, only if needed) |
-| `src/kernel/ipc/ipc.cpp` | 8395 / 8410 | ≤ 15 (kernel-origin send — only under Q-4 option A) |
+| `src/kernel/ipc/ipc.cpp` | 8395 / 8410 | 0 (Q-4 option A not selected; no kernel-origin send primitive) |
 | `src/kernel/proc/proc_svc.cpp` | 1651 / 1917 | ≤ 120 (app compose call path) — **never hosts the new TUs** (Q-1) |
 | `src/kernel/proc/proc_tcb_caps.cpp` | 592 / 596 | ≤ 4 |
 
 Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `src/kernel/ipc/pd_registry.hpp` 158/158, `src/kernel/proc/proc_fork_carve.hpp` 46/46, `src/kernel/ipc/death_notify.hpp`. Outside the scan roots (ungated): `userspace/mem-mgr-pd.c`, `src/libc/syscall.h`, `docs/**`, `audits/**`.
 
 ### E. Pin arithmetic (exact; commit-verified)
-- Σ new deltas = 572 (A) + 179 (B) + 178 (C) = **929**
-- `ALLOWANCE_LINES` 9350 → **10279** (check: named 8700 + 929 = 9629; other 650; 9629 + 650 = 10279 ✓)
-- `TOTAL_CEILING` 155081 → **156010** (check: 145731 + 10279 = 156010 ✓)
+- Σ new deltas = 572 (A) + 193 (B) + 178 (C) = **943**
+- `ALLOWANCE_LINES` 9350 → **10293** (check: named 8700 + 943 = 9643; other 650; 9643 + 650 = 10293 ✓)
+- `TOTAL_CEILING` 155081 → **156024** (check: 145731 + 10293 = 156024 ✓)
 - `POST_DELETION_FILES` 506 → **509**; `POST_DELETION_LINES` stays **145731** (all new rows baseline 0)
 - `CANONICAL_CPP` 155 → **157** (`mem_mgr_return.cpp`, `syscall_handlers_untyped.cpp`)
 - `EXPECTED_DELTAS`: add every B/C file with exactly the delta in its row; set `src/kernel/task/boot_sdf.cpp: 324` (was 300); every added row is *named*, so the exhausted 650 "other" pool is untouched.
@@ -128,7 +131,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 - `src/kernel/syscall/syscall_handlers_untyped.cpp` — **NEW**: `Syscall::sys_untyped_return` (111).
 - `src/kernel/syscall/syscall.hpp` — `UNTYPED_RETURN = 111`, `MAX_SYSCALL = 112`, handler decl + table row, slot 63 → `sys_unimplemented`, two slot asserts (delta 8).
 - `src/libc/syscall.h` — `SYS_UNTYPED_RETURN 111`, `SYS_MAX 111 → 112`, `NEXIOS_ABI_MINOR 0 → 1` (outside footprint; ungated).
-- `src/kernel/task/boot_sdf.hpp` — knob-driven reserved-slot terms, rewritten identity `static_assert`, donation-ring bound (delta 8).
+- `src/kernel/task/boot_sdf.hpp` — knob-driven reserved-slot terms, rewritten identity `static_assert`, donation-ring bound, **[r4/Q-4=B]** `MemGiftDesc` (24 B), `kMemMapPageGiftCap`, v2 `MemMapPage` tail `gift_head`/`gift_tail`/`gift_count`/`gifts[]`, magic `0x4D454D52u` (delta 22).
 - `src/kernel/task/boot_sdf.cpp` — 2 `PENDING` rows, donation row, compose-time `CAP_RETYPE` map (delta +24).
 - `src/kernel/task/taskdefs.cpp` — return-slot table bind inside the existing `IrqGuard` (`:1119-1130`), 1 `PENDING` row, death-donation arm (delta 14).
 - `src/kernel/task/scheduler_terminate.cpp` — the **single** self-claiming `donate_on_death` hook inside `latch_task_death` (delta 12); `note_death_cause` may return `bool` as a diagnostic but never gates the donation. No hook in `publish_task_death`/`deliver_task_death`.
@@ -140,7 +143,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 - `src/kernel/syscall/syscall_handlers_misc.cpp` — 44–46 composed-client dispatch, kernel arm preserved (delta 30).
 - `src/kernel/elf/{elf_loader,elf,elf_shared}.cpp`, `src/kernel/memory/{vmm,vmm_cap}.cpp`, `src/kernel/task/task.cpp` — §5.5.1 grant migration.
 - `src/kernel/proc/proc_fork_carve.cpp`, `src/kernel/proc/proc_svc.cpp` — proc-mgr app CSpace/CNode composition (app reachability); `proc_svc.cpp` is a caller, never a host.
-- `src/kernel/ipc/death_notify.cpp`, `src/kernel/ipc/ipc.cpp` — death-origin tagging; kernel-origin send only if Q-4 option A.
+- `src/kernel/ipc/death_notify.cpp` — death-origin tagging (Option B origin bit); `src/kernel/ipc/ipc.cpp` untouched (no kernel-origin send).
 - `userspace/mem-mgr-pd.c` — Stage-B tables/state machine, carrier drain (per Q-4), dry pulses, app-client path, `MEMMGR_NO_SBRK`.
 - `tools/meson/footprint-manifest.txt`, `tools/meson/check_footprint.py` — the rows and the five pins of §FOOTPRINT ACCOUNTING.
 - `tools/meson/release-profile.tsv` — flip rows 30/31/32 in place; **one** new row for `CONFIG_MEM_MGR_APPS` with target `1`, added in B1 with the knob (step 1) and removed with the knob at C2.
@@ -170,7 +173,11 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 2. `tools/check-config.py` (after `:364`): mirror the same 6 knobs + identity check.
 3. NEW `src/kernel/memory/mem_mgr_return.hpp`: `MemReturnStatus` consumption, packed receipt helpers (`handle`, `slot`, `gen`), `install_gift(...)`, `drain_one(...)`, `donate_on_death(TaskControlBlock &)`, `pending_count()`, `snapshot_reset()`; static storage only, no heap, doc on every entry point that it is reclaim-path safe.
 4. NEW `src/kernel/memory/mem_mgr_return.cpp`: the static receipt ring + `mem_mgr_donation_pending[CONFIG_MEM_MGR_DONATION_RING]` (strong refs, `static_assert(CONFIG_MEM_MGR_DONATION_RING <= 8)`), the leaf spinlock guarded by the callers' `IrqGuard`, ring-full → `MEM_RETURN_SLOT_FULL` + frames retained (INV-811-10), no allocation/free/fold/log.
-5. NEW `src/kernel/syscall/syscall_handlers_untyped.cpp`: `Syscall::sys_untyped_return` — resolve the caller's own CSpace handle → kind/origin check (handover origin only) → slot install → doorbell pulse (carrier per Q-4) → packed receipt to the caller; typed denies on every failure; no `ENSURE`/`ASSERT` on a reachable-exhaustion branch (§8.3 gate 5).
+5. NEW `src/kernel/syscall/syscall_handlers_untyped.cpp`: `Syscall::sys_untyped_return` — resolve the caller's own CSpace handle → kind/origin check (handover origin only) → slot install → Option B `MemMapPage` v2 descriptor-ring write + `Notify` doorbell pulse → packed receipt to the caller; typed denies on every failure; no `ENSURE`/`ASSERT` on a reachable-exhaustion branch (§8.3 gate 5).
+5a. **[r4, Q-4=B] Define the `MemMapPage` v2 gift tail in B1** (the carrier step 5 writes and B2/B3 drain):
+   - `src/kernel/task/boot_sdf.hpp` (after `MemMapEntry` / `MemMapPage` at `:248-270`): `struct MemGiftDesc { uint64_t receipt; uint64_t handle; uint32_t origin; uint32_t client_id; };` (24 B, `static_assert(sizeof(MemGiftDesc) == 24)`); `receipt` is the §3.3 packed `slot:8 | seq:40 | gen:16`; `origin` 0 = client return, 1 = death donation; `client_id` is the originating client PID (0 for death). Add v2 tail fields to `MemMapPage` after `entries[64]`: `uint32_t gift_head`, `uint32_t gift_tail`, `uint32_t gift_count`, `MemGiftDesc gifts[kMemMapPageGiftCap]` with `kMemMapPageGiftCap = CONFIG_MEM_MGR_RETURN_SLOTS + CONFIG_MEM_MGR_DONATION_RING` (default 12); keep `static_assert(sizeof(MemMapPage) <= CONFIG_PAGE_SIZE)` (current 2104 B + 16 B header + 12 × 24 B = 2408 B ≤ 4096). Ring indices monotone mod `kMemMapPageGiftCap`, `gift_count <= kMemMapPageGiftCap`; kernel writes descriptor fields then releases `gift_tail`, PD acquires `gift_tail` before reading and releases `gift_head` after drain.
+   - **Version carrier:** bump `kMemMapMagic` (`boot_sdf.hpp:268`) from `0x4D454D51u` ('MEMP'|v1) to `0x4D454D52u` ('MEMP'|v2) and the matching `MEM_MAP_MAGIC` in `userspace/mem-mgr-pd.c:30` (ungated); no v1 fallback path, no dual carrier.
+   - **QE parity pin (B1 test handoff):** `tools/meson/tests/test_mem_mgr_wire_parity.py` (QE-owned) must pin both `kMemMapMagic 0x4D454D52u` and `MEM_MAP_MAGIC 0x4D454D52UL` (literal suffixes), `sizeof(MemGiftDesc) == 24`, `offsetof(MemMapPage, gift_head) == 2104`, `gift_tail == 2108`, `gift_count == 2112`, `gifts == 2120`, and `sizeof(MemMapPage) == 2408 <= 4096`; `gift_count <= kMemMapPageGiftCap` is asserted in the kernel test leg (`mm_usermgr_untyped_return_install`), not the Python header-parity script. DEV does not edit that test file (test sanctity).
 6. `src/kernel/syscall/syscall.hpp`: add `UNTYPED_RETURN = 111` and set `MAX_SYSCALL = 112` (`:154`); declare `sys_untyped_return`; append the table row in `syscall_table_[]` (`:525-660`); add two `static_assert` pairs pinning slot 63 == `sys_unimplemented` and slot 111 == `sys_untyped_return`. Delta 8.
 7. `src/libc/syscall.h`: `#define SYS_UNTYPED_RETURN 111` beside `SYS_HEALTH_STATUS` (`:320`), `SYS_MAX 111 → 112` (`:433`), `NEXIOS_ABI_MINOR 0 → 1` (`:432`).
 8. `src/kernel/task/taskdefs.cpp`: inside the existing `arch::IrqGuard` at `:1119-1130`, bind the return-slot table to the manager using **`sdf::mem_mgr_srv::get_pid()`** and the composed-client predicate from **`sdf::pd_registry::role_pid(sdf::PdRole::MEM_MGR)`** (`pd_registry.hpp:85`) — never a hand-rolled role lookup; `pd_pid_mem_mgr()` is only a TU-internal daemon-table accessor (`taskdefs.cpp:245`, no header declaration) and is **not** wired into any new call site. Add 1 `PENDING` row and the death-donation arm call. Delta 14.
@@ -179,7 +186,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 
 ### Increment B2 — PD reclaim path (FREE enabled, receipts, holes, quarantine, unclaimed)
 11. `userspace/mem-mgr-pd.c`: static `holes[CONFIG_MEM_MGR_MAX_HOLES]`, `quarantine[CONFIG_MEM_MGR_MAX_QUARANTINE]`, `unclaimed[CONFIG_MEM_MGR_UNCLAIMED]`; the §3.3 wire-state table; **delete the Stage-A `MEM_ERR_UNSUPPORTED` FREE arm and reply in the same change** (design §9 Stage B).
-12. `userspace/mem-mgr-pd.c`: the gift drain on the carrier the owner selects in **Q-4** — one `#if`-selected carrier only, no dual path (doorbell pulse + kernel-origin `MemRpc` gift, or the read-only descriptor table in the `MemMapPage` tail).
+12. `userspace/mem-mgr-pd.c`: the gift drain on the **owner-selected Q-4 Option B** carrier only — read-only descriptor ring in the `MemMapPage` v2 tail + `Notify` doorbell pulse as wake; no dual path, no kernel-origin `MemRpc` gift.
 13. `userspace/mem-mgr-pd.c`: unclaimed overflow → stop draining, dry-pulse (`kMemPressurePulseBase | 8`); quarantine full → typed `MEM_ERR_BUSY`.
 14. `userspace/mem-mgr-pd.c`: keep the `CONFIG_MEM_MGR_APPS` arm (design §5.3 residual 2) until C2 — do not flip it here.
 
@@ -238,6 +245,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 - **Stage C legs:** `mm_usermgr_retype_only` (no `PMM::alloc_*` on any composed client path), `mem_mgr_static_pools_leg` (all 14 PMM entry points deny post-freeze, `CONFIG_STATIC_POOLS_ONLY=1`), `mm_usermgr_app_reachability` (composed app task reaches ALLOC/FRAME_MAP/44–46; uncomposed keeps the kernel arm, INV-811-11), `mk_inv_static_bounds`, `mk_retype_target_types`, and an extension of the existing `mk_inv_no_kernel_alloc` (`test_mem_handover.cpp:663`) to the reclaim/death path.
 - **ABI golden (Q-3, same cycle):** QE regenerates the recorded surface at `src/kernel/test/test_syscall.cpp:1188-1201` (`k_abi_minor_mirror 0 → 1`, header line "Recorded … with NEXIOS_ABI 1.1 (MAX_SYSCALL = 112)") and adds the #746 changelog row; DEV does not edit that file.
 - **Existing classes to run per increment:** `mm_usermgr` (primary), `core_syscall` (syscall/ABI surface), `capability` (CNode/`CAP_RETYPE`), `ipc` (death notify + queue), `core_memory` (PMM/VMM), `proc_elf` (ELF loader), `core_task` (scheduler funnel), `servers`, `testrunner`.
+- **[r4, Q-4=B] B1 wire-parity pin (QE-owned):** `tools/meson/tests/test_mem_mgr_wire_parity.py` pins `kMemMapMagic == 0x4D454D52u` and `MEM_MAP_MAGIC == 0x4D454D52u`, `sizeof(MemGiftDesc) == 24`, `offsetof(MemMapPage, gifts)`, `sizeof(MemMapPage) <= 4096`, and `gift_count <= kMemMapPageGiftCap`; DEV hands the v2 layout to QE in the B1 handoff and does not edit that test file.
 - **Tool gates:** `check-config.py` × 3 arches × 2 builds incl. `--release-profile`; `check_footprint.py`; `tools/meson/tests/test_mem_mgr_wire_parity.py`, `test_release_profile_gate.py`, `test_flag_parity.py`, `test_footprint_gate.py`.
 - **History rows:** one auto row per class run (`python3 tools/meson/test_history.py`, done by `qemu_test.py`).
 - **SIL 3 process:** plan audit APPROVED before any code → per-increment code audit on `git diff main -- <files> > audits/pending_patch.diff` → 2×3 matrix before the release-profile flip.
@@ -254,7 +262,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 - [S1] **Freeze-deny of 44–46 under `APPS=0`** — INV-811-11: `STATIC_POOLS_ONLY` freezes the PMM for the certified app-free composition and never shadows the 44–46 kernel arm.
 - [S1] **Footprint pin drift** — the exact delta table (§A/§B/§C) + pin arithmetic (§E), manifest commit last, gate re-run; no placeholder left to "adjust later".
 - [S1] **Reclaim-path allocation (INV-MK-1)** — static tables only, `static_assert`-bounded, no MemPool draw; `mk_inv_no_kernel_alloc` extended to this path.
-- [S2] **Gift / death-origin carrier (Q-4)** — unresolved by design: the plan cannot be completed for B2/B3 until the owner selects the carrier (see OPEN QUESTIONS).
+- [S2] **Gift / death-origin carrier (Q-4)** — resolved by owner as Option B (`MemMapPage` v2 tail descriptor ring + doorbell); B1 implements the v2 wire layout and kernel gift writes, B2/B3 consume them.
 - [S2] **`FRAME_CREATE` retirement while callers remain** — step order: the table slot flips in the same commit as the caller migration (steps 22/23/26), never earlier.
 - [S2] **proc-mgr app reachability has no in-tree precedent** — the composed path is fail-closed (missing/foreign CNODE → typed deny), never a kernel-allocator fallback.
 - [S3] **Doc/graph staleness** — `mem-mgr.md`, `microkernel-transition.md`, `death-notify.md`, design §8.3/§13, `graphify update .`.
@@ -263,13 +271,13 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 
 ### Resolved this revision (no owner action)
 
-- **Q-1 (footprint pin — RESOLVED, in-tree precedent).** Approve the three new production TUs (`memory/mem_mgr_return.{hpp,cpp}`, `syscall/syscall_handlers_untyped.cpp`) as **baseline-0 manifest rows** (`0 96 96`, `0 380 380`, `0 96 96`; precedent: the #770 baseline-0 rows, `check_footprint.py:35-38`) with pins `POST_DELETION_FILES 506→509`, `POST_DELETION_LINES` unchanged `145731`, `CANONICAL_CPP 155→157`, `ALLOWANCE_LINES 9350→10279`, `TOTAL_CEILING 155081→156010`. Every new delta is a **named** `EXPECTED_DELTAS` row because the "other" pool is 650/650 full. **`proc/proc_svc.cpp` is not a host** (Q-1 rejected: it has 266 lines of headroom but cross-subsystem coupling; it only becomes a *caller* in step 28).
+- **Q-1 (footprint pin — RESOLVED, in-tree precedent).** Approve the three new production TUs (`memory/mem_mgr_return.{hpp,cpp}`, `syscall/syscall_handlers_untyped.cpp`) as **baseline-0 manifest rows** (`0 96 96`, `0 380 380`, `0 96 96`; precedent: the #770 baseline-0 rows, `check_footprint.py:35-38`) with pins `POST_DELETION_FILES 506→509`, `POST_DELETION_LINES` unchanged `145731`, `CANONICAL_CPP 155→157`, `ALLOWANCE_LINES 9350→10293`, `TOTAL_CEILING 155081→156024`. Every new delta is a **named** `EXPECTED_DELTAS` row because the "other" pool is 650/650 full. **`proc/proc_svc.cpp` is not a host** (Q-1 rejected: it has 266 lines of headroom but cross-subsystem coupling; it only becomes a *caller* in step 28).
 - **Q-2 (knob header growth — RESOLVED, exact accounting).** `nexios_config.h` grows by exactly **41 lines** (24 for the 6 knob blocks, 14 for the 7 `#if`/`#error` pairs, 3 for the symbolic CSpace identity check) paid by a named delta (`2586 → 2627`), not by comment condensation. No file in this plan relies on condensation; every zero-headroom file has an exact delta (§B/§C) or an exact headroom cap (§D).
 - **Q-3 (ABI surface — RESOLVED).** `NEXIOS_ABI_MAJOR 1` / `NEXIOS_ABI_MINOR 0` (`src/libc/syscall.h:431-432`) → bump **minor `0 → 1`** (`0x10000 → 0x10001`, "v1.0 → v1.1"); `SYS_MAX 111 → 112`; the #746 contract applies — changelog row plus the golden surface record, which **QE regenerates in the same cycle** (`test_syscall.cpp:1188-1201`: `k_abi_minor_mirror 0 → 1`).
 - **Q-6 (knob default vs #811 — RESOLVED, both texts satisfied).** `CONFIG_MEM_MGR_APPS` default **0** at B1 (this is the owner action design §12 Q-2 left to the plan pass: "the knob's default at the plan pass" — exercised here, not deferred). #811 requires the fallback **gone** at Stage C: step 1 adds its release-profile row (with the knob; target 1), and step 31 deletes the knob, its mirrors, its `#if` arms and its row once the composed app path is green on three arches. Result: the first release ships with no `CONFIG_MEM_MGR_APPS` fallback and app tasks reach the manager through proc-mgr composition; design §5.3 residual 2 is closed rather than carried. This is the only reading under which design §12 Q-2, design §5.3 and #811's DoD all hold, so it is decided here.
-- **Q-5 note (no silent deferral).** Stage C is fully specified (steps 22-34) and is in-scope for this plan regardless of the schedule the owner picks in Q-5 below.
+- **Q-5 note (no silent deferral).** Stage C is fully specified (steps 22-34) and remains in-scope for #811 under the owner-confirmed staged-increment schedule (option B).
 
-### OWNER DECISION 1 — Q-4: kernel-origin gift and death-origin carrier (BLOCKS B2/B3)
+### OWNER DECISION 1 — Q-4: kernel-origin gift and death-origin carrier (RESOLVED: Option B, #811 comment 8280913177)
 
 **(a) Conflict and evidence.**
 - Design §7.4 arms 1-2 (`design-193-memmgr.md:620-635`) install the donation into the reserved death-return slot, then park overflow in the kernel ring `mem_mgr_donation_pending[CONFIG_MEM_MGR_DONATION_RING = 8]`, and "Notify-pulse the doorbell"; §3.3 describes the *client* gift arriving as a kernel-origin `MemRpc` (identity via `Message.sender_id` bit 63, `docs/specs/mem-mgr.md:54-60`). The rejected D-811-1 followed that literally: send a kernel-origin 48-B `MemRpc` gift message + `Notify` pulse.
@@ -286,7 +294,7 @@ Untouched, no headroom, no row: `src/kernel/ipc/pager_registry.cpp` 788/788, `sr
 
 **(d) Owner question.** "Which carrier should the kernel use for mem-mgr gifts, for **both** client and death origins: (A) a kernel-origin `MemRpc` gift message plus a §8.3 gate-4 wording amendment for transient queue occupancy, (B) a read-only descriptor table in the `MemMapPage` v2 tail plus the existing `Notify` doorbell — recommended, (C) no carrier (polled parking, with §7.4/gate-6 amended)? If (A), is the gate-4 amendment acceptable?"
 
-### OWNER DECISION 2 — Q-5: cycle and issue scope (BLOCKS the plan audit)
+### OWNER DECISION 2 — Q-5: cycle and issue scope (RESOLVED: Option B, #811 comment 8280913177)
 
 **(a) Conflict and evidence.** #811's body mandates Stages A–C end to end ("Implement `audits/design-193-memmgr.md` end-to-end (Stages A–C), closing its stated M14 residuals so the first release is not app-exempt"), records **"Effort (eng-weeks): 8–12"**, and carries a **single** Definition-of-done checkbox ("mem-mgr PD live in release …, retype-only creation, no post-init PMM allocation on client paths, typed OOM/budget/quarantine/death-reclaim tracker-zero"). It is a child of #49, has **no child issues** (`has_children: false`), and its milestone is v0.6.1. The SIL 3 pipeline audits one diff at a time (`AGENTS.md`), and the deliverable above is roughly 929 gated production lines plus `userspace/mem-mgr-pd.c` plus a full QE class.
 
