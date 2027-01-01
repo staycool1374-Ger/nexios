@@ -14,10 +14,10 @@ All items below are QE-owned on `testbed`.
 
 1. `src/kernel/test/test_syscall.cpp:1188-1201` — ABI golden (#746):
    - header comment `Recorded … with NEXIOS_ABI 1.1 (MAX_SYSCALL = 112)`;
-   - `k_recorded_abi_surface_checksum = 0x28dca208ec1388daULL`
-     (computed from the new `k_abi_surface` with `UNTYPED_RETURN=111`,
-     `MAX_SYSCALL=112`; exact compiler-reported FNV-1a value
-     `2944406415597603034`);
+   - `k_recorded_abi_surface_checksum = 0xabf76eebd7bc90f5ULL`
+     (QE-computed FNV-1a value for the final `k_abi_surface` array with
+     `UNTYPED_RETURN=111`, `MAX_SYSCALL=112`, landed in `5e2c3f15f`;
+     supersedes the earlier DEV estimate `0x28dca208ec1388daULL`);
    - `k_abi_minor_mirror = 1`, `k_abi_version_mirror = 0x10001`;
    - update the `0x10000` expectation in the ABI_VERSION test body and add the
      #746 changelog row. Without this, all 3 debug builds fail to compile
