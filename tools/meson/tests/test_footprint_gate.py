@@ -202,9 +202,9 @@ def test_relocation_budget() -> None:
     assert moved == 5439, moved
     assert moved + 300 <= 5800
     assert 1022 <= 1150
-    assert sum(CF.EXPECTED_DELTAS.values()) == 9225
-    assert 9225 + CF.OTHER_POOL_CEILING == CF.ALLOWANCE_LINES == 9875
-    assert 145731 + 9875 == CF.TOTAL_CEILING == 155606
+    assert sum(CF.EXPECTED_DELTAS.values()) == 9250
+    assert 9250 + CF.OTHER_POOL_CEILING == CF.ALLOWANCE_LINES == 9900
+    assert 145731 + 9900 == CF.TOTAL_CEILING == 155631
     # Manifest pins: every non-pinned file delta pool <= 650 and arithmetic
     # already validated by check_manifest_pins.
     entries, errs = CF.load_manifest(REPO / "tools/meson/footprint-manifest.txt")

@@ -2109,6 +2109,51 @@ bool snapshot_restore(const char *test_name) {
                                                "scheduler corruption detected");
     }
 
+    // ---- Post-snapshot daemon replacement reconcile (issue #515 / #811 B2) ----
+    // A daemon restarted inside the test is a task that did not exist at
+    // snapshot time. Kill and drain it BEFORE ResourceTracker::check below:
+    // otherwise the post-snapshot daemon's TCB/stack/caps are still live at
+    // the zero-delta check ([LEAK: restore]) even though the reconcile kills
+    // them moments later. The daemon table restore below puts back the
+    // snapshot-era pid and the proxy cells are re-synced from it.
+    {
+        const auto *snap_entries =
+            reinterpret_cast<const daemon::DaemonEntry *>(g_snapshot +
+                                                          off_daemon_entries());
+        const uint64_t snap_num =
+            *reinterpret_cast<uint64_t *>(g_snapshot + off_daemon_num());
+        uint64_t replaced = 0;
+        arch::IrqGuard guard;
+        for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
+            const uint64_t pid = daemon::get_entry(i).pid;
+            if (pid == 0) {
+                continue;
+            }
+            bool in_snapshot = false;
+            for (uint64_t j = 0; j < snap_num; ++j) {
+                if (snap_entries[j].pid == pid) {
+                    in_snapshot = true;
+                    break;
+                }
+            }
+            if (in_snapshot) {
+                continue;
+            }
+            auto *task = Scheduler::find_task(pid);
+            if (task == nullptr ||
+                task->magic != TaskControlBlock::TCB_MAGIC) {
+                continue;
+            }
+            Logger::info("[SNAP:DAEMON] killing post-snapshot daemon pid=%u",
+                         static_cast<unsigned>(pid));
+            Scheduler::terminate(*task, 0);
+            ++replaced;
+        }
+        if (replaced != 0) {
+            Scheduler::drain_zombie_list();
+        }
+    }
+
     {
         ResourceCounters baseline;
         __builtin_memcpy(&baseline, g_snapshot + off_rsrc_counts(),
@@ -2428,53 +2473,6 @@ bool snapshot_restore(const char *test_name) {
     // arches).
 
     kernel::mem_pressure::supervisor_snapshot_reset();
-
-    // ---- Post-snapshot daemon replacement reconcile (issue #515) ----
-    // A daemon restarted inside the test is a task that did not exist at
-    // snapshot time.  The daemon table still names it at this point (it is
-    // restored to the snapshot values further below), so every pool/frame
-    // rewind from here on would free its memory underneath it: the next
-    // RPC then has no server and the tracker reports its resources as
-    // leaked.  Kill and drain it NOW, while its TCB is still valid; the
-    // table restore below puts back the snapshot-era pid and the proxy
-    // cells are re-synced from it.
-    {
-        const auto *snap_entries =
-            reinterpret_cast<const daemon::DaemonEntry *>(g_snapshot +
-                                                          off_daemon_entries());
-        const uint64_t snap_num =
-            *reinterpret_cast<uint64_t *>(g_snapshot + off_daemon_num());
-        uint64_t replaced = 0;
-        arch::IrqGuard guard;
-        for (uint64_t i = 0; i < daemon::MAX_DAEMONS; ++i) {
-            const uint64_t pid = daemon::get_entry(i).pid;
-            if (pid == 0) {
-                continue;
-            }
-            bool in_snapshot = false;
-            for (uint64_t j = 0; j < snap_num; ++j) {
-                if (snap_entries[j].pid == pid) {
-                    in_snapshot = true;
-                    break;
-                }
-            }
-            if (in_snapshot) {
-                continue;
-            }
-            auto *task = Scheduler::find_task(pid);
-            if (task == nullptr ||
-                task->magic != TaskControlBlock::TCB_MAGIC) {
-                continue;
-            }
-            Logger::info("[SNAP:DAEMON] killing post-snapshot daemon pid=%u",
-                         static_cast<unsigned>(pid));
-            Scheduler::terminate(*task, 0);
-            ++replaced;
-        }
-        if (replaced != 0) {
-            Scheduler::drain_zombie_list();
-        }
-    }
 
     // Issue #705: capture user-page ownership after the drain (it frees) and
     // before the PMM rewind below (the owner bitmap is restored there).

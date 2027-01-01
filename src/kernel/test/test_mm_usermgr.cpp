@@ -80,15 +80,33 @@ uint64_t mem_mgr_client_pids(uint32_t *out, uint64_t capacity) {
     return found;
 }
 
+bool mem_call_flags(sdf::MemRpcOp op, uint32_t owner, uint16_t pages,
+                    uint64_t handle, uint64_t arg, uint8_t flags,
+                    sdf::MemRpc &rep);
+#if CONFIG_MEM_MGR_SRV
+uint64_t b2_push_gift(uint32_t client_id, uint32_t origin);
+void b2_clear_slots_keep_ring();
+#endif
+
 /// @brief One typed mem-mgr RPC; false carries the transport error only.
 bool mem_call(sdf::MemRpcOp op, uint32_t owner, uint16_t pages,
               uint64_t handle, sdf::MemRpc &rep) {
+    return mem_call_flags(op, owner, pages, handle, 0, 0, rep);
+}
+
+/// @brief Full RPC form: B2 FREE passes the packed receipt in `arg`,
+///        pinned ALLOC sets MEM_FLAG_PINNED (=2) in `flags`.
+bool mem_call_flags(sdf::MemRpcOp op, uint32_t owner, uint16_t pages,
+                    uint64_t handle, uint64_t arg, uint8_t flags,
+                    sdf::MemRpc &rep) {
     sdf::MemRpc req{};
     req.op = static_cast<uint8_t>(op);
+    req.flags = flags;
     req.epoch = sdf::mem_mgr_srv::epoch();
     req.owner_id = owner;
     req.pages = pages;
     req.handle = handle;
+    req.arg = arg;
     return sdf::mem_mgr_srv::call(req, rep) == errors::IPC_ERR_OK;
 }
 
@@ -359,17 +377,40 @@ void test_mm_usermgr_rpc_bound() {
     JARVIS_TEST_PASS();
 }
 
+/// @brief #811 B2 §3.3 wire-state pins: FREE is enabled; identity, live
+///        grant, and receipt checks return typed errors in precedence order.
 void test_mm_usermgr_free_stage_a_deny() {
 #if CONFIG_MEM_MGR_SRV
     uint32_t pids[16] = {};
     JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    b2_clear_slots_keep_ring();
     sdf::MemRpc rep{};
-    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::FREE, pids[0], 1, 1, rep));
-    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_UNSUPPORTED),
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, pids[0], 1, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
                      static_cast<int64_t>(rep.status));
+    const uint64_t h = rep.handle;
+    JARVIS_ASSERT(h != 0);
+    // No receipt on a live grant.
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, pids[0], 1, h, 0, 0,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_NO_RECEIPT),
+                     static_cast<int64_t>(rep.status));
+    // No live grant: NOT_YOURS precedes the receipt check.
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, pids[0], 1, 0,
+                                 0xDEADBEEF0001ULL, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_NOT_YOURS),
+                     static_cast<int64_t>(rep.status));
+    // Unmatched receipt on a live grant (unclaimed table empty).
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, pids[0], 1, h,
+                                 0xDEADBEEF0001ULL, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_STALE_RECEIPT),
+                     static_cast<int64_t>(rep.status));
+    // BUDGET_SET stays POLICY until B4/C1.
     JARVIS_ASSERT(mem_call(sdf::MemRpcOp::BUDGET_SET, pids[0], 0, 0, rep));
     JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_POLICY),
                      static_cast<int64_t>(rep.status));
+    // Grant h stays live (1 page of client budget); no B1 receipt slot is
+    // consumed here so the 12-descriptor v2 ring covers all B2 legs.
 #endif
     JARVIS_TEST_PASS();
 }
@@ -462,13 +503,78 @@ const untyped_handover::HandoverRun *b1_handover_run() {
     return run;
 }
 
-const sdf::MemMapPage *b1_map_page() {
+sdf::MemMapPage *b1_map_page() {
     uint64_t phys = 0;
     uint64_t pages = 0;
     if (!sdf::sdf_role_frame(sdf::PdRole::MEM_MGR, 0, phys, pages) ||
         phys == 0 || pages != 1)
         return nullptr;
-    return reinterpret_cast<const sdf::MemMapPage *>(arch::HHDM_OFFSET + phys);
+    return reinterpret_cast<sdf::MemMapPage *>(arch::HHDM_OFFSET + phys);
+}
+
+/// @brief B2 fixture: install one handover-origin gift in the v2 ring with
+///        the given origin and client_id (must follow snapshot_reset()).
+uint64_t b2_push_gift(uint32_t client_id, uint32_t origin) {
+    auto *harness = Scheduler::get_harness_task();
+    const auto *run = b1_handover_run();
+    if (harness == nullptr || run == nullptr || b1_map_page() == nullptr)
+        return 0;
+    harness->ensure_cspace();
+    cap::CNode *cs = harness->get_cspace();
+    if (cs == nullptr)
+        return 0;
+    uint32_t gen = 0;
+    const int idx = cs->install(
+        run->obj, cap::CapType::Untyped,
+        cap::CapRights::READ | cap::CapRights::WRITE, &gen);
+    if (idx < 0)
+        return 0;
+    const uint64_t h = cap::encode_user_handle(cs->cspace_id, idx, gen);
+    uint64_t receipt = 0;
+    const auto st = mem_mgr_return::install_gift(
+        *cs, h, *run->obj, origin, client_id, receipt);
+    cs->remove(static_cast<uint32_t>(idx));
+    if (st != mem_mgr_return::Status::OK)
+        return 0;
+    mem_mgr_return::flush_doorbell();
+    return receipt;
+}
+
+/// @brief B2 fixture: release B1 receipt slots / strong refs / claim cells
+///        while keeping the v2 ring tail monotonic (the real boot flow never
+///        rewinds gift_tail behind the PD's monotonic g_gift_cursor).
+void b2_clear_slots_keep_ring() {
+    sdf::MemMapPage *page = b1_map_page();
+    const uint32_t tail =
+        page ? __atomic_load_n(&page->gift_tail, __ATOMIC_ACQUIRE) : 0U;
+    const uint32_t count =
+        page ? __atomic_load_n(&page->gift_count, __ATOMIC_ACQUIRE) : 0U;
+    mem_mgr_return::snapshot_reset();
+    if (page != nullptr) {
+        __atomic_store_n(&page->gift_tail, tail, __ATOMIC_RELEASE);
+        __atomic_store_n(&page->gift_count, count, __ATOMIC_RELEASE);
+    }
+}
+
+/// @brief B2 fixture: publish one additional raw client descriptor beyond
+///        B1's 4 receipt slots, to drive PD unclaimed overflow (5th gift).
+uint64_t b2_push_raw_client_gift(uint32_t client_id, uint64_t handle) {
+    sdf::MemMapPage *page = b1_map_page();
+    if (page == nullptr)
+        return 0;
+    const uint64_t receipt = 0xF000000000000001ULL |
+                             (static_cast<uint64_t>(client_id) << 48);
+    sdf::MemGiftDesc &desc =
+        page->gifts[page->gift_tail % sdf::kMemMapPageGiftCap];
+    desc.receipt = receipt;
+    desc.handle = handle;
+    desc.origin = 0;
+    desc.client_id = client_id;
+    __atomic_store_n(&page->gift_tail, page->gift_tail + 1U,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&page->gift_count, page->gift_count + 1U,
+                     __ATOMIC_RELEASE);
+    return receipt;
 }
 
 /// @brief Install @p n distinct handles to the same handover-origin Untyped
@@ -739,6 +845,247 @@ void test_mm_usermgr_abi_surface() {
     JARVIS_TEST_PASS();
 }
 
+// ---- #811 B2: userspace PD gift drain + FREE fold ----
+
+#if CONFIG_MEM_MGR_SRV
+/// @brief STATS used_pages for @p pid (or -1 on transport failure).
+int64_t b2_used_pages(uint32_t pid) {
+    sdf::MemRpc rep{};
+    if (!mem_stats(pid, rep))
+        return -1;
+    return static_cast<int64_t>(rep.arg);
+}
+#endif
+
+void test_mm_usermgr_b2_client_gift_fold() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    b2_clear_slots_keep_ring();
+    const int64_t used0 = b2_used_pages(owner);
+    JARVIS_ASSERT(used0 >= 0);
+    const uint32_t pending0 = mem_mgr_return::pending_count();
+    const uint64_t receipt = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(receipt != 0);
+    JARVIS_ASSERT_EQ(pending0 + 1U, mem_mgr_return::pending_count());
+
+    sdf::MemRpc rep{};
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_FMT(rep.status == sdf::MEM_ERR_OK,
+                      "ALLOC status=%ld cursor_pending=%u",
+                      static_cast<long>(rep.status),
+                      mem_mgr_return::pending_count());
+    const uint64_t h = rep.handle;
+    const uint64_t phys = rep.phys;
+    JARVIS_ASSERT(h != 0 && phys != 0 && rep.pages == 1);
+    JARVIS_ASSERT_EQ(used0 + 1, b2_used_pages(owner));
+
+    const uint64_t pmm_before = PMM::free_pages_snapshot();
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h, receipt,
+                                 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    JARVIS_ASSERT_EQ(phys, rep.phys);
+    JARVIS_ASSERT_EQ(1ULL, static_cast<uint64_t>(rep.pages));
+    JARVIS_ASSERT(rep.arg != 0); // fold_gen
+    // Watermark/hole fold: no PMM page movement, budget released.
+    JARVIS_ASSERT_EQ(pmm_before, PMM::free_pages_snapshot());
+    JARVIS_ASSERT_EQ(used0, b2_used_pages(owner));
+
+    // ALLOC recycles the folded hole/watermark first.
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t h2 = rep.handle;
+    JARVIS_ASSERT_EQ(phys, rep.phys);
+    // Reusing an already-folded receipt with a live grant is typed stale.
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h2, receipt,
+                                 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_STALE_RECEIPT),
+                     static_cast<int64_t>(rep.status));
+    // Grant h2 stays live (1 page of client budget); no extra descriptor
+    // is published so the 12-descriptor v2 ring covers all B2 legs.
+#endif
+    JARVIS_TEST_PASS();
+}
+
+void test_mm_usermgr_b2_death_donation_fold() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    b2_clear_slots_keep_ring();
+    const int64_t used0 = b2_used_pages(owner);
+    sdf::MemRpc rep{};
+
+    // Baseline client gift fold gives the current fold_gen.
+    uint64_t r1 = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(r1 != 0);
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t h1 = rep.handle;
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h1, r1, 0,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t gen1 = rep.arg;
+    JARVIS_ASSERT(gen1 >= 1);
+
+    // origin=1 death donation folds on provenance alone (no receipt):
+    // drain_gifts() consumes it and bumps fold_gen once.
+    const uint64_t dr = b2_push_gift(owner, 1);
+    JARVIS_ASSERT(dr != 0);
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t h2 = rep.handle;
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h2, 0, 0,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_NO_RECEIPT),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t r2 = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(r2 != 0);
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h2, r2, 0,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    // +1 for the provenance death donation, +1 for this client fold.
+    JARVIS_ASSERT(rep.arg >= gen1 + 2);
+    JARVIS_ASSERT_EQ(used0, b2_used_pages(owner));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+void test_mm_usermgr_b2_pinned_no_state_change() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    b2_clear_slots_keep_ring();
+    const int64_t used0 = b2_used_pages(owner);
+    sdf::MemRpc rep{};
+    // MEM_FLAG_PINNED (2) -> pinned grant; FREE must deny with no state
+    // change (grant, budget and gift remain live until UNPIN in B4).
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::ALLOC, owner, 1, 0, 0, 2,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t h = rep.handle;
+    JARVIS_ASSERT(h != 0);
+    const uint64_t receipt = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(receipt != 0);
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h, receipt,
+                                 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_PINNED),
+                     static_cast<int64_t>(rep.status));
+    JARVIS_ASSERT_EQ(used0 + 1, b2_used_pages(owner));
+    // Repeat: still pinned, receipt and grant still live.
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h, receipt,
+                                 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_PINNED),
+                     static_cast<int64_t>(rep.status));
+    JARVIS_ASSERT_EQ(used0 + 1, b2_used_pages(owner));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+void test_mm_usermgr_b2_snapshot_quiesce() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    b2_clear_slots_keep_ring();
+    sdf::MemRpc rep{};
+    uint64_t r1 = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(r1 != 0);
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    const uint64_t h1 = rep.handle;
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h1, r1, 0,
+                                 rep));
+    JARVIS_ASSERT_FMT(rep.status == sdf::MEM_ERR_OK,
+                      "snap_quiesce first fold status=%ld r1=%lx pending=%u",
+                      static_cast<long>(rep.status), r1,
+                      mem_mgr_return::pending_count());
+    const uint64_t gen1 = rep.arg;
+
+    // Mirror snapshot_restore()'s mandatory kernel quiesce (wired in
+    // test_isolate.cpp): strong refs released and claim cells cleared while
+    // the ring tail stays monotonic; a fresh gift is never ignored.
+    b2_clear_slots_keep_ring();
+    const uint32_t pending0 = mem_mgr_return::pending_count();
+    const uint64_t r2 = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(r2 != 0 && r2 != r1);
+    JARVIS_ASSERT_EQ(pending0 + 1U, mem_mgr_return::pending_count());
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    const uint64_t h2 = rep.handle;
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h2, r2, 0,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    JARVIS_ASSERT(rep.arg > gen1);
+#endif
+    JARVIS_TEST_PASS();
+}
+
+/// @brief 4 unclaimed client gifts fill the PD table; the 5th descriptor
+///        stalls the drain with one supervisor dry pulse and typed BUSY.
+///        Self-cleaning: folds all 5 receipts afterwards so no parked
+///        unclaimed entry or latched dry pulse leaks into later legs.
+void test_mm_usermgr_b2_unclaimed_overflow_busy() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    b2_clear_slots_keep_ring();
+    uint64_t receipts[CONFIG_MEM_MGR_UNCLAIMED] = {};
+    for (uint32_t i = 0; i < CONFIG_MEM_MGR_UNCLAIMED; ++i) {
+        receipts[i] = b2_push_gift(owner, 0);
+        JARVIS_ASSERT_FMT(receipts[i] != 0,
+                          "overflow gift %u failed (pending=%u)", i,
+                          mem_mgr_return::pending_count());
+    }
+    sdf::MemRpc rep{};
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    const uint64_t h = rep.handle;
+    const uint64_t raw = b2_push_raw_client_gift(owner, h);
+    JARVIS_ASSERT(raw != 0);
+    // Next RPC drains the 5th descriptor -> dry pulse, cursor stalls.
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h,
+                                 0xDEADBEEF0002ULL, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_BUSY),
+                     static_cast<int64_t>(rep.status));
+    // The stalled 5th receipt also yields BUSY (never parked).
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h, raw, 0,
+                                 rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_BUSY),
+                     static_cast<int64_t>(rep.status));
+    // Cleanup: fold the 4 parked receipts (clears unclaimed + dry latch),
+    // then fold the stalled 5th descriptor once the cursor resumes.
+    for (uint32_t i = 0; i < CONFIG_MEM_MGR_UNCLAIMED; ++i) {
+        JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+        JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                         static_cast<int64_t>(rep.status));
+        JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1,
+                                     rep.handle, receipts[i], 0, rep));
+        JARVIS_ASSERT_FMT(rep.status == sdf::MEM_ERR_OK,
+                          "overflow cleanup fold %u status=%ld receipt=%lx",
+                          i, static_cast<long>(rep.status), receipts[i]);
+    }
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, rep.handle,
+                                 raw, 0, rep));
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                     static_cast<int64_t>(rep.status));
+#endif
+    JARVIS_TEST_PASS();
+}
+
 } // namespace
 
 void register_mm_usermgr_tests() {
@@ -751,6 +1098,20 @@ void register_mm_usermgr_tests() {
                                kernel::test::TF_RELEASE);
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_handover_inventory,
                                kernel::test::TF_RELEASE);
+    // #811 B2 legs run BEFORE Stage-A's 64-ALLOC grant-table drill.
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_free_stage_a_deny,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_client_gift_fold,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_death_donation_fold,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_pinned_no_state_change,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_snapshot_quiesce,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_unclaimed_overflow_busy,
+                               kernel::test::TF_RELEASE);
+    // Stage-A legs (issue #803).
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_bind_caps,
                                kernel::test::TF_RELEASE);
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_budget_deny,
@@ -760,8 +1121,6 @@ void register_mm_usermgr_tests() {
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_partition_isolation,
                                kernel::test::TF_RELEASE);
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_rpc_bound,
-                               kernel::test::TF_RELEASE);
-    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_free_stage_a_deny,
                                kernel::test::TF_RELEASE);
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_alloc_no_pmm_delta,
                                kernel::test::TF_RELEASE);
