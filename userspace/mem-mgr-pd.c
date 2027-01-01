@@ -1,11 +1,14 @@
-/* Userspace frame/region manager PD (WP2 Stage A, issue #49 / design #193).
+/* Userspace frame/region manager PD (WP2 Stage B / #811 B2, design #193).
  *
- * Skeleton Stage-A server: static tables only (zero heap, no SYS_BRK),
- * BIND_CAP descriptor intake (map page + client CNode caps), 48 B MemRpc
- * dispatch (BIND/ALLOC/STATS served; FREE -> MEM_ERR_UNSUPPORTED; BUDGET_SET
- * -> MEM_ERR_POLICY; everything else typed-deny).  Fail-closed on a broken
- * map page or identity mismatch; replies go to the masked kernel-stamped
- * requester, never to the payload owner_id.
+ * Static tables only (zero heap, no SYS_BRK), BIND_CAP descriptor intake
+ * (map page + client CNode caps), 48 B MemRpc dispatch.  B2 enables the
+ * Q-4=B reclaim path: the read-only MemMapPage v2 descriptor tail is drained
+ * on doorbell wake (Notify pulse, zero IPC-queue delta) into holes[4],
+ * quarantine[4] and unclaimed[4]; FREE folds a matching receipt into the
+ * region watermark/hole remainders and releases the client's budget charge.
+ * BUDGET_SET stays MEM_ERR_POLICY and C1-only ops stay typed-deny.
+ * Fail-closed on a broken map page or identity mismatch; replies go to the
+ * masked kernel-stamped requester, never to the payload owner_id.
  */
 
 #include <stddef.h>
@@ -24,6 +27,15 @@
 #define MEM_MGR_MAX_RUNS 32
 #define MEM_MGR_MAX_GRANTS 64
 #define MEM_MGR_MAX_ENTRIES 64
+#define MEM_MGR_MAX_HOLES 4
+#define MEM_MGR_MAX_QUARANTINE 4
+#define MEM_MGR_UNCLAIMED 4
+#define MEM_GIFT_RING_CAP 12
+#define MEM_ORIGIN_CLIENT 0U
+#define MEM_ORIGIN_DEATH 1U
+#define MEM_PRESSURE_PULSE_BASE 0x4D454D5000000000ULL
+#define MEM_PRESSURE_DRY_REASON 8U
+#define MEM_MGR_PRESSURE_BADGE 0x4D02U /* composed MEM_PRESSURE_EP badge */
 #define MEM_MGR_CLIENT_BUDGET_PAGES 64U
 #define MEM_MGR_PAGE_SIZE 4096ULL
 #define MEM_MGR_ENTRY_STRIDE 32U
@@ -158,12 +170,40 @@ static uint64_t g_map_handle;
 static uintptr_t g_map_va;
 static uint32_t g_map_ready;
 
+struct HoleRec {
+    uint64_t phys;
+    uint64_t pages;
+    uint32_t used;
+};
+
+struct GiftRec {
+    uint64_t receipt;
+    uint64_t handle;
+    uint32_t origin;
+    uint32_t client_id;
+    uint32_t used;
+};
+
+static struct HoleRec g_holes[MEM_MGR_MAX_HOLES];
+static struct GiftRec g_quarantine[MEM_MGR_MAX_QUARANTINE];
+static struct GiftRec g_unclaimed[MEM_MGR_UNCLAIMED];
+static uint64_t g_folded[MEM_GIFT_RING_CAP];
+static uint32_t g_hole_count;
+static uint32_t g_quarantine_count;
+static uint32_t g_folded_count;
+static uint32_t g_folded_cursor;
+static uint32_t g_gift_cursor;
+static uint64_t g_fold_gen;
+static uint32_t g_dry_latched;
+
 static void mem_shape_check(void) {
     char wire[sizeof(struct MemRpc) == 48 ? 1 : -1];
     char entry[sizeof(struct MemMapEntry) == 32 ? 1 : -1];
+    char gift[sizeof(struct MemGiftDesc) == 24 ? 1 : -1];
     char page[sizeof(struct MemMapPage) <= MEM_MGR_PAGE_SIZE ? 1 : -1];
     (void)wire;
     (void)entry;
+    (void)gift;
     (void)page;
 }
 
@@ -216,6 +256,199 @@ static int map_load(void) {
     }
     g_map_ready = 1;
     return 1;
+}
+
+/* B2 step 13: one latched supervisor dry pulse at any drain stall
+ * (unclaimed full / quarantine full / fragmented hole table).  The pulse
+ * is addressed to the composed MEM_PRESSURE_EP badge (0x4D02); sys_notify
+ * routes it to the composed supervisor's Notify via pd_registry::role_pid —
+ * no hardcoded PID, no kernel-origin IPC gift send. */
+static void dry_pulse(void) {
+    if (g_dry_latched)
+        return;
+    g_dry_latched = 1;
+    (void)__syscall5(SYS_NOTIFY, (long)MEM_MGR_PRESSURE_BADGE,
+                     (long)(MEM_PRESSURE_PULSE_BASE | MEM_PRESSURE_DRY_REASON),
+                     0L, 0L);
+}
+
+/* Live occupancy, not a high-water bound: consumption at FREE frees the
+ * slot immediately so the drain cannot permanently stall (audit F1). */
+static uint32_t unclaimed_used(void) {
+    uint32_t i;
+    uint32_t n = 0;
+    for (i = 0; i < MEM_MGR_UNCLAIMED; ++i)
+        if (g_unclaimed[i].used)
+            ++n;
+    return n;
+}
+
+static int gift_seen(uint64_t receipt) {
+    uint32_t i;
+    for (i = 0; i < MEM_MGR_UNCLAIMED; ++i)
+        if (g_unclaimed[i].used && g_unclaimed[i].receipt == receipt)
+            return 1;
+    for (i = 0; i < MEM_MGR_MAX_QUARANTINE; ++i)
+        if (g_quarantine[i].used && g_quarantine[i].receipt == receipt)
+            return 1;
+    for (i = 0; i < g_folded_count; ++i)
+        if (g_folded[i] == receipt)
+            return 1;
+    return 0;
+}
+
+/* Monotonic ring cursor: saturating g_folded_count must not collapse the
+ * index to slot 0 and lose dedupe for receipts 13+ (audit F2). */
+static void record_folded(uint64_t receipt) {
+    g_folded[g_folded_cursor % MEM_GIFT_RING_CAP] = receipt;
+    ++g_folded_cursor;
+    if (g_folded_count < MEM_GIFT_RING_CAP)
+        ++g_folded_count;
+}
+
+static int quarantine_gift(const struct MemGiftDesc *d) {
+    uint32_t i;
+    for (i = 0; i < MEM_MGR_MAX_QUARANTINE; ++i) {
+        if (g_quarantine[i].used)
+            continue;
+        g_quarantine[i].receipt = d->receipt;
+        g_quarantine[i].handle = d->handle;
+        g_quarantine[i].origin = d->origin;
+        g_quarantine[i].client_id = d->client_id;
+        g_quarantine[i].used = 1;
+        if (g_quarantine_count < MEM_MGR_MAX_QUARANTINE)
+            ++g_quarantine_count;
+        return 1;
+    }
+    dry_pulse();
+    return 0;
+}
+
+/* B2 step 14: single fold point.  A range at the region watermark rewinds
+ * it; an interior range becomes a hole remainder (coalesced when abutting),
+ * so allocation remains one budget-first path.  Typed FRAGMENTED on hole
+ * exhaustion — never a silent inability to reclaim. */
+static int fold_range(uint64_t phys, uint64_t pages) {
+    uint32_t ri;
+    uint32_t i;
+    uint64_t end;
+    if (pages == 0)
+        return MEM_ERR_SIZE_MISMATCH;
+    end = phys + pages * MEM_MGR_PAGE_SIZE;
+    if (end < phys)
+        return MEM_ERR_RANGE_EXCEEDED;
+    for (ri = 0; ri < g_region_count; ++ri) {
+        uint64_t rend = g_regions[ri].phys +
+                        g_regions[ri].pages * MEM_MGR_PAGE_SIZE;
+        if (phys < g_regions[ri].phys || end > rend)
+            continue;
+        if (end == g_regions[ri].phys +
+                       g_regions[ri].used_pages * MEM_MGR_PAGE_SIZE) {
+            g_regions[ri].used_pages -= (uint32_t)pages;
+            /* Coalesce a hole abutting the new watermark. */
+            for (i = 0; i < g_hole_count; ++i) {
+                if (g_holes[i].used && g_holes[i].phys +
+                        g_holes[i].pages * MEM_MGR_PAGE_SIZE == phys) {
+                    g_regions[ri].used_pages -= (uint32_t)g_holes[i].pages;
+                    g_holes[i].used = 0;
+                    break;
+                }
+            }
+            return MEM_ERR_OK;
+        }
+        for (i = 0; i < MEM_MGR_MAX_HOLES; ++i) {
+            if (g_holes[i].used)
+                continue;
+            g_holes[i].phys = phys;
+            g_holes[i].pages = pages;
+            g_holes[i].used = 1;
+            if (g_hole_count < MEM_MGR_MAX_HOLES)
+                ++g_hole_count;
+            return MEM_ERR_OK;
+        }
+        dry_pulse();
+        return MEM_ERR_FRAGMENTED;
+    }
+    return MEM_ERR_NOT_YOURS;
+}
+
+/* B2 step 12: drain the read-only Q-4=B descriptor ring on every doorbell
+ * wake and RPC entry.  The ring has 12 slots and a monotonic tail; the PD
+ * tracks its own cursor and dedupes by packed receipt, so a redriven pulse
+ * or a duplicate descriptor can never fold twice.  Client gifts park in
+ * unclaimed[4] until FREE presents the receipt; death donations (origin=1)
+ * fold on provenance alone.  Never writes to g_map. */
+static void drain_gifts(void) {
+    uint32_t head;
+    uint32_t count;
+    uint64_t tail;
+    uint64_t cur;
+    if (!g_map_ready || !map_header_ok())
+        return;
+    head = __atomic_load_n(&g_map->gift_head, __ATOMIC_ACQUIRE);
+    count = __atomic_load_n(&g_map->gift_count, __ATOMIC_ACQUIRE);
+    if (count > MEM_GIFT_RING_CAP)
+        return;
+    tail = (uint64_t)head + count;
+    cur = g_gift_cursor;
+    if (cur > tail) {
+        /* Kernel snapshot_reset() rewound the ring to 0: drop stale cursor
+         * and fold cache so new gifts after the restore are not ignored. */
+        uint32_t i;
+        g_gift_cursor = 0;
+        g_folded_count = 0;
+        g_folded_cursor = 0;
+        g_quarantine_count = 0;
+        for (i = 0; i < MEM_MGR_UNCLAIMED; ++i)
+            g_unclaimed[i].used = 0;
+        for (i = 0; i < MEM_MGR_MAX_QUARANTINE; ++i)
+            g_quarantine[i].used = 0;
+        cur = 0;
+    }
+    for (; cur < tail; ++cur) {
+        struct MemGiftDesc d = g_map->gifts[cur % MEM_GIFT_RING_CAP];
+        uint32_t i;
+        if (d.receipt == 0 || d.origin > MEM_ORIGIN_DEATH) {
+            if (!quarantine_gift(&d))
+                break;
+            if (d.receipt != 0)
+                record_folded(d.receipt);
+            ++g_gift_cursor;
+            continue;
+        }
+        if (gift_seen(d.receipt)) {
+            ++g_gift_cursor;
+            continue;
+        }
+        if (d.origin == MEM_ORIGIN_DEATH) {
+            /* Death origin: donor CSpace is gone, no receipt can be
+             * presented.  Kernel B1 already validated handover-origin
+             * provenance; the PD consumes the descriptor and bumps the
+             * authoritative fold generation.  B3 carries phys on the
+             * reserved death-path donation for bitmap folding. */
+            record_folded(d.receipt);
+            ++g_gift_cursor;
+            ++g_fold_gen;
+            continue;
+        }
+        if (unclaimed_used() >= MEM_MGR_UNCLAIMED) {
+            /* Stop draining; the doorbell stays asserted and the client
+             * gets typed MEM_ERR_BUSY on FREE retry. */
+            dry_pulse();
+            break;
+        }
+        for (i = 0; i < MEM_MGR_UNCLAIMED; ++i) {
+            if (g_unclaimed[i].used)
+                continue;
+            g_unclaimed[i].receipt = d.receipt;
+            g_unclaimed[i].handle = d.handle;
+            g_unclaimed[i].origin = d.origin;
+            g_unclaimed[i].client_id = d.client_id;
+            g_unclaimed[i].used = 1;
+            break;
+        }
+        ++g_gift_cursor;
+    }
 }
 
 static int client_find(uint32_t pid) {
@@ -328,6 +561,7 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
     memcpy(&req, rbuf, sizeof(req));
     if (req.op != msg_type)
         return;
+    drain_gifts();
     memset(&rep, 0, sizeof(rep));
     rep.op = req.op;
     rep.epoch = req.epoch;
@@ -365,20 +599,12 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
     case MEM_OP_ALLOC: {
         int ci = client_find(req.owner_id);
         int ri = -1;
+        int hi = -1;
         uint32_t i;
         uint64_t handle;
+        uint64_t phys = 0;
         if (req.pages == 0) {
             rc = MEM_ERR_SIZE_MISMATCH;
-            break;
-        }
-        for (i = 0; i < g_region_count; ++i) {
-            if (g_regions[i].used_pages + req.pages <= g_regions[i].pages) {
-                ri = (int)i;
-                break;
-            }
-        }
-        if (ri < 0) {
-            rc = MEM_ERR_EXHAUSTED;
             break;
         }
         if (ci < 0) {
@@ -394,30 +620,53 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
             rc = MEM_ERR_GRANTS_FULL;
             break;
         }
-        {
-            uint64_t phys = g_regions[ri].phys +
-                            g_regions[ri].used_pages * MEM_MGR_PAGE_SIZE;
-            g_regions[ri].used_pages += req.pages;
-            g_clients[ci].used_pages += req.pages;
-            g_used_pages += req.pages;
-            ++g_grant_seq;
-            handle = (0x4D4DULL << 48) |
-                     ((uint64_t)req.owner_id << 32) |
-                     (uint64_t)(g_grant_seq & 0xFFFFU);
-            g_grants[g_grant_count].handle = handle;
-            g_grants[g_grant_count].phys = phys;
-            g_grants[g_grant_count].pages = req.pages;
-            g_grants[g_grant_count].owner_id = req.owner_id;
-            g_grants[g_grant_count].owner_gen = req.owner_gen;
-            g_grants[g_grant_count].used = 1;
-            g_grants[g_grant_count].pinned =
-                (req.flags & MEM_FLAG_PINNED) != 0 ? 1U : 0U;
-            ++g_grant_count;
-            rep.handle = handle;
-            rep.phys = phys;
-            rep.pages = req.pages;
-            rc = MEM_ERR_OK;
+        /* Hole remainders first so reclaimed interior ranges recycle. */
+        for (i = 0; i < g_hole_count; ++i) {
+            if (g_holes[i].used && g_holes[i].pages >= req.pages) {
+                hi = (int)i;
+                break;
+            }
         }
+        if (hi >= 0) {
+            phys = g_holes[hi].phys;
+            g_holes[hi].phys += req.pages * MEM_MGR_PAGE_SIZE;
+            g_holes[hi].pages -= req.pages;
+            if (g_holes[hi].pages == 0)
+                g_holes[hi].used = 0;
+        } else {
+            for (i = 0; i < g_region_count; ++i) {
+                if (g_regions[i].used_pages + req.pages <=
+                    g_regions[i].pages) {
+                    ri = (int)i;
+                    break;
+                }
+            }
+            if (ri < 0) {
+                rc = MEM_ERR_EXHAUSTED;
+                break;
+            }
+            phys = g_regions[ri].phys +
+                   g_regions[ri].used_pages * MEM_MGR_PAGE_SIZE;
+            g_regions[ri].used_pages += req.pages;
+        }
+        g_clients[ci].used_pages += req.pages;
+        g_used_pages += req.pages;
+        ++g_grant_seq;
+        handle = (0x4D4DULL << 48) | ((uint64_t)req.owner_id << 32) |
+                 (uint64_t)(g_grant_seq & 0xFFFFU);
+        g_grants[g_grant_count].handle = handle;
+        g_grants[g_grant_count].phys = phys;
+        g_grants[g_grant_count].pages = req.pages;
+        g_grants[g_grant_count].owner_id = req.owner_id;
+        g_grants[g_grant_count].owner_gen = req.owner_gen;
+        g_grants[g_grant_count].used = 1;
+        g_grants[g_grant_count].pinned =
+            (req.flags & MEM_FLAG_PINNED) != 0 ? 1U : 0U;
+        ++g_grant_count;
+        rep.handle = handle;
+        rep.phys = phys;
+        rep.pages = req.pages;
+        rc = MEM_ERR_OK;
         break;
     }
     case MEM_OP_STATS: {
@@ -431,9 +680,81 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
         rc = MEM_ERR_OK;
         break;
     }
-    case MEM_OP_FREE:
-        rc = MEM_ERR_UNSUPPORTED;
+    case MEM_OP_FREE: {
+        uint32_t gi;
+        uint32_t ui;
+        int found = 0;
+        /* §3.3 step 2 order: identity (above), live grant, receipt,
+         * drained item, validation, then one fold point. */
+        for (gi = 0; gi < g_grant_count; ++gi) {
+            if (g_grants[gi].used &&
+                g_grants[gi].handle == req.handle &&
+                g_grants[gi].owner_id == req.owner_id) {
+                break;
+            }
+        }
+        if (gi >= g_grant_count) {
+            rc = MEM_ERR_NOT_YOURS;
+            break;
+        }
+        if (req.arg == 0) {
+            rc = MEM_ERR_NO_RECEIPT;
+            break;
+        }
+        for (ui = 0; ui < MEM_MGR_UNCLAIMED; ++ui) {
+            if (g_unclaimed[ui].used &&
+                g_unclaimed[ui].receipt == req.arg &&
+                g_unclaimed[ui].origin == MEM_ORIGIN_CLIENT &&
+                g_unclaimed[ui].client_id == req.owner_id) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            rc = unclaimed_used() >= MEM_MGR_UNCLAIMED ? MEM_ERR_BUSY
+                                                       : MEM_ERR_STALE_RECEIPT;
+            break;
+        }
+        /* B2 step 14: PINNED (DMA-live) ranges never re-enter the
+         * allocatable bitmap; typed PINNED with no state change until
+         * UNPIN releases the DMA domain (§3.4, §10). */
+        if (g_grants[gi].pinned != 0) {
+            rc = MEM_ERR_PINNED;
+            break;
+        }
+        rc = fold_range(g_grants[gi].phys, g_grants[gi].pages);
+        rep.phys = g_grants[gi].phys;
+        rep.pages = g_grants[gi].pages;
+        if (rc != MEM_ERR_OK) {
+            /* Typed degradation: never release the grant or budget or
+             * consume the receipt when the range could not be folded —
+             * park a quarantine record and keep the gift retryable. */
+            struct MemGiftDesc d;
+            d.receipt = req.arg;
+            d.handle = req.handle;
+            d.origin = MEM_ORIGIN_CLIENT;
+            d.client_id = req.owner_id;
+            if (!quarantine_gift(&d))
+                rc = MEM_ERR_BUSY;
+            break;
+        }
+        {
+            int ci = client_find(req.owner_id);
+            if (ci >= 0 &&
+                g_clients[ci].used_pages >= g_grants[gi].pages) {
+                g_clients[ci].used_pages -= g_grants[gi].pages;
+            }
+            if (g_used_pages >= g_grants[gi].pages)
+                g_used_pages -= g_grants[gi].pages;
+        }
+        g_grants[gi].used = 0;
+        g_unclaimed[ui].used = 0;
+        record_folded(req.arg);
+        ++g_fold_gen;
+        rep.arg = g_fold_gen;
+        g_dry_latched = 0;
         break;
+    }
     case MEM_OP_GRANT: {
         uint32_t i;
         int found = 0;
@@ -468,6 +789,9 @@ int main(void) {
     for (;;) {
         unsigned long raw_sender = 0;
         int type;
+        /* Notify doorbell wakes the blocked receive with type < 0; the
+         * next loop head drains any newly published gift descriptors. */
+        drain_gifts();
         memset(rbuf, 0, sizeof(rbuf));
         type = ipc_recv_from(rbuf, sizeof(rbuf), &raw_sender);
         if (type < 0)

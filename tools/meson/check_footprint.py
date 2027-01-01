@@ -41,8 +41,8 @@ DELETED_FILES = 73
 DELETED_LINES = 22749
 POST_DELETION_FILES = 509
 POST_DELETION_LINES = 145731
-ALLOWANCE_LINES = 9875
-TOTAL_CEILING = 155606
+ALLOWANCE_LINES = 9900
+TOTAL_CEILING = 155631
 CANONICAL_CPP = 157
 EXPECTED_DELTAS = {
     "src/kernel/ipc/ipc.cpp": 5800,
@@ -58,6 +58,7 @@ EXPECTED_DELTAS = {
     "src/kernel/memory/mem_mgr_return.hpp": 71,
     "src/kernel/nexios_config.h": 41,
     "src/kernel/syscall/syscall.hpp": 8,
+    "src/kernel/syscall/syscall_handlers_sync.cpp": 25,
     "src/kernel/syscall/syscall_handlers_untyped.cpp": 68,
     "src/kernel/task/boot_sdf.hpp": 15,
     "src/kernel/task/scheduler_terminate.cpp": 7,

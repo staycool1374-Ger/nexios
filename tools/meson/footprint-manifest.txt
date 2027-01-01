@@ -2,7 +2,7 @@
 # Format: <path> <baseline_lines> <approved_delta> <absolute_ceiling>
 # Scope: src/kernel/** (excluding src/kernel/test/**), src/services/**, src/programs/**
 # Generated baseline: 573 files / 168480 lines; deleted: 73 files / 22749 lines;
-# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9875; ceiling: 155606 lines (#811 B1: +525 named).
+# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9900; ceiling: 155631 lines (#811 B1+B2: +550 named).
 src/kernel/arch/aarch64/ap_entry.S 146 0 146
 src/kernel/arch/aarch64/boot.S 356 0 356
 src/kernel/arch/aarch64/early_init.cpp 111 0 111
@@ -396,7 +396,7 @@ src/kernel/syscall/syscall_handlers_posix_time.cpp 666 0 666
 src/kernel/syscall/syscall_handlers_process.cpp 168 0 168
 src/kernel/syscall/syscall_handlers_schedctx.cpp 200 0 200
 src/kernel/syscall/syscall_handlers_shm.cpp 125 0 125
-src/kernel/syscall/syscall_handlers_sync.cpp 135 0 135
+src/kernel/syscall/syscall_handlers_sync.cpp 135 25 160
 src/kernel/syscall/syscall_handlers_tcb.cpp 300 0 300
 src/kernel/syscall/syscall_handlers_thread.cpp 610 0 610
 src/kernel/syscall/syscall_handlers_tls.cpp 70 0 70

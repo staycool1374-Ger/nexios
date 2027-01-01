@@ -26,7 +26,10 @@
 #include <kernel/sync/sync_srv.hpp>
 #include <kernel/arch/timer.hpp>
 #include <kernel/memory/checked_ptr.hpp>
+#include <kernel/memory/mem_pressure_notify.hpp>
+#include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/vfs_channel_client.hpp>
+#include <kernel/task/boot_sdf.hpp>
 
 namespace kernel {
 
@@ -45,6 +48,28 @@ uint64_t Syscall::sys_notify(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_OK);
     }
 #endif
+    // #811 B2 (R-MEM dry pulse): the mem-mgr PD addresses its composed
+    // MEM_PRESSURE_EP badge with a kMemPressurePulseBase pulse.  Route to
+    // the composed supervisor's Notify (never a hardcoded PID), fail-closed
+    // for any other caller or value shape.  No IPC-queue item is created.
+    if (target_id == sdf::kMemMgrPressureBadge) {
+        TaskControlBlock *caller = syscall_task();
+        if (caller == nullptr || !sdf::mem_mgr_srv::alive() ||
+            caller->id != sdf::mem_mgr_srv::get_pid() ||
+            (value & ~0xFFULL) != mem_pressure::kMemPressurePulseBase) {
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        }
+        const uint64_t sup_id =
+            pd_registry::role_pid(sdf::PdRole::SUPERVISOR);
+        TaskControlBlock *sup = sup_id != 0 ? Scheduler::find_task(sup_id)
+                                           : nullptr;
+        if (sup == nullptr ||
+            sup->magic != TaskControlBlock::TCB_MAGIC) {
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        }
+        sup->notify.notify(value);
+        return static_cast<uint64_t>(errors::SYS_ERR_OK);
+    }
     // Issue #374: fail fast on never-issued IDs without probing.
     if (!Scheduler::validate_id(target_id))
         return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
