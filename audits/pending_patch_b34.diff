@@ -1,0 +1,27 @@
+diff --git a/userspace/mem-mgr-pd.c b/userspace/mem-mgr-pd.c
+index c9902bdaa..dec4094c6 100644
+--- a/userspace/mem-mgr-pd.c
++++ b/userspace/mem-mgr-pd.c
+@@ -613,10 +613,14 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
+         }
+         if ((uint64_t)g_clients[ci].used_pages + req.pages >
+             g_clients[ci].budget_pages) {
++            /* B4 step 20: one latched supervisor dry pulse per fold
++             * generation on the budget-deny dry point. */
++            dry_pulse();
+             rc = MEM_ERR_BUDGET;
+             break;
+         }
+         if (g_grant_count >= MEM_MGR_MAX_GRANTS) {
++            dry_pulse();
+             rc = MEM_ERR_GRANTS_FULL;
+             break;
+         }
+@@ -642,6 +646,7 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
+                 }
+             }
+             if (ri < 0) {
++                dry_pulse();
+                 rc = MEM_ERR_EXHAUSTED;
+                 break;
+             }
