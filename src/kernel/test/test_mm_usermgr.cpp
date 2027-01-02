@@ -86,6 +86,7 @@ bool mem_call_flags(sdf::MemRpcOp op, uint32_t owner, uint16_t pages,
 #if CONFIG_MEM_MGR_SRV
 uint64_t b2_push_gift(uint32_t client_id, uint32_t origin);
 void b2_clear_slots_keep_ring();
+int64_t b2_used_pages(uint32_t pid);
 #endif
 
 /// @brief One typed mem-mgr RPC; false carries the transport error only.
@@ -395,10 +396,12 @@ void test_mm_usermgr_free_stage_a_deny() {
                                  rep));
     JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_NO_RECEIPT),
                      static_cast<int64_t>(rep.status));
-    // No live grant: NOT_YOURS precedes the receipt check.
+    // #811 C1 item 3 (audit N1): receipt/unclaimed match precedes the live
+    // grant check, so FREE with no live grant + unmatched receipt returns
+    // STALE_RECEIPT (was NOT_YOURS in Stage B).
     JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, pids[0], 1, 0,
                                  0xDEADBEEF0001ULL, 0, rep));
-    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_NOT_YOURS),
+    JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_STALE_RECEIPT),
                      static_cast<int64_t>(rep.status));
     // Unmatched receipt on a live grant (unclaimed table empty).
     JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, pids[0], 1, h,
@@ -795,18 +798,102 @@ void test_mm_usermgr_snapshot_quiesce() {
         JARVIS_ASSERT_FMT(g_b1.ret == 0ULL,
                           "install_gift(origin=1) status = %lx", g_b1.ret);
         JARVIS_ASSERT_EQ(1U, g_b1.pending);
-        // Explicit quiesce; harness snapshot_restore() also invokes it.
-        mem_mgr_return::snapshot_reset();
+        // #811 C1 item 1: snapshot_reset() bumps gift_head as a monotonic
+        // ring epoch (zero wire-layout change) so the PD can detect a rewind
+        // even when its cursor equals the post-reset tail (cur == tail).
         const sdf::MemMapPage *page = b1_map_page();
-        JARVIS_ASSERT_EQ(0U, mem_mgr_return::pending_count());
-        JARVIS_ASSERT_EQ(0U, page->gift_head);
-        JARVIS_ASSERT_EQ(0U, page->gift_tail);
-        JARVIS_ASSERT_EQ(0U, page->gift_count);
+        const uint32_t epoch0 = page->gift_head;
+        mem_mgr_return::snapshot_reset();
+        const uint32_t pending_after = mem_mgr_return::pending_count();
+        const uint32_t epoch1 = page->gift_head;
+        const uint32_t tail_after = page->gift_tail;
+        const uint32_t count_after = page->gift_count;
+        // Release the harness task before asserting target pins so a Stage-B
+        // failure never cascades into a [LEAK] on the following leg.
         b1_release_task(t);
+        JARVIS_ASSERT_EQ(0U, pending_after);
+        JARVIS_ASSERT_EQ(epoch0 + 1U, epoch1);
+        JARVIS_ASSERT(epoch1 >= 1U);
+        JARVIS_ASSERT_EQ(0U, tail_after);
+        JARVIS_ASSERT_EQ(0U, count_after);
     }
 #endif
     mem_mgr_return::snapshot_reset();
     JARVIS_ASSERT_EQ(0U, mem_mgr_return::pending_count());
+    JARVIS_TEST_PASS();
+}
+
+/// @brief #811 C1 item 1: deterministic reproduction of the `cur == tail`
+///        ring-resync hole. The PD drains one gift (cursor=1), the kernel
+///        rewinds the ring to 0, and exactly one new gift is published before
+///        the next RPC. Without a monotonic gift_head epoch the PD sees
+///        cur == tail == 1 and ignores the descriptor (FREE -> STALE_RECEIPT).
+void test_mm_usermgr_ring_epoch_resync() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    mem_mgr_return::snapshot_reset();
+    const uint64_t r0 = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(r0 != 0);
+    sdf::MemRpc rep{};
+    // Drain r0 so PD's g_gift_cursor advances to 1.
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::STATS, owner, 0, 0, rep));
+
+    // Kernel rewinds tail/head/count to 0 (epoch must advance); publish
+    // exactly one new gift before the PD runs another drain.
+    mem_mgr_return::snapshot_reset();
+    const uint64_t r1 = b2_push_gift(owner, 0);
+    JARVIS_ASSERT(r1 != 0 && r1 != r0);
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::STATS, owner, 0, 0, rep));
+
+    JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+    JARVIS_ASSERT_FMT(static_cast<int64_t>(sdf::MEM_ERR_OK) ==
+                          static_cast<int64_t>(rep.status),
+                      "C1 epoch-resync ALLOC status = %lx",
+                      static_cast<uint64_t>(rep.status));
+    const uint64_t h = rep.handle;
+    JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1, h, r1, 0,
+                                 rep));
+    JARVIS_ASSERT_FMT(static_cast<int64_t>(sdf::MEM_ERR_OK) ==
+                          static_cast<int64_t>(rep.status),
+                      "C1 epoch-resync FREE status = %lx",
+                      static_cast<uint64_t>(rep.status));
+#endif
+    JARVIS_TEST_PASS();
+}
+
+/// @brief #811 C1 item 2 (drain-ack option A): released receipt slots must be
+///        reusable across more than CONFIG_MEM_MGR_RETURN_SLOTS install/drain
+///        cycles without snapshot_reset() and with PMM delta 0. On Stage B
+///        the 5th install hits MEM_RETURN_SLOT_FULL regardless of PD drain.
+void test_mm_usermgr_drain_ack_slot_reuse() {
+#if CONFIG_MEM_MGR_SRV
+    uint32_t pids[16] = {};
+    JARVIS_ASSERT(mem_mgr_client_pids(pids, 16) >= 1);
+    const uint32_t owner = pids[0];
+    const uint64_t pages_before = untyped_handover::status().pages_handed;
+    b2_clear_slots_keep_ring();
+    const int64_t used0 = b2_used_pages(owner);
+    JARVIS_ASSERT(used0 >= 0);
+    const uint32_t cycles = CONFIG_MEM_MGR_RETURN_SLOTS + 2U;
+    for (uint32_t i = 0; i < cycles; ++i) {
+        const uint64_t receipt = b2_push_gift(owner, 0);
+        JARVIS_ASSERT_FMT(receipt != 0,
+                          "drain-ack cycle %u gift failed (pending=%u)", i,
+                          mem_mgr_return::pending_count());
+        sdf::MemRpc rep{};
+        JARVIS_ASSERT(mem_call(sdf::MemRpcOp::ALLOC, owner, 1, 0, rep));
+        JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                         static_cast<int64_t>(rep.status));
+        JARVIS_ASSERT(mem_call_flags(sdf::MemRpcOp::FREE, owner, 1,
+                                     rep.handle, receipt, 0, rep));
+        JARVIS_ASSERT_EQ(static_cast<int64_t>(sdf::MEM_ERR_OK),
+                         static_cast<int64_t>(rep.status));
+    }
+    JARVIS_ASSERT_EQ(used0, b2_used_pages(owner));
+    JARVIS_ASSERT_EQ(pages_before, untyped_handover::status().pages_handed);
+#endif
     JARVIS_TEST_PASS();
 }
 
@@ -1110,6 +1197,12 @@ void register_mm_usermgr_tests() {
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_snapshot_quiesce,
                                kernel::test::TF_RELEASE);
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_b2_unclaimed_overflow_busy,
+                               kernel::test::TF_RELEASE);
+    // #811 C1 coordinated production-prerequisite pins (before Stage-A's
+    // 64-ALLOC grant-table drill so the grant table has headroom).
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_ring_epoch_resync,
+                               kernel::test::TF_RELEASE);
+    JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_drain_ack_slot_reuse,
                                kernel::test::TF_RELEASE);
     // Stage-A legs (issue #803).
     JARVIS_REGISTER_TEST_FLAGS(mm_usermgr_bind_caps,
