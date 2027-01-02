@@ -64,7 +64,13 @@ Status donate_on_death(TaskControlBlock &dead) noexcept;
 /// @brief Count of undrained descriptors in the v2 ring.
 uint32_t pending_count() noexcept;
 
+/// @brief PD drain-ack (composed SYS_NOTIFY badge, reason 9): release
+///        receipt slots and strong refs for all descriptors below @p cursor,
+///        and advance the drained head clamped to gift_tail. Fail-closed.
+void release_through(uint32_t cursor) noexcept;
+
 /// @brief Release all strong refs and reset ring counters (test isolate).
+///        Bumps gift_head by exactly one as the monotonic ring epoch.
 void snapshot_reset() noexcept;
 
 } // namespace mem_mgr_return

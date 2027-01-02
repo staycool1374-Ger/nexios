@@ -22,12 +22,14 @@ namespace {
 sync::SpinLock g_ring_lock{};
 sdf::MemMapPage *g_map_page = nullptr;
 uint64_t g_seq = 0;
+uint32_t g_drained_tail = 0;
 bool g_doorbell_pending = false;
 
 struct SlotRec {
     uint64_t receipt = 0;
     uint64_t handle = 0;
     uint32_t origin = 0;
+    uint32_t gift_index = 0;
 };
 SlotRec g_slots[CONFIG_MEM_MGR_RETURN_SLOTS] = {};
 
@@ -36,6 +38,7 @@ struct DonationRef {
     cap::UntypedMem *obj = nullptr;
     uint64_t handle = 0;
     uint16_t gen = 0;
+    uint32_t gift_index = 0;
 };
 DonationRef g_donations[CONFIG_MEM_MGR_DONATION_RING] = {};
 
@@ -96,8 +99,11 @@ bool is_duplicate_handle(uint64_t handle) noexcept {
         if (count > sdf::kMemMapPageGiftCap) {
             return true;
         }
+        const uint32_t tail =
+            __atomic_load_n(&page->gift_tail, __ATOMIC_ACQUIRE);
+        const uint32_t base = tail >= count ? tail - count : 0;
         for (uint32_t i = 0; i < count; ++i) {
-            if (page->gifts[(page->gift_head + i) %
+            if (page->gifts[(base + i) %
                             sdf::kMemMapPageGiftCap]
                     .handle == handle) {
                 return true;
@@ -136,16 +142,18 @@ Status install_gift_locked(uint64_t handle, cap::CNode &cspace,
     const uint16_t gen =
         static_cast<uint16_t>(cspace.slot_gen(cap::handle_slot(handle)));
     const uint64_t receipt = pack_receipt(idx, ++g_seq, gen);
+    const uint32_t gift_index = page->gift_tail;
     g_slots[idx].receipt = receipt;
     g_slots[idx].handle = handle;
     g_slots[idx].origin = origin;
-    sdf::MemGiftDesc &desc = page->gifts[page->gift_tail %
-                                         sdf::kMemMapPageGiftCap];
+    g_slots[idx].gift_index = gift_index;
+    sdf::MemGiftDesc &desc =
+        page->gifts[gift_index % sdf::kMemMapPageGiftCap];
     desc.receipt = receipt;
     desc.handle = handle;
     desc.origin = origin;
     desc.client_id = client_id;
-    __atomic_store_n(&page->gift_tail, page->gift_tail + 1U,
+    __atomic_store_n(&page->gift_tail, gift_index + 1U,
                      __ATOMIC_RELEASE);
     __atomic_store_n(&page->gift_count, count + 1U, __ATOMIC_RELEASE);
     __atomic_store_n(&g_doorbell_pending, true, __ATOMIC_RELEASE);
@@ -193,6 +201,11 @@ Status install_gift(cap::CNode &cspace, uint64_t handle, cap::UntypedMem &obj,
                 ref.handle = handle;
                 ref.gen = static_cast<uint16_t>(
                     cspace.slot_gen(cap::handle_slot(handle)));
+                ref.gift_index = g_map_page != nullptr
+                                     ? __atomic_load_n(
+                                           &g_map_page->gift_tail,
+                                           __ATOMIC_ACQUIRE) - 1U
+                                     : 0U;
                 break;
             }
         }
@@ -251,6 +264,11 @@ Status donate_on_death(TaskControlBlock &dead) noexcept {
                         ref.handle = handle;
                         ref.gen =
                             static_cast<uint16_t>(space->slot_gen(i));
+                        ref.gift_index = g_map_page != nullptr
+                                             ? __atomic_load_n(
+                                                   &g_map_page->gift_tail,
+                                                   __ATOMIC_ACQUIRE) - 1U
+                                             : 0U;
                         break;
                     }
                 }
@@ -270,6 +288,38 @@ uint32_t pending_count() noexcept {
     return __atomic_load_n(&page->gift_count, __ATOMIC_ACQUIRE);
 }
 
+void release_through(uint32_t cursor) noexcept {
+    SpinLockGuard guard(g_ring_lock);
+    sdf::MemMapPage *page = g_map_page;
+    if (page == nullptr) {
+        return;
+    }
+    const uint32_t tail =
+        __atomic_load_n(&page->gift_tail, __ATOMIC_ACQUIRE);
+    const uint32_t upto = cursor < tail ? cursor : tail;
+    if (upto <= g_drained_tail) {
+        return;
+    }
+    const uint32_t acked = upto - g_drained_tail;
+    g_drained_tail = upto;
+    for (auto &slot : g_slots) {
+        if (slot.receipt != 0 && slot.gift_index < upto) {
+            slot = SlotRec{};
+        }
+    }
+    for (auto &ref : g_donations) {
+        if (ref.obj != nullptr && ref.gift_index < upto) {
+            ref.obj->release();
+            ref = DonationRef{};
+        }
+    }
+    const uint32_t count =
+        __atomic_load_n(&page->gift_count, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&page->gift_count,
+                     count > acked ? count - acked : 0U,
+                     __ATOMIC_RELEASE);
+}
+
 void snapshot_reset() noexcept {
     SpinLockGuard guard(g_ring_lock);
     for (auto &slot : g_slots) {
@@ -282,13 +332,19 @@ void snapshot_reset() noexcept {
         ref = DonationRef{};
     }
     g_seq = 0;
+    g_drained_tail = 0;
     g_claim_cursor = 0;
     for (auto &cell : g_claims) {
         cell = ClaimRec{};
     }
     __atomic_store_n(&g_doorbell_pending, false, __ATOMIC_RELEASE);
     if (g_map_page != nullptr) {
-        __atomic_store_n(&g_map_page->gift_head, 0U, __ATOMIC_RELEASE);
+        // gift_head is the monotonic ring epoch: the PD detects a rewind
+        // behind its cursor by an epoch change, including 0->1.
+        const uint32_t epoch =
+            __atomic_load_n(&g_map_page->gift_head, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_map_page->gift_head, epoch + 1U,
+                         __ATOMIC_RELEASE);
         __atomic_store_n(&g_map_page->gift_tail, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&g_map_page->gift_count, 0U, __ATOMIC_RELEASE);
     }

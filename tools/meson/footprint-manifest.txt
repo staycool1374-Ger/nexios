@@ -2,7 +2,7 @@
 # Format: <path> <baseline_lines> <approved_delta> <absolute_ceiling>
 # Scope: src/kernel/** (excluding src/kernel/test/**), src/services/**, src/programs/**
 # Generated baseline: 573 files / 168480 lines; deleted: 73 files / 22749 lines;
-# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9900; ceiling: 155631 lines (#811 B1+B2: +550 named).
+# post-deletion baseline: 500 files / 145731 lines; r6 discovery file: 1 file / delta 350; allowance: 9973; ceiling: 155704 lines (#811 B1+B2+C1 items 1-2: +623 named).
 src/kernel/arch/aarch64/ap_entry.S 146 0 146
 src/kernel/arch/aarch64/boot.S 356 0 356
 src/kernel/arch/aarch64/early_init.cpp 111 0 111
@@ -293,8 +293,8 @@ src/kernel/memory/integrity.hpp 70 0 70
 src/kernel/memory/kernel_object.hpp 179 0 179
 src/kernel/memory/markers.cpp 92 0 92
 src/kernel/memory/mem_handover_errors.hpp 64 0 64
-src/kernel/memory/mem_mgr_return.cpp 0 297 297
-src/kernel/memory/mem_mgr_return.hpp 0 71 71
+src/kernel/memory/mem_mgr_return.cpp 0 353 353
+src/kernel/memory/mem_mgr_return.hpp 0 77 77
 src/kernel/memory/mem_pressure.cpp 98 0 98
 src/kernel/memory/mem_pressure.hpp 64 0 64
 src/kernel/memory/mem_pressure_notify.cpp 161 0 161
@@ -396,7 +396,7 @@ src/kernel/syscall/syscall_handlers_posix_time.cpp 666 0 666
 src/kernel/syscall/syscall_handlers_process.cpp 168 0 168
 src/kernel/syscall/syscall_handlers_schedctx.cpp 200 0 200
 src/kernel/syscall/syscall_handlers_shm.cpp 125 0 125
-src/kernel/syscall/syscall_handlers_sync.cpp 135 25 160
+src/kernel/syscall/syscall_handlers_sync.cpp 135 36 171
 src/kernel/syscall/syscall_handlers_tcb.cpp 300 0 300
 src/kernel/syscall/syscall_handlers_thread.cpp 610 0 610
 src/kernel/syscall/syscall_handlers_tls.cpp 70 0 70

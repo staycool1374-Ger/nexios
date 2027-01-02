@@ -35,6 +35,7 @@
 #define MEM_ORIGIN_DEATH 1U
 #define MEM_PRESSURE_PULSE_BASE 0x4D454D5000000000ULL
 #define MEM_PRESSURE_DRY_REASON 8U
+#define MEM_MGR_DRAIN_ACK_REASON 9U
 #define MEM_MGR_PRESSURE_BADGE 0x4D02U /* composed MEM_PRESSURE_EP badge */
 #define MEM_MGR_CLIENT_BUDGET_PAGES 64U
 #define MEM_MGR_PAGE_SIZE 4096ULL
@@ -193,6 +194,9 @@ static uint32_t g_quarantine_count;
 static uint32_t g_folded_count;
 static uint32_t g_folded_cursor;
 static uint32_t g_gift_cursor;
+static uint32_t g_gift_epoch;
+static uint32_t g_gift_tail_seen;
+static uint32_t g_gift_acked_tail;
 static uint64_t g_fold_gen;
 static uint32_t g_dry_latched;
 
@@ -269,6 +273,20 @@ static void dry_pulse(void) {
     g_dry_latched = 1;
     (void)__syscall5(SYS_NOTIFY, (long)MEM_MGR_PRESSURE_BADGE,
                      (long)(MEM_PRESSURE_PULSE_BASE | MEM_PRESSURE_DRY_REASON),
+                     0L, 0L);
+}
+
+/* #811 C1 item 2: bounded drained-up-to-tail cursor over the same composed
+ * SYS_NOTIFY badge (reason 9, bits 8..31).  Kernel releases receipt slots,
+ * strong refs and ring capacity up to the cursor; no ABI slot growth. */
+static void drain_ack(uint32_t cursor) {
+    if (cursor <= g_gift_acked_tail)
+        return;
+    g_gift_acked_tail = cursor;
+    (void)__syscall5(SYS_NOTIFY, (long)MEM_MGR_PRESSURE_BADGE,
+                     (long)(MEM_PRESSURE_PULSE_BASE |
+                            MEM_MGR_DRAIN_ACK_REASON |
+                            ((uint64_t)(cursor & 0xFFFFFFU) << 8)),
                      0L, 0L);
 }
 
@@ -381,6 +399,7 @@ static int fold_range(uint64_t phys, uint64_t pages) {
 static void drain_gifts(void) {
     uint32_t head;
     uint32_t count;
+    uint32_t start;
     uint64_t tail;
     uint64_t cur;
     if (!g_map_ready || !map_header_ok())
@@ -389,13 +408,15 @@ static void drain_gifts(void) {
     count = __atomic_load_n(&g_map->gift_count, __ATOMIC_ACQUIRE);
     if (count > MEM_GIFT_RING_CAP)
         return;
-    tail = (uint64_t)head + count;
+    tail = (uint64_t)__atomic_load_n(&g_map->gift_tail, __ATOMIC_ACQUIRE);
+    /* Active descriptors occupy [tail - count, tail).  If that window
+     * starts below our cursor, the kernel rewound the ring (epoch bump),
+     * including the cur == tail case after exactly one post-reset gift. */
+    start = tail >= count ? (uint32_t)tail - count : 0U;
     cur = g_gift_cursor;
-    if (cur > tail) {
-        /* Kernel snapshot_reset() rewound the ring to 0: drop stale cursor
-         * and fold cache so new gifts after the restore are not ignored. */
+    if (head != g_gift_epoch) {
         uint32_t i;
-        g_gift_cursor = 0;
+        g_gift_epoch = head;
         g_folded_count = 0;
         g_folded_cursor = 0;
         g_quarantine_count = 0;
@@ -403,8 +424,15 @@ static void drain_gifts(void) {
             g_unclaimed[i].used = 0;
         for (i = 0; i < MEM_MGR_MAX_QUARANTINE; ++i)
             g_quarantine[i].used = 0;
-        cur = 0;
+        g_gift_tail_seen = 0;
     }
+    if (start < cur || tail < g_gift_tail_seen || cur > tail) {
+        g_gift_cursor = start;
+        g_gift_acked_tail = start;
+        g_gift_tail_seen = 0;
+        cur = start;
+    }
+    g_gift_tail_seen = (uint32_t)tail;
     for (; cur < tail; ++cur) {
         struct MemGiftDesc d = g_map->gifts[cur % MEM_GIFT_RING_CAP];
         uint32_t i;
@@ -449,6 +477,7 @@ static void drain_gifts(void) {
         }
         ++g_gift_cursor;
     }
+    drain_ack((uint32_t)g_gift_cursor);
 }
 
 static int client_find(uint32_t pid) {
@@ -689,19 +718,10 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
         uint32_t gi;
         uint32_t ui;
         int found = 0;
-        /* §3.3 step 2 order: identity (above), live grant, receipt,
-         * drained item, validation, then one fold point. */
-        for (gi = 0; gi < g_grant_count; ++gi) {
-            if (g_grants[gi].used &&
-                g_grants[gi].handle == req.handle &&
-                g_grants[gi].owner_id == req.owner_id) {
-                break;
-            }
-        }
-        if (gi >= g_grant_count) {
-            rc = MEM_ERR_NOT_YOURS;
-            break;
-        }
+        /* §3.3 step 2 order (C1 item 3): identity (above), well-formed
+         * receipt, drained item, live grant, validation, one fold point.
+         * A second FREE on a released grant therefore answers
+         * MEM_ERR_STALE_RECEIPT, not MEM_ERR_NOT_YOURS. */
         if (req.arg == 0) {
             rc = MEM_ERR_NO_RECEIPT;
             break;
@@ -718,6 +738,17 @@ static void handle_mem_rpc(uint8_t msg_type, const unsigned char *rbuf,
         if (!found) {
             rc = unclaimed_used() >= MEM_MGR_UNCLAIMED ? MEM_ERR_BUSY
                                                        : MEM_ERR_STALE_RECEIPT;
+            break;
+        }
+        for (gi = 0; gi < g_grant_count; ++gi) {
+            if (g_grants[gi].used &&
+                g_grants[gi].handle == req.handle &&
+                g_grants[gi].owner_id == req.owner_id) {
+                break;
+            }
+        }
+        if (gi >= g_grant_count) {
+            rc = MEM_ERR_NOT_YOURS;
             break;
         }
         /* B2 step 14: PINNED (DMA-live) ranges never re-enter the

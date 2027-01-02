@@ -27,6 +27,7 @@
 #include <kernel/arch/timer.hpp>
 #include <kernel/memory/checked_ptr.hpp>
 #include <kernel/memory/mem_pressure_notify.hpp>
+#include <kernel/memory/mem_mgr_return.hpp>
 #include <kernel/ipc/pd_registry.hpp>
 #include <kernel/ipc/vfs_channel_client.hpp>
 #include <kernel/task/boot_sdf.hpp>
@@ -48,15 +49,25 @@ uint64_t Syscall::sys_notify(uint64_t arg0, uint64_t arg1, uint64_t, uint64_t,
         return static_cast<uint64_t>(errors::SYS_ERR_OK);
     }
 #endif
-    // #811 B2 (R-MEM dry pulse): the mem-mgr PD addresses its composed
-    // MEM_PRESSURE_EP badge with a kMemPressurePulseBase pulse.  Route to
-    // the composed supervisor's Notify (never a hardcoded PID), fail-closed
-    // for any other caller or value shape.  No IPC-queue item is created.
+    // #811 B2 / C1 item 2 (R-MEM dry pulse + drain ack): the mem-mgr PD
+    // addresses its composed MEM_PRESSURE_EP badge with a
+    // kMemPressurePulseBase pulse: low byte reason (8 = dry report, 9 =
+    // drained-up-to-tail cursor in bits 8..31).  Both routes are fail-closed
+    // on live mem-mgr identity and create no IPC-queue item.
     if (target_id == sdf::kMemMgrPressureBadge) {
         TaskControlBlock *caller = syscall_task();
         if (caller == nullptr || !sdf::mem_mgr_srv::alive() ||
             caller->id != sdf::mem_mgr_srv::get_pid() ||
-            (value & ~0xFFULL) != mem_pressure::kMemPressurePulseBase) {
+            (value >> 32) != (mem_pressure::kMemPressurePulseBase >> 32)) {
+            return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
+        }
+        const uint64_t reason = value & 0xFFULL;
+        if (reason == 9ULL) {
+            mem_mgr_return::release_through(
+                static_cast<uint32_t>((value >> 8) & 0xFFFFFFU));
+            return static_cast<uint64_t>(errors::SYS_ERR_OK);
+        }
+        if (reason != 8ULL) {
             return static_cast<uint64_t>(errors::SYS_ERR_GENERIC_FAIL);
         }
         const uint64_t sup_id =
